@@ -1,11 +1,12 @@
 # sky.app — native sky renderer (`pkg/ui` app)
 
-`sky.app` is the Phase-2 native macOS `pkg/ui` entry for Skies Above: it loads
-the committed star/constellation/comet assets once, renders one 1280×880 sky
-frame into `ui.engine.TriInst` triangles with `micro3d` + `ui3d`, and submits
-it to the window through `ui.View.tris` (`ui3d.submit_tris`). The interactive
-window is Phase 4; `sky.data` network clients and the `sky.hud` controls are
-intentionally absent until Phases 3–4 (see the plan
+`sky.app` is the native macOS `pkg/ui` entry for Skies Above (Phase 2, refined
+in Phase 2.1): it loads the committed star/constellation/comet assets once,
+renders one 1280×880 sky frame into `ui.engine.TriInst` triangles with
+`micro3d` v0.2.0 + `ui3d` v0.2.0, and submits it to the window through
+`ui.View.tris` (`ui3d.submit_tris`). The interactive window is Phase 4;
+`sky.data` network clients and the `sky.hud` controls are intentionally absent
+until Phases 3–4 (see the plan
 `~/.hermes/plans/2026-12-25_142512-wave4-skiesabove-app.md`).
 
 ## Manifest
@@ -14,8 +15,7 @@ intentionally absent until Phases 3–4 (see the plan
 workspace Plasma members (`geom`, `geodesy`, `astro`, `starcat`, `micro3d`,
 `ui3d`, `golden`, `osmgeo`, `dem`) plus locked `.Blood` `ui` (with
 `blood_ui_live_relayout_cb`) and `ui.app`, and sibling `sky.{model,data,scene,hud}`
-path deps. `plasma/`, `workspace.blood`, and `package.lock` are unchanged by
-Phase 2.
+path deps.
 
 ## Render pipeline contract (`src/render.blood`, namespace `sky.app`)
 
@@ -35,49 +35,74 @@ pub fn build_frame(state: sky.model.State, view: sky.scene.View, assets: Assets,
 pub fn tri_checksum(tris: [ui.engine.TriInst]) -> u64
 ```
 
-`FrameBuild { tris: Vec<ui.engine.TriInst>, stats: RenderStats, sun_alt_deg, render_sun_alt_deg }`.
+`FrameBuild { tris: Vec<ui.engine.TriInst>, stats: RenderStats, sun_alt_deg, render_sun_alt_deg, coverage, day_fade, planet_fade, line_alpha }`.
 `RenderStats` records face/sprite/segment/triangle counts (`@derive(Eq)` so two
-frames compare directly); `tri_checksum` is an order-sensitive FNV-1a over
-screen coordinates, flags and inks for determinism tests.
+frames compare directly): `dome/ground/ridge_faces`, `mesh_verts`,
+`mesh_tris_in/clipped_out/culled`, `dome/ground/ridge_screen_tris`,
+`mesh_screen_tris`, `star_sprites/tris`, `body_sprites/tris`,
+`line_segments/tris`, `total_tris`. `tri_checksum` is an order-sensitive
+FNV-1a over screen coordinates, flags and inks for determinism tests.
 
 Stages (also individually timed by the bench):
 
-1. **`build_scene`** — calls `sky.scene`: `bodies` (Sun/Moon/planets/comets),
-   `ground_spec(render_sun_alt_deg, coverage=0)`, `star_sprites`,
-   `constellation_lines` (when `layers.lines`), `illustrative_ridge` /
-   `illustrative_ridge_near` (when `layers.terrain`). Layer switches gate only
-   draw records; observer/JD/look are never changed. `layers.daylight == false`
-   feeds `-18°` into the palette while keeping the true `sun_alt_deg`.
-2. **`build_geometry`** — tessellates `micro3d.Mesh`es: dome 24 az × 12 alt
-   bands (−5°..90°, radius 1400, 576 faces; omitted top band degenerates),
-   ground 32-segment disc at y = −1.6 (radius 1400), illustrative ridge curtain
-   far ring at radius 1180 and near ring at radius 540 (96 az samples each, 384
-   faces). Dome/ridge use a world light from behind the camera; ground uses a
-   world light from straight up, because a flat +Y ground normal cannot be lit
-   by the same directional light at a pitched-up camera. `emissive_ink`
-   pre-divides each palette colour by the exact Lambert factor micro3d will
-   apply (`max(k, 0.02)`), making the flat faces emissive (palette-exact).
-3. **`project_frame`** — `micro3d.Frame` per light (sky = dome+ridge; ground),
-   `set_cull(Back)`, near clip + back-face cull + painter sort; the two
-   frames' `ScreenTri`s are merged, re-numbered and `painter_sort`ed together.
-   Star and body `micro3d.Sprite`s are projected with small radii; constellation
-   segments become `ScreenLine`s. `ScreenFrame` keeps screen records and counts.
-4. **`convert_frame`** — `ui3d.convert_tris`, `ui3d.convert_sprites`,
-   `ui3d.convert_lines`, concatenated in explicit paint order: dome, ground,
-   ridge, constellation lines, stars, bodies. Mesh triangles additionally get
-   `TRI_SHARP_AB|BC|CA` in `TriInst.meta` so adjacent mesh faces use exact
-   top-left coverage on shared edges (no background-coloured hairline seams).
+1. **`build_scene`** — calls `sky.scene`: `body_field` (Sun/Moon/planets/
+   comets in fixed order + the visible solar-eclipse coverage `coverage` from
+   the same `astro.sky_state_with_comets` call), `day_fade(render_sun_alt,
+   coverage)`, `planet_fade(render_sun_alt)`, `line_alpha(render_sun_alt)` —
+   the web `src/viewer.ts` formulas; `ground_spec(render_sun_alt,
+   coverage)`; `star_sprites_faded(..., day_fade)`; `constellation_lines`
+   (when `layers.lines`); `illustrative_ridge` / `illustrative_ridge_near`
+   (when `layers.terrain`); planets' `bright` is scaled by `planet_fade`
+   (`BodyField.with_planet_fade`, comets unfaded). Layer switches gate only
+   draw records; observer/JD/look are never changed. `layers.daylight ==
+   false` feeds `-18°` into the palette and fades while keeping the true
+   `sun_alt_deg`.
+2. **`build_geometry`** — tessellates unlit `micro3d.Mesh`es: dome 24 az ×
+   **24 alt bands** (−5°..90°, radius 1400, **1,152 faces**), ground
+   32-segment disc at y = −1.6 (radius 1400), illustrative ridge curtains far
+   at radius 1180 and near at radius 540 (96 az samples each, 384 faces; bases
+   sit on the ground plane y = −1.6 so the ridge meets the ground with no
+   horizon sliver). Face inks are raw `sky.scene` palette colours passed
+   through `ink_from_rgb` (display sRGB → linear); dome faces include the
+   additive `sky.scene.dusk_glow` term per face (mid altitude/mid azimuth).
+   No lighting pre-compensation exists: meshes are pushed unlit in stage 3.
+3. **`project_frame`** — each mesh (dome, ground, ridge) goes through its own
+   `micro3d.Frame` with `set_unlit(true)` and `set_cull(Back)`: byte-exact
+   face ink (no Lambert factor), near clip, back-face cull, painter sort. A
+   fresh frame (or `Frame.reset`) restores lit mode, so later lit meshes (OSM
+   buildings) keep Lambert shading. Star sprites (skipped when `day_fade <
+   STAR_FADE_SKIP = 0.01`) and body sprites are projected as `ScreenSprite`s
+   with alpha = `bright` (already faded); constellation segments become
+   `ScreenLine`s with ink alpha = `line_alpha`. `ScreenFrame` keeps the three
+   mesh triangle vectors, sprites, lines and counts.
+4. **`convert_frame`** — `ui3d.convert_mesh_tris` for dome/ground/ridge,
+   `ui3d.convert_sprites` for stars/bodies, `ui3d.convert_lines` for
+   constellation lines, concatenated in explicit **paint order**:
+   `dome → stars → constellation lines → bodies → ground → ridge`.
+   Ground and ridge are last (topmost), so the ridge silhouette occludes
+   stars/lines/bodies behind it (the web's depth test); pkg/ui paints in
+   submission order. `convert_mesh_tris` sets `MESH_SHARP_FLAGS` (all three
+   edges sharp) so shared mesh edges cover exactly once (no seams/double
+   blend); no app-side `meta` mutation is needed.
 
-Triangle budget: `TRI_BUDGET = 12_000`. Budget arithmetic: 576 dome + 32 ground
-+ 384 ridge = 992 mesh faces → 677 screen tris after near-clip/cull/split;
-875/876 visible stars × `STAR_SPRITE_SEGMENTS = 5` = 4,375/4,380 tris;
-8/4 body sprites × `BODY_SPRITE_SEGMENTS = 12` = 96/48 tris; 202 constellation
-segments × 2 = 404 tris → **5,552 (day) / 5,509 (night)** `TriInst`s. Keeping
-stars as 5-segment fans is what keeps the ~2,850-star catalog well under budget.
-`NAMES` labels are deferred to the Phase-4 text overlay (toggling `names`
-leaves the triangle stream unchanged); daylight does not dim stars yet (matches
-the Phase-1 neutral scene records); eclipse dimming and OSM/real horizon meshes
-are later phases.
+Ink and colour space: `sky.scene` palette values are display-referred sRGB
+floats in `[0, 1]`; pkg/ui's `ui.Color` / `TriInst.ink_*` are linear sRGB
+(f16, premultiplied) on a `BGRA8Unorm_sRGB` surface, and `golden.capture_png`
+writes sRGB-encoded bytes. `ink_from_rgb` applies the IEC 61966-2-1
+sRGB→linear transfer, so an opaque unlit face reproduces its palette byte
+exactly: day ground `(0.86, 0.92, 0.78)` → PNG `(219, 235, 199)`; night
+`(0.086, 0.092, 0.078)` → `(22, 23, 20)`; dome faces match
+`dome_color_at`/`dome_stops` samples.
+
+Triangle budget: `TRI_BUDGET = 12_000`. Budget arithmetic: 1,152 dome + 32
+ground + 384 ridge = 1,568 mesh faces → 1,125 screen tris (891 dome / 30
+ground / 204 ridge) after near-clip/cull/split; stars 0 day (`dayFade = 0`)
+and 876 night × `STAR_SPRITE_SEGMENTS = 5` = 4,380 tris; 8/4 body sprites ×
+`BODY_SPRITE_SEGMENTS = 12` = 96/48 tris; 202 constellation segments × 2 =
+404 tris → **1,625 (day) / 5,957 (night)** `TriInst`s. `NAMES` labels are
+deferred to the Phase-4 text overlay (toggling `names` leaves the triangle
+stream unchanged); eclipse dimming and OSM/real horizon meshes are later
+phases.
 
 ## App entry and modes (`src/main.blood`)
 
@@ -97,8 +122,8 @@ container carrying `ui3d.submit_tris(mut v, fb.tris.view_of())`:
   codes: 2 headless window failed to open, 3 capture failed.
 - **bench** — `SKY_BENCH=1 [SKY_BENCH_ITERS=41]`: runs the pure 4-stage build
   (5 warm-up then N iterations) for the day (`DEFAULT_JD`) and night
-  (`NIGHT_JD`) Chicago frames and prints medians/means and counts; see root
-  `BENCH.md`.
+  (`NIGHT_JD`) Chicago frames and prints medians/means, fades and counts; see
+  root `BENCH.md`.
 
 ## Deterministic captures
 
@@ -114,8 +139,12 @@ byte-identical PNGs (verified).
 ## Tests
 
 `tests/p2_render_tests.blood`: determinism (two builds → equal stats/checksum),
-all coordinates finite, count formulas and 12k budget, day/night Sun altitude
-vs dome palette, layer toggles change only draw content (astronomy invariant),
-`ui3d` `TriInst` conversion counts vs screen records + sharp-edge bits, and
-committed PNG decoding (`png.decode`) checking 1280×880, luma variance, day
-brighter than night, and sha256 table vs actual files.
+all coordinates finite, exact day/night counts and 12k budget, day/night Sun
+altitude, fades and palette, layer toggles change only draw content
+(astronomy invariant), `sky.scene` fade formulas + star/planet scaling + skip
+threshold, eclipse coverage flow from `astro` into fades/ground dim,
+`ui3d.convert_mesh_tris`/`MESH_SHARP_FLAGS` + paint order
+`dome→stars→lines→bodies→ground→ridge` (ground/ridge last), committed PNG
+decoding (`png.decode`) checking 1280×880, luma variance, palette-exact ground
+and dome-top pixels, flat ridge rows (no star/line overlay), and sha256 table
+vs actual files.

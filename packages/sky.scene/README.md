@@ -37,7 +37,7 @@ I/O, no panics/traps; fallible helpers return typed `std.json.Bad` /
 
 All items live in `namespace sky.scene`, split across `src/` files:
 `scene.blood` (contract/types), `stars.blood`, `constellations.blood`,
-`bodies.blood`, `dome.blood`, `ridge.blood`, `adapters.blood`.
+`bodies.blood`, `dome.blood`, `ridge.blood`, `fades.blood`, `adapters.blood`.
 
 ### Core transforms (`scene.blood`)
 
@@ -64,7 +64,8 @@ Constants: `TAU`, `DEG`, `SKY_RADIUS = 1300`, `DEFAULT_FOV_Y_DEG = 78`,
 | --- | --- |
 | `star_size_px(mag) -> f64` | Point **diameter** in px, port of `buildStars` (`t = clamp((mag + 1.5)/7, 0, 1); clamp(5.4 - 4.4t, 1.0, 5.4)`). |
 | `star_brightness(mag) -> f64` | `clamp(1.35 - (mag + 1.5)·0.118, 0.24, 1.3)`. |
-| `star_sprites(observer: geodesy.LatLon, jd, view: View, catalog: starcat.Catalog) -> Vec<StarSpec>` | Every catalog star above `CULL_ALT_RAD` (alt ≥ -0.02 rad ≈ -1.146°) that projects in front of the camera. Framing: J2000 RA/Dec → precession to date → topocentric alt/az → `project_sky_dir`. |
+| `star_sprites(observer: geodesy.LatLon, jd, view: View, catalog: starcat.Catalog) -> Vec<StarSpec>` | Every catalog star above `CULL_ALT_RAD` (alt ≥ -0.02 rad ≈ -1.146°) that projects in front of the camera. Framing: J2000 RA/Dec → precession to date → topocentric alt/az → `project_sky_dir`. Unfaded (fade 1.0): Phase-1 parity entry point. |
+| `star_sprites_faded(observer, jd, view, catalog, day_fade: f64) -> Vec<StarSpec>` | `star_sprites` with `bright = star_brightness(mag) * day_fade`; returns an empty list when `day_fade < STAR_FADE_SKIP` (`0.01`) so the renderer skips the whole star field in daylight. |
 | `star_count_visible(observer, jd, catalog) -> u64` | Count of catalog stars above the horizon cut (camera-independent). |
 
 `StarSpec { index, x, y, depth, radius_px: f32, bright: f32, rgb, mag, bv, alt_deg, az_deg }`.
@@ -93,7 +94,10 @@ edges); the reference flattens polyline edges the same way.
 | --- | --- |
 | `BodyKind { Sun, Moon, Planet(str), Comet(str) }` | `Planet` carries the planet name, `Comet` the designation (`des`). |
 | `BodySpec { kind, name, alt_deg, az_deg, x, y, depth, visible, radius_px: f32, bright: f32, rgb, mag: Option<f64> }` | One body. `name` is the display name ("Sun", "Moon", planet, comet full name). |
-| `bodies(observer, jd, comets: [astro.CometElements], view) -> Vec<BodySpec>` | Fixed order: Sun, Moon, Mercury → Neptune (7), then propagated comets in input order. Alt/az from `astro.sky_state_with_comets` (topocentric Sun/Moon). |
+| `BodyField { bodies: Vec<BodySpec>, solar_coverage: f64 }` | Body records plus the visible solar-eclipse coverage (`astro.SkyState.solar.coverage` when the record exists and `visible`, clamped to `[0, 1]`, else `0.0`), from one `astro.sky_state_with_comets` call. |
+| `bodies(observer, jd, comets: [astro.CometElements], view) -> Vec<BodySpec>` | Fixed order: Sun, Moon, Mercury → Neptune (7), then propagated comets in input order. Alt/az from `astro.sky_state_with_comets` (topocentric Sun/Moon). Unfaded: Phase-1 parity entry point. |
+| `body_field(observer, jd, comets, view) -> BodyField` | Same bodies built once together with `solar_coverage` (used by the app's fades/ground dim). |
+| `BodyField.with_planet_fade(move field, planet_fade: f64) -> BodyField` / `bodies_faded(observer, jd, comets, view, planet_fade) -> BodyField` | Web planet fade: multiplies planet `bright` by `planet_fade` (Sun, Moon and comets unchanged — the web sets `planetMat.uniforms.uFade` only, the comet material keeps `uFade = 1`). Fade 1.0 is bit-identical to unfaded. |
 | `parse_comets_json(text) -> Vec<astro.CometElements> fails { std.json.Bad }` | Decodes `data/assets/comets.json` (`des, fullname, e, q, i, om, w, tp, M1, k1`; nullable `M1`/`k1`). |
 
 Sizing/colour rules (ported constants):
@@ -128,6 +132,18 @@ Sizing/colour rules (ported constants):
 | `ridge_at(a, scale, seed) -> f64` | Reference `ridgeAt`: 3-octave value noise (weights 0.58/0.26/0.16 at 1×/2.3×/5.1×), deterministic. |
 | `illustrative_ridge(az_count, seed) -> Vec<RidgePoint { az_deg, elev_deg }>` | Far ring: `R=1180`, `h = 22 + 62·ridge_at(a, 1.9, seed)`, `a = az − π/2`, `elev = atan2(h, R)` in degrees. Pass `ILLUSTRATIVE_SEED = 3.1` for reference parity; `az_count == 0` → empty. |
 | `illustrative_ridge_near(az_count, seed)` | Near ring: `R=540`, `h = 6 + 34·ridge_at(a, 1.9, seed)`, reference seed `NEAR_SEED = 7.7`. |
+
+### Web daylight fades (`fades.blood`)
+
+Ported from `src/viewer.ts` (`updateSky`, lines ~372-378), where
+`renderSunAlt` is in radians (`state.sun.alt` or `-18°` when DAYLIGHT is off).
+These functions take degrees and convert with `DEG`:
+
+| Signature | Meaning |
+| --- | --- |
+| `day_fade(render_sun_alt_deg, coverage) -> f64` | `clamp((-renderSunAlt - 0.02)/0.20 + coverage*1.6, 0, 1)` — star brightness/alpha multiplier; `0` in daylight, `1` at night, eclipse coverage adds `cov*1.6` (stars return under totality). A returned fade below `STAR_FADE_SKIP = 0.01` skips building stars. |
+| `planet_fade(render_sun_alt_deg) -> f64` | `clamp((-renderSunAlt + 0.12)/0.25, 0.05, 1)` — planet brightness multiplier (not applied to comets; web comet material stays `uFade = 1`). |
+| `line_alpha(render_sun_alt_deg) -> f64` | `0.42 * clamp((-renderSunAlt + 0.05)/0.2, 0.05, 1)` — constellation line ink alpha (minimum `0.021`). |
 
 ### Mesh adapters (`adapters.blood`)
 

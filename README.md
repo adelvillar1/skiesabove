@@ -26,11 +26,13 @@ cd tests && blood test .    # tests run from the tests dir (repo-relative fixtur
 ## Status
 
 Phase 0 (bootstrap + assets), Phase 1 (pure `sky.model` + `sky.scene` math
-parity, fixture `tests/fixtures/phase1_parity.json`) and **Phase 2**
-(`sky.app` `micro3d` + `ui3d` → `pkg/ui` render pipeline, single-window
-1280×880 entry, headless `golden.capture_png` captures
-`tests/fixtures/phase2/{chicago_day,chicago_night}.png` + `NOTES.md`, measured
-`BENCH.md`: 0.66 ms/frame CPU build, PASS vs 16 ms budget) are done. Phase 3
-(`sky.data` clients/cache) and Phase 4 (HUD/input/controls) remain. See plan
-`~/.hermes/plans/2026-12-25_142512-wave4-skiesabove-app.md` and
-`packages/sky.app/README.md`.
+parity, fixture `tests/fixtures/phase1_parity.json`) and **Phase 2** with its
+**Phase 2.1 fidelity fixes** (`sky.app` `micro3d` + `ui3d` → `pkg/ui` render
+pipeline with unlit palette-exact meshes, sharp mesh conversion, web-parity
+daylight fades, paint order `dome → stars → lines → bodies → ground → ridge`;
+single-window 1280×880 entry; headless `golden.capture_png` captures
+`tests/fixtures/phase2/{chicago_day,chicago_night}.png` + `NOTES.md`; measured
+`BENCH.md`: 0.32 ms day / 0.64 ms night CPU build, PASS vs 16 ms budget) are
+done. Phase 3 (`sky.data` clients/cache) and Phase 4 (HUD/input/controls)
+remain. See plan `~/.hermes/plans/2026-12-25_142512-wave4-skiesabove-app.md`
+and `packages/sky.app/README.md`.

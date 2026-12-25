@@ -39,6 +39,30 @@ pub struct BodySpec {
     pub mag: Option<f64>
 }
 
+/// Full astro body snapshot for one instant: the projected body records plus
+/// the visible solar-eclipse coverage (`0` when no eclipse is visible).
+pub struct BodyField {
+    pub bodies: Vec<BodySpec>
+    /// `astro.SkyState.solar.coverage` when the eclipse record exists and is
+    /// `visible`; otherwise `0.0` (clamped to `[0, 1]`).
+    pub solar_coverage: f64
+}
+
+/// Applies the web planet-only daylight fade to `field.bodies`: every planet's
+/// `bright` is multiplied by `planet_fade`. Sun, Moon and comets are not
+/// scaled (the web sets `planetMat.uniforms.uFade` only; the comet material
+/// keeps its default `uFade = 1`).
+pub fn BodyField.with_planet_fade(move field: BodyField, planet_fade: f64) -> BodyField {
+    if planet_fade == 1.0 { return field }
+    let k = geom.clamp(planet_fade, 0.0, 1.0)
+    for b in mut field.bodies {
+        if b.kind is .Planet(_) {
+            b.bright = (b.bright.to_f64() * k).to_f32()
+        }
+    }
+    field
+}
+
 pub fn planet_color(name: str) -> Rgb {
     if name == "Mars" { return Rgb.new(1.0, 0.62, 0.45) }
     if name == "Venus" { return Rgb.new(1.0, 0.96, 0.84) }
@@ -109,11 +133,23 @@ priv fn build_body(
 /// astro). `visible` is the draw flag: above the body's visibility cut
 /// (`BODY_VIS_ALT_RAD` = -0.03 rad for Sun/Moon, `CULL_ALT_RAD` = -0.02 rad
 /// for planets/comets) and in front of the camera. Bodies below the cut are
-/// still returned with `visible == false` so the HUD can name them.
+/// still returned with `visible == false` so the HUD can name them. Unfaded
+/// (planet fade 1.0): the Phase-1 parity entry point.
 pub fn bodies(observer: geodesy.LatLon, jd: f64, comets: [astro.CometElements], view: View) -> Vec<BodySpec> {
+    body_field(observer, jd, comets, view).bodies
+}
+
+/// `bodies` with the web planet fade applied (`planet_fade` scales planets
+/// only; Sun/Moon/comets unchanged). Returns the body records and the visible
+/// solar-eclipse coverage from the same `astro.sky_state_with_comets` call.
+pub fn body_field(observer: geodesy.LatLon, jd: f64, comets: [astro.CometElements], view: View) -> BodyField {
     let out = Vec.with_capacity<BodySpec>(10 + comets.len())
     let aobs = astro.Observer { lat_deg: observer.lat_deg, lon_deg: observer.lon_deg }
     let sky = astro.sky_state_with_comets(aobs, jd, comets)
+    let solar_coverage = match sky.solar {
+        .Some(e) => if e.visible { geom.clamp(e.coverage, 0.0, 1.0) } else { 0.0 },
+        .None => 0.0
+    }
     let cam = view.camera()
     let focal = micro3d.Camera.focal_px(cam, view.height.to_f32()).to_f64()
 
@@ -141,7 +177,15 @@ pub fn bodies(observer: geodesy.LatLon, jd: f64, comets: [astro.CometElements], 
             .Comet(c.des.clone()), c.name.clone(), cam, view, c.alt_rad, c.az_rad, COMET_SPHERE_FACTOR,
             comet_size_px(c.mag) * 0.5, comet_brightness(c.mag), comet_color(), c.mag, CULL_ALT_RAD))
     }
-    out
+    BodyField { bodies: out, solar_coverage }
+}
+
+/// Convenience: `body_field` with the planet fade applied.
+pub fn bodies_faded(
+    observer: geodesy.LatLon, jd: f64, comets: [astro.CometElements], view: View, planet_fade: f64
+) -> BodyField {
+    let field = body_field(observer, jd, comets, view)
+    field.with_planet_fade(planet_fade)
 }
 
 /// Parse the committed `comets.json` (array of JPL element records) into

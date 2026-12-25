@@ -4,6 +4,9 @@ namespace sky.scene
 
 /// Star sphere radius in world units (reference draws stars at `SKY_R`).
 pub const STAR_SPHERE_RADIUS: f64 = 1300.0
+/// Below this daylight fade the star field is not built at all
+/// (`star_sprites_faded` returns no records, saving their fan triangles).
+pub const STAR_FADE_SKIP: f64 = 0.01
 
 /// Point diameter in pixels from magnitude — port of `buildStars`:
 /// `t = clamp((mag + 1.5) / 7, 0, 1); clamp(5.4 - 4.4 t, 1.0, 5.4)`.
@@ -40,9 +43,22 @@ pub struct StarSpec {
 /// All stars above the horizon cull (`alt >= CULL_ALT_RAD`) that project in
 /// front of the camera. Screen coordinates may fall outside the viewport; the
 /// renderer clips. Framing is J2000 catalog → precession to date →
-/// alt/az → micro3d camera.
+/// alt/az → micro3d camera. Unfaded (daylight fade 1.0): the Phase-1 parity
+/// entry point.
 pub fn star_sprites(observer: geodesy.LatLon, jd: f64, view: View, catalog: starcat.Catalog) -> Vec<StarSpec> {
+    star_sprites_faded(observer, jd, view, catalog, 1.0)
+}
+
+/// `star_sprites` with the web daylight fade: every sprite's `bright` is
+/// multiplied by `day_fade` (`sky.scene.day_fade`), and a fade below
+/// `STAR_FADE_SKIP` returns no sprites at all (the web star field is
+/// invisible then; skipping saves all its fan triangles).
+pub fn star_sprites_faded(
+    observer: geodesy.LatLon, jd: f64, view: View, catalog: starcat.Catalog, day_fade: f64
+) -> Vec<StarSpec> {
     let out = Vec.with_capacity<StarSpec>(catalog.len())
+    let fade = geom.clamp(day_fade, 0.0, 1.0)
+    if fade < STAR_FADE_SKIP { return out }
     let cam = view.camera()
     let pre = astro.make_precessor(jd_to_t(jd))
     let lat_rad = observer.lat_deg * DEG
@@ -67,7 +83,7 @@ pub fn star_sprites(observer: geodesy.LatLon, jd: f64, view: View, catalog: star
                                 y: p.y,
                                 depth: p.depth,
                                 radius_px: (size * 0.5).to_f32(),
-                                bright: star_brightness(star.mag).to_f32(),
+                                bright: (star_brightness(star.mag) * fade).to_f32(),
                                 rgb: Rgb.from_astro(astro.bv_color(star.bv)),
                                 mag: star.mag,
                                 bv: star.bv,

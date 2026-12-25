@@ -1,7 +1,9 @@
-/// Phase 2 tests for `sky.app`: pure render pipeline determinism/finiteness,
-/// day vs night palette/counts, layer-toggle content, ui3d conversion counts,
-/// committed headless captures (decode/dimensions/variance/brightness) and the
-/// NOTES sha256 table.
+/// Phase 2 + 2.1 tests for `sky.app`: pure render pipeline determinism and
+/// finiteness, day vs night palette/fades/counts, unlit mesh sharp conversion
+/// and paint order `dome → stars → lines → bodies → ground → ridge`, layer
+/// toggles, web daylight fade formulas, eclipse coverage flow, committed
+/// headless captures (decode/dimensions/variance/palette-exact pixels/
+/// occlusion/dome band samples) and the NOTES sha256 table.
 namespace sky.tests
 
 priv fn p2_close(a: f64, b: f64, tol: f64) -> bool {
@@ -67,6 +69,95 @@ priv fn night_state() -> sky.model.State {
     sky.model.State.default(sky.app.NIGHT_JD)
 }
 
+priv fn pixel_at(img: png.Image, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * img.w + x) * 4u64
+    (img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64])
+}
+
+priv fn byte_diff(a: u8, b: u8) -> i64 {
+    let d = a.to_i64() - b.to_i64()
+    if d < 0 { 0 - d } else { d }
+}
+
+priv fn rgb_close(p: (u8, u8, u8), r: u8, g: u8, b: u8, tol: i64) -> bool {
+    byte_diff(p.0, r) <= tol && byte_diff(p.1, g) <= tol && byte_diff(p.2, b) <= tol
+}
+
+/// The 8-bit sRGB byte a display-referred palette channel lands on after the
+/// pkg/ui sRGB surface round-trips it (palette value × 255, rounded).
+priv fn palette_byte(c: f64) -> u8 {
+    (geom.clamp(c, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+}
+
+/// Altitude in degrees at the viewport centre column for screen row `y`
+/// (default view yaw 0; pinhole projection with the 78° vertical FOV).
+priv fn alt_at_center_y(state: sky.model.State, height: f64, y: f64) -> f64 {
+    let look = sky.model.normalize_look(state.look)
+    let f = (height * 0.5) / std.f64.tan(sky.scene.DEFAULT_FOV_Y_DEG * 0.5 * sky.scene.DEG)
+    look.pitch_deg + std.f64.atan((height * 0.5 - y) / f) / sky.scene.DEG
+}
+
+/// Palette bytes of the dome face covering the centre-column altitude
+/// `alt_deg` (flat-shaded band: colour sampled at the band's mid altitude and
+/// height fraction h = sin(mid_alt); dusk glow is ~0 at both test instants).
+priv fn dome_band_bytes(sun_alt_deg: f64, alt_deg: f64) -> (u8, u8, u8) {
+    let band_h = (90.0 - sky.app.DOME_ALT_MIN_DEG) / sky.app.DOME_ALT_BANDS.to_f64()
+    let bi = std.f64.floor((alt_deg - sky.app.DOME_ALT_MIN_DEG) / band_h)
+    let mid_alt = sky.app.DOME_ALT_MIN_DEG + (bi + 0.5) * band_h
+    let h = geom.clamp(std.f64.sin(mid_alt * sky.scene.DEG), 0.0, 1.0)
+    let rgb = sky.scene.dome_color_at(sun_alt_deg, h)
+    (palette_byte(rgb.r), palette_byte(rgb.g), palette_byte(rgb.b))
+}
+
+/// Palette bytes of the near illustrative ridge mid colour.
+priv fn ridge_mid_bytes(spec: sky.scene.GroundSpec) -> (u8, u8, u8) {
+    let r = (spec.near_low.r + spec.near_high.r) * 0.5
+    let g = (spec.near_low.g + spec.near_high.g) * 0.5
+    let b = (spec.near_low.b + spec.near_high.b) * 0.5
+    (palette_byte(r), palette_byte(g), palette_byte(b))
+}
+
+priv fn rgb_eq(a: (u8, u8, u8), b: (u8, u8, u8)) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2
+}
+
+priv fn tri_first_matches(t: ui.engine.TriInst, s: micro3d.ScreenTri) -> bool {
+    let pa = std.simd.f32x2.to_array(t.a)
+    pa[0u64] == s.a.x && pa[1u64] == s.a.y
+}
+
+/// Number of colour runs down the centre column (gradient banding check).
+priv fn center_column_colors(img: png.Image) -> u64 {
+    let prev = pixel_at(img, 640u64, 0u64)
+    let runs: u64 = 1u64
+    let y: u64 = 1u64
+    while y < img.h {
+        let c = pixel_at(img, 640u64, y)
+        if !rgb_eq(c, prev) {
+            runs += 1u64
+        }
+        prev = c
+        y += 1u64
+    }
+    runs
+}
+
+/// True when every pixel in rows `y0..y1` is within `tol` of `(r, g, b)`.
+priv fn rows_match_color(img: png.Image, y0: u64, y1: u64, r: u8, g: u8, b: u8, tol: i64) -> bool {
+    let y: u64 = y0
+    while y < y1 {
+        let x: u64 = 0u64
+        while x < img.w {
+            if !rgb_close(pixel_at(img, x, y), r, g, b, tol) {
+                return false
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    true
+}
+
 test "render pipeline is deterministic and all coordinates finite" {
     provide { std.sys.Host } {
         let assets = sky.app.load_assets("../data/assets")?
@@ -81,14 +172,18 @@ test "render pipeline is deterministic and all coordinates finite" {
         assert tris_finite(a.tris)
         // counts are internally consistent and inside the documented budget.
         let st = a.stats
-        assert st.dome_faces == 576u64
+        // 24 az × 24 alt bands × 2 tris = 1,152 dome faces (was 576 at 12).
+        assert st.dome_faces == 1152u64
         assert st.ground_faces == 32u64
         assert st.ridge_faces == 384u64
-        assert st.star_tris == st.star_sprites * sky.app.STAR_SPRITE_SEGMENTS
+        // Daytime: dayFade = 0 (Sun +71.49°), so the star field is skipped.
+        assert st.star_sprites == 0u64 && st.star_tris == 0u64
         assert st.body_tris == st.body_sprites * sky.app.BODY_SPRITE_SEGMENTS
         assert st.line_tris <= st.line_segments * 2u64
+        assert st.mesh_screen_tris == st.dome_screen_tris + st.ground_screen_tris + st.ridge_screen_tris
         assert st.total_tris == a.tris.len()
-        assert st.total_tris == st.sky_screen_tris + st.star_tris + st.line_tris + st.body_tris
+        assert st.total_tris == st.mesh_screen_tris + st.star_tris + st.line_tris + st.body_tris
+        assert st.total_tris == 1625u64
         assert st.total_tris > 0u64 && st.total_tris <= sky.app.TRI_BUDGET
         assert sky.app.TRI_BUDGET == 12_000u64
 
@@ -96,11 +191,16 @@ test "render pipeline is deterministic and all coordinates finite" {
         let nview = sky.app.view_for(ns, 1280.0, 880.0)
         let nf = sky.app.build_frame(ns, nview, assets, ns.layers)
         assert tris_finite(nf.tris)
+        assert nf.stats.dome_faces == 1152u64
+        assert nf.stats.star_sprites > 500u64
+        assert nf.stats.star_tris == nf.stats.star_sprites * sky.app.STAR_SPRITE_SEGMENTS
+        assert nf.stats.star_tris == 4380u64
+        assert nf.stats.total_tris == 5957u64
         assert nf.stats.total_tris <= sky.app.TRI_BUDGET
     }
 }
 
-test "day and night Chicago frames differ in sun altitude, stars and dome brightness" {
+test "day and night Chicago frames differ in sun altitude, stars, fades and palette" {
     provide { std.sys.Host } {
         let assets = sky.app.load_assets("../data/assets")?
         let ds = day_state()
@@ -116,15 +216,32 @@ test "day and night Chicago frames differ in sun altitude, stars and dome bright
         assert p2_close(day.sun_alt_deg, 71.48889630191226, 1.0e-9)
         assert p2_close(night.sun_alt_deg, -71.40132669727353, 1.0e-9)
         assert day.render_sun_alt_deg == day.sun_alt_deg
-        // Star counts differ between the two instants (sky rotation).
-        assert day.stats.star_sprites > 500u64 && night.stats.star_sprites > 500u64
-        assert day.stats.star_sprites != night.stats.star_sprites
+        // Neither instant has a visible solar eclipse.
+        assert day.coverage == 0.0 && night.coverage == 0.0
+        // Web-parity fades (viewer.ts): day hides stars, planets at floor,
+        // lines at 0.021; night restores every layer.
+        assert day.day_fade == 0.0
+        assert p2_close(day.planet_fade, 0.05, 1.0e-12)
+        assert p2_close(day.line_alpha, 0.42 * 0.05, 1.0e-12)
+        assert p2_close(night.day_fade, 1.0, 1.0e-12)
+        assert p2_close(night.planet_fade, 1.0, 1.0e-12)
+        assert p2_close(night.line_alpha, 0.42, 1.0e-12)
+        // Day has no star sprites/tris; night draws the full visible field.
+        assert day.stats.star_sprites == 0u64
+        assert day.stats.star_tris == 0u64
+        assert night.stats.star_sprites == 876u64
+        assert night.stats.star_sprites != day.stats.star_sprites
         // Day dome palette is much brighter than the night palette.
         let dc = sky.scene.dome_color_at(day.sun_alt_deg, 0.5)
         let nc = sky.scene.dome_color_at(night.sun_alt_deg, 0.5)
         let dl = luma(dc.r, dc.g, dc.b)
         let nl = luma(nc.r, nc.g, nc.b)
         assert dl > nl * 5.0
+        // Ground palette: (0.86, 0.92, 0.78) day vs ×0.10 at night.
+        let dg = sky.scene.ground_spec(day.render_sun_alt_deg, day.coverage).ground_rgb
+        let ng = sky.scene.ground_spec(night.render_sun_alt_deg, night.coverage).ground_rgb
+        assert p2_close(dg.r, 0.86, 1.0e-12) && p2_close(dg.g, 0.92, 1.0e-12) && p2_close(dg.b, 0.78, 1.0e-12)
+        assert p2_close(ng.r, 0.086, 1.0e-12) && p2_close(ng.g, 0.092, 1.0e-12) && p2_close(ng.b, 0.078, 1.0e-12)
         assert sky.app.tri_checksum(day.tris) != sky.app.tri_checksum(night.tris)
         assert day.stats != night.stats
     }
@@ -149,13 +266,14 @@ test "layer toggles change draw content only, never astronomy" {
         assert fl.stats.star_sprites == base.stats.star_sprites
         assert fl.stats.body_sprites == base.stats.body_sprites
         assert fl.stats.dome_faces == base.stats.dome_faces
+        assert fl.day_fade == base.day_fade && fl.line_alpha == base.line_alpha
         assert fl.stats.total_tris < base.stats.total_tris
         assert sky.app.tri_checksum(fl.tris) != base_sum
 
         // TERRAIN off: far+near illustrative ridges disappear.
         let no_terrain = base_layers.with(.Terrain, false)
         let ft = sky.app.build_frame(state, view, assets, no_terrain)
-        assert ft.stats.ridge_faces == 0u64
+        assert ft.stats.ridge_faces == 0u64 && ft.stats.ridge_screen_tris == 0u64
         assert ft.stats.dome_faces == base.stats.dome_faces
         assert ft.stats.ground_faces == base.stats.ground_faces
         assert ft.stats.star_sprites == base.stats.star_sprites
@@ -176,15 +294,19 @@ test "layer toggles change draw content only, never astronomy" {
         assert fc.stats.star_sprites == base.stats.star_sprites
         assert fc.stats.line_segments == base.stats.line_segments
 
-        // DAYLIGHT off: palette switches to the -18° night dome/ground but the
-        // Sun's true altitude and every other draw count stay unchanged.
+        // DAYLIGHT off: twilight palette (-18°) hides nothing — dayFade 1.0
+        // restores the star field — while the true Sun altitude is unchanged.
         let no_day = base_layers.with(.Daylight, false)
         let fd = sky.app.build_frame(state, view, assets, no_day)
         assert fd.sun_alt_deg == base.sun_alt_deg
         assert fd.render_sun_alt_deg == sky.app.SUN_OFF_ALT_DEG
-        assert fd.stats.star_sprites == base.stats.star_sprites
+        assert p2_close(fd.day_fade, 1.0, 1.0e-12)
+        assert p2_close(fd.planet_fade, 1.0, 1.0e-12)
+        assert p2_close(fd.line_alpha, 0.42, 1.0e-12)
+        assert fd.stats.star_sprites > 500u64
+        assert fd.stats.star_tris == fd.stats.star_sprites * sky.app.STAR_SPRITE_SEGMENTS
         assert fd.stats.dome_faces == base.stats.dome_faces
-        assert fd.stats.total_tris == base.stats.total_tris
+        assert fd.stats.total_tris > base.stats.total_tris
         assert sky.app.tri_checksum(fd.tris) != base_sum
         let off_pal = sky.scene.dome_color_at(fd.render_sun_alt_deg, 0.5)
         assert luma(off_pal.r, off_pal.g, off_pal.b) < base_pal_luma * 0.5
@@ -196,61 +318,219 @@ test "layer toggles change draw content only, never astronomy" {
         assert fnm.stats == base.stats
         assert sky.app.tri_checksum(fnm.tris) == base_sum
 
-        // Astronomy inputs are identical for every layer configuration.
+        // Astronomy inputs are identical for every layer configuration: the
+        // fades only scale/omit draw records (stars under DAYLIGHT off).
         let off_all = sky.model.Layers { lines: false, names: false, planets: false, comets: false, daylight: false, terrain: false, osm: false, horizon: false }
         let all_off_inputs = sky.app.build_scene(state, view, assets, off_all)
         assert all_off_inputs.sun_alt_deg == base_inputs.sun_alt_deg
         assert all_off_inputs.sun_az_deg == base_inputs.sun_az_deg
-        assert all_off_inputs.stars.len() == base_inputs.stars.len()
+        assert all_off_inputs.coverage == base_inputs.coverage
         assert all_off_inputs.bodies.len() == base_inputs.bodies.len()
-        assert all_off_inputs.bodies[0u64].alt_deg == base_inputs.bodies[0u64].alt_deg
-        assert all_off_inputs.bodies[0u64].az_deg == base_inputs.bodies[0u64].az_deg
-        assert all_off_inputs.stars[0u64].x == base_inputs.stars[0u64].x
-        assert all_off_inputs.stars[0u64].alt_deg == base_inputs.stars[0u64].alt_deg
+        let bi: u64 = 0u64
+        while bi < base_inputs.bodies.len() {
+            assert all_off_inputs.bodies[bi].alt_deg == base_inputs.bodies[bi].alt_deg
+            assert all_off_inputs.bodies[bi].az_deg == base_inputs.bodies[bi].az_deg
+            bi += 1u64
+        }
         assert all_off_inputs.lines.len() == 0u64
         assert all_off_inputs.ridge_far.len() == 0u64 && all_off_inputs.ridge_near.len() == 0u64
+        // DAYLIGHT off restores the full unfaded star set; day fade hid it.
+        let observer = state.observer.lat_lon()
+        let unfaded = sky.scene.star_sprites(observer, state.time.jd, view, assets.catalog)
+        assert unfaded.len() > 500u64
+        assert base_inputs.stars.len() == 0u64
+        assert all_off_inputs.stars.len() == unfaded.len()
+        assert all_off_inputs.stars[0u64].alt_deg == unfaded[0u64].alt_deg
+        assert all_off_inputs.stars[0u64].x == unfaded[0u64].x
     }
 }
 
-test "ui3d TriInst conversion counts match screen records" {
+test "web daylight fade formulas match viewer.ts" {
+    let deg = 180.0 / std.f64.PI
+    // Star fade: clamp((-renderSunAlt - 0.02)/0.20 + cov*1.6, 0, 1), radians.
+    assert p2_close(sky.scene.day_fade(71.48889630191226, 0.0), 0.0, 1.0e-12)
+    assert p2_close(sky.scene.day_fade(-71.40132669727353, 0.0), 1.0, 1.0e-12)
+    assert p2_close(sky.scene.day_fade(-18.0, 0.0), 1.0, 1.0e-12)
+    assert p2_close(sky.scene.day_fade(-0.02 * deg, 0.0), 0.0, 1.0e-9)
+    assert p2_close(sky.scene.day_fade(-0.12 * deg, 0.0), 0.5, 1.0e-9)
+    assert p2_close(sky.scene.day_fade(-0.22 * deg, 0.0), 1.0, 1.0e-9)
+    assert p2_close(sky.scene.day_fade(0.0, 0.0), 0.0, 1.0e-12)
+    // Visible eclipse coverage adds cov*1.6 (stars return toward totality).
+    assert p2_close(sky.scene.day_fade(0.0, 0.25), 0.3, 1.0e-9)
+    assert p2_close(sky.scene.day_fade(-0.12 * deg, 0.25), 0.9, 1.0e-9)
+    assert p2_close(sky.scene.day_fade(-0.12 * deg, 1.0), 1.0, 1.0e-9)
+
+    // Planet fade: clamp((-renderSunAlt + 0.12)/0.25, 0.05, 1).
+    assert p2_close(sky.scene.planet_fade(71.48889630191226), 0.05, 1.0e-12)
+    assert p2_close(sky.scene.planet_fade(-71.40132669727353), 1.0, 1.0e-12)
+    assert p2_close(sky.scene.planet_fade(0.0), 0.48, 1.0e-9)
+    assert p2_close(sky.scene.planet_fade(-0.12 * deg), 0.96, 1.0e-9)
+    assert p2_close(sky.scene.planet_fade(-0.245 * deg), 1.0, 1.0e-9)
+    assert p2_close(sky.scene.planet_fade(0.13 * deg), 0.05, 1.0e-9)
+
+    // Line opacity: 0.42 * clamp((-renderSunAlt + 0.05)/0.2, 0.05, 1).
+    assert p2_close(sky.scene.line_alpha(71.48889630191226), 0.42 * 0.05, 1.0e-12)
+    assert p2_close(sky.scene.line_alpha(-71.40132669727353), 0.42, 1.0e-12)
+    assert p2_close(sky.scene.line_alpha(0.0), 0.42 * 0.25, 1.0e-9)
+    assert p2_close(sky.scene.line_alpha(-0.05 * deg), 0.42 * 0.5, 1.0e-9)
+    assert p2_close(sky.scene.line_alpha(-0.15 * deg), 0.42, 1.0e-9)
+    // Dawn/dusk scenario: Sun at -6° (civil twilight).
+    let civil = 0.42 * geom.clamp((6.0 * sky.scene.DEG + 0.05) / 0.2, 0.05, 1.0)
+    assert p2_close(sky.scene.line_alpha(-6.0), civil, 1.0e-12)
+    assert sky.scene.line_alpha(-6.0) > 0.42 * 0.5
+}
+
+test "scene fades scale star and planet sprites and skip hidden stars" {
     provide { std.sys.Host } {
         let assets = sky.app.load_assets("../data/assets")?
-        let state = day_state()
+        let state = night_state()
+        let view = sky.app.view_for(state, 1280.0, 880.0)
+        let obs = state.observer.lat_lon()
+        let jd = state.time.jd
+        let full = sky.scene.star_sprites(obs, jd, view, assets.catalog)
+        assert full.len() == 876u64
+        let none = sky.scene.star_sprites_faded(obs, jd, view, assets.catalog, 0.0)
+        assert none.len() == 0u64
+        let tiny = sky.scene.star_sprites_faded(obs, jd, view, assets.catalog, 0.005)
+        assert tiny.len() == 0u64
+        let half = sky.scene.star_sprites_faded(obs, jd, view, assets.catalog, 0.5)
+        assert half.len() == full.len()
+        assert half[0u64].x == full[0u64].x && half[0u64].y == full[0u64].y
+        assert p2_close(half[0u64].bright.to_f64(), full[0u64].bright.to_f64() * 0.5, 1.0e-6)
+        let same = sky.scene.star_sprites_faded(obs, jd, view, assets.catalog, 1.0)
+        assert same.len() == full.len() && same[0u64].bright == full[0u64].bright
+        assert sky.scene.STAR_FADE_SKIP == 0.01
+
+        // Body field: no eclipse here; planets scale with planet_fade, while
+        // Sun, Moon and comets keep their brightness (web comet uFade = 1).
+        let field = sky.scene.body_field(obs, jd, assets.comets, view)
+        assert field.solar_coverage == 0.0
+        let faded = sky.scene.bodies_faded(obs, jd, assets.comets, view, 0.5).bodies
+        assert faded.len() == field.bodies.len()
+        assert faded.len() >= 9u64
+        assert faded[0u64].bright == field.bodies[0u64].bright
+        assert faded[1u64].bright == field.bodies[1u64].bright
+        let pi: u64 = 2u64
+        while pi < 9u64 {
+            assert p2_close(faded[pi].bright.to_f64(), field.bodies[pi].bright.to_f64() * 0.5, 1.0e-6)
+            pi += 1u64
+        }
+        let ci: u64 = 9u64
+        while ci < faded.len() {
+            assert faded[ci].bright == field.bodies[ci].bright
+            ci += 1u64
+        }
+        // Unfaded path (fade 1.0) is bit-identical.
+        let same_bodies = sky.scene.bodies_faded(obs, jd, assets.comets, view, 1.0).bodies
+        assert same_bodies[2u64].bright == field.bodies[2u64].bright
+    }
+}
+
+test "solar eclipse coverage flows from astro into fades and ground dim" {
+    provide { std.sys.Host } {
+        let assets = sky.app.load_assets("../data/assets")?
+        // 2024-04-08T18:42Z (Chicago sees a deep partial solar eclipse).
+        let eclipse_jd: f64 = 1712601720.0 / 86400.0 + 2440587.5
+        let state = sky.model.State.default(eclipse_jd)
+        let view = sky.app.view_for(state, 1280.0, 880.0)
+        let inputs = sky.app.build_scene(state, view, assets, state.layers)
+        assert inputs.coverage > 0.5 && inputs.coverage <= 1.0
+        assert inputs.sun_alt_deg > 20.0
+        // High Sun keeps dayFade at 0 even under the eclipse; ground dims.
+        assert inputs.day_fade == 0.0
+        let clear = sky.scene.ground_spec(inputs.render_sun_alt_deg, 0.0)
+        let eclipsed = sky.scene.ground_spec(inputs.render_sun_alt_deg, inputs.coverage)
+        assert eclipsed.dim < 0.7
+        assert p2_close(eclipsed.dim, 1.0 - 0.9 * inputs.coverage, 1.0e-12)
+        assert eclipsed.ground_rgb.r < clear.ground_rgb.r
+        assert eclipsed.horizon_rgb.g < clear.horizon_rgb.g
+    }
+}
+
+test "ui3d sharp mesh conversion and paint order cover ground and ridge last" {
+    provide { std.sys.Host } {
+        let assets = sky.app.load_assets("../data/assets")?
+        let state = night_state()
         let view = sky.app.view_for(state, 1280.0, 880.0)
         let inputs = sky.app.build_scene(state, view, assets, state.layers)
         let geometry = sky.app.build_geometry(view, inputs)
         let screen = sky.app.project_frame(view, inputs, geometry)
-        let sky_conv = ui3d.convert_tris(screen.sky_tris)
-        assert sky_conv.len() == screen.sky_tris.len()
-        assert sky_conv.len() == screen.sky_stats.tris_out
+        // Mesh triangles use ui3d.convert_mesh_tris (MESH_SHARP_FLAGS).
+        let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+        assert ui3d.MESH_SHARP_FLAGS == sharp
+        let dome_conv = ui3d.convert_mesh_tris(screen.dome_tris)
         let star_conv = ui3d.convert_sprites(screen.stars, sky.app.STAR_SPRITE_SEGMENTS)
-        assert star_conv.len() == screen.stars.len() * sky.app.STAR_SPRITE_SEGMENTS
-        let body_conv = ui3d.convert_sprites(screen.bodies, sky.app.BODY_SPRITE_SEGMENTS)
-        assert body_conv.len() == screen.bodies.len() * sky.app.BODY_SPRITE_SEGMENTS
         let line_conv = ui3d.convert_lines(screen.lines, sky.app.LINE_WIDTH_PX)
+        let body_conv = ui3d.convert_sprites(screen.bodies, sky.app.BODY_SPRITE_SEGMENTS)
+        let ground_conv = ui3d.convert_mesh_tris(screen.ground_tris)
+        let ridge_conv = ui3d.convert_mesh_tris(screen.ridge_tris)
+        assert dome_conv.len() == screen.dome_tris.len() && dome_conv.len() > 500u64
+        assert ground_conv.len() == screen.ground_tris.len() && ground_conv.len() > 0u64
+        assert ridge_conv.len() == screen.ridge_tris.len() && ridge_conv.len() > 0u64
+        assert star_conv.len() == screen.stars.len() * sky.app.STAR_SPRITE_SEGMENTS
+        assert body_conv.len() == screen.bodies.len() * sky.app.BODY_SPRITE_SEGMENTS
         assert line_conv.len() <= screen.lines.len() * 2u64 && line_conv.len() > 0u64
+        // convert_mesh_tris matches convert_tris geometry with sharp meta bits.
+        let plain = ui3d.convert_tris(screen.dome_tris)
+        assert plain.len() == dome_conv.len()
+        let m0 = std.simd.u32x4.to_array(dome_conv[0u64].meta)
+        let p0 = std.simd.u32x4.to_array(plain[0u64].meta)
+        assert (m0[1u64] & sharp) == sharp
+        assert (p0[1u64] & sharp) == 0u32
+
         let fb = sky.app.convert_frame(screen)
-        assert fb.tris.len() == sky_conv.len() + star_conv.len() + body_conv.len() + line_conv.len()
+        let o_star = dome_conv.len()
+        let o_line = o_star + star_conv.len()
+        let o_body = o_line + line_conv.len()
+        let o_ground = o_body + body_conv.len()
+        let o_ridge = o_ground + ground_conv.len()
+        assert fb.stats.dome_screen_tris == dome_conv.len()
+        assert fb.stats.ground_screen_tris == ground_conv.len()
+        assert fb.stats.ridge_screen_tris == ridge_conv.len()
+        assert fb.stats.mesh_screen_tris == dome_conv.len() + ground_conv.len() + ridge_conv.len()
+        assert fb.tris.len() == o_ridge + ridge_conv.len()
         assert fb.tris.len() == fb.stats.total_tris
-        assert fb.stats.sky_screen_tris == screen.sky_tris.len()
-        assert fb.stats.star_sprites == screen.stars.len()
-        assert fb.stats.body_sprites == screen.bodies.len()
-        assert fb.stats.line_segments == screen.lines.len()
-        assert fb.stats.line_tris == line_conv.len()
-        // First converted triangle copies the first screen triangle position.
-        if screen.sky_tris.len() > 0u64 {
-            let t0 = fb.tris[0u64]
-            let pa = std.simd.f32x2.to_array(t0.a)
-            assert pa[0u64] == screen.sky_tris[0u64].a.x && pa[1u64] == screen.sky_tris[0u64].a.y
-            // Mesh triangles carry the three sharp-edge bits.
-            let m = std.simd.u32x4.to_array(t0.meta)
-            let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+        assert fb.stats.mesh_tris_in == 1568u64
+        // Paint order: dome → stars → lines → bodies → ground → ridge.
+        // The first dome triangle and the first ground / ridge triangle carry
+        // their screen records; ground and ridge occupy the tail of the stream.
+        assert tri_first_matches(fb.tris[0u64], screen.dome_tris[0u64])
+        assert tri_first_matches(fb.tris[o_ground], screen.ground_tris[0u64])
+        assert tri_first_matches(fb.tris[o_ridge], screen.ridge_tris[0u64])
+        // Every mesh triangle (dome, ground, ridge) has all three sharp bits.
+        let i: u64 = 0u64
+        while i < dome_conv.len() {
+            let m = std.simd.u32x4.to_array(fb.tris[i].meta)
             assert (m[1u64] & sharp) == sharp
+            i += 1u64
         }
+        let gi: u64 = o_ground
+        while gi < o_ridge {
+            let m = std.simd.u32x4.to_array(fb.tris[gi].meta)
+            assert (m[1u64] & sharp) == sharp
+            gi += 1u64
+        }
+        let ri: u64 = o_ridge
+        while ri < fb.tris.len() {
+            let m = std.simd.u32x4.to_array(fb.tris[ri].meta)
+            assert (m[1u64] & sharp) == sharp
+            ri += 1u64
+        }
+        // Star fan triangles (sprite conversion) share radial edges only.
+        if star_conv.len() > 0u64 {
+            let sm = std.simd.u32x4.to_array(fb.tris[o_star].meta)
+            assert (sm[1u64] & sharp) != sharp
+        }
+        // Day frame: no star section; ground/ridge still close the stream.
+        let ds = day_state()
+        let dview = sky.app.view_for(ds, 1280.0, 880.0)
+        let dfb = sky.app.build_frame(ds, dview, assets, ds.layers)
+        assert dfb.stats.star_tris == 0u64
+        assert dfb.stats.ridge_screen_tris == ridge_conv.len()
     }
 }
 
-test "committed phase2 captures decode, differ day vs night, and match NOTES sha256" {
+test "committed phase2 captures decode, palette-exact pixels, occlusion, and NOTES sha256" {
     provide { std.sys.Host } {
         let day_bytes = std.sys.Fs.read("../tests/fixtures/phase2/chicago_day.png")?
         let night_bytes = std.sys.Fs.read("../tests/fixtures/phase2/chicago_night.png")?
@@ -263,9 +543,63 @@ test "committed phase2 captures decode, differ day vs night, and match NOTES sha
         let (night_mean, night_var) = image_luma_stats(night)
         // Non-blank: real gradient/geometry produces substantial luma variance.
         assert day_var > 100.0
-        assert night_var > 100.0
+        assert night_var > 50.0
         // Day capture is clearly brighter than the night capture.
         assert day_mean > night_mean + 50.0
+
+        // Palette-exact ground pixels (unlit mesh, no gamma shift):
+        // day ground_rgb (0.86, 0.92, 0.78) → RGB (219, 235, 199);
+        // night ×0.10 → RGB (22, 23, 20).
+        let ds = day_state()
+        let ns = night_state()
+        let dg = sky.scene.ground_spec(71.48889630191226, 0.0).ground_rgb
+        let ng = sky.scene.ground_spec(-71.40132669727353, 0.0).ground_rgb
+        let dgb = (palette_byte(dg.r), palette_byte(dg.g), palette_byte(dg.b))
+        let ngb = (palette_byte(ng.r), palette_byte(ng.g), palette_byte(ng.b))
+        assert rgb_eq(dgb, (219u8, 235u8, 199u8))
+        assert rgb_eq(ngb, (22u8, 23u8, 20u8))
+        let dg0 = pixel_at(day, 640u64, 860u64)
+        let ngt0 = pixel_at(night, 640u64, 860u64)
+        assert rgb_close(dg0, 219u8, 235u8, 199u8, 4)
+        assert rgb_close(ngt0, 22u8, 23u8, 20u8, 4)
+        // Other columns too (ground disc is flat-shaded uniformly).
+        assert rgb_close(pixel_at(day, 100u64, 860u64), 219u8, 235u8, 199u8, 4)
+        assert rgb_close(pixel_at(day, 1200u64, 860u64), 219u8, 235u8, 199u8, 4)
+        assert rgb_close(pixel_at(night, 100u64, 860u64), 22u8, 23u8, 20u8, 4)
+        assert rgb_close(pixel_at(night, 1200u64, 860u64), 22u8, 23u8, 20u8, 4)
+
+        // Dome top sample matches the flat-shaded dome band palette.
+        let day_alt = alt_at_center_y(ds, 880.0, 20.0)
+        let night_alt = alt_at_center_y(ns, 880.0, 20.0)
+        let d_exp = dome_band_bytes(71.48889630191226, day_alt)
+        let n_exp = dome_band_bytes(-71.40132669727353, night_alt)
+        let d_top = pixel_at(day, 640u64, 20u64)
+        let n_top = pixel_at(night, 640u64, 20u64)
+        assert rgb_close(d_top, d_exp.0, d_exp.1, d_exp.2, 4)
+        assert rgb_close(n_top, n_exp.0, n_exp.1, n_exp.2, 4)
+        // Day top is the deep blue zenith (palette ~ (40, 83, 157)); dusk glow
+        // is negligible at both instants (Sun far from the horizon).
+        assert rgb_close(d_top, 40u8, 83u8, 157u8, 4)
+        assert rgb_close(n_top, 1u8, 2u8, 4u8, 2)
+        assert sky.scene.dusk_glow(71.48889630191226, 0.0, 0.0, 0.9).r < 1.0e-6
+        assert sky.scene.dusk_glow(-71.40132669727353, 0.0, 0.0, 0.9).r < 1.0e-6
+        // The 24-band dome renders finer steps than 12 bands (>= 16 distinct
+        // sky colors down the centre column).
+        assert center_column_colors(day) >= 16u64
+
+        // Paint-order occlusion: rows 698..708 are the ridge curtain across
+        // the full width — ground/ridge are submitted after stars/lines/bodies,
+        // so no star or line pixel is blended over the ridge there.
+        let d_spec = sky.scene.ground_spec(71.48889630191226, 0.0)
+        let n_spec = sky.scene.ground_spec(-71.40132669727353, 0.0)
+        let dr = ridge_mid_bytes(d_spec)
+        let nr = ridge_mid_bytes(n_spec)
+        assert rows_match_color(day, 698u64, 709u64, dr.0, dr.1, dr.2, 6)
+        assert rows_match_color(night, 698u64, 709u64, nr.0, nr.1, nr.2, 4)
+        // Ridge pixel sample (640, 700).
+        assert rgb_close(pixel_at(day, 640u64, 700u64), 37u8, 51u8, 75u8, 4)
+        assert rgb_close(pixel_at(night, 640u64, 700u64), 1u8, 2u8, 3u8, 4)
+
         // NOTES.md records the sha256 of both committed PNGs.
         let day_hash: [u8; 32] = std.crypto.sha256(day_bytes.view_of())
         let night_hash: [u8; 32] = std.crypto.sha256(night_bytes.view_of())
