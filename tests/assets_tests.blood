@@ -1,0 +1,120 @@
+/// Phase 0 asset tests: the committed data/assets files are readable and have the
+/// expected shapes and counts. Regeneration determinism is documented in
+/// `data/assets/NOTES.md` (the tests stay fast and offline).
+namespace sky.tests
+
+priv fn approx_f64(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) <= 1.0e-9
+}
+
+test "stars asset: 22808-byte i16 file and packed first quad" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("../data/assets/stars.i16")?
+        assert data.len() == 22808
+        assert data.len() == 2851 * 4 * 2
+
+        // First star quad per scripts/fetch-stars.mjs:
+        // [round(ra_deg*100), round(dec_deg*100), round(mag*10), round(bv*100)]
+        let ra_raw = std.bytes.load_i16_le(data, 0)
+        let dec_raw = std.bytes.load_i16_le(data, 2)
+        let mag_raw = std.bytes.load_i16_le(data, 4)
+        let bv_raw = std.bytes.load_i16_le(data, 6)
+        assert ra_raw == 10129
+        assert dec_raw == -1672
+        assert mag_raw == -14
+        assert bv_raw == 1
+        assert approx_f64(std.i16.to_f64(ra_raw) / 100.0, 101.29)
+        assert approx_f64(std.i16.to_f64(dec_raw) / 100.0, -16.72)
+        assert approx_f64(std.i16.to_f64(mag_raw) / 10.0, -1.4)
+        assert approx_f64(std.i16.to_f64(bv_raw) / 100.0, 0.01)
+
+        // Last star quad (tail of the committed file).
+        let last = data.len() - 8
+        assert std.bytes.load_i16_le(data, last) == -798
+        assert std.bytes.load_i16_le(data, last + 2) == -8748
+        assert std.bytes.load_i16_le(data, last + 4) == 55
+        assert std.bytes.load_i16_le(data, last + 6) == 128
+    }
+}
+
+test "constellations asset: 89 entries with info and non-empty lines" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../data/assets/constellations.json")?
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        assert root.field("stars")?.as_u64()? == 2851
+        assert root.field("star_quads")?.as_u64()? == 11404
+        assert root.field("constellation_count")?.as_u64()? == 89
+        assert root.field("constellations")?.kind()? is .Array
+
+        let cur = root.field("constellations")?
+        let count = 0u64
+        let saw_orion = false
+        let saw_uma = false
+        while true {
+            let nxt = cur.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(entry) {
+                count += 1
+                let name = entry.field("name")?.as_str()?
+                let lines = entry.field("lines")?
+                let line_count = 0u64
+                while true {
+                    let ln = lines.next_elem()?
+                    if ln is .None { break }
+                    if ln is .Some(polyline) {
+                        assert polyline.kind()? is .Array
+                        line_count += 1
+                    }
+                }
+                assert line_count > 0
+                if name == "Orion" {
+                    saw_orion = true
+                    let info = entry.field("info")?
+                    assert info.field("meaning")?.as_str()? == "The hunter"
+                    assert info.field("cls")?.as_str()? == "character"
+                    assert info.field("abbr")?.as_str()? == "Ori"
+                    assert info.field("art")?.as_str()? == "orion"
+                    assert line_count == 4
+                }
+                if name == "Ursa Major" {
+                    saw_uma = true
+                    let info = entry.field("info")?
+                    assert info.field("abbr")?.as_str()? == "UMa"
+                    assert info.field("art")?.as_str()? == "ursa-major"
+                    assert line_count == 7
+                }
+            }
+        }
+        assert count == 89
+        assert saw_orion
+        assert saw_uma
+    }
+}
+
+test "comets asset: 10 element records" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../data/assets/comets.json")?
+        let bytes = std.bytes.of_str(raw)
+        let cur = std.json.Cursor.new(bytes)
+        let count = 0u64
+        while true {
+            let nxt = cur.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(c) {
+                let des = c.field("des")?.as_str()?
+                let fullname = c.field("fullname")?.as_str()?
+                assert !des.is_empty()
+                assert !fullname.is_empty()
+                assert c.field("e")?.as_f64()? >= 0.0
+                assert c.field("q")?.as_f64()? > 0.0
+                if count == 0 {
+                    assert des == "1P"
+                    assert fullname == "1P/Halley"
+                }
+                count += 1
+            }
+        }
+        assert count == 10
+    }
+}
