@@ -1,4 +1,784 @@
-/// sky.hud — placeholder; replaced by the phase builder.
+/// sky.hud — pure HUD model, web-parity formatting, sky-state readout,
+/// eclipse search, label daylight/declutter rules, and the gauge specs that
+/// feed Plasma `gauge` for the facing dial and altitude strip.
+///
+/// Everything here is pure (no `needs`, no `fails`, no I/O). View drawing lives
+/// in `draw.blood`; `sky.app` owns the app state and drives the update loop.
 namespace sky.hud
 
-pub fn placeholder() -> i64 { 0 }
+// ---------------------------------------------------------------- constants
+
+/// Constellation catalogue size (web `CONST_NAMES.length` = 89); the panel
+/// row reads `N / 89`.
+pub const CONSTELLATION_TOTAL: u64 = 89u64
+/// Web label cull threshold for constellation labels: `alt` (rad) < 0.02 is
+/// hidden (`label-pass.ts`).
+pub const LABEL_MIN_ALT_RAD: f64 = 0.02
+/// Web constellation visible count threshold: `alt > 0.17` rad in the panel.
+pub const CONSTELLATION_UP_ALT_RAD: f64 = 0.17
+/// Bounded "next solar eclipse" search window (web `maxDays || 1200` days).
+pub const ECLIPSE_SEARCH_DAYS: f64 = 1200.0
+/// Web copy when the bounded search finds nothing.
+pub const ECLIPSE_NONE_TEXT: str = "none within 3.3 years"
+/// Dial gauge canvas size in points.
+pub const DIAL_SIZE: f32 = 168.0
+/// Altitude strip canvas size in points.
+pub const STRIP_W: f32 = 66.0
+pub const STRIP_H: f32 = 168.0
+/// Left-column panel width (title/facing/observer).
+pub const LEFT_PANEL_W: f32 = 244.0
+/// Right-column panel width (sky state / layers drawer).
+pub const RIGHT_PANEL_W: f32 = 264.0
+/// Time-dock width.
+pub const DOCK_W: f32 = 640.0
+/// Altitude strip scale bounds: the viewer pitch clamp range.
+pub const ALT_LO_DEG: f64 = sky.model.PITCH_MIN_DEG
+pub const ALT_HI_DEG: f64 = sky.model.PITCH_MAX_DEG
+
+// ---------------------------------------------------------------- ui state
+
+/// Ephemeral HUD state (panel visibility, preset dropdown, observer drafts,
+/// last eclipse-search note). Pure data; `sky.app` holds one inside AppState.
+pub struct HudUi {
+    pub sky_open: bool
+    pub layers_open: bool
+    pub preset_open: bool
+    pub lat_draft: f64
+    pub lon_draft: f64
+    pub next_eclipse_note: str
+}
+
+/// HUD state for an observer: panels closed except the layers drawer (open on
+/// desktop like the reference), drafts seeded from the observer.
+pub fn HudUi.new(obs: sky.model.Observer) -> HudUi {
+    HudUi {
+        sky_open: false,
+        layers_open: true,
+        preset_open: false,
+        lat_draft: obs.lat_deg,
+        lon_draft: obs.lon_deg,
+        next_eclipse_note: "".clone()
+    }
+}
+
+/// All HUD messages. Messages are plain `Copy` data so the runner's update
+/// function stays a pure state transition; app-only effects (data loads,
+/// playback clock) live in `sky.app.on_msg`.
+@derive(Copy, Eq)
+pub enum Msg {
+    Noop,
+    ToggleSky,
+    ToggleLayers,
+    TogglePreset,
+    ClosePreset,
+    ToggleLayer(sky.model.Layer),
+    SetPreset(u64),
+    NudgeLat(f64),
+    NudgeLon(f64),
+    ApplyObserver,
+    PickOnMap,
+    TogglePlaying,
+    Now,
+    SetSpeed(f64),
+    SetTimeOfDay(f64),
+    ShiftDay(i64),
+    SnapHeading(f64),
+    PanKey(f64, f64),
+    DialPick(f32, f32),
+    StripPick(f32, f32),
+    PointerRelease,
+    SkyDown(f32, f32, u64),
+    SkyMove(f32, f32),
+    SkyUp(f32, f32, u64),
+    SkyCancel,
+    Wheel(f32),
+    NextEclipse,
+    Tick
+}
+
+// ---------------------------------------------------------------- formatting
+
+priv fn padded_u(n: u64, width: u64) -> str {
+    let digits = "$n"
+    let out = "".clone()
+    let i = digits.len()
+    while i < width {
+        std.text.push(mut out, "0")
+        i += 1u64
+    }
+    std.text.push(mut out, digits)
+    out
+}
+
+/// Fixed-decimal formatting (0..=4 digits), nearest, half away from zero,
+/// sign only when the rounded magnitude is non-zero.
+pub fn fixed(x: f64, decimals: u64) -> str {
+    if !std.f64.is_finite(x) { return "—".clone() }
+    let d = if decimals > 4u64 { 4u64 } else { decimals }
+    let mul: f64 = if d == 0u64 { 1.0 }
+        else if d == 1u64 { 10.0 }
+        else if d == 2u64 { 100.0 }
+        else if d == 3u64 { 1000.0 }
+        else { 10000.0 }
+    let scaled_f = std.f64.round(std.f64.abs(x) * mul)
+    let scaled = scaled_f.to_u64()
+    let whole = scaled / mul.to_u64()
+    let frac = scaled % mul.to_u64()
+    let sign = if x < 0.0 && scaled > 0u64 { "-" } else { "" }
+    if d == 0u64 {
+        "${sign}${whole}"
+    } else {
+        "${sign}${whole}.${padded_u(frac, d)}"
+    }
+}
+
+/// Degree readout with one decimal: `12.3°`.
+pub fn fmt_deg(deg: f64) -> str {
+    "${fixed(deg, 1u64)}°"
+}
+
+/// 16-point compass label (reference `compass()` / `cardOf`): `N, NNE, NE,
+/// ENE, E, ESE, SE, SSE, S, SSW, SW, WSW, W, WNW, NW, NNW`.
+pub fn compass_cardinal(deg: f64) -> str {
+    if !std.f64.is_finite(deg) { return "—".clone() }
+    let names: [str; 16] = [
+        "N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE",
+        "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW"
+    ]
+    let n = geom.wrap_360(deg)
+    let idx = std.f64.round(n / 22.5).to_u64() % 16u64
+    names[idx].clone()
+}
+
+/// Integer heading and cardinal: `214° SW` (reference facing readout).
+pub fn facing_text(look: sky.model.Look) -> str {
+    let y = geom.wrap_360(look.yaw_deg)
+    let rounded = std.f64.round(y)
+    let deg = if rounded >= 360.0 { rounded - 360.0 } else { rounded }.to_u64()
+    "${deg}° ${compass_cardinal(y)}"
+}
+
+/// Facing readout plus integer pitch: `0° N · 26°` (reference `cHead`).
+pub fn facing_detail_text(look: sky.model.Look) -> str {
+    "${facing_text(look)} · ${std.f64.round(look.pitch_deg).to_i64()}°"
+}
+
+/// Azimuth row value: `123.4° SSE` (reference panel `az` rows).
+pub fn az_text(az_deg: f64) -> str {
+    "${fixed(geom.wrap_360(az_deg), 1u64)}° ${compass_cardinal(az_deg)}"
+}
+
+/// Twilight phase name from the Sun's altitude in degrees (reference
+/// `kindLabel`): day / civil / nautical / astronomical twilight / night.
+pub fn kind_label(alt_deg: f64) -> str {
+    if alt_deg > 0.0 { "day".clone() }
+    else if alt_deg > -6.0 { "civil twilight".clone() }
+    else if alt_deg > -12.0 { "nautical twilight".clone() }
+    else if alt_deg > -18.0 { "astronomical twilight".clone() }
+    else { "night".clone() }
+}
+
+/// Join body names with ` · `, or `—` when empty (reference planet row).
+pub fn join_middot(parts: [str]) -> str {
+    if parts.len() == 0u64 { return "—".clone() }
+    let out = "".clone()
+    let i = 0u64
+    while i < parts.len() {
+        if i > 0u64 { std.text.push(mut out, " · ") }
+        std.text.push(mut out, parts[i])
+        i += 1u64
+    }
+    out
+}
+
+/// `N / 89` constellation count.
+pub fn constellation_count_text(count: u64) -> str {
+    "${count} / ${CONSTELLATION_TOTAL}"
+}
+
+/// Observer coordinate readout `41.88° N, 87.63° W` (reference `locCoord`).
+pub fn observer_coord_text(obs: sky.model.Observer) -> str {
+    let ns = if obs.lat_deg >= 0.0 { "N" } else { "S" }
+    let ew = if obs.lon_deg >= 0.0 { "E" } else { "W" }
+    "${fixed(std.f64.abs(obs.lat_deg), 2u64)}° ${ns}, ${fixed(std.f64.abs(obs.lon_deg), 2u64)}° ${ew}"
+}
+
+/// Matching preset index for an observer (name + coordinates), or `.None`
+/// for a custom/pinned place.
+pub fn preset_index(obs: sky.model.Observer) -> Option<u64> {
+    let ps = sky.model.presets()
+    let i = 0u64
+    while i < ps.len() {
+        let p = ps[i]
+        if p.name == obs.name
+            && std.f64.abs(p.lat_deg - obs.lat_deg) < 1.0e-6
+            && std.f64.abs(p.lon_deg - obs.lon_deg) < 1.0e-6 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Facing dial drag → yaw: pointer at `(x, y)` in dial-local pixels; the
+/// centre is `(84, 84)`; a press within 6 px of the pivot does not turn
+/// (reference `pick`), otherwise the heading is `atan2(dy, dx) + 90°` in
+/// `[0, 360)`. `.None` for dead-zone/non-finite input.
+pub fn dial_yaw_from_point(x: f32, y: f32) -> Option<f64> {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) { return .None }
+    let cx: f32 = DIAL_SIZE * 0.5
+    let dx = x - cx
+    let dy = y - cx
+    let r = std.f32.sqrt(dx * dx + dy * dy)
+    if r < 6.0 { return .None }
+    let yaw = geom.wrap_360(std.f64.atan2(dy.to_f64(), dx.to_f64()) / astro.DEG + 90.0)
+    .Some(yaw)
+}
+
+/// Altitude strip drag → pitch: pointer `y` in strip-local pixels (8 px pad,
+/// top = max altitude), mapped over `[ALT_LO_DEG, ALT_HI_DEG]` and clamped
+/// to the viewer pitch limits (reference `pickAlt` with the pitch range).
+pub fn strip_pitch_from_point(x: f32, y: f32) -> Option<f64> {
+    let _ = x
+    if !std.f32.is_finite(y) { return .None }
+    let pad = 8.0
+    let span = (STRIP_H - 2.0 * pad)
+    let t = 1.0 - geom.clamp(((y - pad) / span).to_f64(), 0.0, 1.0)
+    let pitch = ALT_LO_DEG + t * (ALT_HI_DEG - ALT_LO_DEG)
+    .Some(geom.clamp(pitch, sky.model.PITCH_MIN_DEG, sky.model.PITCH_MAX_DEG))
+}
+
+/// Time-of-day slider pointer → UTC minute: `x` across a track of width `w`.
+pub fn slider_minutes_from_x(x: f32, w: f32) -> f64 {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(w) || !(w > 0.0) { return 0.0 }
+    let r = geom.clamp((x / w).to_f64(), 0.0, 1.0)
+    std.f64.round(r * 1439.0)
+}
+
+/// Font of the constellation label layer (measured by the app, drawn here).
+pub fn label_font() -> ui.Font {
+    ui.Font.sized(10.5, ui.FACE_MEDIUM)
+}
+
+// ---------------------------------------------------------------- UTC date helpers
+
+priv fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z1 = z + 719468
+    let era = if z1 >= 0 { z1 / 146097 } else { (z1 - 146096) / 146097 }
+    let doe = z1 - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + if mp < 10 { 3 } else { -9 }
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+priv fn utc_total_minutes(jd: f64) -> i64 {
+    std.f64.round(astro.unix_ms_from_jd(jd) / 60000.0).to_i64()
+}
+
+/// UTC calendar date text `YYYY-MM-DD` for a Julian day (minute resolution).
+pub fn utc_date_text(jd: f64) -> str {
+    let days = std.f64.floor((utc_total_minutes(jd).to_f64()) / 1440.0).to_i64()
+    let (y, mo, d) = civil_from_days(days)
+    let ys = if y < 0 { "0-${0 - y}" } else { "$y" }
+    "${ys}-${padded_u(mo.to_u64(), 2u64)}-${padded_u(d.to_u64(), 2u64)}"
+}
+
+/// UTC minute-of-day in `[0, 1439]` for the time-of-day slider (nearest
+/// minute, so a value just written by `jd_with_utc_minutes` reads back).
+pub fn utc_minutes_of_day(jd: f64) -> f64 {
+    let rem = ((utc_total_minutes(jd) % 1440) + 1440) % 1440
+    rem.to_f64()
+}
+
+/// Julian day at UTC minute `minutes` (0..1439) on the UTC date of `jd`.
+/// Adds 0.5 ms to the epoch-second value so millisecond-flooring formatters
+/// (`when_utc`, `jd_label`) read the exact minute despite binary JD rounding.
+pub fn jd_with_utc_minutes(jd: f64, minutes: f64) -> f64 {
+    let total_min = utc_total_minutes(jd)
+    let days = std.f64.floor((total_min.to_f64()) / 1440.0).to_i64()
+    let m = geom.clamp(minutes, 0.0, 1439.0)
+    let mins = std.f64.round(m).to_i64()
+    astro.jd_from_unix_s((days * 86400 + mins * 60).to_f64() + 0.0005)
+}
+
+/// Shift a Julian day by whole days (±1 day buttons).
+pub fn shift_day_jd(jd: f64, days: i64) -> f64 {
+    jd + days.to_f64()
+}
+
+// ---------------------------------------------------------------- readout
+
+/// Computed HUD sky-state rows for one observer and instant (web
+/// `updatePanel` copy and units).
+pub struct SkyReadout {
+    pub jd: f64
+    pub when_text: str
+    pub jd_text: str
+    pub sun_alt_deg: f64
+    pub sun_az_deg: f64
+    pub sun_alt_text: str
+    pub sun_az_text: str
+    pub sun_phase: str
+    pub moon_alt_deg: f64
+    pub moon_az_deg: f64
+    pub moon_alt_text: str
+    pub moon_az_text: str
+    pub moon_illum_text: str
+    pub moon_elong_text: str
+    pub planets_text: str
+    pub constellation_text: str
+    pub eclipse_status: str
+    pub eclipse_badge: str
+    pub coverage: f64
+}
+
+/// Compute every sky-state row from `astro.sky_state` for the model state.
+/// `constellation_count` is the number of constellations above the panel
+/// threshold (0.17 rad) supplied by the app from the label pass.
+pub fn readout(state: sky.model.State, constellation_count: u64) -> SkyReadout {
+    let jd = state.time.jd
+    let aobs = astro.Observer { lat_deg: state.observer.lat_deg, lon_deg: state.observer.lon_deg }
+    let st = astro.sky_state(aobs, jd)
+    let sun_alt_deg = st.sun.alt_rad / astro.DEG
+    let sun_az_deg = st.sun.az_rad / astro.DEG
+    let moon_alt_deg = st.moon.alt_rad / astro.DEG
+    let moon_az_deg = st.moon.az_rad / astro.DEG
+    let sep_deg = st.sep_rad / astro.DEG
+    let display_sun_alt_deg = if state.layers.daylight { sun_alt_deg } else { -18.0 }
+
+    let mut_sun_phase = kind_label(display_sun_alt_deg).clone()
+    let mut_status = "none".clone()
+    let mut_badge = "".clone()
+    let mut_coverage: f64 = 0.0
+    let mut_solar_visible = false
+    let mut_lunar_visible = false
+    match st.solar {
+        .Some(e) => {
+            if e.visible {
+                mut_solar_visible = true
+                mut_coverage = geom.clamp(e.coverage, 0.0, 1.0)
+                mut_sun_phase = if e.total { "totality".clone() } else { "eclipse".clone() }
+                mut_status = if e.total { "total solar".clone() }
+                    else if e.annular { "annular solar".clone() }
+                    else { "partial solar".clone() }
+                if e.total {
+                    mut_badge = "TOTAL SOLAR ECLIPSE — Totality in progress at this location.".clone()
+                } else {
+                    let pct = std.f64.round(mut_coverage * 100.0).to_i64()
+                    let kind = if e.annular { "ANNULAR" } else { "PARTIAL" }
+                    mut_badge = "${kind} SOLAR ECLIPSE — ${pct}% of the Sun's disc covered.".clone()
+                }
+            }
+        }
+        .None => ()
+    }
+    if !mut_solar_visible {
+        match st.lunar {
+            .Some(l) => {
+                if l.visible {
+                    mut_lunar_visible = true
+                    mut_status = if l.total { "total lunar".clone() }
+                        else if l.penumbral { "penumbral lunar".clone() }
+                        else { "partial lunar".clone() }
+                    let kind = if l.penumbral { "PENUMBRAL" } else if l.total { "TOTAL" } else { "PARTIAL" }
+                    mut_badge = "${kind} LUNAR ECLIPSE — The Moon is inside Earth's shadow (mag ${fixed(l.magnitude, 2u64)}).".clone()
+                }
+            }
+            .None => ()
+        }
+    }
+    if !mut_solar_visible && !mut_lunar_visible {
+        if !state.layers.daylight && st.sun.alt_rad > -0.02 {
+            mut_badge = "DAYLIGHT OFF — The Sun is up (${fixed(sun_alt_deg, 1u64)}°) and still drawn; the sky behind it is drawn as night so the stars show. Time and readout are unchanged.".clone()
+        }
+    }
+
+    let up = Vec.with_capacity<str>(7)
+    for p in st.planets {
+        if p.alt_rad > 0.0 { up.push(p.name.clone()) }
+    }
+    let planets_text = join_middot(up.view_of())
+    let illum_pct = std.f64.round(geom.clamp(st.moon.illum, 0.0, 1.0) * 100.0).to_i64()
+
+    SkyReadout {
+        jd: jd,
+        when_text: sky.model.when_utc(jd),
+        jd_text: sky.model.jd_label(jd),
+        sun_alt_deg: sun_alt_deg,
+        sun_az_deg: sun_az_deg,
+        sun_alt_text: fmt_deg(sun_alt_deg),
+        sun_az_text: az_text(sun_az_deg),
+        sun_phase: mut_sun_phase,
+        moon_alt_deg: moon_alt_deg,
+        moon_az_deg: moon_az_deg,
+        moon_alt_text: fmt_deg(moon_alt_deg),
+        moon_az_text: az_text(moon_az_deg),
+        moon_illum_text: "${illum_pct}%",
+        moon_elong_text: fmt_deg(sep_deg),
+        planets_text: planets_text,
+        constellation_text: constellation_count_text(constellation_count),
+        eclipse_status: mut_status,
+        eclipse_badge: mut_badge,
+        coverage: mut_coverage
+    }
+}
+
+// ---------------------------------------------------------------- eclipse search
+
+/// One visible solar eclipse found by the bounded search.
+@derive(Copy, Eq)
+pub struct EclipseHit {
+    pub jd: f64
+    pub coverage: f64
+    pub total: bool
+    pub sun_alt_deg: f64
+    pub sun_az_deg: f64
+}
+
+/// Lightweight solar-eclipse probe (reference `solarProbe`): topocentric Sun
+/// and Moon separation/radii from `astro.sun_eq`/`moon_eq` plus `topocentric`.
+/// Skips the planets/comets that `astro.sky_state` computes.
+priv struct SolarProbe {
+    sep_rad: f64
+    r_sun_rad: f64
+    r_moon_rad: f64
+    coverage: f64
+    sun_alt_deg: f64
+    sun_az_deg: f64
+}
+
+priv fn solar_probe(obs: astro.Observer, jd: f64) -> SolarProbe {
+    let lst = ((astro.gmst_deg(jd) + obs.lon_deg) % 360.0 + 360.0) % 360.0
+    let sun = astro.sun_eq(jd)
+    let moon = astro.moon_eq(jd)
+    let s0 = astro.alt_az_of(sun.eq.ra_deg, sun.eq.dec_deg, obs.lat_deg, lst)
+    let m0 = astro.alt_az_of(moon.eq.ra_deg, moon.eq.dec_deg, obs.lat_deg, lst)
+    let lat_rad = obs.lat_deg * astro.DEG
+    let s = astro.topocentric(s0.alt_rad, s0.az_rad, sun.dist_km, lat_rad)
+    let m = astro.topocentric(m0.alt_rad, m0.az_rad, moon.dist_km, lat_rad)
+    let sv = astro.sky_vec(s.alt_rad, s.az_rad)
+    let mv = astro.sky_vec(m.alt_rad, m.az_rad)
+    let dot = geom.clamp(sv.x * mv.x + sv.y * mv.y + sv.z * mv.z, -1.0, 1.0)
+    let sep = std.f64.acos(dot)
+    let r_sun = std.f64.asin(geom.clamp(astro.R_SUN / s.dist_km, -1.0, 1.0))
+    let r_moon = std.f64.asin(geom.clamp(astro.R_MOON / m.dist_km, -1.0, 1.0))
+    let area = astro.disc_overlap(r_sun, r_moon, sep)
+    let cov = geom.clamp(area / (3.141592653589793 * r_sun * r_sun), 0.0, 1.0)
+    SolarProbe {
+        sep_rad: sep,
+        r_sun_rad: r_sun,
+        r_moon_rad: r_moon,
+        coverage: cov,
+        sun_alt_deg: s.alt_rad / astro.DEG,
+        sun_az_deg: s.az_rad / astro.DEG
+    }
+}
+
+/// Bounded next-visible-solar-eclipse search, ported from the reference
+/// `findNextSolarEclipse` and hardened to return the eclipse maximum.
+///
+/// Steps one hour at a time up to `max_days` (default 1200 days = 3.3 years)
+/// until the Sun is at/above the reference horizon threshold and the Moon's
+/// geocentric/topocentric separation drops under 0.02 rad (a candidate
+/// overlap). Around a candidate, a forward hourly scan to the first rise of
+/// separation brackets the local minimum, and 50 ternary-search iterations
+/// refine it. Returns that minimum (eclipse maximum for the observer) when
+/// the Sun is still above the horizon and the discs overlap. If refinement
+/// misses, the stepping resumes past the scanned bracket.
+///
+/// Cost/limits: `max_days * 24` probes plus up to ~36 scan + 100 refinement
+/// probes per candidate (each probe is one `sun_eq` + one `moon_eq` + trig,
+/// no planets/comets), synchronous on the caller's thread; no Besselian
+/// contact times; `total` is the apparent-disc containment test from
+/// `astro` (`sep <= r_moon - r_sun`).
+pub fn find_next_solar_eclipse(obs: astro.Observer, from_jd: f64, max_days: f64) -> Option<EclipseHit> {
+    let days = if max_days > 0.0 { max_days } else { ECLIPSE_SEARCH_DAYS }
+    let step = 1.0 / 24.0
+    let limit = from_jd + days
+    let mut_t = from_jd
+    while mut_t < limit {
+        let p = solar_probe(obs, mut_t)
+        if p.sun_alt_deg * astro.DEG > -0.01 && p.sep_rad < 0.02 {
+            // Forward scan: advance until separation stops decreasing.
+            let mut_a = mut_t - step
+            let mut_b = mut_t
+            let mut_c = mut_t
+            let mut_sb = p.sep_rad
+            let mut_sc = p.sep_rad
+            let k = 0u64
+            while k < 36u64 {
+                mut_c = mut_t + ((k + 1u64).to_f64()) * step
+                let pc = solar_probe(obs, mut_c)
+                mut_sc = pc.sep_rad
+                if mut_sc > mut_sb { break }
+                mut_a = mut_b
+                mut_b = mut_c
+                mut_sb = mut_sc
+                k += 1u64
+            }
+            let mut_lo = mut_a
+            let mut_hi = mut_c
+            let mut_bt = mut_b
+            let mut_bs = mut_sb
+            let r = 0u64
+            while r < 50u64 {
+                let span = mut_hi - mut_lo
+                let m1 = mut_lo + span / 3.0
+                let m2 = mut_hi - span / 3.0
+                let s1 = solar_probe(obs, m1).sep_rad
+                let s2 = solar_probe(obs, m2).sep_rad
+                if s1 < s2 { mut_hi = m2 } else { mut_lo = m1 }
+                if s1 < mut_bs { mut_bs = s1; mut_bt = m1 }
+                if s2 < mut_bs { mut_bs = s2; mut_bt = m2 }
+                r += 1u64
+            }
+            let at = solar_probe(obs, mut_bt)
+            if at.sun_alt_deg * astro.DEG > -0.01 && at.sep_rad < at.r_sun_rad + at.r_moon_rad {
+                return .Some(EclipseHit {
+                    jd: mut_bt,
+                    coverage: at.coverage,
+                    total: at.sep_rad <= at.r_moon_rad - at.r_sun_rad,
+                    sun_alt_deg: at.sun_alt_deg,
+                    sun_az_deg: at.sun_az_deg
+                })
+            }
+            // Refinement missed (e.g. the Sun set before maximum): resume
+            // past the scanned bracket.
+            mut_t = mut_c + step
+        } else {
+            mut_t += step
+        }
+    }
+    .None
+}
+
+/// Eclipse row note: `2027-08-02 10:07 UTC · total` or `… · 94%` (reference
+/// `nextEcl`, UTC stamp here because the app has no timezone service).
+pub fn eclipse_note(hit: EclipseHit) -> str {
+    let what = if hit.total {
+        "total".clone()
+    } else {
+        "${std.f64.round(hit.coverage * 100.0).to_i64()}%".clone()
+    }
+    "${sky.model.when_utc(hit.jd)} · ${what}"
+}
+
+// ---------------------------------------------------------------- label rules
+
+/// Constellation-label opacity from the reference viewer loop: with the
+/// DAYLIGHT flag on `labelAltDeg = sun_alt_deg`; with it off the label layer
+/// treats the sky as `-6` (night) so labels stay up.
+/// `clamp((-labelAltDeg - 0.01) / 0.14 + coverage * 1.5, 0.05, 1)`.
+pub fn constellation_label_alpha(sun_alt_deg: f64, coverage: f64, daylight: bool) -> f64 {
+    let label_alt_deg = if daylight { sun_alt_deg } else { -6.0 }
+    let cov = geom.clamp(coverage, 0.0, 1.0)
+    geom.clamp((-label_alt_deg - 0.01) / 0.14 + cov * 1.5, 0.05, 1.0)
+}
+
+/// A measured constellation label candidate on screen (centre anchor).
+pub struct HudLabel {
+    pub name: str
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub alt_deg: f64
+    pub az_deg: f64
+}
+
+/// Web label cull rule (`label-pass.ts`): constellation centre altitude must
+/// be at least 0.02 rad and the whole measured box must sit inside the
+/// viewport with a 1 px margin.
+pub fn label_in_view(x: f64, y: f64, w: f64, h: f64, vp_w: f64, vp_h: f64, alt_deg: f64) -> bool {
+    if alt_deg * astro.DEG < LABEL_MIN_ALT_RAD { return false }
+    x - w * 0.5 >= 1.0 && x + w * 0.5 <= vp_w - 1.0
+        && y - h * 0.5 >= 1.0 && y + h * 0.5 <= vp_h - 1.0
+}
+
+/// Greedy declutter over measured constellation labels using Plasma
+/// `overlay.declutter` (centred boxes converted to minimum-corner rects,
+/// equal priority so the reference's top-to-bottom/left-to-right order
+/// decides). Returns kept indices into `labels`.
+pub fn declutter_labels(labels: [HudLabel], obstacles: [geom.Rect], pad: f64) -> Vec<u64> {
+    let items = Vec.with_capacity<overlay.RectItem>(labels.len())
+    let i = 0u64
+    while i < labels.len() {
+        let l = labels[i]
+        let rect = geom.Rect.new(l.x - l.w * 0.5, l.y - l.h * 0.5, l.w, l.h)
+        items.push(overlay.RectItem.new(i, rect, 1))
+        i += 1u64
+    }
+    overlay.declutter(items.view_of(), obstacles, pad)
+}
+
+/// Approximate HUD obstacle rectangles for label declutter, matching the
+/// panel layout in `draw.blood` (title, facing, observer, dock/strip, and the
+/// open right-column panels).
+pub fn hud_obstacles(ui: HudUi, vp_w: f32, vp_h: f32) -> Vec<geom.Rect> {
+    let out = Vec.with_capacity<geom.Rect>(6)
+    out.push(geom.Rect.new(16.0, 14.0, 360.0, 74.0))
+    out.push(geom.Rect.new(16.0, 98.0, LEFT_PANEL_W.to_f64(), 286.0))
+    out.push(geom.Rect.new(16.0, 394.0, LEFT_PANEL_W.to_f64(), 208.0))
+    let bottom_h = 176.0
+    out.push(geom.Rect.new(16.0, vp_h.to_f64() - bottom_h - 10.0, vp_w.to_f64() - 32.0, bottom_h))
+    let right_x = vp_w.to_f64() - 16.0 - RIGHT_PANEL_W.to_f64()
+    let right_h: f64 = 44.0
+    if ui.sky_open { right_h += 346.0 }
+    if ui.layers_open { right_h += 280.0 }
+    out.push(geom.Rect.new(right_x, 14.0, RIGHT_PANEL_W.to_f64(), right_h))
+    out
+}
+
+// ---------------------------------------------------------------- gauge specs
+
+/// Compass dial spec: 168×168 canvas, 78 px radius ring, 10° minor / 90°
+/// major ticks, eight cardinal labels, warm-gold needle on the dark HUD.
+pub fn dial_spec(yaw_deg: f64) -> gauge.DialSpec {
+    gauge.DialSpec {
+        cx: 84.0,
+        cy: 84.0,
+        radius_px: 78.0,
+        value_deg: yaw_deg,
+        minor_step_deg: 10.0,
+        major_step_deg: 90.0,
+        ring_segments: 72u64,
+        ring_ratio: 1.0,
+        minor_tick_outer_ratio: 0.94,
+        minor_tick_inner_ratio: 0.88,
+        major_tick_inner_ratio: 0.82,
+        label_ratio: 0.70,
+        label_size_px: 10.0,
+        needle_ratio: 0.56,
+        needle_base_px: 8.0,
+        show_cardinals: true,
+        ring_width_px: 2.0,
+        minor_tick_width_px: 1.0,
+        major_tick_width_px: 2.0,
+        alpha: 1.0,
+        palette: gauge.DialPalette {
+            ring: gauge.Rgb.new(0.29, 0.30, 0.33),
+            tick: gauge.Rgb.new(0.66, 0.65, 0.61),
+            label: gauge.Rgb.new(0.82, 0.80, 0.75),
+            needle: gauge.Rgb.new(0.91, 0.77, 0.54)
+        }
+    }
+}
+
+/// Altitude strip spec: 66×168 vertical strip over the viewer pitch range
+/// `PITCH_MIN_DEG..PITCH_MAX_DEG`, 18 minor / 6 major steps, degree labels,
+/// warm-gold marker.
+pub fn strip_spec(pitch_deg: f64) -> gauge.StripSpec {
+    let span = ALT_HI_DEG - ALT_LO_DEG
+    gauge.StripSpec {
+        origin_x: 16.0,
+        origin_y: STRIP_H.to_f64() - 10.0,
+        length_px: 146.0,
+        thickness_px: 14.0,
+        min_value: ALT_LO_DEG,
+        max_value: ALT_HI_DEG,
+        value: pitch_deg,
+        orientation: gauge.Orientation.Vertical,
+        minor_step: span / 18.0,
+        major_step: span / 6.0,
+        decimals: 0u64,
+        unit_suffix: "°".clone(),
+        baseline_width_px: 2.0,
+        minor_tick_width_px: 1.0,
+        major_tick_width_px: 2.0,
+        minor_tick_ratio: 0.5,
+        label_gap_px: 3.0,
+        label_size_px: 9.0,
+        marker_length_px: 10.0,
+        marker_width_px: 8.0,
+        alpha: 1.0,
+        palette: gauge.StripPalette {
+            baseline: gauge.Rgb.new(0.29, 0.30, 0.33),
+            tick: gauge.Rgb.new(0.66, 0.65, 0.61),
+            label: gauge.Rgb.new(0.82, 0.80, 0.75),
+            marker: gauge.Rgb.new(0.91, 0.77, 0.54)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- gauge plan
+
+/// One straight canvas stroke emitted from a gauge polyline.
+@derive(Copy)
+pub struct GaugeSeg {
+    pub a: gauge.Pt
+    pub b: gauge.Pt
+    pub width_px: f64
+    pub rgb: gauge.Rgb
+    pub alpha: f64
+}
+
+/// One filled gauge polygon (triangle from `gauge`).
+pub struct GaugePoly {
+    pub pts: Vec<gauge.Pt>
+    pub rgb: gauge.Rgb
+    pub alpha: f64
+}
+
+/// One canvas node's worth of primitives: at most `ui.canvas.CTX_STROKES`
+/// strokes and `ui.canvas.CTX_TRIS` triangles.
+pub struct GaugeChunk {
+    pub segs: Vec<GaugeSeg>
+    pub polys: Vec<GaugePoly>
+}
+
+/// Flattened gauge emission plan, split into canvas-cap-safe chunks.
+pub struct GaugePlan {
+    pub chunks: Vec<GaugeChunk>
+    pub seg_count: u64
+    pub poly_count: u64
+}
+
+/// Flatten a `gauge.Gauge` into line segments (each polyline edge becomes one
+/// stroke) and polygons, splitting chunks so no canvas node exceeds the
+/// `ui.canvas` caps (256 strokes / 128 triangles).
+pub fn plan_gauge(g: gauge.Gauge) -> GaugePlan {
+    let gauge.Gauge { strokes, polys, .. } = g
+    let chunks = Vec.with_capacity<GaugeChunk>(2)
+    let mut_segs = Vec.new<GaugeSeg>()
+    let mut_polys = Vec.new<GaugePoly>()
+    let seg_count = 0u64
+    let poly_count = 0u64
+    for s in strokes {
+        if s.pts.len() < 2u64 { continue }
+        let i = 0u64
+        while i + 1u64 < s.pts.len() {
+            if mut_segs.len() >= 256u64 || mut_polys.len() >= 128u64 {
+                chunks.push(GaugeChunk { segs: move mut_segs, polys: move mut_polys })
+                mut_segs = Vec.new<GaugeSeg>()
+                mut_polys = Vec.new<GaugePoly>()
+            }
+            mut_segs.push(GaugeSeg {
+                a: s.pts[i],
+                b: s.pts[i + 1u64],
+                width_px: s.width_px,
+                rgb: s.rgb,
+                alpha: s.alpha
+            })
+            seg_count += 1u64
+            i += 1u64
+        }
+    }
+    for p in polys {
+        if p.pts.len() < 3u64 { continue }
+        if mut_segs.len() >= 256u64 || mut_polys.len() >= 128u64 {
+            chunks.push(GaugeChunk { segs: move mut_segs, polys: move mut_polys })
+            mut_segs = Vec.new<GaugeSeg>()
+            mut_polys = Vec.new<GaugePoly>()
+        }
+        mut_polys.push(GaugePoly { pts: move p.pts, rgb: p.rgb, alpha: p.alpha })
+        poly_count += 1u64
+    }
+    if mut_segs.len() > 0u64 || mut_polys.len() > 0u64 {
+        chunks.push(GaugeChunk { segs: move mut_segs, polys: move mut_polys })
+    }
+    GaugePlan { chunks: chunks, seg_count: seg_count, poly_count: poly_count }
+}

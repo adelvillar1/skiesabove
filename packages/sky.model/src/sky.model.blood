@@ -122,11 +122,14 @@ pub fn Layers.toggled(l: Layers, layer: Layer) -> Layers {
 // ---------------------------------------------------------------- look
 
 /// Facing direction: azimuth `yaw_deg` (0 = north, clockwise, wrapped into
-/// `[0, 360)`) and look altitude `pitch_deg` above the horizon.
+/// `[0, 360)`), look altitude `pitch_deg` above the horizon, and vertical
+/// field of view `fov_deg` (default 78°, the reference opening FOV).
 @derive(Copy, Eq)
 pub struct Look {
     pub yaw_deg: f64
     pub pitch_deg: f64
+    /// Vertical field of view in degrees (`20..=110`, web wheel zoom).
+    pub fov_deg: f64 = 78.0
 }
 
 /// Pitch limits ported from the reference viewer drag/setFacing clamp
@@ -134,34 +137,71 @@ pub struct Look {
 pub const PITCH_MIN_DEG: f64 = -17.188733853924695
 /// Upper pitch clamp in degrees (`1.5533` rad ≈ 89.0°).
 pub const PITCH_MAX_DEG: f64 = 88.99753431767077
+/// Opening vertical field of view in degrees (reference `fov = 78`).
+pub const FOV_DEFAULT_DEG: f64 = 78.0
+/// Minimum vertical field of view in degrees (web wheel clamp `20`).
+pub const FOV_MIN_DEG: f64 = 20.0
+/// Maximum vertical field of view in degrees (web wheel clamp `110`).
+pub const FOV_MAX_DEG: f64 = 110.0
+/// Field-of-view change in degrees per wheel delta unit (web `* 0.05`).
+pub const WHEEL_ZOOM_DEG: f64 = 0.05
 /// Opening camera: yaw 0 (north), pitch `0.46` rad (26.36°).
 pub const LOOK_DEFAULT_PITCH_DEG: f64 = 26.35605857601787
 
 /// Normalise a look: yaw wrapped into `[0, 360)`, pitch clamped to the
-/// viewer's drag limits.
+/// viewer's drag limits, FOV clamped to `[20, 110]` (non-finite → 78).
 pub fn normalize_look(l: Look) -> Look {
     let y = ((l.yaw_deg % 360.0) + 360.0) % 360.0
-    Look { yaw_deg: y, pitch_deg: geom.clamp(l.pitch_deg, PITCH_MIN_DEG, PITCH_MAX_DEG) }
+    let fov = if std.f64.is_finite(l.fov_deg) {
+        geom.clamp(l.fov_deg, FOV_MIN_DEG, FOV_MAX_DEG)
+    } else {
+        FOV_DEFAULT_DEG
+    }
+    Look {
+        yaw_deg: y,
+        pitch_deg: geom.clamp(l.pitch_deg, PITCH_MIN_DEG, PITCH_MAX_DEG),
+        fov_deg: fov
+    }
 }
 
 pub fn Look.new(yaw_deg: f64, pitch_deg: f64) -> Look {
     normalize_look(Look { yaw_deg: yaw_deg, pitch_deg: pitch_deg })
 }
 
-/// Default look (reference opening view).
+/// Default look (reference opening view, 78° vertical FOV).
 pub fn Look.default() -> Look {
     Look { yaw_deg: 0.0, pitch_deg: LOOK_DEFAULT_PITCH_DEG }
 }
 
-/// Drag delta in degrees; result is normalised/clamped.
+/// Drag delta in degrees; result is normalised/clamped (FOV unchanged).
 pub fn pan_look(look: Look, dyaw_deg: f64, dpitch_deg: f64) -> Look {
-    normalize_look(Look { yaw_deg: look.yaw_deg + dyaw_deg, pitch_deg: look.pitch_deg + dpitch_deg })
+    normalize_look(Look {
+        yaw_deg: look.yaw_deg + dyaw_deg,
+        pitch_deg: look.pitch_deg + dpitch_deg,
+        fov_deg: look.fov_deg
+    })
 }
 
 /// Turn to a compass heading (the N/E/S/W chips pass 0/90/180/270), keeping
-/// the current pitch clamped.
+/// the current pitch and FOV.
 pub fn snap_heading(look: Look, heading_deg: f64) -> Look {
-    normalize_look(Look { yaw_deg: heading_deg, pitch_deg: look.pitch_deg })
+    normalize_look(Look { yaw_deg: heading_deg, pitch_deg: look.pitch_deg, fov_deg: look.fov_deg })
+}
+
+/// Look at a horizon position (degrees), keeping the current FOV: pitch is
+/// clamped to the viewer limits. Used by click-to-face and eclipse jumps.
+pub fn look_at(look: Look, yaw_deg: f64, pitch_deg: f64) -> Look {
+    normalize_look(Look { yaw_deg: yaw_deg, pitch_deg: pitch_deg, fov_deg: look.fov_deg })
+}
+
+/// Wheel zoom: FOV changes by `wheel_delta * 0.05` degrees, clamped to
+/// `[20, 110]` (port of the reference `wheel` handler); look direction stays.
+pub fn zoom_look(look: Look, wheel_delta: f64) -> Look {
+    normalize_look(Look {
+        yaw_deg: look.yaw_deg,
+        pitch_deg: look.pitch_deg,
+        fov_deg: look.fov_deg + wheel_delta * WHEEL_ZOOM_DEG
+    })
 }
 
 /// Cardinal snap headings as data: N/E/S/W = 0/90/180/270.
@@ -324,6 +364,8 @@ pub enum Action {
     ToggleLayer(Layer)
     TogglePlaying
     SetSpeed(f64)
+    Zoom(f64)
+    LookAt(f64, f64)
     SetNow(f64)
     Tick(f64)
 }
@@ -346,6 +388,8 @@ pub fn reduce(move state: State, move action: Action) -> State {
             layers: state.layers
         },
         .SetSpeed(speed) => State { observer: state.observer, look: state.look, time: set_speed(state.time, speed), layers: state.layers },
+        .Zoom(delta) => State { observer: state.observer, look: zoom_look(state.look, delta), time: state.time, layers: state.layers },
+        .LookAt(yaw, pitch) => State { observer: state.observer, look: look_at(state.look, yaw, pitch), time: state.time, layers: state.layers },
         .SetNow(ms) => State { observer: state.observer, look: state.look, time: set_jd(state.time, now_jd(ms)), layers: state.layers },
         .Tick(dt) => State { observer: state.observer, look: state.look, time: advance(state.time, dt), layers: state.layers }
     }

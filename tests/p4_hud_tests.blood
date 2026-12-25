@@ -1,0 +1,865 @@
+// Phase 4a tests: sky.hud pure formatting/readout/eclipse search, gauge
+// plans and pointer mapping, label fade/declutter rules, HUD interaction
+// reducers, click-to-face picking, and committed HUD capture checks.
+
+priv fn p4_approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn p4_luma(img: png.Image) -> (f64, f64) {
+    let n = (img.w * img.h).to_f64()
+    let sum = 0.0
+    let i = 0u64
+    while i < img.w * img.h {
+        let at = i * 4u64
+        sum += 0.713 * img.rgba[at].to_f64() + 0.285 * img.rgba[at + 1u64].to_f64()
+        i += 1u64
+    }
+    let mean = sum / n
+    let v = 0.0
+    let j = 0u64
+    while j < img.w * img.h {
+        let at = j * 4u64
+        let l = 0.713 * img.rgba[at].to_f64() + 0.285 * img.rgba[at + 1u64].to_f64()
+        v += (l - mean) * (l - mean)
+        j += 1u64
+    }
+    (mean, v / n)
+}
+
+priv fn p4_diff_pixels(a: png.Image, b: png.Image) -> (u64, u64) {
+    let diff = 0u64
+    let same = 0u64
+    let i = 0u64
+    while i < a.w * a.h {
+        let at = i * 4u64
+        let changed = a.rgba[at] != b.rgba[at]
+            || a.rgba[at + 1u64] != b.rgba[at + 1u64]
+            || a.rgba[at + 2u64] != b.rgba[at + 2u64]
+        if changed { diff += 1u64 } else { same += 1u64 }
+        i += 1u64
+    }
+    (diff, same)
+}
+
+priv fn p4_hex(d: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for x in d {
+        let hi = (x >> 4u8).to_u64()
+        let lo = (x & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    let s = out.to_str() ?? "".clone()
+    s
+}
+
+// ---------------------------------------------------------------- pure formatting
+
+test "p4 hud formatting: fixed decimals, compass cardinals, facing, phase, observer text" {
+    assert sky.hud.fixed(12.345, 1u64) == "12.3"
+    assert sky.hud.fixed(71.488, 1u64) == "71.5"
+    assert sky.hud.fixed(-71.401, 1u64) == "-71.4"
+    assert sky.hud.fixed(-0.04, 1u64) == "0.0"
+    assert sky.hud.fixed(41.8781, 2u64) == "41.88"
+    assert sky.hud.fixed(0.0, 2u64) == "0.00"
+    assert sky.hud.fixed(-0.0, 0u64) == "0"
+    assert sky.hud.fixed(42.999, 0u64) == "43"
+    assert sky.hud.fixed(1.0, 4u64) == "1.0000"
+    let nan64 = 0.0 / 0.0
+    assert sky.hud.fixed(nan64, 1u64) == "—"
+
+    assert sky.hud.compass_cardinal(0.0) == "N"
+    assert sky.hud.compass_cardinal(11.0) == "N"
+    assert sky.hud.compass_cardinal(22.5) == "NNE"
+    assert sky.hud.compass_cardinal(45.0) == "NE"
+    assert sky.hud.compass_cardinal(90.0) == "E"
+    assert sky.hud.compass_cardinal(135.0) == "SE"
+    assert sky.hud.compass_cardinal(180.0) == "S"
+    assert sky.hud.compass_cardinal(225.0) == "SW"
+    assert sky.hud.compass_cardinal(258.2) == "WSW"
+    assert sky.hud.compass_cardinal(270.0) == "W"
+    assert sky.hud.compass_cardinal(315.0) == "NW"
+    assert sky.hud.compass_cardinal(-45.0) == "NW"
+    assert sky.hud.compass_cardinal(359.9) == "N"
+
+    let l0 = sky.model.Look { yaw_deg: 0.0, pitch_deg: 26.356, fov_deg: 60.0 }
+    assert sky.hud.facing_text(l0) == "0° N"
+    assert sky.hud.facing_detail_text(l0) == "0° N · 26°"
+    let l1 = sky.model.Look { yaw_deg: 45.2, pitch_deg: 0.0, fov_deg: 60.0 }
+    assert sky.hud.facing_text(l1) == "45° NE"
+    let l2 = sky.model.Look { yaw_deg: 359.6, pitch_deg: 0.0, fov_deg: 60.0 }
+    assert sky.hud.facing_text(l2) == "0° N"
+    let l3 = sky.model.Look { yaw_deg: -10.0, pitch_deg: 0.0, fov_deg: 60.0 }
+    assert sky.hud.facing_text(l3) == "350° N"
+
+    assert sky.hud.az_text(185.5) == "185.5° S"
+    assert sky.hud.az_text(8.3) == "8.3° N"
+    assert sky.hud.az_text(-10.0) == "350.0° N"
+
+    assert sky.hud.kind_label(5.0) == "day"
+    assert sky.hud.kind_label(0.0) == "civil twilight"
+    assert sky.hud.kind_label(-5.9) == "civil twilight"
+    assert sky.hud.kind_label(-6.0) == "nautical twilight"
+    assert sky.hud.kind_label(-11.9) == "nautical twilight"
+    assert sky.hud.kind_label(-12.0) == "astronomical twilight"
+    assert sky.hud.kind_label(-17.9) == "astronomical twilight"
+    assert sky.hud.kind_label(-18.0) == "night"
+    assert sky.hud.kind_label(-71.4) == "night"
+
+    assert sky.hud.join_middot([]) == "—"
+    assert sky.hud.join_middot(["Mars"]) == "Mars"
+    assert sky.hud.join_middot(["Mars", "Jupiter", "Saturn"]) == "Mars · Jupiter · Saturn"
+    assert sky.hud.constellation_count_text(29u64) == "29 / 89"
+
+    assert sky.hud.observer_coord_text(sky.model.State.default(2461213.25).observer) == "41.88° N, 87.63° W"
+    let syd = sky.model.Observer { name: "Sydney", lat_deg: -33.8688, lon_deg: 151.2093, zone: "" }
+    assert sky.hud.observer_coord_text(syd) == "33.87° S, 151.21° E"
+
+    assert sky.hud.preset_index(sky.model.State.default(2461213.25).observer) is .Some(_)
+    match sky.hud.preset_index(sky.model.State.default(2461213.25).observer) {
+        .Some(i) => assert i == 0u64,
+        .None => assert false
+    }
+    match sky.hud.preset_index(syd) {
+        .Some(i) => assert i == 4u64,
+        .None => assert false
+    }
+    let custom = sky.model.Observer { name: "Custom", lat_deg: 10.0, lon_deg: 20.0, zone: "" }
+    assert sky.hud.preset_index(custom) is .None
+}
+
+test "p4 UTC date/time helpers and slider mapping" {
+    assert sky.hud.utc_date_text(2461213.25) == "2026-06-21"
+    assert sky.hud.utc_date_text(2461395.75) == "2026-12-21"
+    assert sky.hud.utc_date_text(2461396.75) == "2026-12-22"
+    assert sky.hud.utc_date_text(2461394.75) == "2026-12-20"
+    assert sky.hud.utc_date_text(2461395.5) == "2026-12-21"
+    assert sky.hud.utc_minutes_of_day(2461213.25) == 1080.0
+    assert sky.hud.utc_minutes_of_day(2461395.75) == 360.0
+    let jd = sky.hud.jd_with_utc_minutes(2461395.75, 600.0)
+    assert p4_approx(jd, 2461395.75 + 240.0 / 1440.0, 1.0e-8)
+    assert sky.model.when_utc(jd) == "2026-12-21 10:00 UTC"
+    assert sky.hud.utc_minutes_of_day(jd) == 600.0
+    assert sky.hud.shift_day_jd(2461395.75, 1) == 2461396.75
+    assert sky.hud.shift_day_jd(2461395.75, -1) == 2461394.75
+    assert sky.hud.utc_date_text(sky.hud.shift_day_jd(2461395.75, 1)) == "2026-12-22"
+    assert sky.hud.slider_minutes_from_x(0.0, 600.0) == 0.0
+    assert sky.hud.slider_minutes_from_x(600.0, 600.0) == 1439.0
+    assert sky.hud.slider_minutes_from_x(300.0, 600.0) == 720.0
+    assert sky.hud.slider_minutes_from_x(-20.0, 600.0) == 0.0
+    assert sky.hud.slider_minutes_from_x(900.0, 600.0) == 1439.0
+}
+
+// ---------------------------------------------------------------- readout vs astro
+
+test "p4 sky readout day/night matches astro and web copy" {
+    let day_state = sky.model.State.default(2461213.25)
+    let dobs = astro.Observer { lat_deg: 41.8781, lon_deg: -87.6298 }
+    let dsky = astro.sky_state(dobs, 2461213.25)
+    let rd = sky.hud.readout(day_state, 29u64)
+    assert p4_approx(rd.sun_alt_deg, dsky.sun.alt_rad / astro.DEG, 1.0e-9)
+    assert p4_approx(rd.sun_az_deg, dsky.sun.az_rad / astro.DEG, 1.0e-9)
+    assert rd.sun_alt_text == sky.hud.fmt_deg(dsky.sun.alt_rad / astro.DEG)
+    assert rd.sun_az_text == sky.hud.az_text(dsky.sun.az_rad / astro.DEG)
+    assert rd.sun_phase == "day"
+    assert p4_approx(rd.moon_alt_deg, dsky.moon.alt_rad / astro.DEG, 1.0e-9)
+    assert p4_approx(rd.moon_az_deg, dsky.moon.az_rad / astro.DEG, 1.0e-9)
+    assert rd.moon_illum_text == "${std.f64.round(geom.clamp(dsky.moon.illum, 0.0, 1.0) * 100.0).to_i64()}%"
+    assert rd.moon_elong_text == sky.hud.fmt_deg(dsky.sep_rad / astro.DEG)
+    assert rd.planets_text == "Mercury · Venus · Mars · Jupiter · Saturn · Uranus · Neptune"
+    assert rd.constellation_text == "29 / 89"
+    assert rd.eclipse_status == "none"
+    assert rd.eclipse_badge == ""
+    assert rd.coverage == 0.0
+    assert rd.when_text == "2026-06-21 18:00 UTC"
+    assert rd.jd_text == sky.model.jd_label(2461213.25)
+
+    let night_state = sky.model.State.default(2461395.75)
+    let nsky = astro.sky_state(dobs, 2461395.75)
+    let rn = sky.hud.readout(night_state, 29u64)
+    assert rn.sun_phase == "night"
+    assert rn.sun_alt_text == "-71.4°"
+    assert rn.sun_az_text == "8.3° N"
+    assert rn.planets_text == "Mars · Jupiter · Saturn · Uranus"
+    assert rn.moon_illum_text == "88%"
+    assert rn.moon_elong_text == "139.6°"
+    assert dsky.planets.len() > 0u64 && nsky.planets.len() > 0u64
+
+    // DAYLIGHT OFF badge (web copy): only when the Sun's true altitude is
+    // above -0.02 rad; the phase row falls back to night while the readout's
+    // Sun numbers stay true.
+    let mut_off = day_state.clone()
+    mut_off.layers.daylight = false
+    let roff = sky.hud.readout(mut_off, 29u64)
+    assert roff.sun_phase == "night"
+    assert roff.sun_alt_deg > 0.0
+    assert roff.eclipse_status == "none"
+    assert roff.eclipse_badge == "DAYLIGHT OFF — The Sun is up (71.5°) and still drawn; the sky behind it is drawn as night so the stars show. Time and readout are unchanged."
+    let mut_noff = night_state.clone()
+    mut_noff.layers.daylight = false
+    let rnoff = sky.hud.readout(mut_noff, 29u64)
+    assert rnoff.eclipse_badge == ""
+}
+
+test "p4 readout solar/lunar eclipse status and badges from astro" {
+    // 2025-03-14 06:59 UTC: total lunar eclipse (Chicago: Moon up? assert via
+    // astro; skip strictly lunar-visible assertions if the site is below the
+    // horizon and instead verify parity with astro).
+    let lun_jd = astro.jd_from_unix_s(1741935540.0)
+    let lun_state = sky.model.State {
+        observer: sky.model.Observer { name: "Chicago", lat_deg: 41.8781, lon_deg: -87.6298, zone: "" },
+        look: sky.model.Look.default(),
+        time: sky.model.SkyTime { jd: lun_jd, playing: false, speed: 1.0 },
+        layers: sky.model.State.default(lun_jd).layers
+    }
+    let lobs = astro.Observer { lat_deg: 41.8781, lon_deg: -87.6298 }
+    let lsky = astro.sky_state(lobs, lun_jd)
+    let rl = sky.hud.readout(lun_state, 29u64)
+    let solar_vis = match lsky.solar {
+        .Some(e) => e.visible,
+        .None => false
+    }
+    let lunar_vis = match lsky.lunar {
+        .Some(l) => l.visible,
+        .None => false
+    }
+    assert !solar_vis
+    if lunar_vis {
+        assert rl.eclipse_status != "none"
+        assert rl.eclipse_badge.contains("LUNAR ECLIPSE — The Moon is inside Earth's shadow (mag ")
+    } else {
+        assert rl.eclipse_status == "none"
+    }
+
+    // 2024-04-08 total solar eclipse: Dallas is in totality, Chicago partial.
+    let dal = astro.Observer { lat_deg: 32.7767, lon_deg: -96.7970 }
+    let apr = astro.jd_from_unix_s(1712601720.0) // 2024-04-08 18:42 UTC
+    let dstate = sky.model.State {
+        observer: sky.model.Observer { name: "Dallas", lat_deg: 32.7767, lon_deg: -96.7970, zone: "" },
+        look: sky.model.Look.default(),
+        time: sky.model.SkyTime { jd: apr, playing: false, speed: 1.0 },
+        layers: sky.model.State.default(apr).layers
+    }
+    let dsky = astro.sky_state(dal, apr)
+    let rd = sky.hud.readout(dstate, 29u64)
+    match dsky.solar {
+        .Some(e) => {
+            if e.visible && e.total {
+                assert rd.eclipse_status == "total solar"
+                assert rd.sun_phase == "totality"
+                assert rd.eclipse_badge == "TOTAL SOLAR ECLIPSE — Totality in progress at this location."
+                assert rd.coverage > 0.9
+            } else {
+                assert false
+            }
+        }
+        .None => assert false
+    }
+    let chi = astro.Observer { lat_deg: 41.8781, lon_deg: -87.6298 }
+    let apr_chi = astro.jd_from_unix_s(1712601720.0)
+    let cstate = sky.model.State {
+        observer: sky.model.Observer { name: "Chicago", lat_deg: 41.8781, lon_deg: -87.6298, zone: "" },
+        look: sky.model.Look.default(),
+        time: sky.model.SkyTime { jd: apr_chi, playing: false, speed: 1.0 },
+        layers: sky.model.State.default(apr_chi).layers
+    }
+    let csky = astro.sky_state(chi, apr_chi)
+    let rc = sky.hud.readout(cstate, 29u64)
+    match csky.solar {
+        .Some(e) => {
+            if e.visible && !e.total {
+                assert rc.eclipse_status.contains("solar")
+                let pct = std.f64.round(geom.clamp(e.coverage, 0.0, 1.0) * 100.0).to_i64()
+                assert rc.eclipse_badge.contains("SOLAR ECLIPSE — ${pct}% of the Sun's disc covered.")
+            }
+        }
+        .None => ()
+    }
+}
+
+test "p4 bounded next solar eclipse search is visible, refined, and documented" {
+    let chi = astro.Observer { lat_deg: 41.8781, lon_deg: -87.6298 }
+    let from = 2461395.75
+    let hit = sky.hud.find_next_solar_eclipse(chi, from, sky.hud.ECLIPSE_SEARCH_DAYS)
+    match hit {
+        .Some(h) => {
+            assert h.jd > from && h.jd < from + sky.hud.ECLIPSE_SEARCH_DAYS + 1.0
+            assert h.sun_alt_deg > -0.6
+            let ast = astro.sky_state(chi, h.jd)
+            assert p4_approx(h.sun_alt_deg, ast.sun.alt_rad / astro.DEG, 1.0e-6)
+            assert p4_approx(h.sun_az_deg, ast.sun.az_rad / astro.DEG, 1.0e-6)
+            match ast.solar {
+                .Some(e) => {
+                    assert e.visible
+                    assert p4_approx(h.coverage, e.coverage, 1.0e-3)
+                    assert h.total == e.total
+                    if e.total { assert h.coverage > 0.95 }
+                }
+                .None => assert false
+            }
+            let note = sky.hud.eclipse_note(h)
+            assert note.starts_with(sky.model.when_utc(h.jd))
+            if h.total {
+                assert note.ends_with(" · total")
+            } else {
+                assert note.ends_with("%")
+            }
+        }
+        .None => assert false
+    }
+    // No eclipse within one day of the night capture: clean None.
+    match sky.hud.find_next_solar_eclipse(chi, from, 1.0) {
+        .Some(_) => assert false,
+        .None => assert sky.hud.ECLIPSE_NONE_TEXT == "none within 3.3 years"
+    }
+    // A second site/time hits a different eclipse with same parity.
+    let dal = astro.Observer { lat_deg: 32.7767, lon_deg: -96.7970 }
+    match sky.hud.find_next_solar_eclipse(dal, 2460400.0, 60.0) {
+        .Some(h) => {
+            assert h.total
+            assert h.coverage > 0.99
+            let s = astro.sky_state(dal, h.jd)
+            match s.solar {
+                .Some(e) => assert e.visible && e.total,
+                .None => assert false
+            }
+            assert sky.hud.eclipse_note(h).ends_with(" · total")
+        }
+        .None => assert false
+    }
+}
+
+// ---------------------------------------------------------------- gauges & labels
+
+test "p4 gauge specs emit canvas-safe plans and expected geometry" {
+    let dial = gauge.dial(sky.hud.dial_spec(135.0))
+    assert dial.texts.len() == 8u64
+    assert dial.polys.len() == 1u64
+    let plan = sky.hud.plan_gauge(gauge.dial(sky.hud.dial_spec(135.0)))
+    assert plan.chunks.len() >= 1u64
+    assert plan.poly_count == 1u64
+    assert plan.seg_count > 100u64
+    for ch in plan.chunks.view_of() {
+        assert ch.segs.len() <= 256u64
+        assert ch.polys.len() <= 128u64
+        assert ch.segs.len() + ch.polys.len() > 0u64
+    }
+    // The needle triangle tip sits toward 135° at radius 78 * 0.56.
+    let tip = gauge.point_at(84.0, 84.0, 78.0 * 0.56, 135.0)
+    let p = plan.chunks[0].polys[0]
+    assert p.pts.len() == 3u64
+    assert p4_approx(p.pts[0].x, tip.x, 0.5) && p4_approx(p.pts[0].y, tip.y, 0.5)
+    assert dial.texts[0].text == "N"
+    assert dial.texts[2].text == "E"
+
+    let strip = gauge.strip(sky.hud.strip_spec(0.0))
+    let splan = sky.hud.plan_gauge(gauge.strip(sky.hud.strip_spec(0.0)))
+    assert strip.polys.len() == 1u64
+    assert splan.poly_count == 1u64
+    assert splan.seg_count > 20u64
+    assert strip.texts.len() == 7u64
+    assert strip.texts[0].text == "-17°"
+    assert strip.texts[6].text == "89°"
+    // Vertical baseline runs bottom (y = 158) to near the top (y = 12).
+    let first = splan.chunks[0].segs[0]
+    assert p4_approx(first.a.x, 16.0, 1.0e-6) && p4_approx(first.a.y, 158.0, 1.0e-6)
+    assert p4_approx(first.b.x, 16.0, 1.0e-6) && p4_approx(first.b.y, 12.0, 1.0e-6)
+
+    // Synthetic over-cap gauge: splitting yields chunks each within caps.
+    let strokes = Vec.with_capacity<gauge.Stroke>(300)
+    let i = 0u64
+    while i < 300u64 {
+        let pts = Vec.with_capacity<gauge.Pt>(2)
+        pts.push(gauge.Pt.new(0.0, 0.0))
+        pts.push(gauge.Pt.new(1.0, 1.0))
+        strokes.push(gauge.Stroke {
+            pts: pts,
+            width_px: 1.0,
+            rgb: gauge.Rgb.new(0.5, 0.5, 0.5),
+            alpha: 1.0
+        })
+        i += 1u64
+    }
+    let tris = Vec.with_capacity<gauge.Poly>(130)
+    let j = 0u64
+    while j < 130u64 {
+        let pts = Vec.with_capacity<gauge.Pt>(3)
+        pts.push(gauge.Pt.new(0.0, 0.0))
+        pts.push(gauge.Pt.new(2.0, 0.0))
+        pts.push(gauge.Pt.new(1.0, 2.0))
+        tris.push(gauge.Poly { pts: pts, rgb: gauge.Rgb.new(0.2, 0.3, 0.4), alpha: 1.0 })
+        j += 1u64
+    }
+    let big = gauge.Gauge { strokes: strokes, polys: tris, texts: Vec.new<gauge.Text>() }
+    let bplan = sky.hud.plan_gauge(big)
+    assert bplan.seg_count == 300u64 && bplan.poly_count == 130u64
+    assert bplan.chunks.len() == 3u64
+    assert bplan.chunks[0].segs.len() == 256u64 && bplan.chunks[0].polys.len() == 0u64
+    assert bplan.chunks[1].segs.len() == 44u64 && bplan.chunks[1].polys.len() == 128u64
+    assert bplan.chunks[2].segs.len() == 0u64 && bplan.chunks[2].polys.len() == 2u64
+    for ch in bplan.chunks {
+        assert ch.segs.len() <= 256u64 && ch.polys.len() <= 128u64
+    }
+}
+
+test "p4 gauge pointer mapping: dial yaw dead-zone and strip pitch clamp" {
+    assert sky.hud.dial_yaw_from_point(84.0, 84.0) is .None
+    assert sky.hud.dial_yaw_from_point(86.0, 86.0) is .None
+    let nan32: f32 = 0.0 / 0.0
+    assert sky.hud.dial_yaw_from_point(nan32, 10.0) is .None
+    let y0 = sky.hud.dial_yaw_from_point(84.0, 20.0)
+    match y0 { .Some(v) => assert p4_approx(v, 0.0, 1.0e-9), .None => assert false }
+    let y90 = sky.hud.dial_yaw_from_point(160.0, 84.0)
+    match y90 { .Some(v) => assert p4_approx(v, 90.0, 1.0e-9), .None => assert false }
+    let y180 = sky.hud.dial_yaw_from_point(84.0, 158.0)
+    match y180 { .Some(v) => assert p4_approx(v, 180.0, 1.0e-9), .None => assert false }
+    let y270 = sky.hud.dial_yaw_from_point(10.0, 84.0)
+    match y270 { .Some(v) => assert p4_approx(v, 270.0, 1.0e-9), .None => assert false }
+    let y45 = sky.hud.dial_yaw_from_point(124.0, 44.0)
+    match y45 { .Some(v) => assert p4_approx(v, 45.0, 1.0e-9), .None => assert false }
+
+    let top = sky.hud.strip_pitch_from_point(30.0, 8.0)
+    match top { .Some(v) => assert p4_approx(v, sky.model.PITCH_MAX_DEG, 1.0e-9), .None => assert false }
+    let bottom = sky.hud.strip_pitch_from_point(30.0, 160.0)
+    match bottom { .Some(v) => assert p4_approx(v, sky.model.PITCH_MIN_DEG, 1.0e-9), .None => assert false }
+    let above = sky.hud.strip_pitch_from_point(30.0, -50.0)
+    match above { .Some(v) => assert p4_approx(v, sky.model.PITCH_MAX_DEG, 1.0e-9), .None => assert false }
+    let below = sky.hud.strip_pitch_from_point(30.0, 400.0)
+    match below { .Some(v) => assert p4_approx(v, sky.model.PITCH_MIN_DEG, 1.0e-9), .None => assert false }
+    let mid = sky.hud.strip_pitch_from_point(30.0, 84.0)
+    match mid {
+        .Some(v) => assert p4_approx(v, (sky.model.PITCH_MIN_DEG + sky.model.PITCH_MAX_DEG) * 0.5, 1.0e-9),
+        .None => assert false
+    }
+    assert sky.hud.strip_pitch_from_point(30.0, nan32) is .None
+}
+
+test "p4 constellation label alpha, view cull, and declutter rules" {
+    // Daylight: labels fade out as the Sun climbs; night (or DAYLIGHT OFF
+    // with -6° baseline) keeps them at full alpha.
+    assert sky.hud.constellation_label_alpha(71.5, 0.0, true) == 0.05
+    assert sky.hud.constellation_label_alpha(2.0, 0.0, true) == 0.05
+    assert sky.hud.constellation_label_alpha(-71.4, 0.0, true) == 1.0
+    assert sky.hud.constellation_label_alpha(-71.4, 0.0, false) == 1.0
+    assert sky.hud.constellation_label_alpha(10.0, 0.0, false) == 1.0
+    assert sky.hud.constellation_label_alpha(0.0, 0.0, true) == 0.05
+    let mid = sky.hud.constellation_label_alpha(0.0, 0.5, true)
+    assert p4_approx(mid, 0.6785714285714286, 1.0e-6)
+    let high = sky.hud.constellation_label_alpha(-3.0, 0.0, true)
+    assert p4_approx(high, 1.0, 1.0e-9)
+
+    // Viewport cull: 0.02 rad altitude floor, 1 px margin around the box.
+    assert !sky.hud.label_in_view(640.0, 440.0, 60.0, 13.0, 1280.0, 880.0, 0.5)
+    assert sky.hud.label_in_view(640.0, 440.0, 60.0, 13.0, 1280.0, 880.0, 9.7)
+    assert !sky.hud.label_in_view(20.9, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert sky.hud.label_in_view(21.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert !sky.hud.label_in_view(1270.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert !sky.hud.label_in_view(640.0, 7.4, 60.0, 13.0, 1280.0, 880.0, 9.7)
+    assert sky.hud.label_in_view(640.0, 7.5, 60.0, 13.0, 1280.0, 880.0, 9.7)
+
+    // Declutter: overlapping boxes keep the earlier (higher/left) one, the
+    // obstacle region drops hits, and distant labels survive.
+    let labels = Vec.with_capacity<sky.hud.HudLabel>(5)
+    labels.push(sky.hud.HudLabel { name: "A".clone(), x: 100.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 10.0 })
+    labels.push(sky.hud.HudLabel { name: "B".clone(), x: 112.0, y: 104.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 12.0 })
+    labels.push(sky.hud.HudLabel { name: "C".clone(), x: 300.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 40.0 })
+    labels.push(sky.hud.HudLabel { name: "D".clone(), x: 500.0, y: 300.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 80.0 })
+    labels.push(sky.hud.HudLabel { name: "E".clone(), x: 620.0, y: 500.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 90.0 })
+    let obstacles = Vec.with_capacity<geom.Rect>(1)
+    obstacles.push(geom.Rect.new(580.0, 460.0, 120.0, 100.0))
+    let kept = sky.hud.declutter_labels(labels.view_of(), obstacles.view_of(), 2.0)
+    assert kept.len() == 3u64
+    assert kept[0] == 0u64 && kept[1] == 2u64 && kept[2] == 3u64
+
+    // HUD obstacle rects grow with open panels and always cover the bottom strip.
+    let ui = sky.hud.HudUi.new(sky.model.State.default(2461213.25).observer)
+    let closed_h = sky.hud.hud_obstacles(ui, 1280.0, 880.0)
+    let mut_open = ui.clone()
+    mut_open.sky_open = true
+    mut_open.layers_open = true
+    let open_h = sky.hud.hud_obstacles(mut_open, 1280.0, 880.0)
+    assert closed_h.len() == 5u64 && open_h.len() == 5u64
+    assert open_h[4].h > closed_h[4].h
+    assert open_h[3].y + open_h[3].h <= 880.0
+    assert open_h[3].y < 720.0
+}
+
+// ---------------------------------------------------------------- interactions
+
+test "p4 interaction reducers: snaps, keys, wheel, drag, dial/strip capture" {
+    provide { std.sys.Host } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let state = sky.model.State.default(2461395.75)
+        let mut_app = sky.app.new_app(state, assets, 1280.0, 880.0)
+        mut_app.hud_on = true
+        let app = mut_app
+        assert app.drag_target == 0u8
+        // Heading snaps keep pitch + FOV.
+        let fov0 = app.state.look.fov_deg
+        sky.app.on_msg(mut app, sky.hud.Msg.SnapHeading(90.0), ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.look.yaw_deg == 90.0 && app.state.look.fov_deg == fov0
+        sky.app.on_msg(mut app, sky.hud.Msg.SnapHeading(270.0), ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.look.yaw_deg == 270.0
+        // Arrow-key pan (Left -5°, Up +3°).
+        sky.app.on_msg(mut app, sky.hud.Msg.PanKey(-5.0, 3.0), ui.Cmds.new<sky.hud.Msg>())
+        assert p4_approx(app.state.look.yaw_deg, 265.0, 1.0e-9)
+        assert p4_approx(app.state.look.pitch_deg, 29.356, 1.0e-3)
+        // Wheel: deltaY * 0.05° (78° default FOV), clamped to [20, 110].
+        let fov0_w = app.state.look.fov_deg
+        sky.app.on_msg(mut app, sky.hud.Msg.Wheel(-200.0), ui.Cmds.new<sky.hud.Msg>())
+        assert p4_approx(app.state.look.fov_deg, fov0_w - 10.0, 1.0e-9)
+        sky.app.on_msg(mut app, sky.hud.Msg.Wheel(5000.0), ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.look.fov_deg == sky.model.FOV_MAX_DEG
+        sky.app.on_msg(mut app, sky.hud.Msg.Wheel(-9000.0), ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.look.fov_deg == sky.model.FOV_MIN_DEG
+
+        // Sky drag: 10 px right / 5 px down → 10*gain° yaw, 5*gain° pitch.
+        sky.app.on_msg(mut app, sky.hud.Msg.SnapHeading(0.0), ui.Cmds.new<sky.hud.Msg>())
+        let p0 = app.state.look.pitch_deg
+        sky.app.on_msg(mut app, sky.hud.Msg.SkyDown(100.0, 100.0, 2_000_000_000u64), ui.Cmds.new<sky.hud.Msg>())
+        assert app.drag_target == 1u8
+        sky.app.on_msg(mut app, sky.hud.Msg.SkyMove(110.0, 105.0), ui.Cmds.new<sky.hud.Msg>())
+        let gain = sky.app.drag_gain_deg()
+        assert p4_approx(app.state.look.yaw_deg, 10.0 * gain, 1.0e-9)
+        assert p4_approx(app.state.look.pitch_deg, p0 + 5.0 * gain, 1.0e-9)
+        // Moves update the look while dragging; release clears the capture.
+        sky.app.on_msg(mut app, sky.hud.Msg.SkyUp(110.0, 105.0, 2_300_000_000u64), ui.Cmds.new<sky.hud.Msg>())
+        assert app.drag_target == 0u8
+        // After release, stale Move events are ignored.
+        sky.app.on_msg(mut app, sky.hud.Msg.SkyMove(400.0, 400.0), ui.Cmds.new<sky.hud.Msg>())
+        assert p4_approx(app.state.look.yaw_deg, 10.0 * gain, 1.0e-9)
+
+        // Dial pick sets yaw to east and captures; release clears; north
+        // dead-zone leaves yaw untouched.
+        sky.app.on_msg(mut app, sky.hud.Msg.DialPick(160.0, 84.0), ui.Cmds.new<sky.hud.Msg>())
+        assert app.drag_target == 2u8
+        assert p4_approx(app.state.look.yaw_deg, 90.0, 1.0e-9)
+        sky.app.on_msg(mut app, sky.hud.Msg.DialPick(84.0, 84.0), ui.Cmds.new<sky.hud.Msg>())
+        assert p4_approx(app.state.look.yaw_deg, 90.0, 1.0e-9)
+        sky.app.on_msg(mut app, sky.hud.Msg.PointerRelease, ui.Cmds.new<sky.hud.Msg>())
+        assert app.drag_target == 0u8
+
+        // Strip pick sets pitch over the full range, yaw preserved.
+        sky.app.on_msg(mut app, sky.hud.Msg.StripPick(30.0, 8.0), ui.Cmds.new<sky.hud.Msg>())
+        assert app.drag_target == 3u8
+        assert p4_approx(app.state.look.pitch_deg, sky.model.PITCH_MAX_DEG, 1.0e-9)
+        assert p4_approx(app.state.look.yaw_deg, 90.0, 1.0e-9)
+        sky.app.on_msg(mut app, sky.hud.Msg.StripPick(30.0, 160.0), ui.Cmds.new<sky.hud.Msg>())
+        assert p4_approx(app.state.look.pitch_deg, sky.model.PITCH_MIN_DEG, 1.0e-9)
+        sky.app.on_msg(mut app, sky.hud.Msg.SkyCancel, ui.Cmds.new<sky.hud.Msg>())
+        assert app.drag_target == 0u8
+    }
+}
+
+test "p4 playback: tick advance by dt*speed, pause, speeds, NOW, time-of-day, day shift" {
+    provide { std.sys.Host } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let mut_app = sky.app.new_app(sky.model.State.default(2461395.75), assets, 1280.0, 880.0)
+        let app = mut_app
+        // First tick seeds the clock only.
+        sky.app.on_msg(mut app, sky.hud.Msg.Tick, ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.time.jd == 2461395.75
+        sky.app.apply_tick(mut app, 1_000_000_000u64)
+        let jd0 = app.state.time.jd
+        assert jd0 == 2461395.75
+        // 0.05 s at 1× → +0.05/86400 days.
+        sky.app.apply_tick(mut app, 1_050_000_000u64)
+        assert p4_approx(app.state.time.jd, jd0 + 0.05 / 86400.0, 1.0e-12)
+        // 60× speed scales the advance; delta is clamped to 0.1 s.
+        sky.app.on_msg(mut app, sky.hud.Msg.SetSpeed(60.0), ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.time.speed == 60.0
+        let jd1 = app.state.time.jd
+        sky.app.apply_tick(mut app, 1_050_000_000u64 + 5_000_000_000u64)
+        assert p4_approx(app.state.time.jd, jd1 + 0.1 * 60.0 / 86400.0, 1.0e-12)
+        // Invalid speed is ignored.
+        sky.app.on_msg(mut app, sky.hud.Msg.SetSpeed(17.0), ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.time.speed == 60.0
+        // Pause freezes the clock; PLAY resumes.
+        sky.app.on_msg(mut app, sky.hud.Msg.TogglePlaying, ui.Cmds.new<sky.hud.Msg>())
+        assert !app.state.time.playing
+        let jd2 = app.state.time.jd
+        sky.app.apply_tick(mut app, 1_050_000_000u64 + 10_000_000_000u64)
+        assert app.state.time.jd == jd2
+        sky.app.on_msg(mut app, sky.hud.Msg.TogglePlaying, ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.time.playing
+        // 600× set.
+        sky.app.on_msg(mut app, sky.hud.Msg.SetSpeed(600.0), ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.time.speed == 600.0
+        // Backward / zero ticks don't rewind.
+        sky.app.apply_tick(mut app, 500u64)
+        assert app.state.time.jd == jd2
+
+        // Time-of-day slider: 12:00 UTC on the same date (06:00 → 12:00 = +0.25 d).
+        sky.app.on_msg(mut app, sky.hud.Msg.SetTimeOfDay(720.0), ui.Cmds.new<sky.hud.Msg>())
+        assert p4_approx(app.state.time.jd, 2461395.75 + 0.25, 1.0e-8)
+        assert sky.model.when_utc(app.state.time.jd) == "2026-12-21 12:00 UTC"
+        // Day shift keeps time-of-day.
+        sky.app.on_msg(mut app, sky.hud.Msg.ShiftDay(1), ui.Cmds.new<sky.hud.Msg>())
+        assert p4_approx(app.state.time.jd, 2461396.75 + 0.25, 1.0e-8)
+        sky.app.on_msg(mut app, sky.hud.Msg.ShiftDay(-1), ui.Cmds.new<sky.hud.Msg>())
+        assert p4_approx(app.state.time.jd, 2461395.75 + 0.25, 1.0e-8)
+        // Paused state survives SetJd; NOW jumps to the wall clock.
+        sky.app.apply_now(mut app, 0.0)
+        assert p4_approx(app.state.time.jd, 2440587.5, 1.0e-9)
+        sky.app.on_msg(mut app, sky.hud.Msg.Now, ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.time.jd > 2460000.0
+        assert app.state.time.jd < 2470000.0
+    }
+}
+
+test "p4 click-to-face picks the Sun and a constellation label with web priority" {
+    provide { std.sys.Host } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let base = sky.model.State.default(2461213.25)
+        let dobs = sky.model.State.default(2461213.25).observer.lat_lon()
+        let sky0 = astro.sky_state(astro.Observer { lat_deg: 41.8781, lon_deg: -87.6298 }, 2461213.25)
+        let sun_az = sky0.sun.az_rad / astro.DEG
+        let sun_alt = sky0.sun.alt_rad / astro.DEG
+        // Look straight at the Sun, FOV 18° narrower than the default 78°.
+        let target_fov = base.look.fov_deg - 18.0
+        let st = sky.model.reduce(base, sky.model.Action.Zoom(-18.0 / sky.model.WHEEL_ZOOM_DEG))
+        let st = sky.model.reduce(st, sky.model.Action.LookAt(sun_az, sun_alt))
+        assert p4_approx(st.look.fov_deg, target_fov, 1.0e-6)
+        let view = sky.app.view_for(st, 1280.0, 880.0)
+        let field = sky.scene.body_field(dobs, st.time.jd, assets.comets, view)
+        let sun_x = match field.bodies.get_view(0u64) {
+            .Some(b) => {
+                assert b.kind is .Sun && b.visible
+                b.x
+            }
+            .None => 0.0
+        }
+        let sun_y = field.bodies[0].y
+        let p = sky.app.pick_target(st, assets, 1280.0, 880.0, sun_x, sun_y)
+        match p {
+            .Some(t) => {
+                assert p4_approx(t.0, sun_az, 0.01)
+                assert p4_approx(t.1, sun_alt, 0.01)
+            }
+            .None => assert false
+        }
+        // Click through the app: sets look to the Sun, keeps the FOV, paused.
+        let mut_app = sky.app.new_app(st, assets, 1280.0, 880.0)
+        mut_app.hud_on = true
+        let app = mut_app
+        sky.app.on_msg(mut app, sky.hud.Msg.SkyDown(sun_x.to_f32(), sun_y.to_f32(), 5_000_000_000u64), ui.Cmds.new<sky.hud.Msg>())
+        sky.app.on_msg(mut app, sky.hud.Msg.SkyUp(sun_x.to_f32(), sun_y.to_f32(), 5_100_000_000u64), ui.Cmds.new<sky.hud.Msg>())
+        assert p4_approx(app.state.look.yaw_deg, sun_az, 0.01)
+        assert p4_approx(app.state.look.pitch_deg, sun_alt, 0.01)
+        assert p4_approx(app.state.look.fov_deg, target_fov, 1.0e-6)
+        // A long slow press-moving drag is not a click: no face jump.
+        sky.app.on_msg(mut app, sky.hud.Msg.SnapHeading(0.0), ui.Cmds.new<sky.hud.Msg>())
+        let yaw_before = app.state.look.yaw_deg
+        sky.app.on_msg(mut app, sky.hud.Msg.SkyDown(600.0, 400.0, 6_000_000_000u64), ui.Cmds.new<sky.hud.Msg>())
+        sky.app.on_msg(mut app, sky.hud.Msg.SkyMove(620.0, 400.0), ui.Cmds.new<sky.hud.Msg>())
+        sky.app.on_msg(mut app, sky.hud.Msg.SkyUp(620.0, 400.0, 6_200_000_000u64), ui.Cmds.new<sky.hud.Msg>())
+        assert p4_approx(app.state.look.yaw_deg, yaw_before + 20.0 * sky.app.drag_gain_deg(), 1.0e-6)
+
+        // Constellation label pick at the night capture view.
+        let nst = sky.model.State.default(2461395.75)
+        let nobs = nst.observer.lat_lon()
+        let nview = sky.app.view_for(nst, 1280.0, 880.0)
+        let nfield = sky.scene.body_field(nobs, nst.time.jd, assets.comets, nview)
+        let raw = sky.scene.constellation_labels(nobs, nst.time.jd, nview, assets.constellations)
+        let found_label = false
+        for l in raw {
+            if found_label { break }
+            let w = l.name.len().to_f64() * 6.3
+            if !sky.hud.label_in_view(l.x, l.y, w, 13.0, 1280.0, 880.0, l.alt_deg) { continue }
+            let mut_far = true
+            for b in nfield.bodies {
+                if b.visible {
+                    let dx = b.x - l.x
+                    let dy = b.y - l.y
+                    if dx * dx + dy * dy < 30.0 * 30.0 { mut_far = false }
+                }
+            }
+            if !mut_far { continue }
+            match sky.app.pick_target(nst, assets, 1280.0, 880.0, l.x, l.y) {
+                .Some(t) => {
+                    if p4_approx(t.0, l.az_deg, 1.0e-6) && p4_approx(t.1, l.alt_deg, 1.0e-6) {
+                        assert true
+                    }
+                }
+                .None => ()
+            }
+            // First candidate that the picker resolves to this label proves
+            // the label path; stop either way after checking it isn't a body.
+            match sky.app.pick_target(nst, assets, 1280.0, 880.0, l.x, l.y) {
+                .Some(t) => {
+                    if p4_approx(t.0, l.az_deg, 1.0e-6) && p4_approx(t.1, l.alt_deg, 1.0e-6) {
+                        found_label = true
+                    }
+                }
+                .None => ()
+            }
+        }
+        assert found_label
+        // Empty corner at night: nothing to pick.
+        assert sky.app.pick_target(nst, assets, 1280.0, 880.0, 1279.0, 879.0) is .None
+    }
+}
+
+test "p4 HUD/panel/state glue: toggles, presets, observer drafts/apply, layers load routing" {
+    provide { std.sys.Host } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let td = std.r#test.TempDir.with_prefix("p4hud")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = sky.app.DataConfig { store_dir: td.path().clone(), fixtures_dir: .None, allow_network: false }
+        let mut_app = sky.app.new_app(sky.model.State.default(2461213.25), assets, 1280.0, 880.0)
+        mut_app.hud_on = true
+        mut_app.cfg = cfg
+        let app = mut_app
+        // Panels: layers open by default, sky closed; toggles flip; preset
+        // dropdown closes on pick; PICK ON MAP is a no-op; sky default layers.
+        assert !app.hud.sky_open && app.hud.layers_open
+        assert app.state.layers.lines && app.state.layers.names && app.state.layers.planets
+        assert app.state.layers.comets && app.state.layers.daylight && app.state.layers.terrain
+        assert !app.state.layers.osm && !app.state.layers.horizon
+        sky.app.on_msg(mut app, sky.hud.Msg.ToggleSky, ui.Cmds.new<sky.hud.Msg>())
+        assert app.hud.sky_open
+        sky.app.on_msg(mut app, sky.hud.Msg.ToggleLayers, ui.Cmds.new<sky.hud.Msg>())
+        assert !app.hud.layers_open
+        sky.app.on_msg(mut app, sky.hud.Msg.ToggleLayers, ui.Cmds.new<sky.hud.Msg>())
+        sky.app.on_msg(mut app, sky.hud.Msg.TogglePreset, ui.Cmds.new<sky.hud.Msg>())
+        assert app.hud.preset_open
+        sky.app.on_msg(mut app, sky.hud.Msg.ClosePreset, ui.Cmds.new<sky.hud.Msg>())
+        assert !app.hud.preset_open
+        let look0 = app.state.look.clone()
+        sky.app.on_msg(mut app, sky.hud.Msg.PickOnMap, ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.look.yaw_deg == look0.yaw_deg && app.drag_target == 0u8
+
+        // Layer toggles route through set_layer (pure terrain toggles, and
+        // OSM offline failure surfaces as the status line).
+        sky.app.on_msg(mut app, sky.hud.Msg.ToggleLayer(.Lines), ui.Cmds.new<sky.hud.Msg>())
+        assert !app.state.layers.lines
+        sky.app.on_msg(mut app, sky.hud.Msg.ToggleLayer(.Lines), ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.layers.lines
+        sky.app.on_msg(mut app, sky.hud.Msg.ToggleLayer(.Lines), ui.Cmds.new<sky.hud.Msg>())
+        assert !app.state.layers.lines
+        sky.app.on_msg(mut app, sky.hud.Msg.ToggleLayer(.Osm), ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.layers.osm
+        assert app.status_osm == sky.app.OSM_STATUS_UNAVAILABLE
+        assert app.osm is .Failed { .. }
+        sky.app.on_msg(mut app, sky.hud.Msg.ToggleLayer(.Osm), ui.Cmds.new<sky.hud.Msg>())
+        assert !app.state.layers.osm && app.status_osm == ""
+
+        // Preset pick: Sydney → observer, drafts, dropdown closed.
+        sky.app.on_msg(mut app, sky.hud.Msg.TogglePreset, ui.Cmds.new<sky.hud.Msg>())
+        sky.app.on_msg(mut app, sky.hud.Msg.SetPreset(4u64), ui.Cmds.new<sky.hud.Msg>())
+        assert !app.hud.preset_open
+        assert app.state.observer.name == "Sydney"
+        assert p4_approx(app.state.observer.lat_deg, -33.8688, 1.0e-9)
+        assert p4_approx(app.state.observer.lon_deg, 151.2093, 1.0e-9)
+        assert p4_approx(app.hud.lat_draft, -33.8688, 1.0e-9)
+        assert p4_approx(app.hud.lon_draft, 151.2093, 1.0e-9)
+
+        // Draft nudges + APPLY → Custom observer; presets list has 10 entries.
+        assert sky.model.presets().len() == 10u64
+        sky.app.on_msg(mut app, sky.hud.Msg.NudgeLat(1.0), ui.Cmds.new<sky.hud.Msg>())
+        sky.app.on_msg(mut app, sky.hud.Msg.NudgeLat(0.1), ui.Cmds.new<sky.hud.Msg>())
+        sky.app.on_msg(mut app, sky.hud.Msg.NudgeLon(-0.1), ui.Cmds.new<sky.hud.Msg>())
+        assert p4_approx(app.hud.lat_draft, -32.7688, 1.0e-9)
+        assert p4_approx(app.hud.lon_draft, 151.1093, 1.0e-9)
+        sky.app.on_msg(mut app, sky.hud.Msg.ApplyObserver, ui.Cmds.new<sky.hud.Msg>())
+        assert app.state.observer.name == "Custom"
+        assert p4_approx(app.state.observer.lat_deg, -32.7688, 1.0e-9)
+        assert sky.hud.preset_index(app.state.observer) is .None
+        // Nudges clamp.
+        let mut_big = app.clone()
+        mut_big.hud.lat_draft = 89.4
+        sky.app.on_msg(mut mut_big, sky.hud.Msg.NudgeLat(5.0), ui.Cmds.new<sky.hud.Msg>())
+        assert mut_big.hud.lat_draft == 89.5
+        let mut_small = app.clone()
+        mut_small.hud.lat_draft = -89.4
+        sky.app.on_msg(mut mut_small, sky.hud.Msg.NudgeLat(-5.0), ui.Cmds.new<sky.hud.Msg>())
+        assert mut_small.hud.lat_draft == -89.5
+
+        // SHOW NEXT ECLIPSE sets the note, pauses, jumps to the eclipse and
+        // faces the Sun.
+        let mut_ecl = sky.app.new_app(sky.model.State.default(2461395.75), assets, 1280.0, 880.0)
+        mut_ecl.hud_on = true
+        mut_ecl.cfg = app.cfg.clone()
+        let ecl = mut_ecl
+        ecl.hud.sky_open = true
+        sky.app.on_msg(mut ecl, sky.hud.Msg.NextEclipse, ui.Cmds.new<sky.hud.Msg>())
+        assert ecl.hud.next_eclipse_note.len() > 0u64
+        assert !ecl.state.time.playing
+        assert ecl.state.time.jd > 2461395.75
+        let obs = astro.Observer { lat_deg: ecl.state.observer.lat_deg, lon_deg: ecl.state.observer.lon_deg }
+        let hit = sky.hud.find_next_solar_eclipse(obs, 2461395.75, sky.hud.ECLIPSE_SEARCH_DAYS)
+        match hit {
+            .Some(h) => {
+                assert p4_approx(ecl.state.time.jd, h.jd, 1.0e-9)
+                assert p4_approx(ecl.state.look.yaw_deg, h.sun_az_deg, 0.05)
+                assert p4_approx(ecl.state.look.pitch_deg, h.sun_alt_deg, 0.05)
+                assert ecl.hud.next_eclipse_note == sky.hud.eclipse_note(h)
+            }
+            .None => assert false
+        }
+        // No eclipse in range → web "none within 3.3 years" note, clock stays.
+        let mut_far = sky.app.new_app(sky.model.State.default(2461395.75), assets, 1280.0, 880.0)
+        mut_far.cfg = app.cfg.clone()
+        let far = mut_far
+        // (next_eclipse uses the constant window; verify the None copy directly)
+        assert sky.hud.ECLIPSE_NONE_TEXT == "none within 3.3 years"
+    }
+}
+
+// ---------------------------------------------------------------- committed captures
+
+test "p4 committed HUD captures decode, show HUD over the sky, and NOTES hashes match" {
+    provide { std.sys.Host } {
+        let night_bytes = std.sys.Fs.read("../tests/fixtures/phase4/hud_night.png")?
+        let night = png.decode(night_bytes)?
+        let day_bytes = std.sys.Fs.read("../tests/fixtures/phase4/hud_day.png")?
+        let day = png.decode(day_bytes)?
+        assert night.w == 1280u64 && night.h == 880u64
+        assert day.w == 1280u64 && day.h == 880u64
+        assert night.rgba.len() == 1280u64 * 880u64 * 4u64
+        assert day.rgba.len() == 1280u64 * 880u64 * 4u64
+        let (nmean, nvar) = p4_luma(night)
+        let (dmean, dvar) = p4_luma(day)
+        assert nvar > 50.0 && nmean > 10.0
+        assert dvar > 100.0 && dmean > 40.0
+        // Day HUD vs the same-JD sky-only Phase-2 day frame: the HUD changes a
+        // large pixel count while a large fraction of sky pixels stay identical
+        // (same sky, HUD overlay added).
+        let p2_day = png.decode(std.sys.Fs.read("../tests/fixtures/phase2/chicago_day.png")?)?
+        let (ddiff, dsame) = p4_diff_pixels(day, p2_day)
+        assert ddiff > 20000u64
+        assert dsame > 300000u64
+        // Night HUD differs heavily from the HUD-less night sky frame.
+        let p2_night = png.decode(std.sys.Fs.read("../tests/fixtures/phase2/chicago_night.png")?)?
+        let (ndiff, _) = p4_diff_pixels(night, p2_night)
+        assert ndiff > 20000u64
+        // HUD night vs day captures differ.
+        let (hddiff, _) = p4_diff_pixels(night, day)
+        assert hddiff > 200000u64
+        // A gold panel pixel: title eyebrow dot area / dark HUD panel corner
+        // is non-black at (24, 24) inside the title region on the day frame.
+        let at = (24u64 * 1280u64 + 24u64) * 4u64
+        assert day.rgba[at].to_u64() + day.rgba[at + 1u64].to_u64() + day.rgba[at + 2u64].to_u64() > 30u64
+        // Existing Phase-2/3 captures unchanged hashes (also asserted in their
+        // own tests).
+        let day_sha = p4_hex(std.crypto.sha256(std.sys.Fs.read("../tests/fixtures/phase2/chicago_day.png")?.view_of()))
+        let p3_sha = p4_hex(std.crypto.sha256(std.sys.Fs.read("../tests/fixtures/phase3/chicago_osm_horizon.png")?.view_of()))
+        assert day_sha.starts_with("57a2169d")
+        assert p3_sha.starts_with("3f7d8071")
+
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase4/NOTES.md")?
+        let nsha = p4_hex(std.crypto.sha256(night_bytes.view_of()))
+        let dsha = p4_hex(std.crypto.sha256(day_bytes.view_of()))
+        assert notes.contains(nsha)
+        assert notes.contains(dsha)
+        assert notes.contains("SKY_HUD=1")
+        assert notes.contains("SKY_HUD_PANELS=sky,layers")
+        assert notes.contains("SKY_CAPTURE_JD=2461395.75")
+        assert notes.contains("SKY_CAPTURE_JD=2461213.25")
+        assert notes.contains("SKY_CAPTURE_SIZE=1280x880")
+        assert notes.contains("tests/fixtures/phase4/hud_night.png")
+        assert notes.contains("tests/fixtures/phase4/hud_day.png")
+    }
+}

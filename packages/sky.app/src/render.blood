@@ -259,7 +259,7 @@ pub struct FrameBuild {
 /// Sky view for a model state and pixel viewport (fixed 78° vertical FOV).
 pub fn view_for(state: sky.model.State, width: f64, height: f64) -> sky.scene.View {
     let look = sky.model.normalize_look(state.look)
-    sky.scene.View.new(look.yaw_deg, look.pitch_deg, sky.scene.DEFAULT_FOV_Y_DEG, width, height)
+    sky.scene.View.new(look.yaw_deg, look.pitch_deg, look.fov_deg, width, height)
 }
 
 /// Stage 1: all `sky.scene` calls for the frame. Draw-layer switches only gate
@@ -798,4 +798,98 @@ pub fn tri_checksum(tris: [ui.engine.TriInst]) -> u64 {
         }
     }
     h
+}
+
+/// Number of constellations above the panel threshold (`alt > 0.17` rad, web
+/// `updatePanel`) from the catalogue centre positions. Uses the same
+/// precession + alt/az path as the label pass, so the count is view-independent.
+pub fn constellation_up_count(observer: geodesy.LatLon, jd: f64, constellations: [sky.scene.Constellation]) -> u64 {
+    let count = 0u64
+    for c in constellations {
+        let h = sky.scene.j2000_alt_az(observer, jd, c.center_ra_deg, c.center_dec_deg)
+        if h.alt_deg * sky.scene.DEG > sky.hud.CONSTELLATION_UP_ALT_RAD {
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Click-to-face target at screen point `(x, y)`: returns `(yaw_deg,
+/// pitch_deg)` = the target's topocentric azimuth/altitude, or `.None`.
+///
+/// Candidates are projected with the same pinhole view as the frame and
+/// hit-tested with `overlay.pick_point` (priority × 1e6 + radius − distance):
+/// planets 4, Moon 3 / constellation label 3, Sun 2 / comets 2, stars 1.
+/// Bodies use the web pick radii (Sun 16, Moon 14, planets 10, comets 10 px,
+/// at least the drawn sprite radius); stars are only pickable when the day
+/// fade leaves the field visible (`day_fade >= STAR_FADE_SKIP`) with an 8 px
+/// target; constellation labels are in-view labels with a half-width radius
+/// (6.3 px/char estimate). Occlusion is approximated: only the horizon/alt
+/// cuts and viewport margin are applied (no ridge/hill silhouette test, no
+/// depth occlusion behind buildings).
+pub fn pick_target(
+    state: sky.model.State,
+    assets: sky.data.Assets,
+    width: f64,
+    height: f64,
+    x: f64,
+    y: f64
+) -> Option<(f64, f64)> {
+    let view = view_for(state, width, height)
+    let observer = state.observer.lat_lon()
+    let jd = state.time.jd
+    let field = sky.scene.body_field(observer, jd, assets.comets, view)
+    let sun_alt_deg = match field.bodies.get_view(0u64) {
+        .Some(b) => b.alt_deg,
+        .None => 0.0
+    }
+    let day_fade = sky.scene.day_fade(sun_alt_deg, field.solar_coverage)
+    let items = Vec.with_capacity<overlay.PointItem>(64)
+    let tgts = Vec.with_capacity<(f64, f64)>(64)
+    let margin = 40.0
+    for b in field.bodies {
+        if b.visible && b.x >= -margin && b.x <= width + margin && b.y >= -margin && b.y <= height + margin {
+            let pri: i32 = if b.kind is .Planet(_) { 4 }
+                else if b.kind is .Moon { 3 }
+                else if b.kind is .Sun { 2 }
+                else { 2 }
+            let base: f64 = if b.kind is .Planet(_) { 10.0 }
+                else if b.kind is .Moon { 14.0 }
+                else if b.kind is .Sun { 16.0 }
+                else { 10.0 }
+            let r = std.f64.max(base, b.radius_px.to_f64())
+            let id = tgts.len()
+            tgts.push((b.az_deg, b.alt_deg))
+            items.push(overlay.PointItem.new(id, b.x, b.y, r, pri))
+        }
+    }
+    if day_fade >= sky.scene.STAR_FADE_SKIP {
+        let stars = sky.scene.star_sprites_faded(observer, jd, view, assets.catalog, day_fade)
+        for s in stars {
+            if s.x >= -10.0 && s.x <= width + 10.0 && s.y >= -10.0 && s.y <= height + 10.0 {
+                let id = tgts.len()
+                tgts.push((s.az_deg, s.alt_deg))
+                let r = std.f64.max(8.0, s.radius_px.to_f64() + 4.0)
+                items.push(overlay.PointItem.new(id, s.x, s.y, r, 1))
+            }
+        }
+    }
+    let raw = sky.scene.constellation_labels(observer, jd, view, assets.constellations)
+    for l in raw {
+        let w = l.name.len().to_f64() * 6.3
+        let h = 13.0
+        if sky.hud.label_in_view(l.x, l.y, w, h, width, height, l.alt_deg) {
+            let id = tgts.len()
+            tgts.push((l.az_deg, l.alt_deg))
+            let r = std.f64.max(10.0, w * 0.5)
+            items.push(overlay.PointItem.new(id, l.x, l.y, r, 3))
+        }
+    }
+    match overlay.pick_point(items.view_of(), x, y) {
+        .Some(id) => match tgts.get_view(id) {
+            .Some(t) => .Some((t.0, t.1)),
+            .None => .None
+        },
+        .None => .None
+    }
 }

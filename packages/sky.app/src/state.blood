@@ -41,15 +41,9 @@ pub enum HorizonLoad {
     Failed { failure: sky.data.TerrainFailure }
 }
 
-/// Message type for the Phase-3 window (no HUD controls yet; Phase 4 adds
-/// layer toggles wired to `sky.app.set_layer`).
-@derive(Copy, Eq)
-pub enum Msg {
-    Noop
-}
-
 /// Owned app state: pure model state, loaded assets, window size, data-layer
-/// load states and the web-parity status lines (Phase-4 HUD reads these).
+/// load states, the web-parity status lines, HUD UI state and transient
+/// pointer/drag captures. Messages are `sky.hud.Msg` (see `sky.hud`).
 pub struct AppState {
     pub state: sky.model.State
     pub assets: sky.data.Assets
@@ -59,6 +53,23 @@ pub struct AppState {
     pub horizon: HorizonLoad
     pub status_osm: str
     pub status_horizon: str
+    /// HUD panel toggles, preset dropdown, observer drafts, eclipse note.
+    pub hud: sky.hud.HudUi
+    /// Whether the HUD overlay is drawn (interactive runs: on; captures: only
+    /// when `SKY_HUD=1` so Phase-2/3 captures stay byte-identical).
+    pub hud_on: bool,
+    /// Active pointer capture: 0 none, 1 sky look, 2 dial, 3 altitude strip,
+    /// 4 time-of-day slider.
+    pub drag_target: u8,
+    pub sky_down_x: f32,
+    pub sky_down_y: f32,
+    pub sky_last_x: f32,
+    pub sky_last_y: f32,
+    pub sky_down_ns: u64,
+    /// Monotonic clock stamp of the previous playback tick (0 = none yet).
+    pub last_tick_ns: u64,
+    /// Runtime data configuration (store/cache root, fixtures, network).
+    pub cfg: DataConfig
 }
 
 /// Runtime data configuration (store/cache root, optional fixtures dir, and
@@ -78,7 +89,8 @@ pub const TERRAIN_STATUS_LOADING: str = "reading terrain…"
 /// Web-parity unavailable copy (`src/viewer.ts`).
 pub const TERRAIN_STATUS_UNAVAILABLE: str = "terrain unavailable — illustrative ridges remain"
 
-/// Fresh app state: data layers idle (off), empty status strings.
+/// Fresh app state: data layers idle (off), empty status strings, HUD state
+/// seeded from the observer (overlay off until the caller enables it).
 pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, height: f32) -> AppState {
     AppState {
         state: state.clone(),
@@ -88,7 +100,17 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         osm: OsmLoad.Idle,
         horizon: HorizonLoad.Idle,
         status_osm: "".clone(),
-        status_horizon: "".clone()
+        status_horizon: "".clone(),
+        hud: sky.hud.HudUi.new(state.observer.clone()),
+        hud_on: false,
+        drag_target: 0u8,
+        sky_down_x: 0.0,
+        sky_down_y: 0.0,
+        sky_last_x: 0.0,
+        sky_last_y: 0.0,
+        sky_down_ns: 0u64,
+        last_tick_ns: 0u64,
+        cfg: DataConfig { store_dir: "".clone(), fixtures_dir: .None, allow_network: false }
     }
 }
 
@@ -318,4 +340,219 @@ pub fn frame_data(s: AppState) -> FrameData {
         _ => ()
     }
     FrameData { osm: osm_opt, horizon: horizon_opt }
+}
+
+// ---------------------------------------------------------------- HUD update / interactions
+
+/// Current Unix epoch milliseconds from the monotonic service wall clock.
+pub fn now_unix_ms() -> f64 needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let per_ms: i64 = 1000000
+    (t.ns / per_ms).to_f64()
+}
+
+priv fn reduce_state(mut app: AppState, move action: sky.model.Action) {
+    let st = app.state.clone()
+    app.state = sky.model.reduce(move st, move action)
+}
+
+/// Advance playback by real elapsed seconds between monotonic stamps
+/// (`now_ns`), clamped to `[0, 0.1]` like the reference loop; a first tick
+/// (previous stamp 0) or a non-advancing stamp only seeds the clock.
+pub fn apply_tick(mut app: AppState, now_ns: u64) {
+    let prev = app.last_tick_ns
+    app.last_tick_ns = now_ns
+    if prev == 0u64 || now_ns <= prev { return }
+    let dt = (now_ns - prev).to_f64() / 1000000000.0
+    let clamped = geom.clamp(dt, 0.0, 0.1)
+    if clamped > 0.0 {
+        reduce_state(mut app, sky.model.Action.Tick(clamped))
+    }
+}
+
+/// NOW button: set the instant from Unix epoch milliseconds, keeping playback.
+pub fn apply_now(mut app: AppState, unix_ms: f64) {
+    reduce_state(mut app, sky.model.Action.SetNow(unix_ms))
+}
+
+/// Set the observer (preset pick or APPLY): updates the model, seeds the
+/// drafts, clears the eclipse note, and reloads any ON data layer for the new
+/// place (OFF→on-demand semantics preserved: only ON layers load).
+pub fn apply_observer(mut app: AppState, move obs: sky.model.Observer) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let cfg = app.cfg.clone()
+    let o = obs.clone()
+    app.state = sky.model.reduce(app.state.clone(), sky.model.Action.SetObserver(move obs))
+    app.hud.lat_draft = o.lat_deg
+    app.hud.lon_draft = o.lon_deg
+    app.hud.preset_open = false
+    app.hud.next_eclipse_note = "".clone()
+    let layers = app.state.layers
+    if layers.osm {
+        app.osm = OsmLoad.Idle
+        app.status_osm = "".clone()
+    }
+    if layers.horizon {
+        app.horizon = HorizonLoad.Idle
+        app.status_horizon = "".clone()
+    }
+    if layers.osm || layers.horizon {
+        load_layers_if_needed(mut app, cfg)
+    }
+}
+
+/// Layer toggle routed through `set_layer` (on-demand OSM/horizon loads).
+pub fn toggle_layer(mut app: AppState, layer: sky.model.Layer) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let on = !sky.model.Layers.is_on(app.state.layers, layer)
+    let cfg = app.cfg.clone()
+    app.hud.preset_open = false
+    set_layer(mut app, layer, on, cfg)
+}
+
+/// SHOW NEXT ECLIPSE: bounded search from the current JD; on a hit jump the
+/// clock to eclipse maximum (paused), look toward the Sun, and store the date
+/// note; on no hit store the web "none within 3.3 years" note. Synchronous;
+/// see `sky.hud.find_next_solar_eclipse` for cost and limits.
+pub fn next_eclipse(mut app: AppState) {
+    let obs = astro.Observer { lat_deg: app.state.observer.lat_deg, lon_deg: app.state.observer.lon_deg }
+    let hit = sky.hud.find_next_solar_eclipse(obs, app.state.time.jd, sky.hud.ECLIPSE_SEARCH_DAYS)
+    match hit {
+        .Some(h) => {
+            app.hud.next_eclipse_note = sky.hud.eclipse_note(h)
+            reduce_state(mut app, sky.model.Action.SetJd(h.jd))
+            if app.state.time.playing {
+                reduce_state(mut app, sky.model.Action.TogglePlaying)
+            }
+            reduce_state(mut app, sky.model.Action.LookAt(h.sun_az_deg, h.sun_alt_deg))
+        }
+        .None => {
+            app.hud.next_eclipse_note = sky.hud.ECLIPSE_NONE_TEXT.clone()
+        }
+    }
+}
+
+/// Sky drag gain: reference pointermove `0.0032` rad per pixel in degrees.
+pub fn drag_gain_deg() -> f64 {
+    0.0032 / astro.DEG
+}
+
+/// Apply a release-time click-to-face at window point `(x, y)` if
+/// `overlay.is_click` accepts the travel/duration: sets the look to the
+/// picked object's alt/az (keeping FOV). Returns true when a target was hit.
+pub fn apply_sky_click(mut app: AppState, x: f32, y: f32, travel_x: f64, travel_y: f64, ms: f64) -> bool {
+    if !overlay.is_click(travel_x, travel_y, ms) { return false }
+    let w = app.width.to_f64()
+    let h = app.height.to_f64()
+    match pick_target(app.state, app.assets, w, h, x.to_f64(), y.to_f64()) {
+        .Some(t) => {
+            reduce_state(mut app, sky.model.Action.LookAt(t.0, t.1))
+            true
+        }
+        .None => false
+    }
+}
+
+/// HUD / interaction message update. Pure state transitions plus the Phase-3
+/// synchronous data loads (services `Fs`, `Clock`, `Process`) and the clock
+/// reads for NOW/Tick.
+pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    let _ = cmds
+    match m {
+        .Noop => ()
+        .PickOnMap => ()
+        .ToggleSky => { app.hud.sky_open = !app.hud.sky_open }
+        .ToggleLayers => { app.hud.layers_open = !app.hud.layers_open }
+        .TogglePreset => { app.hud.preset_open = !app.hud.preset_open }
+        .ClosePreset => { app.hud.preset_open = false }
+        .ToggleLayer(layer) => toggle_layer(mut app, layer)
+        .SetPreset(i) => {
+            app.hud.preset_open = false
+            match sky.model.preset(i) {
+                .Some(obs) => apply_observer(mut app, obs),
+                .None => ()
+            }
+        }
+        .NudgeLat(d) => { app.hud.lat_draft = geom.clamp(app.hud.lat_draft + d, -89.5, 89.5) }
+        .NudgeLon(d) => { app.hud.lon_draft = geom.clamp(app.hud.lon_draft + d, -180.0, 180.0) }
+        .ApplyObserver => {
+            app.hud.preset_open = false
+            let obs = sky.model.Observer {
+                name: "Custom".clone(),
+                lat_deg: app.hud.lat_draft,
+                lon_deg: app.hud.lon_draft,
+                zone: "".clone()
+            }
+            apply_observer(mut app, obs)
+        }
+        .TogglePlaying => reduce_state(mut app, sky.model.Action.TogglePlaying)
+        .Now => apply_now(mut app, now_unix_ms())
+        .SetSpeed(s) => reduce_state(mut app, sky.model.Action.SetSpeed(s))
+        .SetTimeOfDay(mins) => {
+            let jd = sky.hud.jd_with_utc_minutes(app.state.time.jd, mins)
+            reduce_state(mut app, sky.model.Action.SetJd(jd))
+        }
+        .ShiftDay(days) => {
+            let jd = sky.hud.shift_day_jd(app.state.time.jd, days)
+            reduce_state(mut app, sky.model.Action.SetJd(jd))
+        }
+        .SnapHeading(h) => reduce_state(mut app, sky.model.Action.SnapHeading(h))
+        .PanKey(dyaw, dpitch) => reduce_state(mut app, sky.model.Action.PanLook(dyaw, dpitch))
+        .DialPick(x, y) => {
+            app.drag_target = 2u8
+            match sky.hud.dial_yaw_from_point(x, y) {
+                .Some(yaw) => reduce_state(mut app, sky.model.Action.SnapHeading(yaw)),
+                .None => ()
+            }
+        }
+        .StripPick(x, y) => {
+            app.drag_target = 3u8
+            match sky.hud.strip_pitch_from_point(x, y) {
+                .Some(pitch) => {
+                    let yaw = app.state.look.yaw_deg
+                    reduce_state(mut app, sky.model.Action.LookAt(yaw, pitch))
+                }
+                .None => ()
+            }
+        }
+        .PointerRelease => { app.drag_target = 0u8 }
+        .SkyDown(x, y, t) => {
+            app.drag_target = 1u8
+            app.sky_down_x = x
+            app.sky_down_y = y
+            app.sky_last_x = x
+            app.sky_last_y = y
+            app.sky_down_ns = t
+        }
+        .SkyMove(x, y) => {
+            if app.drag_target == 1u8 {
+                let dx = (x - app.sky_last_x).to_f64()
+                let dy = (y - app.sky_last_y).to_f64()
+                app.sky_last_x = x
+                app.sky_last_y = y
+                let gain = drag_gain_deg()
+                reduce_state(mut app, sky.model.Action.PanLook(dx * gain, dy * gain))
+            }
+        }
+        .SkyUp(x, y, t) => {
+            if app.drag_target == 1u8 {
+                app.drag_target = 0u8
+                let travel_x = (x - app.sky_down_x).to_f64()
+                let travel_y = (y - app.sky_down_y).to_f64()
+                let ms = if t >= app.sky_down_ns {
+                    ((t - app.sky_down_ns) / 1000000u64).to_f64()
+                } else {
+                    1000.0
+                }
+                let _ = apply_sky_click(mut app, x, y, travel_x, travel_y, ms)
+            }
+        }
+        .SkyCancel => { app.drag_target = 0u8 }
+        .Wheel(dy) => reduce_state(mut app, sky.model.Action.Zoom(dy.to_f64()))
+        .NextEclipse => next_eclipse(mut app)
+        .Tick => {
+            let now = std.sys.Clock.now()
+            apply_tick(mut app, now)
+        }
+    }
 }

@@ -34,10 +34,21 @@ priv fn print_out(line: str) needs { std.sys.Stdio } {
 }
 
 /// Draws the sky triangles into a full-viewport container so `TriInst`
-/// coordinates (viewport pixels) map 1:1 to window content pixels. When data
-/// status lines exist they are drawn as a tiny bottom-left text overlay over
-/// the sky (Phase 4 owns the real HUD).
-pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+/// coordinates (viewport pixels) map 1:1 to window content pixels.
+///
+/// When the HUD is OFF (Phase-2/3 capture default) this keeps the exact
+/// Phase-3 view tree: the sky container plus, when data status lines exist, a
+/// tiny bottom-left text overlay (absent → the Phase-2 tree is unchanged, so
+/// committed captures stay byte-identical).
+pub fn draw_app(s: AppState, mut v: ui.View<sky.hud.Msg>) {
+    if !s.hud_on {
+        draw_app_plain(s, mut v)
+        return
+    }
+    draw_app_hud(s, mut v)
+}
+
+priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
     let vp = v.vp()
     let view = view_for(s.state, vp.w.to_f64(), vp.h.to_f64())
     let data = frame_data(s)
@@ -67,14 +78,128 @@ pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
-/// Update function: no interactive controls until Phase 4 (HUD toggles will
-/// call `sky.app.set_layer`).
-pub fn on_app(mut s: AppState, move m: Msg, mut cmds: ui.Cmds<Msg>) {
-    let _ = s
-    let _ = cmds
-    match move m {
-        .Noop => ()
+/// Full HUD frame: sky tri layer with pointer/wheel input, constellation
+/// label overlay (daylight fade + `overlay` declutter), then the HUD overlay.
+priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
+    let vp = v.vp()
+    let vw = vp.w.to_f64()
+    let vh = vp.h.to_f64()
+    let view = view_for(s.state, vw, vh)
+    let data = frame_data(s)
+    let fb = build_frame_data(s.state, view, s.assets, s.state.layers, .Some(data))
+
+    // Constellation label candidates (measured with the host text system in
+    // interactive/host-capture runs), filtered by the web altitude/viewport
+    // cull rule and decluttered with Plasma `overlay`.
+    let obs_ll = s.state.observer.lat_lon()
+    let jd = s.state.time.jd
+    let kept_labels = Vec.with_capacity<sky.hud.HudLabel>(32)
+    if s.state.layers.names {
+        let raw = sky.scene.constellation_labels(obs_ll, jd, view, s.assets.constellations)
+        let lf = sky.hud.label_font()
+        let cand = Vec.with_capacity<sky.hud.HudLabel>(raw.len())
+        for l in raw {
+            let w = v.measure_text(l.name, lf.clone()).to_f64()
+            let h = 13.0
+            if sky.hud.label_in_view(l.x, l.y, w, h, vw, vh, l.alt_deg) {
+                cand.push(sky.hud.HudLabel {
+                    name: l.name.clone(),
+                    x: l.x,
+                    y: l.y,
+                    w: w,
+                    h: h,
+                    alt_deg: l.alt_deg,
+                    az_deg: l.az_deg
+                })
+            }
+        }
+        let obstacles = sky.hud.hud_obstacles(s.hud, vp.w, vp.h)
+        let kept = sky.hud.declutter_labels(cand.view_of(), obstacles.view_of(), 2.0)
+        for id in kept {
+            match cand.get_view(id) {
+                .Some(l) => kept_labels.push(sky.hud.HudLabel {
+                    name: l.name.clone(),
+                    x: l.x,
+                    y: l.y,
+                    w: l.w,
+                    h: l.h,
+                    alt_deg: l.alt_deg,
+                    az_deg: l.az_deg
+                }),
+                .None => ()
+            }
+        }
     }
+    let up_count = constellation_up_count(obs_ll, jd, s.assets.constellations)
+    let readout = sky.hud.readout(s.state, up_count)
+    let label_alpha = sky.hud.constellation_label_alpha(readout.sun_alt_deg, readout.coverage, s.state.layers.daylight)
+    let horizon_real = s.state.layers.horizon && (match s.horizon {
+        .Ready { .. } => true,
+        _ => false
+    })
+
+    let bg = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.zero() })
+    let pressed_sky = s.drag_target == 1u8
+    let model = s.state.clone()
+    let hud_ui = s.hud.clone()
+    v.col("root", ui.Box { style: st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.zstack() { mut v =>
+            v.col("sky", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                ui3d.submit_tris(mut v, fb.tris.view_of())
+            }
+            v.on_input(|move ev: ui.InputEvent| -> ui.Reply<sky.hud.Msg> {
+                let ex = ev.x
+                let ey = ev.y
+                let t = ev.time_ns
+                match move ev.kind {
+                    .Down { .. } => .Send(sky.hud.Msg.SkyDown(ex, ey, t)),
+                    .Move => if pressed_sky { .Send(sky.hud.Msg.SkyMove(ex, ey)) } else { .Pass },
+                    .Up { .. } => .Send(sky.hud.Msg.SkyUp(ex, ey, t)),
+                    .Cancel => .Send(sky.hud.Msg.SkyCancel),
+                    .Wheel { dx: _, dy, precise: _ } => .Send(sky.hud.Msg.Wheel(dy)),
+                    _ => .Pass
+                }
+            })
+            if kept_labels.len() > 0u64 {
+                sky.hud.draw_labels(mut v, kept_labels.view_of(), label_alpha)
+            }
+            let hud_data = sky.hud.HudData {
+                ui: hud_ui,
+                model: model,
+                readout: readout,
+                status_osm: s.status_osm.clone(),
+                status_horizon: s.status_horizon.clone(),
+                horizon_real: horizon_real,
+                drag_target: s.drag_target
+            }
+            sky.hud.draw_hud(mut v, hud_data, vp.w, vp.h)
+        }
+        // Arrow keys pan the look (5° / 3° steps); window shortcuts bound in
+        // the root scope.
+        v.key(.Left, ui.Mods {}, sky.hud.Msg.PanKey(-5.0, 0.0))
+        v.key(.Right, ui.Mods {}, sky.hud.Msg.PanKey(5.0, 0.0))
+        v.key(.Up, ui.Mods {}, sky.hud.Msg.PanKey(0.0, 3.0))
+        v.key(.Down, ui.Mods {}, sky.hud.Msg.PanKey(0.0, -3.0))
+    }
+}
+
+/// Update function: HUD messages and app interactions (`sky.app.on_msg`).
+pub fn on_app(mut s: AppState, move m: sky.hud.Msg, mut cmds: ui.Cmds<sky.hud.Msg>) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    on_msg(mut s, move m, cmds)
+}
+
+/// Runner draw adapter for the window id (ignored; single window).
+priv fn draw_win(_id: ui.app.Main, s: AppState, mut v: ui.View<sky.hud.Msg>) {
+    draw_app(s, mut v)
+}
+
+/// Runner shell: one standard window plus the 33 ms playback tick timer.
+priv fn shell(_s: AppState, mut sh: ui.app.Shell<ui.app.Main, sky.hud.Msg>) {
+    sh.window(ui.app.MAIN, "Skies Above", DEFAULT_WIDTH, DEFAULT_HEIGHT)
+    sh.every("tick", std.time.millis(33), sky.hud.Msg.Tick)
 }
 
 // ---------------------------------------------------------------- env parsing
@@ -115,7 +240,9 @@ priv fn try_load(dir: str) -> Option<sky.data.Assets> needs { std.sys.Fs } {
 /// Builds the initial app state for `jd`: applies `SKY_LAYERS`, seeds fixture
 /// cache when configured, and loads data for any layer that starts ON.
 /// Default layers have osm/horizon off, so a plain boot does zero data I/O.
-priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: DataConfig) -> AppState needs {
+/// `hud_on` turns the HUD overlay on; `SKY_HUD_PANELS=sky,layers` opens the
+/// named HUD panels for QA captures.
+priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: DataConfig, hud_on: bool) -> AppState needs {
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process
 } {
     let st0 = sky.model.State.default(jd)
@@ -127,6 +254,29 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     let center = st.observer.lat_lon()
     seed_fixtures(cfg, center)
     let app = new_app(st, assets, w, h)
+    app.hud_on = hud_on
+    app.cfg = cfg.clone()
+    if hud_on {
+        app.hud = sky.hud.HudUi.new(app.state.observer.clone())
+        match std.sys.Env.var_non_empty("SKY_HUD_PANELS") {
+            .Some(spec) => {
+                for part in spec.split(",") {
+                    let name = part.trim()
+                    if name == "sky" {
+                        app.hud.sky_open = true
+                    } else if name == "layers" {
+                        app.hud.layers_open = true
+                    } else if name == "none" {
+                        app.hud.layers_open = false
+                    } else if name == "all" {
+                        app.hud.sky_open = true
+                        app.hud.layers_open = true
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
     load_layers_if_needed(mut app, cfg)
     app
 }
@@ -149,9 +299,16 @@ priv fn capture_once(path: str, move app: AppState) -> u8 needs { ui.WindowHost,
         return 2u8
     }
     defer sh.close()
-    let scene = ui.Scene.open<Msg>(64u64, app.width, app.height)
+    let scene = ui.Scene.open<sky.hud.Msg>(64u64, app.width, app.height)
     scene.prefer(ui.MotionPref.Instant)
-    let kind = scene.step_with(app, mut sh, ui.OutlineText {}, draw_app)
+    // HUD captures step through the host text metrics (`step_host_with`) so
+    // measured label/panel boxes match the rendered glyphs; plain sky captures
+    // keep the deterministic OutlineText path that produced Phase-2/3 PNGs.
+    let kind = if app.hud_on {
+        scene.step_host_with(app, mut sh, draw_app)
+    } else {
+        scene.step_with(app, mut sh, ui.OutlineText {}, draw_app)
+    }
     let _ = ui.Window.present(mut sh, mut scene, kind, true)
     let ok = golden.capture_png(sh, path)
     if !ok {
@@ -164,8 +321,17 @@ priv fn capture_once(path: str, move app: AppState) -> u8 needs { ui.WindowHost,
 
 // ---------------------------------------------------------------- interactive
 
-priv fn run_interactive(move app: AppState) -> u8 needs { ui.WindowHost } {
-    ui.app.run<AppState, Msg>("Skies Above", app.width, app.height, move app, draw_app, on_app)
+priv fn run_interactive(move app: AppState) -> u8 needs {
+    ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    let runner = ui.app.Runner.open<ui.app.Main, sky.hud.Msg>()
+    defer runner.close()
+    let state = move app
+    while !runner.should_exit() {
+        let keep = runner.next(mut state, shell, draw_win, on_app)
+        if !keep { break }
+    }
+    0u8
 }
 
 // ---------------------------------------------------------------- bench
@@ -286,14 +452,15 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     if std.sys.Env.var_non_empty("SKY_CAPTURE_PNG") is .Some(path) {
         let jd = parse_f64_or(env_or("SKY_CAPTURE_JD", "2461213.25"), DEFAULT_JD)
         let (w, h) = parse_size(env_or("SKY_CAPTURE_SIZE", "1280x880"))
-        let app = prepare_app(jd, move assets, w, h, cfg)
+        let hud_on = std.sys.Env.var_non_empty("SKY_HUD") is .Some(_)
+        let app = prepare_app(jd, move assets, w, h, cfg, hud_on)
         let rc = provide { ui.WindowHost } {
             capture_once(path, move app)
         }
         return rc
     }
     let jd = parse_f64_or(env_or("SKY_JD", "2461213.25"), DEFAULT_JD)
-    let app = prepare_app(jd, move assets, DEFAULT_WIDTH, DEFAULT_HEIGHT, cfg)
+    let app = prepare_app(jd, move assets, DEFAULT_WIDTH, DEFAULT_HEIGHT, cfg, true)
     let rc = provide { ui.WindowHost } {
         run_interactive(move app)
     }

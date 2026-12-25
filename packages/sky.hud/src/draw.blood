@@ -1,0 +1,626 @@
+/// sky.hud — pkg/ui view drawing for the HUD: title block, facing dial and
+/// altitude strip on `ui.canvas` (from Plasma `gauge` primitives), observer
+/// panel, time dock, sky-state panel, layers drawer, constellation labels,
+/// and the status + credits strip.
+///
+/// Absolute placement technique (confirmed by a headless probe): a `zstack`
+/// lays every child over the same origin, and a transparent child `col` with
+/// `Box.pad = Insets { left: x, top: y, ... }` puts its content at `(x, y)`
+/// without painting anything (never give a padded positioning wrapper a
+/// background: padding is inside the node's painted box).
+namespace sky.hud
+
+// ---------------------------------------------------------------- palette + styles
+
+priv fn c_gold() -> ui.Color { ui.Color.srgb(232u8, 196u8, 138u8, 1.0) }
+priv fn c_gold_a(a: f32) -> ui.Color { ui.Color.srgb(232u8, 196u8, 138u8, a) }
+priv fn c_ink() -> ui.Color { ui.Color.srgb(232u8, 228u8, 218u8, 1.0) }
+priv fn c_text() -> ui.Color { ui.Color.srgb(222u8, 226u8, 231u8, 1.0) }
+priv fn c_dim() -> ui.Color { ui.Color.srgb(154u8, 159u8, 166u8, 1.0) }
+priv fn c_faint() -> ui.Color { ui.Color.srgb(115u8, 120u8, 127u8, 1.0) }
+priv fn c_panel() -> ui.Color { ui.Color.srgb(8u8, 11u8, 18u8, 0.82) }
+priv fn c_hairline() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 0.14) }
+priv fn c_dark() -> ui.Color { ui.Color.srgb(8u8, 11u8, 18u8, 1.0) }
+priv fn c_hover() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 0.12) }
+
+priv fn style_panel(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_panel()),
+        radius: 10.0,
+        border_w: 1.0,
+        border: .Some(c_hairline()),
+        pad: ui.Insets.all(10.0)
+    })
+}
+
+priv fn style_pill(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(c_panel()),
+        radius: 8.0,
+        border_w: 1.0,
+        border: .Some(c_hairline()),
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+}
+
+priv fn style_text(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
+}
+
+priv fn style_btn(mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(if on { c_gold_a(0.92) } else { ui.Color.srgb(255u8, 255u8, 255u8, 0.06) }),
+        hover_bg: .Some(if on { c_gold() } else { c_hover() }),
+        color: .Some(if on { c_dark() } else { c_ink() }),
+        border_w: 1.0,
+        border: .Some(if on { c_gold_a(0.9) } else { c_hairline() }),
+        radius: 6.0,
+        pad: ui.Insets.xy(7.0, 3.0),
+        font: ui.Font.sized(9.5, ui.FACE_MONO)
+    })
+}
+
+priv fn style_btn_disabled(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.03)),
+        color: .Some(c_faint()),
+        border_w: 1.0,
+        border: .Some(c_hairline()),
+        radius: 6.0,
+        pad: ui.Insets.xy(7.0, 3.0),
+        font: ui.Font.sized(9.5, ui.FACE_MONO),
+        opacity: 0.55
+    })
+}
+
+// ---------------------------------------------------------------- absolute placement
+
+priv fn abs_text(mut v: ui.View<Msg>, key: str, x: f32, y: f32, text: str, st: ui.StyleId) {
+    v.col(key, ui.Box {
+        w: .Fill,
+        h: .Hug,
+        pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
+    }) { mut v =>
+        v.text("t", text, st)
+    }
+}
+
+// ---------------------------------------------------------------- gauge rendering
+
+priv fn byte01(x: f64) -> u8 {
+    (geom.clamp(x, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+}
+
+priv fn rgb_ink(rgb: gauge.Rgb, alpha: f64) -> ui.Color {
+    ui.Color.srgb(byte01(rgb.r), byte01(rgb.g), byte01(rgb.b), geom.clamp(alpha, 0.0, 1.0).to_f32())
+}
+
+priv fn gauge_pt(p: gauge.Pt) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(p.x.to_f32(), p.y.to_f32())
+}
+
+priv fn paint_gauge_chunk(mut c: ui.canvas.Ctx, chunk: GaugeChunk) {
+    for s in chunk.segs {
+        c.line(
+            gauge_pt(s.a),
+            gauge_pt(s.b),
+            ui.canvas.StrokeStyle {
+                width: s.width_px.to_f32(),
+                ink: rgb_ink(s.rgb, s.alpha),
+                caps: ui.CAP_ROUND
+            }
+        )
+    }
+    for p in chunk.polys {
+        if p.pts.len() >= 3u64 {
+            c.tri_solid(
+                gauge_pt(p.pts[0]),
+                gauge_pt(p.pts[1]),
+                gauge_pt(p.pts[2]),
+                rgb_ink(p.rgb, p.alpha),
+                0u32
+            )
+        }
+    }
+}
+
+/// Draw a `gauge.Gauge` as canvas chunks plus text nodes inside a fixed-size
+/// stack at the current position. Each chunk is one `View.canvas` node (the
+/// plan keeps every chunk within the 256-stroke / 128-triangle caps); chunk
+/// nodes overlap at the stack origin. Labels are placed absolutely at their
+/// anchor point with `v.measure_text`.
+pub fn draw_gauge(mut v: ui.View<Msg>, key: str, w: f32, h: f32, highlight_n: bool, move g: gauge.Gauge) {
+    let gauge.Gauge { strokes, polys, texts } = g
+    let plan = plan_gauge(gauge.Gauge { strokes: strokes, polys: polys, texts: Vec.new<gauge.Text>() })
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let ci = 0u64
+        while ci < plan.chunks.len() {
+            let chunk_key = "c${ci}"
+            v.canvas(chunk_key, ui.Size { w: w, h: h }) { mut c, _ =>
+                paint_gauge_chunk(mut c, plan.chunks[ci])
+            }
+            ci += 1u64
+        }
+        for t in texts {
+            let size = t.size_px.to_f32()
+            let font = ui.Font.sized(size, ui.FACE_MONO)
+            let tw = v.measure_text(t.text, font.clone())
+            let left: f32 = match t.anchor {
+                gauge.Anchor.Start => t.x.to_f32(),
+                gauge.Anchor.Middle => (t.x.to_f32()) - tw * 0.5,
+                gauge.Anchor.End => (t.x.to_f32()) - tw
+            }
+            let top = t.y.to_f32() - size * 0.58
+            let col = if highlight_n && t.text == "N" {
+                ui.Color.srgb(232u8, 196u8, 138u8, 1.0)
+            } else {
+                rgb_ink(t.rgb, t.alpha)
+            }
+            let st = v.style(ui.Style { color: .Some(col), font: font })
+            abs_text(mut v, "t_${t.text}", left, top, t.text, st)
+        }
+    }
+}
+
+fn draw_dial(mut v: ui.View<Msg>, yaw_deg: f64, pressed: bool) {
+    draw_gauge(mut v, "dial_gauge", DIAL_SIZE, DIAL_SIZE, true, gauge.dial(dial_spec(yaw_deg)))
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        let ex = ev.x
+        let ey = ev.y
+        match move ev.kind {
+            .Down { .. } => .Send(Msg.DialPick(ex, ey)),
+            .Move => if pressed { .Send(Msg.DialPick(ex, ey)) } else { .Pass },
+            .Up { .. } => .Send(Msg.PointerRelease),
+            .Cancel => .Send(Msg.PointerRelease),
+            _ => .Pass
+        }
+    })
+}
+
+fn draw_strip(mut v: ui.View<Msg>, pitch_deg: f64, pressed: bool) {
+    draw_gauge(mut v, "strip_gauge", STRIP_W, STRIP_H, false, gauge.strip(strip_spec(pitch_deg)))
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        let ex = ev.x
+        let ey = ev.y
+        match move ev.kind {
+            .Down { .. } => .Send(Msg.StripPick(ex, ey)),
+            .Move => if pressed { .Send(Msg.StripPick(ex, ey)) } else { .Pass },
+            .Up { .. } => .Send(Msg.PointerRelease),
+            .Cancel => .Send(Msg.PointerRelease),
+            _ => .Pass
+        }
+    })
+}
+
+// ---------------------------------------------------------------- labels
+
+/// Draw kept constellation labels at their measured screen boxes (centre
+/// anchor), coloured by the daylight fade alpha.
+pub fn draw_labels(mut v: ui.View<Msg>, labels: [HudLabel], alpha: f64) {
+    let a = geom.clamp(alpha, 0.0, 1.0).to_f32()
+    let st = v.style(ui.Style {
+        color: .Some(ui.Color.srgb(232u8, 228u8, 218u8, a)),
+        font: label_font()
+    })
+    let i = 0u64
+    while i < labels.len() {
+        let l = labels[i]
+        let left = (l.x - l.w * 0.5).to_f32()
+        let top = (l.y - l.h * 0.5).to_f32()
+        abs_text(mut v, "lbl_${i}", left, top, l.name.clone(), st)
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------- data
+
+/// Everything the HUD draws for one frame (assembled by `sky.app` from
+/// AppState; keeps sky.hud independent of sky.app types).
+pub struct HudData {
+    pub ui: HudUi
+    pub model: sky.model.State
+    pub readout: SkyReadout
+    pub status_osm: str
+    pub status_horizon: str
+    pub horizon_real: bool
+    /// 0 none, 1 sky, 2 dial, 3 strip, 4 time slider (active pointer capture).
+    pub drag_target: u8
+}
+
+// ---------------------------------------------------------------- small pieces
+
+priv fn kv_row(mut v: ui.View<Msg>, key: str, k: str, value: str) {
+    let kst = style_text(mut v, 9.5, ui.FACE_MONO, c_dim())
+    let vst = style_text(mut v, 10.5, ui.FACE_MONO, c_ink())
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Start }) { mut v =>
+        v.text_box("k", k, .Fixed { pt: 106.0 }, .Hug, kst)
+        v.text_box("v", value, .Fill, .Hug, vst)
+    }
+}
+
+priv fn section(mut v: ui.View<Msg>, key: str, title: str) {
+    let st = style_text(mut v, 9.0, ui.FACE_MONO, c_gold())
+    v.text(key, title, st)
+}
+
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, on: bool, move m: Msg) {
+    let st = style_btn(mut v, on)
+    v.button_box(key, label, .Hug, .Hug, st, move m)
+}
+
+priv fn small_button(mut v: ui.View<Msg>, key: str, label: str, move m: Msg) {
+    let st = style_btn(mut v, false)
+    v.button_box(key, label, .Hug, .Hug, st, move m)
+}
+
+priv fn dot(mut v: ui.View<Msg>, key: str, color: ui.Color, size: f32) {
+    let st = v.style(ui.Style { bg: .Some(color), corners: .Circle })
+    v.col(key, ui.Box { w: .Fixed { pt: size }, h: .Fixed { pt: size }, style: st }, |mut v| {
+        v.decorative()
+    })
+}
+
+// ---------------------------------------------------------------- title
+
+priv fn draw_title(mut v: ui.View<Msg>, data: HudData) {
+    let claim = if data.horizon_real { "true horizon" } else { "illustrative horizon" }
+    let eyebrow_st = style_text(mut v, 9.0, ui.FACE_MONO, c_gold())
+    let title_st = style_text(mut v, 19.0, ui.FACE_SEMIBOLD, c_ink())
+    let loc_st = style_text(mut v, 11.0, ui.FACE_REGULAR, c_text())
+    let loc = "${data.model.observer.name} · ${observer_coord_text(data.model.observer)}"
+    v.col("title", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+        v.row("eyebrow", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            dot(mut v, "dot", c_gold(), 5.0)
+            v.text("claim", "TOPOCENTRIC · ${claim}", eyebrow_st)
+        }
+        v.text("h1", "The Skies Above", title_st)
+        v.text("loc", loc, loc_st)
+    }
+}
+
+// ---------------------------------------------------------------- facing panel
+
+priv fn snap_button(mut v: ui.View<Msg>, key: str, label: str, heading: f64, yaw: f64) {
+    let h_norm = geom.wrap_360(yaw)
+    let diff = std.f64.abs(((h_norm - heading + 540.0) % 360.0) - 180.0)
+    let on = diff < 4.0
+    let st = style_btn(mut v, on)
+    v.button_box(key, label, .Fill, .Hug, st, Msg.SnapHeading(heading))
+}
+
+priv fn draw_facing(mut v: ui.View<Msg>, data: HudData) {
+    let panel_st = style_panel(mut v)
+    let sec_st = style_text(mut v, 10.0, ui.FACE_MONO, c_gold())
+    let head_st = style_text(mut v, 10.0, ui.FACE_MONO, c_ink())
+    let head_text = facing_detail_text(data.model.look)
+    let yaw = data.model.look.yaw_deg
+    let pitch = data.model.look.pitch_deg
+    let dial_pressed = data.drag_target == 2u8
+    let strip_pressed = data.drag_target == 3u8
+    v.col("facing_panel", ui.Box { style: panel_st, w: .Fixed { pt: LEFT_PANEL_W }, h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            v.text("l", "Facing", sec_st)
+            v.space()
+            v.text("r", head_text, head_st)
+        }
+        v.row("gauges", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            draw_dial(mut v, yaw, dial_pressed)
+            draw_strip(mut v, pitch, strip_pressed)
+        }
+        v.row("snaps", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            snap_button(mut v, "n", "N", 0.0, yaw)
+            snap_button(mut v, "e", "E", 90.0, yaw)
+            snap_button(mut v, "s", "S", 180.0, yaw)
+            snap_button(mut v, "w", "W", 270.0, yaw)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- observer panel
+
+priv fn draft_coord_text(val: f64, is_lat: bool) -> str {
+    let suffix = if is_lat {
+        if val >= 0.0 { "N" } else { "S" }
+    } else {
+        if val >= 0.0 { "E" } else { "W" }
+    }
+    "${fixed(val, 2u64)}° ${suffix}"
+}
+
+priv fn draw_observer(mut v: ui.View<Msg>, data: HudData) {
+    let panel_st = style_panel(mut v)
+    let sec_st = style_text(mut v, 10.0, ui.FACE_MONO, c_gold())
+    let lab_st = style_text(mut v, 9.5, ui.FACE_MONO, c_dim())
+    let val_st = style_text(mut v, 10.0, ui.FACE_MONO, c_ink())
+    let cap_st = style_text(mut v, 9.0, ui.FACE_REGULAR, c_faint())
+    let ps = sky.model.presets()
+    let opts = Vec.with_capacity<str>(ps.len())
+    for p in ps { opts.push(p.name.clone()) }
+    let sel = preset_index(data.model.observer)
+    v.col("obs_panel", ui.Box { style: panel_st, w: .Fixed { pt: LEFT_PANEL_W }, h: .Hug, gap: 5.0 }) { mut v =>
+        v.text("hdr", "Observer", sec_st)
+        ui.kit.select(
+            mut v,
+            "preset",
+            "Select place",
+            opts.view_of(),
+            sel,
+            data.ui.preset_open,
+            ui.tokens.Theme.Dark,
+            Msg.TogglePreset,
+            |i| Msg.SetPreset(i),
+        )
+        // Latitude draft row
+        v.row("lat_row", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+            v.text_box("k", "Lat", .Fixed { pt: 26.0 }, .Hug, lab_st)
+            v.text_box("v", draft_coord_text(data.ui.lat_draft, true), .Fill, .Hug, val_st)
+            small_button(mut v, "m1", "−1", Msg.NudgeLat(-1.0))
+            small_button(mut v, "m01", "−0.1", Msg.NudgeLat(-0.1))
+            small_button(mut v, "p01", "+0.1", Msg.NudgeLat(0.1))
+            small_button(mut v, "p1", "+1", Msg.NudgeLat(1.0))
+        }
+        // Longitude draft row
+        v.row("lon_row", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+            v.text_box("k", "Lon", .Fixed { pt: 26.0 }, .Hug, lab_st)
+            v.text_box("v", draft_coord_text(data.ui.lon_draft, false), .Fill, .Hug, val_st)
+            small_button(mut v, "m1", "−1", Msg.NudgeLon(-1.0))
+            small_button(mut v, "m01", "−0.1", Msg.NudgeLon(-0.1))
+            small_button(mut v, "p01", "+0.1", Msg.NudgeLon(0.1))
+            small_button(mut v, "p1", "+1", Msg.NudgeLon(1.0))
+        }
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            button(mut v, "apply", "APPLY", true, Msg.ApplyObserver)
+            v.space()
+            let dis = style_btn_disabled(mut v)
+            v.button_box("pickmap", "PICK ON MAP", .Hug, .Hug, dis, Msg.PickOnMap)
+        }
+        v.text("mapnote", "map picker arrives in Phase 5", cap_st)
+    }
+}
+
+// ---------------------------------------------------------------- time dock
+
+pub const SLIDER_W: f32 = 600.0
+
+priv fn draw_slider(mut v: ui.View<Msg>, jd: f64, pressed: bool) {
+    let w = SLIDER_W
+    let ratio = geom.clamp(utc_minutes_of_day(jd) / 1439.0, 0.0, 1.0).to_f32()
+    let track_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.16)), corners: .Capsule })
+    let fill_st = v.style(ui.Style { bg: .Some(c_gold()), corners: .Capsule })
+    let thumb_st = v.style(ui.Style { bg: .Some(c_gold()), corners: .Circle })
+    v.stack("tod_hit", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 20.0 } }) { mut v =>
+        v.row("track_row", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.stack("track", ui.Box { w: .Fill, h: .Fixed { pt: 4.0 }, style: track_st }) { mut v =>
+                v.row("fillrow", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.rect("fill", ui.Box { w: .Fixed { pt: (w - 12.0) * ratio + 6.0 }, h: .Fill, style: fill_st })
+                }
+            }
+        }
+        // thumb: a 12 px circle placed at ratio * (w - 12)
+        let thumb_x = (w - 12.0) * ratio
+        v.col("thumb_at", ui.Box {
+            w: .Fill,
+            h: .Fill,
+            pad: ui.Insets { left: thumb_x, top: 4.0, right: 0.0, bottom: 0.0, specified: true }
+        }) { mut v =>
+            v.col("thumb", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: 12.0 }, style: thumb_st }, |mut v| {
+                v.decorative()
+            })
+        }
+    }
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        let ex = ev.x
+        match move ev.kind {
+            .Down { .. } => .Send(Msg.SetTimeOfDay(slider_minutes_from_x(ex, w))),
+            .Move => if pressed { .Send(Msg.SetTimeOfDay(slider_minutes_from_x(ex, w))) } else { .Pass },
+            .Up { .. } => .Send(Msg.PointerRelease),
+            .Cancel => .Send(Msg.PointerRelease),
+            _ => .Pass
+        }
+    })
+}
+
+priv fn draw_time_dock(mut v: ui.View<Msg>, data: HudData) {
+    let panel_st = style_panel(mut v)
+    let head_st = style_text(mut v, 12.0, ui.FACE_SEMIBOLD, c_ink())
+    let jd_st = style_text(mut v, 9.5, ui.FACE_MONO, c_faint())
+    let face_st = style_text(mut v, 10.0, ui.FACE_MONO, c_gold())
+    let date_st = style_text(mut v, 10.0, ui.FACE_MONO, c_ink())
+    let look = data.model.look
+    let time = data.model.time
+    let jd = time.jd
+    let slider_pressed = data.drag_target == 4u8
+    v.col("time_dock", ui.Box { style: panel_st, w: .Fixed { pt: DOCK_W }, h: .Hug, gap: 5.0 }) { mut v =>
+        v.row("row1", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("when", data.readout.when_text.clone(), head_st)
+            v.text("jd", data.readout.jd_text.clone(), jd_st)
+            v.space()
+            v.text("facing", "Facing ${facing_text(look)}", face_st)
+        }
+        draw_slider(mut v, jd, slider_pressed)
+        v.row("row3", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            let play_label = if time.playing { "PAUSE" } else { "PLAY" }
+            button(mut v, "play", play_label, time.playing, Msg.TogglePlaying)
+            button(mut v, "now", "NOW", false, Msg.Now)
+            v.spacer("gap_a", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+            v.text_box("date", utc_date_text(jd), .Hug, .Hug, date_st)
+            small_button(mut v, "dprev", "−1d", Msg.ShiftDay(-1))
+            small_button(mut v, "dnext", "+1d", Msg.ShiftDay(1))
+            v.space()
+            button(mut v, "s1", "1×", time.speed == sky.model.SPEED_1X, Msg.SetSpeed(sky.model.SPEED_1X))
+            button(mut v, "s60", "60×", time.speed == sky.model.SPEED_60X, Msg.SetSpeed(sky.model.SPEED_60X))
+            button(mut v, "s600", "600×", time.speed == sky.model.SPEED_600X, Msg.SetSpeed(sky.model.SPEED_600X))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- sky state panel
+
+priv fn draw_sky_panel(mut v: ui.View<Msg>, data: HudData) {
+    let panel_st = style_panel(mut v)
+    let sec_st = style_text(mut v, 10.0, ui.FACE_MONO, c_gold())
+    let stamp_st = style_text(mut v, 9.5, ui.FACE_MONO, c_dim())
+    let badge_st = style_text(mut v, 10.0, ui.FACE_MEDIUM, c_gold())
+    let r = data.readout
+    v.col("sky_panel", ui.Box { style: panel_st, w: .Fixed { pt: RIGHT_PANEL_W }, h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            v.text("l", "Sky state", sec_st)
+            v.space()
+            v.text("s", r.when_text.clone(), stamp_st)
+        }
+        if r.eclipse_badge.len() > 0u64 {
+            v.text("badge", r.eclipse_badge.clone(), badge_st)
+        }
+        section(mut v, "s_sun", "SUN")
+        kv_row(mut v, "sun_alt", "Altitude", r.sun_alt_text.clone())
+        kv_row(mut v, "sun_az", "Azimuth", r.sun_az_text.clone())
+        kv_row(mut v, "sun_phase", "Phase", r.sun_phase.clone())
+        section(mut v, "s_moon", "MOON")
+        kv_row(mut v, "moon_alt", "Altitude", r.moon_alt_text.clone())
+        kv_row(mut v, "moon_az", "Azimuth", r.moon_az_text.clone())
+        kv_row(mut v, "moon_ill", "Illuminated", r.moon_illum_text.clone())
+        kv_row(mut v, "moon_elong", "Elongation", r.moon_elong_text.clone())
+        section(mut v, "s_above", "ABOVE THE HORIZON")
+        kv_row(mut v, "planets", "Planets", r.planets_text.clone())
+        kv_row(mut v, "consts", "Constellations", r.constellation_text.clone())
+        section(mut v, "s_ecl", "ECLIPSE")
+        kv_row(mut v, "ecl_status", "Status", r.eclipse_status.clone())
+        let note = if data.ui.next_eclipse_note.len() > 0u64 { data.ui.next_eclipse_note.clone() } else { "—".clone() }
+        kv_row(mut v, "ecl_next", "Next solar eclipse", note)
+        v.row("ecl_btn", ui.Box { w: .Fill, h: .Hug, gap: 0.0 }) { mut v =>
+            button(mut v, "find", "SHOW NEXT ECLIPSE", true, Msg.NextEclipse)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- layers drawer
+
+priv fn layer_label(layer: sky.model.Layer) -> str {
+    match layer {
+        .Lines => "LINES".clone(),
+        .Names => "NAMES".clone(),
+        .Planets => "PLANETS".clone(),
+        .Comets => "COMETS".clone(),
+        .Daylight => "DAYLIGHT".clone(),
+        .Terrain => "TERRAIN".clone(),
+        .Osm => "OSM BUILDINGS".clone(),
+        .Horizon => "REAL HORIZON".clone()
+    }
+}
+
+priv fn layer_button(mut v: ui.View<Msg>, key: str, layer: sky.model.Layer, layers: sky.model.Layers) {
+    let on = sky.model.Layers.is_on(layers, layer)
+    let st = style_btn(mut v, on)
+    v.button_box(key, layer_label(layer), .Fill, .Hug, st, Msg.ToggleLayer(layer))
+}
+
+priv fn draw_layers_panel(mut v: ui.View<Msg>, data: HudData) {
+    let panel_st = style_panel(mut v)
+    let sec_st = style_text(mut v, 10.0, ui.FACE_MONO, c_gold())
+    let layers = data.model.layers
+    v.col("layers_panel", ui.Box { style: panel_st, w: .Fixed { pt: RIGHT_PANEL_W }, h: .Hug, gap: 5.0 }) { mut v =>
+        v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            v.text("l", "Layers", sec_st)
+            v.space()
+            v.text("hint", "what is drawn, never what the sky says", style_text(mut v, 8.5, ui.FACE_REGULAR, c_faint()))
+        }
+        v.row("lg0", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            layer_button(mut v, "lines", .Lines, layers)
+            layer_button(mut v, "names", .Names, layers)
+        }
+        v.row("lg1", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            layer_button(mut v, "planets", .Planets, layers)
+            layer_button(mut v, "comets", .Comets, layers)
+        }
+        v.row("lg2", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            layer_button(mut v, "daylight", .Daylight, layers)
+            layer_button(mut v, "terrain", .Terrain, layers)
+        }
+        v.row("lg3", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            layer_button(mut v, "osm", .Osm, layers)
+            layer_button(mut v, "horizon", .Horizon, layers)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- right column
+
+priv fn draw_right_column(mut v: ui.View<Msg>, data: HudData) {
+    let on_sky = data.ui.sky_open
+    let on_layers = data.ui.layers_open
+    let sky_st = style_btn(mut v, on_sky)
+    let lay_st = style_btn(mut v, on_layers)
+    v.col("right_col", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 8.0,
+        align: .End,
+        pad: ui.Insets { left: 0.0, top: 14.0, right: 16.0, bottom: 0.0, specified: true }
+    }) { mut v =>
+        v.row("toggles", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+            v.button_box("sky", "SKY", .Hug, .Hug, sky_st, Msg.ToggleSky)
+            v.button_box("layers", "LAYERS", .Hug, .Hug, lay_st, Msg.ToggleLayers)
+        }
+        if on_sky { draw_sky_panel(mut v, data) }
+        if on_layers { draw_layers_panel(mut v, data) }
+    }
+}
+
+// ---------------------------------------------------------------- bottom strip
+
+priv fn draw_status_strip(mut v: ui.View<Msg>, data: HudData) {
+    let pill_st = style_pill(mut v)
+    let credit_st = style_text(mut v, 9.5, ui.FACE_MONO, c_dim())
+    let faint_st = style_text(mut v, 9.5, ui.FACE_MONO, c_dim())
+    let status_st = style_text(mut v, 9.5, ui.FACE_MONO, c_gold())
+    let mut_claim = "illustrative until REAL HORIZON is on".clone()
+    if data.horizon_real { mut_claim = "real (Mapzen terrain)".clone() }
+    let mut_status = "".clone()
+    if data.status_osm.len() > 0u64 && data.status_horizon.len() > 0u64 {
+        mut_status = "${data.status_osm} · ${data.status_horizon}".clone()
+    } else if data.status_osm.len() > 0u64 {
+        mut_status = data.status_osm.clone()
+    } else if data.status_horizon.len() > 0u64 {
+        mut_status = data.status_horizon.clone()
+    }
+    v.col("status_strip", ui.Box { style: pill_st, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+        if mut_status.len() > 0u64 {
+            v.text("status", mut_status, status_st)
+        }
+        v.text_box("c1", "Horizon and terrain: ${mut_claim} · Map tiles © OpenStreetMap contributors", .Fill, .Hug, credit_st)
+        v.text_box("c2", "Stars: 2,851 to mag 5.5 · d3-celestial / Hipparcos · Ephemeris: JPL Keplerian elements · Meeus lunar theory", .Fill, .Hug, faint_st)
+    }
+}
+
+// ---------------------------------------------------------------- hud root
+
+/// Draw the HUD overlay (title, left column, right column, bottom dock and
+/// status strip) over the sky. Call inside the same `zstack` as the sky.
+pub fn draw_hud(mut v: ui.View<Msg>, data: HudData, vp_w: f32, vp_h: f32) {
+    // Left column: title, facing, observer. Transparent positioning wrapper.
+    v.col("hud_left", ui.Box {
+        w: .Fill,
+        h: .Hug,
+        gap: 8.0,
+        align: .Start,
+        pad: ui.Insets { left: 16.0, top: 14.0, right: 0.0, bottom: 0.0, specified: true }
+    }) { mut v =>
+        draw_title(mut v, data.clone())
+        draw_facing(mut v, data.clone())
+        draw_observer(mut v, data.clone())
+    }
+    draw_right_column(mut v, data.clone())
+    // Bottom column: dock + status strip pinned to the bottom edge.
+    v.col("hud_bottom", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        gap: 8.0,
+        justify: .End,
+        align: .Start,
+        pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 10.0, specified: true }
+    }) { mut v =>
+        draw_time_dock(mut v, data.clone())
+        draw_status_strip(mut v, data.clone())
+    }
+    let _ = (vp_w, vp_h)
+}
