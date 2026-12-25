@@ -23,6 +23,14 @@ namespace sky.app
 pub const DEFAULT_JD: f64 = 2461213.25
 /// Fixed instant for the night-time Chicago capture: 2026-12-21T06:00Z.
 pub const NIGHT_JD: f64 = 2461395.75
+/// Dusk matrix instant: 2026-06-22T01:50Z (2026-06-21 20:50 CDT), where the
+/// topocentric Sun altitude at Chicago is −3.996° (computed with `astro`; see
+/// `tests/fixtures/phase4/matrix/NOTES.md`).
+pub const DUSK_JD: f64 = 2461213.576388889
+/// Golden matrix regression budget: mean absolute RGB difference ≤ 0.5 / 255.
+pub const MATRIX_MAX_MEAN_ABS: f64 = 0.5
+/// Golden matrix regression budget: changed-pixel fraction ≤ 0.2 %.
+pub const MATRIX_MAX_CHANGED_FRAC: f64 = 0.002
 pub const DEFAULT_WIDTH: f32 = 1280.0
 pub const DEFAULT_HEIGHT: f32 = 880.0
 pub const BENCH_WIDTH: f64 = 1280.0
@@ -432,6 +440,241 @@ priv fn run_bench(assets: sky.data.Assets, iters: u64) needs { std.sys.Stdio } {
     bench_case("night", NIGHT_JD, assets, n)
 }
 
+// ---------------------------------------------------------------- QA (selftest / script / matrix)
+
+priv fn dir_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path.clone()) ?? false
+}
+
+priv fn qa_store_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("SKY_STORE_DIR") {
+        .Some(d) => d,
+        .None => std.path.join(env_or("TMPDIR", "/tmp"), "skiesabove-qa-store")
+    }
+}
+
+/// Fixture directory for QA: `SKY_DATA_FIXTURES`, else the committed Phase-3
+/// fixtures relative to cwd when present (repo root or `tests/`).
+priv fn qa_resolve_fixtures() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var_non_empty("SKY_DATA_FIXTURES") {
+        .Some(d) => .Some(d),
+        .None => {
+            if dir_exists("tests/fixtures/phase3") {
+                return .Some("tests/fixtures/phase3".clone())
+            }
+            if dir_exists("../tests/fixtures/phase3") {
+                return .Some("../tests/fixtures/phase3".clone())
+            }
+            .None
+        }
+    }
+}
+
+/// `SKY_QA=selftest`: open a headless window, draw one HUD frame through the
+/// app's real Scene/update path (proves the draw wiring), then run the named
+/// state checks and print `ok N name` / `FAIL N name: detail` + summary.
+priv fn qa_selftest(assets: sky.data.Assets) -> u8 needs {
+    ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process
+} {
+    let store = qa_store_dir()
+    let fixtures = qa_resolve_fixtures()
+    let cfg_self = DataConfig { store_dir: store.clone(), fixtures_dir: fixtures.clone(), allow_network: false }
+    let app0 = prepare_app(DEFAULT_JD, assets.clone(), DEFAULT_WIDTH, DEFAULT_HEIGHT, cfg_self.clone(), true)
+    let sh = ui.Window.open(app0.width, app0.height, "Skies Above selftest", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        print_out("sky.app: headless window failed to open\n")
+        return 2u8
+    }
+    let scene = ui.Scene.open<sky.hud.Msg>(64u64, app0.width, app0.height)
+    scene.prefer(ui.MotionPref.Instant)
+    let kind = scene.step_host_with(app0.clone(), mut sh, draw_app)
+    let _ = ui.Window.present(mut sh, mut scene, kind, true)
+    sh.close()
+
+    let report = run_selftest(assets, store, fixtures)
+    let total = report.checks.len()
+    let passed = 0u64
+    let idx = 0u64
+    for c in report.checks {
+        idx += 1u64
+        if c.ok {
+            passed += 1u64
+            print_out("ok ${idx} ${c.name}\n")
+        } else {
+            print_out("FAIL ${idx} ${c.name}: ${c.detail}\n")
+        }
+    }
+    print_out("selftest: ${passed}/${total} passed\n")
+    if passed == total && total > 0u64 { 0u8 } else { 1u8 }
+}
+
+/// `SKY_QA_SCRIPT=<file>`: line-oriented scripted message driver through
+/// `on_msg` + headless capture. Refused unless `SKY_STORE_DIR` or
+/// `SKY_DATA_FIXTURES` is set (so QA scripts never touch the real app store).
+priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
+    ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process
+} {
+    let path = match std.sys.Env.var_non_empty("SKY_QA_SCRIPT") {
+        .Some(p) => p,
+        .None => {
+            print_out("sky.app: SKY_QA_SCRIPT is not set\n")
+            return 2u8
+        }
+    }
+    let stateful = std.sys.Env.var_non_empty("SKY_STORE_DIR").is_some()
+        || std.sys.Env.var_non_empty("SKY_DATA_FIXTURES").is_some()
+    if !stateful {
+        print_out("sky.app: SKY_QA_SCRIPT requires SKY_STORE_DIR or SKY_DATA_FIXTURES (stateful QA guard)\n")
+        return 2u8
+    }
+    let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path.clone())?) } catch { _ => .None }
+    let .Some(text) = text_opt else {
+        print_out("sky.app: cannot read QA script ${path}\n")
+        return 2u8
+    }
+    let script = parse_script(text)
+    if script.errors.len() > 0u64 {
+        for e in script.errors {
+            print_out("script error line ${e.line}: ${e.message}\n")
+        }
+        return 2u8
+    }
+    let cfg_s = DataConfig { store_dir: qa_store_dir(), fixtures_dir: qa_resolve_fixtures(), allow_network: false }
+    let app = prepare_app(DEFAULT_JD, assets.clone(), DEFAULT_WIDTH, DEFAULT_HEIGHT, cfg_s, true)
+    let sh = ui.Window.open(app.width, app.height, "Skies Above QA script", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        print_out("sky.app: headless window failed to open\n")
+        return 2u8
+    }
+    defer sh.close()
+    let scene = ui.Scene.open<sky.hud.Msg>(64u64, app.width, app.height)
+    scene.prefer(ui.MotionPref.Instant)
+    let qs = qa_new(app)
+    for step in script.steps {
+        let line = step.line
+        let what = qa_apply(mut qs, step)
+        match what {
+            .Capture { path: cap_path } => {
+                let kind = scene.step_host_with(qs.app.clone(), mut sh, draw_app)
+                let _ = ui.Window.present(mut sh, mut scene, kind, true)
+                let ok = golden.capture_png(sh, cap_path.clone())
+                qa_record_capture(mut qs, line, cap_path, ok)
+            }
+            .Done => ()
+        }
+    }
+    for res in qs.results {
+        print_out("${qa_result_line(res)}\n")
+    }
+    print_out("qa script: ${qs.passed}/${qs.passed + qs.failed} passed\n")
+    if qs.failed == 0u64 && qs.passed > 0u64 { 0u8 } else { 1u8 }
+}
+
+priv struct MatrixView {
+    pub name: str,
+    pub jd: f64,
+    pub w: f32,
+    pub h: f32
+}
+
+priv fn matrix_decode(bytes: [u8]) -> Option<png.Image> {
+    try { .Some(png.decode(bytes)?) } catch { _ => .None }
+}
+
+/// `SKY_QA_MATRIX=1` (or `SKY_QA=matrix`): capture the 6-frame HUD matrix
+/// (day / dusk / night × 1280×880 / 1024×768) headlessly, compare each fresh
+/// capture against the committed baseline with Plasma `golden` (mean diff +
+/// thresholds), regenerate the baselines on PASS (or keep old bytes on FAIL),
+/// and write `report.json` with `golden.write_report`. `SKY_MATRIX_OUT=<dir>`
+/// writes fresh captures + report there instead (baselines untouched).
+priv fn qa_matrix(assets: sky.data.Assets) -> u8 needs {
+    ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process
+} {
+    let base_env = env_or("SKY_MATRIX_DIR", "tests/fixtures/phase4/matrix")
+    let base = if dir_exists(base_env.clone()) {
+        base_env.clone()
+    } else if dir_exists(std.path.join("../".clone(), base_env.clone())) {
+        std.path.join("../".clone(), base_env.clone())
+    } else {
+        base_env.clone()
+    }
+    let out_dir = match std.sys.Env.var_non_empty("SKY_MATRIX_OUT") {
+        .Some(d) => d,
+        .None => base.clone()
+    }
+    if out_dir != base.clone() && !dir_exists(out_dir.clone()) {
+        let made = try { std.sys.Fs.create_dir(out_dir.clone())?; true } catch { _ => false }
+        if !made {
+            print_out("sky.app: cannot create SKY_MATRIX_OUT dir ${out_dir}\n")
+            return 3u8
+        }
+    }
+    let views = Vec.with_capacity<MatrixView>(6)
+    views.push(MatrixView { name: "day_1280x880".clone(), jd: DEFAULT_JD, w: 1280.0, h: 880.0 })
+    views.push(MatrixView { name: "dusk_1280x880".clone(), jd: DUSK_JD, w: 1280.0, h: 880.0 })
+    views.push(MatrixView { name: "night_1280x880".clone(), jd: NIGHT_JD, w: 1280.0, h: 880.0 })
+    views.push(MatrixView { name: "day_1024x768".clone(), jd: DEFAULT_JD, w: 1024.0, h: 768.0 })
+    views.push(MatrixView { name: "dusk_1024x768".clone(), jd: DUSK_JD, w: 1024.0, h: 768.0 })
+    views.push(MatrixView { name: "night_1024x768".clone(), jd: NIGHT_JD, w: 1024.0, h: 768.0 })
+    let matrix_cfg = DataConfig { store_dir: "".clone(), fixtures_dir: .None, allow_network: false }
+    let rows = Vec.with_capacity<golden.ReportRow>(6)
+    let passed = 0u64
+    let any_fail = false
+    for mv in views {
+        let bpath = std.path.join(base.clone(), "${mv.name}.png")
+        let opath = std.path.join(out_dir.clone(), "${mv.name}.png")
+        let had_baseline = dir_exists(bpath.clone())
+        let old_opt: Option<Vec<u8>> = if had_baseline {
+            try { .Some(std.sys.Fs.read(bpath.clone())?) } catch { _ => .None }
+        } else {
+            .None
+        }
+        let app = prepare_app(mv.jd, assets.clone(), mv.w, mv.h, matrix_cfg.clone(), true)
+        // Matrix state: HUD on with both panels open, default layers, Chicago,
+        // default look — independent of ambient SKY_LAYERS/SKY_HUD_PANELS.
+        app.state.layers = sky.model.Layers.default()
+        app.hud.sky_open = true
+        app.hud.layers_open = true
+        let rc = capture_once(opath.clone(), app)
+        if rc != 0u8 {
+            print_out("matrix: capture failed for ${mv.name}\n")
+            return rc
+        }
+        let cap_bytes = try { std.sys.Fs.read(opath.clone())? } catch { _ => { print_out("matrix: cannot read capture ${opath}\n"); return 3u8 } }
+        let ref_bytes = match old_opt {
+            .Some(ob) => ob,
+            .None => cap_bytes.clone()
+        }
+        let cap_img = match matrix_decode(cap_bytes.view_of()) { .Some(i) => i, .None => { print_out("matrix: decode failed for ${mv.name}\n"); return 3u8 } }
+        let ref_img = match matrix_decode(ref_bytes.view_of()) { .Some(i) => i, .None => { print_out("matrix: baseline decode failed for ${mv.name}\n"); return 3u8 } }
+        let metrics = try { golden.mean_diff(cap_img, ref_img)? } catch { _ => { print_out("matrix: diff failed for ${mv.name}\n"); return 3u8 } }
+        let thr = golden.Threshold {
+            view: mv.name.clone(),
+            max_mean_abs: MATRIX_MAX_MEAN_ABS,
+            max_changed_frac: MATRIX_MAX_CHANGED_FRAC
+        }
+        let row = golden.evaluate(metrics, thr)
+        let verdict_word = if row.verdict is golden.Verdict.Pass { "Pass" } else { "Fail" }
+        let bytes_same = cap_bytes == ref_bytes
+        if !row.pass && opath == bpath && had_baseline {
+            // Regression: keep the committed baseline bytes on disk.
+            let _ = try { std.sys.Fs.write_atomic(bpath.clone(), ref_bytes.view_of())?; true } catch { _ => false }
+        }
+        if row.pass { passed += 1u64 } else { any_fail = true }
+        print_out("matrix ${mv.name}: ${mv.w.to_u32()}x${mv.h.to_u32()} mean_rgb=${row.mean_rgb} changed_fraction=${row.changed_fraction} verdict=${verdict_word} bytes_identical=${bytes_same} baseline=${had_baseline}\n")
+        rows.push(row)
+    }
+    let report = golden.Report { schema: golden.REPORT_SCHEMA, rows: rows }
+    let rpath = std.path.join(out_dir.clone(), "report.json")
+    let wrote = try { golden.write_report(rpath.clone(), report)?; true } catch { _ => false }
+    if !wrote {
+        print_out("matrix: failed to write ${rpath}\n")
+        return 3u8
+    }
+    print_out("matrix: ${passed}/${views.len()} passed, report ${rpath}\n")
+    if any_fail { 1u8 } else { 0u8 }
+}
+
 // ---------------------------------------------------------------- main
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
@@ -443,12 +686,39 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             return 1u8
         }
     }
+    let cfg = data_config()
+    match std.sys.Env.var_non_empty("SKY_QA") {
+        .Some(mode) => {
+            if mode == "selftest" {
+                let rc = provide { ui.WindowHost } { qa_selftest(assets.clone()) }
+                return rc
+            }
+            if mode == "matrix" {
+                let rc = provide { ui.WindowHost } { qa_matrix(assets.clone()) }
+                return rc
+            }
+            if mode == "script" {
+                let rc = provide { ui.WindowHost } { qa_script(assets.clone()) }
+                return rc
+            }
+            print_out("sky.app: unknown SKY_QA mode \"${mode}\" (selftest|script|matrix)\n")
+            return 2u8
+        }
+        .None => ()
+    }
+    if std.sys.Env.var_non_empty("SKY_QA_SCRIPT") is .Some(_) {
+        let rc = provide { ui.WindowHost } { qa_script(assets.clone()) }
+        return rc
+    }
+    if std.sys.Env.var_non_empty("SKY_QA_MATRIX") is .Some(_) {
+        let rc = provide { ui.WindowHost } { qa_matrix(assets.clone()) }
+        return rc
+    }
     if std.sys.Env.var_non_empty("SKY_BENCH") is .Some(_) {
         let iters = parse_u64_or(env_or("SKY_BENCH_ITERS", "41"), DEFAULT_BENCH_ITERS)
         run_bench(assets, iters)
         return 0u8
     }
-    let cfg = data_config()
     if std.sys.Env.var_non_empty("SKY_CAPTURE_PNG") is .Some(path) {
         let jd = parse_f64_or(env_or("SKY_CAPTURE_JD", "2461213.25"), DEFAULT_JD)
         let (w, h) = parse_size(env_or("SKY_CAPTURE_SIZE", "1280x880"))

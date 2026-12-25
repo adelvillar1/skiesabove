@@ -1,0 +1,1103 @@
+/// App selftest: named checks driving every control and behaviour against the
+/// real `AppState` and message path (`on_msg`), mirroring the intent of the
+/// reference `native/src/selftest.ts` 34-check script.
+///
+/// `run_selftest` is callable from tests (`provide { std.sys.Host }`) and from
+/// the `SKY_QA=selftest` headless entry in `main.blood` (prints one line per
+/// check + `selftest: P/P passed`). Every check is a state/output assertion;
+/// nothing is fabricated. Stateful checks (OSM/horizon fixtures, saved-places
+/// store) use the supplied `store_dir` and optional `fixtures_dir`.
+///
+/// Native selftest coverage mapping: preset/lat input/time slider/date/speed/
+/// play/now/arrow keys/wheel/drag/cardinal snap/labels/panel all covered here;
+/// the web-only GRID and MILKY WAY toggles are dropped with those layers, and
+/// DOM class/visibility assertions are replaced by model state + render
+/// triangle/frame checks.
+namespace sky.app
+
+/// One named selftest check.
+pub struct CheckResult {
+    pub name: str
+    pub ok: bool
+    pub detail: str
+}
+
+/// Full selftest output in execution order.
+pub struct SelftestReport {
+    pub checks: Vec<CheckResult>
+}
+
+priv fn add_check(mut out: Vec<CheckResult>, name: str, ok: bool, detail: str) {
+    out.push(CheckResult { name: name.clone(), ok: ok, detail: detail.clone() })
+}
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn f4v(x: f64) -> str {
+    sky.hud.fixed(x, 4u64)
+}
+
+priv fn bool_s(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn st_app(assets: sky.data.Assets, cfg: DataConfig, jd: f64) -> AppState {
+    let app = new_app(sky.model.State.default(jd), assets.clone(), 1280.0, 880.0)
+    app.hud_on = true
+    app.cfg = cfg.clone()
+    app
+}
+
+priv fn st_send(mut app: AppState, m: sky.hud.Msg) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    on_msg(mut app, m, ui.Cmds.new<sky.hud.Msg>())
+}
+
+priv fn st_frame(app: AppState) -> FrameBuild {
+    let view = view_for(app.state, app.width.to_f64(), app.height.to_f64())
+    build_frame_data(app.state, view, app.assets, app.state.layers, .Some(frame_data(app)))
+}
+
+priv fn st_total(app: AppState) -> u64 {
+    st_frame(app).stats.total_tris
+}
+
+priv fn st_readout(app: AppState) -> sky.hud.SkyReadout {
+    let up = constellation_up_count(app.state.observer.lat_lon(), app.state.time.jd, app.assets.constellations)
+    sky.hud.readout(app.state, up)
+}
+
+priv fn st_body_info(field: sky.scene.BodyField, name: str) -> Option<(f64, f64, f64, f64)> {
+    for b in field.bodies {
+        if b.name == name {
+            return .Some((b.x, b.y, b.az_deg, b.alt_deg))
+        }
+    }
+    .None
+}
+
+priv fn st_store_roundtrip(dir: str) -> bool needs { std.sys.Fs } {
+    let places: Vec<sky.model.SavedPlace> = [
+        sky.model.SavedPlace.new("Chicago", 41.8781, -87.6298, "America/Chicago"),
+        sky.model.SavedPlace.new("Reykjavík", 64.1466, -21.9426, "Atlantic/Reykjavik")
+    ]
+    let saved = try {
+        sky.data.save_saved_places(dir.clone(), places.clone())?
+        true
+    } catch { _ => false }
+    if !saved { return false }
+    let loaded = try {
+        sky.data.load_saved_places(dir.clone())?
+    } catch { _ => Vec.new<sky.model.SavedPlace>() }
+    if loaded.len() != 2u64 { return false }
+    if loaded[0u64].name != "Chicago" || !near(loaded[0u64].lat_deg, 41.8781, 1.0e-9) || loaded[0u64].lon_deg != -87.6298 { return false }
+    if loaded[1u64].name != "Reykjavík" || !near(loaded[1u64].lon_deg, -21.9426, 1.0e-9) || loaded[1u64].zone != "Atlantic/Reykjavik" { return false }
+    // Overwrite with one place: exactly one store file, no temp remnants.
+    let one: Vec<sky.model.SavedPlace> = [places[1u64].clone()]
+    let saved2 = try {
+        sky.data.save_saved_places(dir.clone(), one)?
+        true
+    } catch { _ => false }
+    if !saved2 { return false }
+    let shorter = try {
+        sky.data.load_saved_places(dir.clone())?
+    } catch { _ => Vec.new<sky.model.SavedPlace>() }
+    if shorter.len() != 1u64 || shorter[0u64].name != "Reykjavík" { return false }
+    let entries = try {
+        std.sys.Fs.list(dir.clone())?
+    } catch { _ => Vec.new<std.sys.DirEntry>() }
+    if entries.len() != 1u64 { return false }
+    let exists = std.sys.Fs.exists(sky.data.saved_places_path(dir.clone())) ?? false
+    exists
+}
+
+// ---------------------------------------------------------------- presets / observer
+
+priv fn st_presets(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    let ps = sky.model.presets()
+    add_check(mut out, "presets count",
+        ps.len() == 10u64 && ps[0u64].name == "Chicago" && ps[9u64].name == "South Pole",
+        "len=${ps.len()} first=${ps[0u64].name} last=${ps[9u64].name}")
+    let names: [str; 10] = ["Chicago", "London", "New York", "Tokyo", "Sydney", "São Paulo", "Reykjavík", "Nairobi", "Tromsø", "South Pole"]
+    let names_ok = ps.len() == 10u64
+    let i = 0u64
+    while i < names.len() {
+        if i < ps.len() && ps[i].name != names[i] { names_ok = false }
+        i += 1u64
+    }
+    add_check(mut out, "preset names", names_ok, "10 reference names in order (incl. São Paulo / Reykjavík / Tromsø)")
+
+    let ap = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    st_send(mut ap, sky.hud.Msg.TogglePreset)
+    let opened = ap.hud.preset_open
+    st_send(mut ap, sky.hud.Msg.SetPreset(1u64))
+    let ok = opened && !ap.hud.preset_open
+        && ap.state.observer.name == "London"
+        && near(ap.state.observer.lat_deg, 51.5074, 1.0e-9)
+        && near(ap.state.observer.lon_deg, -0.1278, 1.0e-9)
+        && near(ap.hud.lat_draft, 51.5074, 1.0e-9)
+        && near(ap.hud.lon_draft, -0.1278, 1.0e-9)
+    add_check(mut out, "preset select", ok, "dropdown open=${opened} → London drafts seeded, dropdown closed")
+}
+
+priv fn st_observer(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    // Draft nudges clamp at +-89.5 / +-180.
+    let ap = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    st_send(mut ap, sky.hud.Msg.NudgeLat(1000.0))
+    let hi_lat = ap.hud.lat_draft
+    st_send(mut ap, sky.hud.Msg.NudgeLat(-2000.0))
+    let lo_lat = ap.hud.lat_draft
+    st_send(mut ap, sky.hud.Msg.NudgeLon(1000.0))
+    let hi_lon = ap.hud.lon_draft
+    st_send(mut ap, sky.hud.Msg.NudgeLon(-2000.0))
+    let lo_lon = ap.hud.lon_draft
+    add_check(mut out, "observer draft clamp",
+        hi_lat == 89.5 && lo_lat == -89.5 && hi_lon == 180.0 && lo_lon == -180.0,
+        "lat ${hi_lat}/${lo_lat} lon ${hi_lon}/${lo_lon}")
+
+    // Invalid preset index is ignored (no observer change, dropdown closed).
+    let ap2 = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    st_send(mut ap2, sky.hud.Msg.TogglePreset)
+    st_send(mut ap2, sky.hud.Msg.SetPreset(999u64))
+    add_check(mut out, "observer invalid preset ignored",
+        ap2.state.observer.name == "Chicago" && !ap2.hud.preset_open,
+        "observer=${ap2.state.observer.name} preset_open=${bool_s(ap2.hud.preset_open)}")
+
+    // Drafts -> APPLY creates a Custom observer and preserves drafts.
+    let ap3 = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    st_send(mut ap3, sky.hud.Msg.SetPreset(1u64))
+    st_send(mut ap3, sky.hud.Msg.NudgeLat(1.0))
+    st_send(mut ap3, sky.hud.Msg.NudgeLon(1.0))
+    st_send(mut ap3, sky.hud.Msg.ApplyObserver)
+    let pidx_none = sky.hud.preset_index(ap3.state.observer) is .None
+    add_check(mut out, "observer APPLY drafts",
+        ap3.state.observer.name == "Custom"
+        && near(ap3.state.observer.lat_deg, 52.5074, 1.0e-9)
+        && near(ap3.state.observer.lon_deg, 0.8722, 1.0e-9)
+        && near(ap3.hud.lat_draft, 52.5074, 1.0e-9)
+        && pidx_none,
+        "Custom ${f4v(ap3.state.observer.lat_deg)}, ${f4v(ap3.state.observer.lon_deg)} preset_index=None")
+
+    // Coordinate copy: magnitude + hemisphere, no double sign; zero -> N/E.
+    let ctext = sky.hud.observer_coord_text(sky.model.Observer { name: "Chicago", lat_deg: 41.8781, lon_deg: -87.6298, zone: "" })
+    let stext = sky.hud.observer_coord_text(sky.model.Observer { name: "Sydney", lat_deg: -33.8688, lon_deg: 151.2093, zone: "" })
+    let ztext = sky.hud.observer_coord_text(sky.model.Observer { name: "Zero", lat_deg: 0.0, lon_deg: 0.0, zone: "" })
+    let row_w = sky.hud.coord_component_text(-87.6298, false)
+    let row_n = sky.hud.coord_component_text(-33.8688, true)
+    add_check(mut out, "observer coord copy",
+        ctext == "41.88° N, 87.63° W" && stext == "33.87° S, 151.21° E" && ztext == "0.00° N, 0.00° E"
+        && row_w == "87.63° W" && row_n == "33.87° S",
+        "${ctext} | ${stext} | ${ztext} | rows ${row_n}, ${row_w}")
+}
+
+// ---------------------------------------------------------------- layers
+
+priv fn st_layers(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig, store_dir: str) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    let lay = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    let base = st_total(lay)
+
+    // Lines: state + line_tris removed.
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Lines))
+    let lines_off = !lay.state.layers.lines && st_total(lay) < base
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Lines))
+    let lines_on = lay.state.layers.lines && st_total(lay) == base
+    add_check(mut out, "layer lines toggle", lines_off && lines_on, "total ${base} → off ${st_total(lay)} (restored)")
+
+    // Names: overlay label layer; triangle stream intentionally unchanged.
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Names))
+    let names_t = st_total(lay)
+    let names_off = !lay.state.layers.names
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Names))
+    let night = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    let nview = view_for(night.state, 1280.0, 880.0)
+    let nraw = sky.scene.constellation_labels(night.state.observer.lat_lon(), NIGHT_JD, nview, assets.constellations)
+    add_check(mut out, "layer names toggle",
+        names_off && lay.state.layers.names && names_t == base && nraw.len() > 0u64,
+        "state off→on; label candidates=${nraw.len()}; tris unchanged=${names_t} (labels are the overlay layer)")
+
+    // Planets: body sprites removed while off.
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Planets))
+    let planets_t = st_total(lay)
+    let planets_off = !lay.state.layers.planets
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Planets))
+    add_check(mut out, "layer planets toggle",
+        planets_off && lay.state.layers.planets && planets_t < base && st_total(lay) == base,
+        "total ${base} → off ${planets_t} (planet sprites)")
+
+    // Comets: 2P/Encke is up at the day instant (one sprite).
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Comets))
+    let comets_t = st_total(lay)
+    let comets_off = !lay.state.layers.comets
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Comets))
+    add_check(mut out, "layer comets toggle",
+        comets_off && lay.state.layers.comets && comets_t < base && st_total(lay) == base,
+        "total ${base} → off ${comets_t} (2P/Encke sprite)")
+
+    // Daylight: off swaps to the night palette/fades (stars appear), phase
+    // word + badge follow; on restores the day frame.
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Daylight))
+    let dl_off = !lay.state.layers.daylight
+    let dl_t = st_total(lay)
+    let dl_rd = st_readout(lay)
+    let dl_phase = dl_rd.sun_phase.clone()
+    let dl_badge = dl_rd.eclipse_badge.clone()
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Daylight))
+    let dl_back = st_readout(lay)
+    add_check(mut out, "layer daylight toggle",
+        dl_off && dl_t > base + 3000u64 && dl_phase == "night"
+        && dl_badge.starts_with("DAYLIGHT OFF") && st_total(lay) == base && dl_back.sun_phase == "day",
+        "tris ${base} → ${dl_t} (stars shown), phase=${dl_phase}, restored=${st_total(lay)}")
+
+    // Terrain: illustrative ridge faces removed.
+    let ridge0 = st_frame(lay).stats.ridge_screen_tris
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Terrain))
+    let ridge_off = st_frame(lay).stats.ridge_screen_tris
+    let terrain_ok = !lay.state.layers.terrain && ridge_off == 0u64 && st_total(lay) < base
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Terrain))
+    add_check(mut out, "layer terrain toggle",
+        terrain_ok && lay.state.layers.terrain && st_frame(lay).stats.ridge_screen_tris == ridge0,
+        "ridge tris ${ridge0} → ${ridge_off} → ${ridge0}")
+
+    // OSM buildings: fixture-seeded cache serves Ready + web status copy.
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Osm))
+    let osm_ready = match lay.osm {
+        .Ready { buildings, roads, from_cache, .. } => buildings == 6u64 && roads == 2u64 && from_cache,
+        _ => false
+    }
+    let osm_status = lay.status_osm.clone()
+    let osm_stats = st_frame(lay).stats
+    let osm_ok = osm_ready && lay.state.layers.osm && osm_status == osm_ready_status(6u64, 2u64, sky.data.OSM_RADIUS_M)
+        && osm_stats.osm_faces == 68u64 && osm_stats.total_tris > base
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Osm))
+    let osm_hidden_ok = !lay.state.layers.osm && lay.status_osm == "" && st_total(lay) == base
+        && frame_data(lay).osm.is_none()
+    add_check(mut out, "layer osm fixture toggle", osm_ok && osm_hidden_ok,
+        "status=\"${osm_status}\" osm_faces=${osm_stats.osm_faces} tris ${base}→${osm_stats.total_tris} (off hides + clears status)")
+
+    // Real horizon: terrarium fixture tiles -> Ready mesh + status copy.
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Horizon))
+    let h_ready = match lay.horizon {
+        .Ready { from_cache, max_angle_deg, .. } => from_cache && max_angle_deg > 4.0 && max_angle_deg < 12.0,
+        _ => false
+    }
+    let h_status = lay.status_horizon.clone()
+    let h_stats = st_frame(lay).stats
+    let h_ok = h_ready && lay.state.layers.horizon && h_status == horizon_ready_status(6.7, 337.0, 181.0)
+        && h_stats.horizon_faces == 1440u64 && h_stats.total_tris > base
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Horizon))
+    let h_hidden = !lay.state.layers.horizon && lay.status_horizon == "" && st_total(lay) == base
+        && frame_data(lay).horizon.is_none()
+    add_check(mut out, "layer horizon fixture toggle", h_ok && h_hidden,
+        "status=\"${h_status}\" horizon_faces=${h_stats.horizon_faces} tris ${base}→${h_stats.total_tris} (off hides + clears status)")
+
+    // Offline failure: empty store + network denied -> typed failures + web
+    // unavailable copy, no crash, frame unchanged.
+    let cfg_off = DataConfig { store_dir: "${store_dir}/selftest-offline-empty", fixtures_dir: .None, allow_network: false }
+    let offapp = st_app(assets.clone(), cfg_off, DEFAULT_JD)
+    let before = st_total(offapp)
+    st_send(mut offapp, sky.hud.Msg.ToggleLayer(.Osm))
+    let osm_fail = offapp.status_osm == OSM_STATUS_UNAVAILABLE && (match offapp.osm {
+        .Failed { failure } => failure == sky.data.OsmFailure.Offline,
+        _ => false
+    })
+    st_send(mut offapp, sky.hud.Msg.ToggleLayer(.Horizon))
+    let h_fail = offapp.status_horizon == TERRAIN_STATUS_UNAVAILABLE && (match offapp.horizon {
+        .Failed { failure } => failure == sky.data.TerrainFailure.Offline,
+        _ => false
+    })
+    add_check(mut out, "layer toggle offline failure",
+        osm_fail && h_fail && st_total(offapp) == before,
+        "OSM=\"${offapp.status_osm}\" horizon=\"${offapp.status_horizon}\" tris unchanged")
+}
+
+// ---------------------------------------------------------------- time
+
+priv fn st_time(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    let tp = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    st_send(mut tp, sky.hud.Msg.SetTimeOfDay(720.0))
+    let jd_noon = tp.state.time.jd
+    let m_noon = sky.hud.utc_minutes_of_day(jd_noon)
+    let when_noon = sky.model.when_utc(jd_noon)
+    st_send(mut tp, sky.hud.Msg.SetTimeOfDay(360.0))
+    let jd_six = tp.state.time.jd
+    let m_six = sky.hud.utc_minutes_of_day(jd_six)
+    let when_six = sky.model.when_utc(jd_six)
+    let map_ok = sky.hud.slider_minutes_from_x(0.0, 600.0) == 0.0
+        && sky.hud.slider_minutes_from_x(600.0, 600.0) == 1439.0
+        && sky.hud.slider_minutes_from_x(-50.0, 600.0) == 0.0
+        && sky.hud.slider_minutes_from_x(900.0, 600.0) == 1439.0
+    add_check(mut out, "time slider to jd",
+        near(jd_noon, NIGHT_JD + 0.25, 1.0e-8) && m_noon == 720.0 && when_noon == "2026-12-21 12:00 UTC"
+        && near(jd_six, NIGHT_JD, 1.0e-8) && m_six == 360.0 && when_six == "2026-12-21 06:00 UTC" && map_ok,
+        "12:00 UTC → jd ${f4v(jd_noon)}; 06:00 UTC → jd ${f4v(jd_six)}; slider x clamps at 0/1439")
+
+    // Pause/play + 1x advance math via Tick.
+    st_send(mut tp, sky.hud.Msg.TogglePlaying)
+    let paused = !tp.state.time.playing
+    apply_tick(mut tp, 1_000_000_000u64) // seed
+    let jd_p = tp.state.time.jd
+    apply_tick(mut tp, 1_050_000_000u64) // dt 0.05 while paused
+    let paused_held = tp.state.time.jd == jd_p
+    st_send(mut tp, sky.hud.Msg.TogglePlaying)
+    let resumed = tp.state.time.playing
+    apply_tick(mut tp, 1_100_000_000u64) // dt 0.05 at 1x
+    let jd_1x = tp.state.time.jd
+    add_check(mut out, "time pause play tick 1x",
+        paused && paused_held && resumed && near(jd_1x, jd_p + 0.05 / 86400.0, 1.0e-12),
+        "paused jd held=${paused_held}; 0.05 s @1× → +${f4v((jd_1x - jd_p) * 86400.0)} s")
+
+    st_send(mut tp, sky.hud.Msg.SetSpeed(60.0))
+    let speed60 = tp.state.time.speed == 60.0
+    apply_tick(mut tp, 1_150_000_000u64)
+    let jd_60 = tp.state.time.jd
+    add_check(mut out, "time tick 60x",
+        speed60 && near(jd_60, jd_1x + 0.05 * 60.0 / 86400.0, 1.0e-12),
+        "0.05 s @60× → +${f4v((jd_60 - jd_1x) * 86400.0)} s")
+
+    st_send(mut tp, sky.hud.Msg.SetSpeed(600.0))
+    let speed600 = tp.state.time.speed == 600.0
+    apply_tick(mut tp, 1_200_000_000u64) // 0.05 s @600x
+    let jd_600 = tp.state.time.jd
+    apply_tick(mut tp, 1_700_000_000u64) // dt 0.5 clamped to 0.1 s @600x
+    let jd_clamp = tp.state.time.jd
+    st_send(mut tp, sky.hud.Msg.SetSpeed(17.0))
+    let bad_speed_ignored = tp.state.time.speed == 600.0
+    add_check(mut out, "time tick 600x clamp",
+        speed600 && near(jd_600, jd_60 + 0.05 * 600.0 / 86400.0, 1.0e-12)
+        && near(jd_clamp, jd_600 + 0.1 * 600.0 / 86400.0, 1.0e-12) && bad_speed_ignored,
+        "0.05 s @600× → +${f4v((jd_600 - jd_60) * 86400.0)} s; dt 0.5 clamped to 0.1 s → +${f4v((jd_clamp - jd_600) * 86400.0)} s; speed 17 ignored")
+
+    // NOW: fixed stamp + wall-clock message.
+    let np = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    apply_now(mut np, 0.0)
+    let epoch_ok = near(np.state.time.jd, 2440587.5, 1.0e-9) && np.state.time.playing
+    st_send(mut np, sky.hud.Msg.Now)
+    let wall_jd = np.state.time.jd
+    add_check(mut out, "time now",
+        epoch_ok && wall_jd > 2460000.0 && wall_jd < 2480000.0 && np.state.time.playing,
+        "fixed ms 0 → jd ${f4v(np.state.time.jd)}… wall NOW jd=${f4v(wall_jd)}")
+
+    // Date +-1d.
+    let td = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    st_send(mut td, sky.hud.Msg.ShiftDay(-1))
+    let d_prev = td.state.time.jd
+    let s_prev = sky.hud.utc_date_text(d_prev)
+    st_send(mut td, sky.hud.Msg.ShiftDay(1))
+    let d_back = td.state.time.jd
+    st_send(mut td, sky.hud.Msg.ShiftDay(1))
+    let d_next = td.state.time.jd
+    let s_next = sky.hud.utc_date_text(d_next)
+    add_check(mut out, "time date shift",
+        near(d_prev, DEFAULT_JD - 1.0, 1.0e-9) && s_prev == "2026-06-20"
+        && near(d_back, DEFAULT_JD, 1.0e-9) && near(d_next, DEFAULT_JD + 1.0, 1.0e-9) && s_next == "2026-06-22",
+        "${s_prev} ← ${sky.hud.utc_date_text(d_back)} → ${s_next}")
+
+    // UTC formatting round-trip.
+    let fmt_ok = sky.model.when_utc(DEFAULT_JD) == "2026-06-21 18:00 UTC"
+        && sky.model.jd_label(DEFAULT_JD) == "JD 2461213.2500 · 18:00 UTC"
+        && sky.hud.utc_date_text(DEFAULT_JD) == "2026-06-21"
+        && sky.hud.utc_date_text(NIGHT_JD) == "2026-12-21"
+        && near(sky.model.jd_from_unix_ms(sky.model.unix_ms_from_jd(DEFAULT_JD)), DEFAULT_JD, 1.0e-12)
+    let mins: [f64; 4] = [0.0, 360.0, 720.0, 1439.0]
+    for m in mins {
+        let jd = sky.hud.jd_with_utc_minutes(DEFAULT_JD, m)
+        if sky.hud.utc_minutes_of_day(jd) != m { fmt_ok = false }
+        let when = sky.model.when_utc(jd)
+        let label = sky.model.jd_label(jd)
+        if !when.starts_with("2026-06-21 ") || !label.contains(" · ") || !label.ends_with(" UTC") { fmt_ok = false }
+    }
+    add_check(mut out, "time utc formatting round trip", fmt_ok,
+        "when/jd_label/utc_date + jd↔minutes for 0/360/720/1439 + jd↔unix_ms")
+}
+
+// ---------------------------------------------------------------- look
+
+priv fn st_look(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    // Drag look: 10 px right / 5 px down -> 10*gain yaw, 5*gain pitch.
+    let lk = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    let p0 = lk.state.look.pitch_deg
+    let gain = drag_gain_deg()
+    st_send(mut lk, sky.hud.Msg.SkyDown(100.0, 100.0, 2_000_000_000u64))
+    let down_t = lk.drag_target
+    st_send(mut lk, sky.hud.Msg.SkyMove(110.0, 105.0))
+    let yaw_d = lk.state.look.yaw_deg
+    let pitch_d = lk.state.look.pitch_deg
+    st_send(mut lk, sky.hud.Msg.SkyUp(110.0, 105.0, 2_030_000_000u64))
+    let up_t = lk.drag_target
+    st_send(mut lk, sky.hud.Msg.SkyMove(400.0, 400.0))
+    let stale_ok = lk.state.look.yaw_deg == yaw_d && lk.state.look.pitch_deg == pitch_d
+    add_check(mut out, "look drag",
+        down_t == 1u8 && up_t == 0u8 && near(yaw_d, 10.0 * gain, 1.0e-9)
+        && near(pitch_d, p0 + 5.0 * gain, 1.0e-9) && stale_ok,
+        "10×5 px → yaw ${f4v(yaw_d)} pitch ${f4v(pitch_d)}; stale move ignored=${stale_ok}")
+
+    // Arrow-key pan steps.
+    let lk2 = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    let p_start = lk2.state.look.pitch_deg
+    st_send(mut lk2, sky.hud.Msg.PanKey(-5.0, 0.0))
+    let y_left = lk2.state.look.yaw_deg
+    st_send(mut lk2, sky.hud.Msg.PanKey(5.0, 0.0))
+    let y_back = lk2.state.look.yaw_deg
+    st_send(mut lk2, sky.hud.Msg.PanKey(0.0, 3.0))
+    let p_up = lk2.state.look.pitch_deg
+    st_send(mut lk2, sky.hud.Msg.PanKey(0.0, -3.0))
+    let p_back = lk2.state.look.pitch_deg
+    add_check(mut out, "look arrow keys",
+        near(y_left, 355.0, 1.0e-9) && near(y_back, 0.0, 1.0e-9)
+        && near(p_up, p_start + 3.0, 1.0e-9) && near(p_back, p_start, 1.0e-9),
+        "Left yaw-5→${f4v(y_left)} Right→${f4v(y_back)}; Up pitch+3→${f4v(p_up)} Down→${f4v(p_back)}")
+
+    // Wheel zoom + FOV clamp bounds.
+    let lk3 = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    st_send(mut lk3, sky.hud.Msg.Wheel(-200.0))
+    let fov_mid = lk3.state.look.fov_deg
+    st_send(mut lk3, sky.hud.Msg.Wheel(5000.0))
+    let fov_hi = lk3.state.look.fov_deg
+    st_send(mut lk3, sky.hud.Msg.Wheel(-9000.0))
+    let fov_lo = lk3.state.look.fov_deg
+    add_check(mut out, "look wheel zoom clamp",
+        near(fov_mid, 68.0, 1.0e-6) && fov_hi == sky.model.FOV_MAX_DEG && fov_lo == sky.model.FOV_MIN_DEG,
+        "wheel -200 → fov ${f4v(fov_mid)}; +5000 → ${f4v(fov_hi)}; -9000 → ${f4v(fov_lo)}")
+
+    // Normalize/look_at/zoom bounds.
+    let n1 = sky.model.normalize_look(sky.model.Look { yaw_deg: 370.0, pitch_deg: 200.0, fov_deg: 500.0 })
+    let n2 = sky.model.Look.new(-30.0, -100.0)
+    let nan64 = 0.0 / 0.0
+    let n3 = sky.model.normalize_look(sky.model.Look { yaw_deg: 0.0, pitch_deg: 0.0, fov_deg: nan64 })
+    add_check(mut out, "look fov pitch bounds",
+        near(n1.yaw_deg, 10.0, 1.0e-9) && n1.pitch_deg == sky.model.PITCH_MAX_DEG && n1.fov_deg == sky.model.FOV_MAX_DEG
+        && near(n2.yaw_deg, 330.0, 1.0e-9) && n2.pitch_deg == sky.model.PITCH_MIN_DEG && n2.fov_deg == sky.model.FOV_DEFAULT_DEG
+        && n3.fov_deg == sky.model.FOV_DEFAULT_DEG,
+        "yaw wraps 370→10 / -30→330; pitch clamps; fov clamps 20..110; non-finite → 78")
+
+    // Cardinal snaps N/E/S/W keep pitch + FOV.
+    let lk4 = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    st_send(mut lk4, sky.hud.Msg.Wheel(-360.0)) // 78 → 60
+    st_send(mut lk4, sky.hud.Msg.PanKey(0.0, 5.0))
+    let fov_s = lk4.state.look.fov_deg
+    let pitch_s = lk4.state.look.pitch_deg
+    let cards: [f64; 4] = [0.0, 90.0, 180.0, 270.0]
+    let snaps_ok = near(fov_s, 60.0, 1.0e-6)
+    let last_yaw = 0.0
+    for h in cards {
+        st_send(mut lk4, sky.hud.Msg.SnapHeading(h))
+        last_yaw = lk4.state.look.yaw_deg
+        if !near(last_yaw, h, 1.0e-9) || lk4.state.look.pitch_deg != pitch_s || lk4.state.look.fov_deg != fov_s {
+            snaps_ok = false
+        }
+    }
+    let names_ok = sky.hud.facing_text(sky.model.Look { yaw_deg: 0.0, pitch_deg: 26.0, fov_deg: 60.0 }) == "0° N"
+        && sky.hud.facing_text(sky.model.Look { yaw_deg: 90.0, pitch_deg: 26.0, fov_deg: 60.0 }) == "90° E"
+        && sky.hud.facing_text(sky.model.Look { yaw_deg: 180.0, pitch_deg: 26.0, fov_deg: 60.0 }) == "180° S"
+        && sky.hud.facing_text(sky.model.Look { yaw_deg: 270.0, pitch_deg: 26.0, fov_deg: 60.0 }) == "270° W"
+    add_check(mut out, "look cardinal snaps", snaps_ok && names_ok,
+        "0/90/180/270 yaw=${f4v(last_yaw)}, pitch ${f4v(pitch_s)} + fov ${f4v(fov_s)} kept; N/E/S/W copy")
+
+    // Facing dial pick: dead zone + capture + release.
+    let lk5 = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    st_send(mut lk5, sky.hud.Msg.DialPick(160.0, 84.0))
+    let dial_yaw = lk5.state.look.yaw_deg
+    let dial_t = lk5.drag_target
+    st_send(mut lk5, sky.hud.Msg.DialPick(84.0, 84.0))
+    let dead_yaw = lk5.state.look.yaw_deg
+    st_send(mut lk5, sky.hud.Msg.PointerRelease)
+    let dial_rel = lk5.drag_target
+    add_check(mut out, "look facing dial pick",
+        near(dial_yaw, 90.0, 1.0e-9) && dial_t == 2u8 && near(dead_yaw, 90.0, 1.0e-9) && dial_rel == 0u8,
+        "dial (160,84) → yaw ${f4v(dial_yaw)} target=${dial_t}; centre dead-zone kept; release→0")
+
+    // Altitude strip pick: top/bottom extremes, yaw preserved.
+    let yaw_before = lk5.state.look.yaw_deg
+    st_send(mut lk5, sky.hud.Msg.StripPick(30.0, 8.0))
+    let strip_hi = lk5.state.look.pitch_deg
+    let strip_t = lk5.drag_target
+    st_send(mut lk5, sky.hud.Msg.StripPick(30.0, 160.0))
+    let strip_lo = lk5.state.look.pitch_deg
+    let yaw_kept = lk5.state.look.yaw_deg
+    st_send(mut lk5, sky.hud.Msg.PointerRelease)
+    add_check(mut out, "look facing strip pick",
+        strip_t == 3u8 && near(strip_hi, sky.model.PITCH_MAX_DEG, 1.0e-9) && near(strip_lo, sky.model.PITCH_MIN_DEG, 1.0e-9)
+        && near(yaw_kept, yaw_before, 1.0e-9) && lk5.drag_target == 0u8,
+        "top → ${f4v(strip_hi)}, bottom → ${f4v(strip_lo)}, yaw kept=${f4v(yaw_kept)}")
+
+    // Facing header copy.
+    let fh = sky.hud.facing_detail_text(sky.model.Look { yaw_deg: 90.0, pitch_deg: 26.0, fov_deg: 60.0 })
+    add_check(mut out, "look facing readout copy", fh == "90° E · 26°", "facing_detail_text=\"${fh}\"")
+}
+
+// ---------------------------------------------------------------- click-to-face
+
+priv fn st_click(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    // Sun: look 2° beside the Sun, pick at its projected point, click → face it,
+    // FOV preserved.
+    let cd = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    let dobs = cd.state.observer.lat_lon()
+    let sky0 = astro.sky_state(astro.Observer { lat_deg: cd.state.observer.lat_deg, lon_deg: cd.state.observer.lon_deg }, cd.state.time.jd)
+    let sun_az = sky0.sun.az_rad / astro.DEG
+    let sun_alt = sky0.sun.alt_rad / astro.DEG
+    cd.state = sky.model.reduce(cd.state.clone(), sky.model.Action.LookAt(sun_az + 2.0, sun_alt))
+    let v0 = view_for(cd.state, 1280.0, 880.0)
+    let f0 = sky.scene.body_field(dobs, cd.state.time.jd, cd.assets.comets, v0)
+    let sun_info = st_body_info(f0, "Sun")
+    let sun_ok = false
+    match sun_info {
+        .Some(info) => {
+            let sx = info.0
+            let sy = info.1
+            let pick_ok = false
+            match pick_target(cd.state, cd.assets, 1280.0, 880.0, sx, sy) {
+                .Some(t) => { pick_ok = near(t.0, sun_az, 0.02) && near(t.1, sun_alt, 0.02) }
+                .None => ()
+            }
+            st_send(mut cd, sky.hud.Msg.SkyDown(sx.to_f32(), sy.to_f32(), 5_000_000_000u64))
+            st_send(mut cd, sky.hud.Msg.SkyUp(sx.to_f32(), sy.to_f32(), 5_100_000_000u64))
+            sun_ok = pick_ok && near(cd.state.look.yaw_deg, sun_az, 0.02) && near(cd.state.look.pitch_deg, sun_alt, 0.02)
+                && cd.state.look.fov_deg == 78.0
+        }
+        .None => ()
+    }
+    add_check(mut out, "click face sun", sun_ok,
+        "pick + click → yaw ${f4v(cd.state.look.yaw_deg)} pitch ${f4v(cd.state.look.pitch_deg)} fov ${f4v(cd.state.look.fov_deg)}")
+
+    // Moon at night.
+    let cm = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    let nobs = cm.state.observer.lat_lon()
+    let sky1 = astro.sky_state(astro.Observer { lat_deg: cm.state.observer.lat_deg, lon_deg: cm.state.observer.lon_deg }, NIGHT_JD)
+    let moon_az = sky1.moon.az_rad / astro.DEG
+    let moon_alt = sky1.moon.alt_rad / astro.DEG
+    cm.state = sky.model.reduce(cm.state.clone(), sky.model.Action.LookAt(moon_az + 1.5, moon_alt))
+    let vm = view_for(cm.state, 1280.0, 880.0)
+    let fm = sky.scene.body_field(nobs, NIGHT_JD, cm.assets.comets, vm)
+    let moon_ok = false
+    match st_body_info(fm, "Moon") {
+        .Some(info) => {
+            let mx = info.0
+            let my = info.1
+            let pick_ok = false
+            match pick_target(cm.state, cm.assets, 1280.0, 880.0, mx, my) {
+                .Some(t) => { pick_ok = near(t.0, moon_az, 0.05) && near(t.1, moon_alt, 0.05) }
+                .None => ()
+            }
+            st_send(mut cm, sky.hud.Msg.SkyDown(mx.to_f32(), my.to_f32(), 5_200_000_000u64))
+            st_send(mut cm, sky.hud.Msg.SkyUp(mx.to_f32(), my.to_f32(), 5_300_000_000u64))
+            moon_ok = pick_ok && near(cm.state.look.yaw_deg, moon_az, 0.05) && near(cm.state.look.pitch_deg, moon_alt, 0.05)
+                && cm.state.look.fov_deg == 78.0
+        }
+        .None => ()
+    }
+    add_check(mut out, "click face moon", moon_ok,
+        "pick + click → yaw ${f4v(cm.state.look.yaw_deg)} pitch ${f4v(cm.state.look.pitch_deg)}")
+
+    // Planet (Mars, highest pick priority 4) at night.
+    let cp = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    let vp0 = view_for(cp.state, 1280.0, 880.0)
+    let fp0 = sky.scene.body_field(nobs, NIGHT_JD, cp.assets.comets, vp0)
+    let mars0 = st_body_info(fp0, "Mars")
+    let planet_ok = false
+    match mars0 {
+        .Some(info) => {
+            let mars_az = info.2
+            let mars_alt = info.3
+            cp.state = sky.model.reduce(cp.state.clone(), sky.model.Action.LookAt(mars_az + 1.5, mars_alt))
+            let vp1 = view_for(cp.state, 1280.0, 880.0)
+            let fp1 = sky.scene.body_field(nobs, NIGHT_JD, cp.assets.comets, vp1)
+            match st_body_info(fp1, "Mars") {
+                .Some(m) => {
+                    let pick_ok = false
+                    match pick_target(cp.state, cp.assets, 1280.0, 880.0, m.0, m.1) {
+                        .Some(t) => { pick_ok = near(t.0, mars_az, 0.05) && near(t.1, mars_alt, 0.05) }
+                        .None => ()
+                    }
+                    st_send(mut cp, sky.hud.Msg.SkyDown(m.0.to_f32(), m.1.to_f32(), 5_400_000_000u64))
+                    st_send(mut cp, sky.hud.Msg.SkyUp(m.0.to_f32(), m.1.to_f32(), 5_500_000_000u64))
+                    planet_ok = pick_ok && near(cp.state.look.yaw_deg, mars_az, 0.05)
+                        && near(cp.state.look.pitch_deg, mars_alt, 0.05) && cp.state.look.fov_deg == 78.0
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    add_check(mut out, "click face planet", planet_ok,
+        "Mars pick/click → yaw ${f4v(cp.state.look.yaw_deg)} pitch ${f4v(cp.state.look.pitch_deg)}")
+
+    // Constellation label at night (priority 3 > stars 1).
+    let cl = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    let lv = view_for(cl.state, 1280.0, 880.0)
+    let lf = sky.scene.body_field(nobs, NIGHT_JD, cl.assets.comets, lv)
+    let raw = sky.scene.constellation_labels(nobs, NIGHT_JD, lv, cl.assets.constellations)
+    let found = false
+    let lx = 0.0
+    let ly = 0.0
+    let laz = 0.0
+    let lalt = 0.0
+    for l in raw {
+        if found { break }
+        let w = l.name.len().to_f64() * 6.3
+        if !sky.hud.label_in_view(l.x, l.y, w, 13.0, 1280.0, 880.0, l.alt_deg) { continue }
+        let clear = true
+        for b in lf.bodies {
+            if b.visible {
+                let dx = b.x - l.x
+                let dy = b.y - l.y
+                if dx * dx + dy * dy < 40.0 * 40.0 { clear = false }
+            }
+        }
+        if !clear { continue }
+        match pick_target(cl.state, cl.assets, 1280.0, 880.0, l.x, l.y) {
+            .Some(t) => {
+                if near(t.0, l.az_deg, 1.0e-6) && near(t.1, l.alt_deg, 1.0e-6) {
+                    found = true
+                    lx = l.x
+                    ly = l.y
+                    laz = l.az_deg
+                    lalt = l.alt_deg
+                }
+            }
+            .None => ()
+        }
+    }
+    if found {
+        st_send(mut cl, sky.hud.Msg.SkyDown(lx.to_f32(), ly.to_f32(), 6_000_000_000u64))
+        st_send(mut cl, sky.hud.Msg.SkyUp(lx.to_f32(), ly.to_f32(), 6_100_000_000u64))
+    }
+    add_check(mut out, "click face label",
+        found && near(cl.state.look.yaw_deg, laz, 1.0e-6) && near(cl.state.look.pitch_deg, lalt, 1.0e-6)
+        && cl.state.look.fov_deg == 78.0,
+        "label pick/click found=${found} → yaw ${f4v(cl.state.look.yaw_deg)} pitch ${f4v(cl.state.look.pitch_deg)}")
+
+    // Star at night: lowest priority, pickable in open sky away from labels.
+    let cs = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    let sv = view_for(cs.state, 1280.0, 880.0)
+    let sf = sky.scene.body_field(nobs, NIGHT_JD, cs.assets.comets, sv)
+    let slabels = sky.scene.constellation_labels(nobs, NIGHT_JD, sv, cs.assets.constellations)
+    let stars = sky.scene.star_sprites_faded(nobs, NIGHT_JD, sv, cs.assets.catalog, 1.0)
+    let sfound = false
+    let sx0 = 0.0
+    let sy0 = 0.0
+    let saz = 0.0
+    let salt = 0.0
+    for s in stars {
+        if sfound { break }
+        if s.x < 60.0 || s.x > 1220.0 || s.y < 60.0 || s.y > 820.0 { continue }
+        let clear = true
+        for b in sf.bodies {
+            if b.visible {
+                let dx = b.x - s.x
+                let dy = b.y - s.y
+                if dx * dx + dy * dy < 30.0 * 30.0 { clear = false }
+            }
+        }
+        if !clear { continue }
+        for l in slabels {
+            let w = l.name.len().to_f64() * 6.3
+            if sky.hud.label_in_view(l.x, l.y, w, 13.0, 1280.0, 880.0, l.alt_deg) {
+                if std.f64.abs(s.x - l.x) <= w * 0.5 + 12.0 && std.f64.abs(s.y - l.y) <= 6.5 + 12.0 { clear = false }
+            }
+        }
+        if !clear { continue }
+        match pick_target(cs.state, cs.assets, 1280.0, 880.0, s.x, s.y) {
+            .Some(t) => {
+                let is_star = false
+                for q in stars {
+                    if q.az_deg == t.0 && q.alt_deg == t.1 {
+                        let dx = q.x - s.x
+                        let dy = q.y - s.y
+                        if dx * dx + dy * dy <= 12.0 * 12.0 { is_star = true }
+                    }
+                }
+                if is_star {
+                    sfound = true
+                    sx0 = s.x
+                    sy0 = s.y
+                    saz = t.0
+                    salt = t.1
+                }
+            }
+            .None => ()
+        }
+    }
+    if sfound {
+        st_send(mut cs, sky.hud.Msg.SkyDown(sx0.to_f32(), sy0.to_f32(), 7_000_000_000u64))
+        st_send(mut cs, sky.hud.Msg.SkyUp(sx0.to_f32(), sy0.to_f32(), 7_100_000_000u64))
+    }
+    add_check(mut out, "click face star",
+        sfound && near(cs.state.look.yaw_deg, saz, 1.0e-6) && near(cs.state.look.pitch_deg, salt, 1.0e-6)
+        && cs.state.look.fov_deg == 78.0,
+        "star pick/click found=${sfound} → yaw ${f4v(cs.state.look.yaw_deg)} pitch ${f4v(cs.state.look.pitch_deg)}")
+
+    // Priority table: planet 4 > moon/label 3 > sun/comet 2 > star 1.
+    let pp = pick_priority(.Planet("Mars".clone())) == PICK_PRIORITY_PLANET
+        && pick_priority(.Moon) == PICK_PRIORITY_MOON
+        && pick_priority(.Sun) == PICK_PRIORITY_SUN
+        && pick_priority(.Comet("C".clone())) == PICK_PRIORITY_COMET
+        && PICK_PRIORITY_PLANET > PICK_PRIORITY_MOON
+        && PICK_PRIORITY_MOON == PICK_PRIORITY_LABEL
+        && PICK_PRIORITY_MOON > PICK_PRIORITY_SUN
+        && PICK_PRIORITY_SUN == PICK_PRIORITY_COMET
+        && PICK_PRIORITY_COMET > PICK_PRIORITY_STAR
+    add_check(mut out, "click priority table", pp,
+        "planet 4 > moon/label 3 > sun/comet 2 > star 1 (overlay.pick_point ×1e6)")
+}
+
+// ---------------------------------------------------------------- readout
+
+priv fn st_readout_checks(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    let day = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    let daobs = astro.Observer { lat_deg: day.state.observer.lat_deg, lon_deg: day.state.observer.lon_deg }
+    let dsky = astro.sky_state(daobs, day.state.time.jd)
+    let d_up = constellation_up_count(day.state.observer.lat_lon(), day.state.time.jd, assets.constellations)
+    let rd = sky.hud.readout(day.state, d_up)
+    let day_ok = near(rd.sun_alt_deg, dsky.sun.alt_rad / astro.DEG, 1.0e-9)
+        && near(rd.sun_az_deg, dsky.sun.az_rad / astro.DEG, 1.0e-9)
+        && near(rd.moon_alt_deg, dsky.moon.alt_rad / astro.DEG, 1.0e-9)
+        && near(rd.moon_az_deg, dsky.moon.az_rad / astro.DEG, 1.0e-9)
+        && rd.sun_alt_text == sky.hud.fmt_deg(dsky.sun.alt_rad / astro.DEG)
+        && rd.sun_az_text == sky.hud.az_text(dsky.sun.az_rad / astro.DEG)
+        && rd.sun_phase == "day"
+        && rd.planets_text == "Mercury · Venus · Mars · Jupiter · Saturn · Uranus · Neptune"
+        && d_up == 29u64 && rd.constellation_text == "29 / 89"
+        && rd.eclipse_status == "none" && rd.eclipse_badge == "" && rd.coverage == 0.0
+        && rd.when_text == "2026-06-21 18:00 UTC" && rd.jd_text == sky.model.jd_label(DEFAULT_JD)
+        && rd.moon_illum_text == "49%" && rd.moon_elong_text == "88.9°"
+    add_check(mut out, "readout day vs astro", day_ok,
+        "Sun ${rd.sun_alt_text} ${rd.sun_az_text}, Moon ${rd.moon_alt_text}, phase ${rd.sun_phase}, ${rd.constellation_text}, planets 7")
+
+    let night = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    let naobs = astro.Observer { lat_deg: night.state.observer.lat_deg, lon_deg: night.state.observer.lon_deg }
+    let nsky = astro.sky_state(naobs, night.state.time.jd)
+    let n_up = constellation_up_count(night.state.observer.lat_lon(), night.state.time.jd, assets.constellations)
+    let rn = sky.hud.readout(night.state, n_up)
+    let night_ok = near(rn.sun_alt_deg, nsky.sun.alt_rad / astro.DEG, 1.0e-9)
+        && near(rn.sun_az_deg, nsky.sun.az_rad / astro.DEG, 1.0e-9)
+        && near(rn.moon_alt_deg, nsky.moon.alt_rad / astro.DEG, 1.0e-9)
+        && near(rn.moon_az_deg, nsky.moon.az_rad / astro.DEG, 1.0e-9)
+        && rn.sun_phase == "night" && rn.sun_alt_text == "-71.4°" && rn.sun_az_text == "8.3° N"
+        && rn.planets_text == "Mars · Jupiter · Saturn · Uranus"
+        && rn.moon_illum_text == "88%" && rn.moon_elong_text == "139.6°"
+        && rn.eclipse_status == "none" && rn.eclipse_badge == ""
+        && rn.when_text == "2026-12-21 06:00 UTC" && rn.constellation_text == "29 / 89"
+    add_check(mut out, "readout night vs astro", night_ok,
+        "Sun ${rn.sun_alt_text} ${rn.sun_az_text}, phase ${rn.sun_phase}, planets \"${rn.planets_text}\", illum ${rn.moon_illum_text}, elong ${rn.moon_elong_text}")
+
+    // DAYLIGHT OFF badge: truth of display flag while Sun numbers stay true.
+    let off = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    st_send(mut off, sky.hud.Msg.ToggleLayer(.Daylight))
+    let ro = st_readout(off)
+    let badge_expect = "DAYLIGHT OFF — The Sun is up (71.5°) and still drawn; the sky behind it is drawn as night so the stars show. Time and readout are unchanged."
+    add_check(mut out, "readout daylight off badge",
+        ro.sun_phase == "night" && ro.sun_alt_deg > 0.0 && ro.eclipse_status == "none" && ro.eclipse_badge == badge_expect,
+        "phase=${ro.sun_phase} true_sun_alt=${f4v(ro.sun_alt_deg)} badge=${badge_expect}")
+}
+
+// ---------------------------------------------------------------- eclipses
+
+priv fn st_eclipses(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    // None status at ordinary instants.
+    let day = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    let night = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    let r_d = st_readout(day)
+    let r_n = st_readout(night)
+    add_check(mut out, "eclipse status none",
+        r_d.eclipse_status == "none" && r_n.eclipse_status == "none" && r_d.coverage == 0.0 && r_n.coverage == 0.0,
+        "day=${r_d.eclipse_status} night=${r_n.eclipse_status} coverage=0")
+
+    // 2024-04-08 18:42 UTC: Dallas totality (set observer + jd).
+    let apr = astro.jd_from_unix_s(1712601720.0)
+    let ds = sky.model.State.default(apr)
+    ds.observer = sky.model.Observer { name: "Dallas", lat_deg: 32.7767, lon_deg: -96.7970, zone: "" }
+    ds.time = sky.model.SkyTime { jd: apr, playing: false, speed: 1.0 }
+    let rd = sky.hud.readout(ds, 29u64)
+    let dallas_ok = rd.eclipse_status == "total solar" && rd.sun_phase == "totality"
+        && rd.eclipse_badge == "TOTAL SOLAR ECLIPSE — Totality in progress at this location."
+        && rd.coverage > 0.9
+    add_check(mut out, "eclipse Dallas total", dallas_ok,
+        "status=${rd.eclipse_status} phase=${rd.sun_phase} coverage=${f4v(rd.coverage)}")
+
+    // Same instant at Chicago: deep partial.
+    let cs = sky.model.State.default(apr)
+    cs.time = sky.model.SkyTime { jd: apr, playing: false, speed: 1.0 }
+    let rc = sky.hud.readout(cs, 29u64)
+    let chi_ok = rc.eclipse_status == "partial solar" && rc.sun_phase == "eclipse"
+        && rc.eclipse_badge.starts_with("PARTIAL SOLAR ECLIPSE — ")
+        && rc.eclipse_badge.ends_with("% of the Sun's disc covered.")
+        && rc.coverage > 0.5 && rc.coverage < 0.7
+    add_check(mut out, "eclipse Chicago partial", chi_ok,
+        "status=${rc.eclipse_status} badge=${rc.eclipse_badge} coverage=${f4v(rc.coverage)}")
+
+    // SHOW NEXT ECLIPSE: jd jump, paused, faces Sun, note stored, status live.
+    let ec = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    let was_playing = ec.state.time.playing
+    st_send(mut ec, sky.hud.Msg.NextEclipse)
+    let eobs = astro.Observer { lat_deg: ec.state.observer.lat_deg, lon_deg: ec.state.observer.lon_deg }
+    let hit = sky.hud.find_next_solar_eclipse(eobs, NIGHT_JD, sky.hud.ECLIPSE_SEARCH_DAYS)
+    let next_ok = false
+    match hit {
+        .Some(h) => {
+            let re = st_readout(ec)
+            next_ok = was_playing && near(ec.state.time.jd, h.jd, 1.0e-9) && !ec.state.time.playing
+                && near(ec.state.look.yaw_deg, h.sun_az_deg, 0.05)
+                && near(ec.state.look.pitch_deg, h.sun_alt_deg, 0.05)
+                && ec.hud.next_eclipse_note == sky.hud.eclipse_note(h)
+                && ec.hud.next_eclipse_note.contains(" · ")
+                && re.eclipse_status != "none"
+        }
+        .None => ()
+    }
+    add_check(mut out, "eclipse next flow", next_ok,
+        "jd=${f4v(ec.state.time.jd)} playing=${bool_s(ec.state.time.playing)} note=\"${ec.hud.next_eclipse_note}\" yaw=${f4v(ec.state.look.yaw_deg)} pitch=${f4v(ec.state.look.pitch_deg)}")
+
+    // Bounded search misses inside a 1-day window; constant copy intact.
+    let none_hit = sky.hud.find_next_solar_eclipse(eobs, NIGHT_JD, 1.0) is .None
+    add_check(mut out, "eclipse bounded none",
+        none_hit && sky.hud.ECLIPSE_NONE_TEXT == "none within 3.3 years",
+        "1-day window → None; ECLIPSE_NONE_TEXT=\"${sky.hud.ECLIPSE_NONE_TEXT}\"")
+}
+
+// ---------------------------------------------------------------- labels
+
+priv fn st_labels(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) {
+    let _ = cfg
+    let _ = assets
+    // Daylight fade formula values.
+    let a_day = sky.hud.constellation_label_alpha(71.5, 0.0, true)
+    let a_night = sky.hud.constellation_label_alpha(-71.4, 0.0, true)
+    let a_off = sky.hud.constellation_label_alpha(-71.4, 0.0, false)
+    let a_mid = sky.hud.constellation_label_alpha(-0.05, 0.0, true)
+    let a_cov = sky.hud.constellation_label_alpha(-0.05, 0.25, true)
+    add_check(mut out, "label daylight fade",
+        a_day == 0.05 && a_night == 1.0 && a_off == 1.0 && near(a_mid, 0.04 / 0.14, 1.0e-9)
+        && near(a_cov, 0.04 / 0.14 + 0.375, 1.0e-9),
+        "day=${f4v(a_day)} night=${f4v(a_night)} daylight_off=${f4v(a_off)} mid=${f4v(a_mid)} cov=${f4v(a_cov)}")
+
+    // Viewport + altitude cull (0.02 rad floor = 1.146°, 1 px margin).
+    let in_ok = !sky.hud.label_in_view(640.0, 440.0, 60.0, 13.0, 1280.0, 880.0, 0.5)
+        && sky.hud.label_in_view(640.0, 440.0, 60.0, 13.0, 1280.0, 880.0, 9.7)
+        && !sky.hud.label_in_view(20.9, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+        && sky.hud.label_in_view(21.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+        && !sky.hud.label_in_view(1270.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+        && !sky.hud.label_in_view(640.0, 7.4, 60.0, 13.0, 1280.0, 880.0, 9.7)
+        && sky.hud.label_in_view(640.0, 7.5, 60.0, 13.0, 1280.0, 880.0, 9.7)
+    add_check(mut out, "label in view cull", in_ok,
+        "alt 0.5° hidden, 9.7° shown; 1 px viewport margins at x=21/1270, y=7.5")
+
+    // Declutter priority (earlier wins), obstacle drop, HUD obstacle growth.
+    let labels = Vec.with_capacity<sky.hud.HudLabel>(5)
+    labels.push(sky.hud.HudLabel { name: "A".clone(), x: 100.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 10.0 })
+    labels.push(sky.hud.HudLabel { name: "B".clone(), x: 112.0, y: 104.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 12.0 })
+    labels.push(sky.hud.HudLabel { name: "C".clone(), x: 300.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 40.0 })
+    labels.push(sky.hud.HudLabel { name: "D".clone(), x: 500.0, y: 300.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 80.0 })
+    labels.push(sky.hud.HudLabel { name: "E".clone(), x: 620.0, y: 500.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 90.0 })
+    let obstacles = Vec.with_capacity<geom.Rect>(1)
+    obstacles.push(geom.Rect.new(580.0, 460.0, 120.0, 100.0))
+    let kept = sky.hud.declutter_labels(labels.view_of(), obstacles.view_of(), 2.0)
+    let decl_ok = kept.len() == 3u64 && kept[0u64] == 0u64 && kept[1u64] == 2u64 && kept[2u64] == 3u64
+    let ui = sky.hud.HudUi.new(sky.model.State.default(DEFAULT_JD).observer)
+    let closed_h = sky.hud.hud_obstacles(ui, 1280.0, 880.0)
+    let ui_open = sky.hud.HudUi.new(sky.model.State.default(DEFAULT_JD).observer)
+    ui_open.sky_open = true
+    ui_open.layers_open = true
+    let open_h = sky.hud.hud_obstacles(ui_open, 1280.0, 880.0)
+    let obst_ok = closed_h.len() == 5u64 && open_h.len() == 5u64 && open_h[4u64].h > closed_h[4u64].h
+    add_check(mut out, "label declutter priority", decl_ok && obst_ok,
+        "kept=${kept.len()} [${kept[0u64]}, ${kept[1u64]}, ${kept[2u64]}] (overlap A>B, obstacle D dropped); HUD obstacle h grows with panels")
+}
+
+// ---------------------------------------------------------------- store / gauge / invariants
+
+priv fn st_store(mut out: Vec<CheckResult>, store_dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    let ns = t.ns
+    let base = std.path.join(store_dir.clone(), "selftest-places-${ns}")
+    // Missing dir/file loads as empty list.
+    let miss_ok = try {
+        sky.data.load_saved_places(base.clone())?.len() == 0u64
+    } catch { _ => false }
+    add_check(mut out, "store missing loads empty", miss_ok, "missing ${base}/saved_places.json → []")
+
+    let rt_dir = std.path.join(store_dir.clone(), "selftest-places-rt-${ns}")
+    let rt_ok = st_store_roundtrip(rt_dir.clone())
+    add_check(mut out, "store saved places round trip", rt_ok,
+        "save 2 → load 2 → overwrite 1 → one file (${rt_dir})")
+
+    // Corrupt JSON -> typed BadJson; tolerant wrapper -> empty.
+    let bad_dir = std.path.join(store_dir.clone(), "selftest-places-bad-${ns}")
+    let corrupt_ok = false
+    let made = try {
+        sky.data.save_saved_places(bad_dir.clone(), Vec.new<sky.model.SavedPlace>())?
+        true
+    } catch { _ => false }
+    if made {
+        let wrote = try {
+            std.sys.Fs.write(sky.data.saved_places_path(bad_dir.clone()), std.bytes.of_str("{not valid json"))?
+            true
+        } catch { _ => false }
+        if wrote {
+            let typed = try {
+                let _ps = sky.data.load_saved_places(bad_dir.clone())?
+                false
+            } catch {
+                sky.data.StoreError.BadJson => true,
+                sky.data.StoreError.Io => false
+            }
+            let lenient = sky.data.load_saved_places_or_empty(bad_dir.clone())
+            corrupt_ok = typed && lenient.len() == 0u64 && sky.data.StoreError.message(.BadJson) == "saved places file is not valid JSON"
+        }
+    }
+    add_check(mut out, "store corrupt json", corrupt_ok, "load → BadJson; load_or_empty → []; message copy")
+}
+
+priv fn st_gauges(mut out: Vec<CheckResult>) {
+    let dial = gauge.dial(sky.hud.dial_spec(135.0))
+    let dplan = sky.hud.plan_gauge(gauge.dial(sky.hud.dial_spec(135.0)))
+    let tip = gauge.point_at(84.0, 84.0, 78.0 * 0.56, 135.0)
+    let caps_ok = dplan.chunks.len() >= 1u64 && dplan.poly_count == 1u64 && dplan.seg_count > 100u64
+    for ch in dplan.chunks.view_of() {
+        if ch.segs.len() > 256u64 || ch.polys.len() > 128u64 { caps_ok = false }
+    }
+    let p0 = dplan.chunks[0u64].polys[0u64]
+    let tip_ok = p0.pts.len() == 3u64 && near(p0.pts[0u64].x, tip.x, 0.5) && near(p0.pts[0u64].y, tip.y, 0.5)
+    add_check(mut out, "gauge dial plan caps",
+        caps_ok && tip_ok && dial.texts.len() == 8u64 && dial.texts[0u64].text == "N" && dial.texts[2u64].text == "E",
+        "segs=${dplan.seg_count} polys=${dplan.poly_count} chunks=${dplan.chunks.len()} ≤256/≤128; 8 labels; needle tip at 135°")
+
+    let strip = gauge.strip(sky.hud.strip_spec(0.0))
+    let splan = sky.hud.plan_gauge(gauge.strip(sky.hud.strip_spec(0.0)))
+    let s_caps = splan.poly_count == 1u64 && splan.seg_count > 20u64
+    for ch in splan.chunks.view_of() {
+        if ch.segs.len() > 256u64 || ch.polys.len() > 128u64 { s_caps = false }
+    }
+    add_check(mut out, "gauge strip plan caps",
+        s_caps && strip.texts.len() == 7u64 && strip.texts[0u64].text == "-17°" && strip.texts[6u64].text == "89°",
+        "segs=${splan.seg_count} polys=${splan.poly_count} chunks=${splan.chunks.len()} ≤256/≤128; labels -17°..89°")
+
+    // Synthetic over-cap gauge splits into canvas-safe chunks.
+    let strokes = Vec.with_capacity<gauge.Stroke>(300)
+    let i = 0u64
+    while i < 300u64 {
+        let pts = Vec.with_capacity<gauge.Pt>(2)
+        pts.push(gauge.Pt.new(0.0, 0.0))
+        pts.push(gauge.Pt.new(1.0, 1.0))
+        strokes.push(gauge.Stroke { pts: pts, width_px: 1.0, rgb: gauge.Rgb.new(0.5, 0.5, 0.5), alpha: 1.0 })
+        i += 1u64
+    }
+    let tris = Vec.with_capacity<gauge.Poly>(130)
+    let j = 0u64
+    while j < 130u64 {
+        let pts = Vec.with_capacity<gauge.Pt>(3)
+        pts.push(gauge.Pt.new(0.0, 0.0))
+        pts.push(gauge.Pt.new(2.0, 0.0))
+        pts.push(gauge.Pt.new(1.0, 2.0))
+        tris.push(gauge.Poly { pts: pts, rgb: gauge.Rgb.new(0.2, 0.3, 0.4), alpha: 1.0 })
+        j += 1u64
+    }
+    let big = gauge.Gauge { strokes: strokes, polys: tris, texts: Vec.new<gauge.Text>() }
+    let bplan = sky.hud.plan_gauge(big)
+    let b_caps = bplan.seg_count == 300u64 && bplan.poly_count == 130u64 && bplan.chunks.len() == 3u64
+    for ch in bplan.chunks.view_of() {
+        if ch.segs.len() > 256u64 || ch.polys.len() > 128u64 { b_caps = false }
+    }
+    add_check(mut out, "gauge over-cap chunk split", b_caps,
+        "300 strokes/130 tris → ${bplan.chunks.len()} chunks (${bplan.chunks[0u64].segs.len()}/${bplan.chunks[1u64].segs.len()}/${bplan.chunks[2u64].segs.len()} segs)")
+}
+
+priv fn st_invariants(mut out: Vec<CheckResult>, assets: sky.data.Assets) {
+    let st = sky.model.State.default(DEFAULT_JD)
+    let view = view_for(st, 1280.0, 880.0)
+    let f1 = build_frame(st, view, assets.clone(), st.layers)
+    let f2 = build_frame(st, view, assets.clone(), st.layers)
+    add_check(mut out, "render determinism",
+        f1.stats == f2.stats && tri_checksum(f1.tris) == tri_checksum(f2.tris) && f1.stats.total_tris == 1625u64,
+        "two builds: total_tris=${f1.stats.total_tris} checksum=${tri_checksum(f1.tris)}")
+
+    let a = build_scene(st, view, assets.clone(), st.layers)
+    let off = sky.model.Layers { lines: false, names: false, planets: false, comets: false, daylight: false, terrain: false, osm: false, horizon: false }
+    let b = build_scene(st, view, assets, off)
+    let inv_ok = a.sun_alt_deg == b.sun_alt_deg && a.sun_az_deg == b.sun_az_deg && a.coverage == b.coverage
+        && a.bodies.len() == b.bodies.len()
+    let i = 0u64
+    while i < a.bodies.len() && i < b.bodies.len() {
+        if a.bodies[i].alt_deg != b.bodies[i].alt_deg || a.bodies[i].az_deg != b.bodies[i].az_deg || a.bodies[i].name != b.bodies[i].name {
+            inv_ok = false
+        }
+        i += 1u64
+    }
+    add_check(mut out, "layers never change astronomy", inv_ok,
+        "all 8 toggles off: Sun ${f4v(b.sun_alt_deg)}/${f4v(b.sun_az_deg)}, coverage ${f4v(b.coverage)}, ${b.bodies.len()} bodies identical")
+}
+
+// ---------------------------------------------------------------- entry point
+
+/// Run every selftest check. Pure with respect to the UI (no window); needs
+/// only Fs/Clock/Process for message-driven data loads and the saved-places
+/// store. The headless window render is done by main's `SKY_QA=selftest`.
+pub fn run_selftest(
+    assets: sky.data.Assets,
+    store_dir: str,
+    fixtures_dir: Option<str>
+) -> SelftestReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let out = Vec.with_capacity<CheckResult>(64)
+    let cfg = DataConfig { store_dir: store_dir.clone(), fixtures_dir: fixtures_dir.clone(), allow_network: false }
+
+    // Seed the cache from committed fixtures (OSM Overpass + terrarium tiles)
+    // once so the OSM/horizon layer checks can load Ready offline.
+    let seeded = false
+    let tiles = 0u64
+    let fixture_err = "".clone()
+    if fixtures_dir is .Some(fdir) {
+        let cache_root = sky.data.cache_dir(store_dir.clone())
+        let center = sky.model.State.default(DEFAULT_JD).observer.lat_lon()
+        let seed = sky.data.seed_fixture_cache(cache_root, fdir.clone(), center, sky.data.OSM_RADIUS_M, sky.data.TerrainOptions.default())
+        seeded = seed.osm_seeded
+        tiles = seed.tiles_seeded
+    } else {
+        fixture_err = "no fixtures dir provided".clone()
+    }
+    let _ = fixture_err
+
+    st_presets(mut out, assets.clone(), cfg.clone())
+    st_observer(mut out, assets.clone(), cfg.clone())
+    st_layers(mut out, assets.clone(), cfg.clone(), store_dir.clone())
+    st_time(mut out, assets.clone(), cfg.clone())
+    st_look(mut out, assets.clone(), cfg.clone())
+    st_click(mut out, assets.clone(), cfg.clone())
+    st_readout_checks(mut out, assets.clone(), cfg.clone())
+    st_eclipses(mut out, assets.clone(), cfg.clone())
+    st_labels(mut out, assets.clone(), cfg.clone())
+    st_store(mut out, store_dir.clone())
+    st_gauges(mut out)
+    st_invariants(mut out, assets.clone())
+
+    // Fixture-seeding summary as a check: proves the fixture cache was
+    // populated (OSM body + 9 tiles) when run with fixtures.
+    let fix_ok = false
+    if fixtures_dir is .Some(_) {
+        fix_ok = seeded && tiles == 9u64
+    }
+    let mut_fix_note = "".clone()
+    if !fix_ok { mut_fix_note = " (fixtures_dir missing or incomplete)".clone() }
+    add_check(mut out, "fixtures seeded",
+        fix_ok,
+        "osm_seeded=${bool_s(seeded)} tiles=${tiles}/9${mut_fix_note}")
+
+    SelftestReport { checks: out }
+}

@@ -46,7 +46,59 @@ status strings, loads only on layer toggles (never at boot), renders the
 real-horizon curtain and OSM structures unlit in paint order `… → ridge →
 horizon → osm`; committed synthetic fixtures + fixture-driven capture
 `tests/fixtures/phase3/chicago_osm_horizon.png` and network-denied QA run
-(`tests/fixtures/phase3/NOTES.md`). Tests: `tests/p3_data_tests.blood` (12 new,
-42 total). Phase 4 (HUD/input/controls) remains. See plan
-`~/.hermes/plans/2026-12-25_142512-wave4-skiesabove-app.md` and
-`packages/sky.data/README.md` / `packages/sky.app/README.md`.
+(`tests/fixtures/phase3/NOTES.md`).
+
+**Phase 4 is done** (4a HUD + 4b QA):
+
+- `sky.hud` full HUD (title, facing dial + altitude strip on Plasma `gauge`
+  canvases, observer panel, time dock, sky-state panel with eclipse search,
+  layers drawer, constellation labels, status/credits strip). Phase 4b fixed
+  the Observer panel lat/lon rows to magnitude + hemisphere (`41.88° N`,
+  `87.63° W`; zero renders `N`/`E`) via `sky.hud.coord_component_text`, shared
+  with the title readout; `tests/fixtures/phase4/hud_{day,night}.png` and their
+  hashes in `tests/fixtures/phase4/NOTES.md` were regenerated. Phase-2/3
+  captures stay byte-identical.
+- **Selftest** (`sky.app.run_selftest`, 57 named checks) covers presets,
+  observer drafts/APPLY/clamps, all 8 layer toggles (state + render tri deltas,
+  fixture-backed OSM/horizon, offline failures), time controls/tick math/NOW/
+  ±1d/UTC formatting, look drag/keys/wheel/FOV bounds, cardinal snaps, dial +
+  strip picks, click-to-face Sun/Moon/planet/label/star + priority table,
+  sky-state readout vs `astro`, eclipse flows, label fade/cull/declutter,
+  saved-places store, gauge plan caps, determinism and layers-never-change-
+  astronomy. Run `SKY_QA=selftest` (see `packages/sky.app/README.md`).
+- **Scripted QA driver** (`sky.app.parse_script`/`qa_apply`/`qa_new`):
+  line-oriented `msg` / `expect` / `capture` scripting through the real
+  `on_msg` path; example `tests/fixtures/phase4/qa/qa_day_night.script`
+  (50 assertions + capture). Stateful `msg` verbs require `SKY_STORE_DIR` or
+  `SKY_DATA_FIXTURES`.
+- **Golden capture matrix**: 6 deterministic HUD-on headless frames (day / dusk
+  / night × 1280×880 / 1024×768) under `tests/fixtures/phase4/matrix/` with
+  Plasma `golden` thresholds + `report.json` (all PASS, mean_rgb=0 /
+  changed_fraction=0, byte-identical re-capture). `SKY_QA_MATRIX=1`
+  regenerates/compares all six in one run; `SKY_MATRIX_OUT` selects a fresh
+  capture dir. Dusk instant JD `2461213.576388889` (2026-06-22 01:50 UTC, Sun
+  −3.996° at Chicago).
+- Tests: `tests/p4b_qa_tests.blood` (10 new, **65 total**). Evidence and
+  provenance: `tests/fixtures/phase4/NOTES.md` and
+  `tests/fixtures/phase4/matrix/NOTES.md`.
+
+## QA / env hooks (all in `sky.app.main`)
+
+| Env | Purpose |
+| --- | --- |
+| `SKY_QA=selftest` | headless HUD render + 57 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 |
+| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
+| `SKY_QA_MATRIX=1` | capture/compare the 6-frame golden matrix (`golden` thresholds + `report.json`); optional `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>` |
+| `SKY_HUD=1` | enable the HUD overlay on captures (interactive runs default on; captures default off) |
+| `SKY_HUD_PANELS=sky,layers` | open right-column panels on captures (`sky`, `layers`, `all`, `none`) |
+| `SKY_CAPTURE_PNG=<path>` | headless `golden.capture_png` capture; optional `SKY_CAPTURE_JD=<jd>`, `SKY_CAPTURE_SIZE=WxH` |
+| `SKY_BENCH=1` | CPU bench for day/night frames (`SKY_BENCH_ITERS=<n>`) |
+| `SKY_LAYERS=osm,horizon,…` | initial layers ON at startup (loads on demand) |
+| `SKY_DATA_FIXTURES=<dir>` | seed fixture cache from committed Overpass/terrarium files (forces offline) |
+| `SKY_OFFLINE=1` | deny network transport (cache-only) |
+| `SKY_STORE_DIR=<dir>` | store/cache/app-support override |
+| `SKY_ASSETS_DIR=<dir>` / `SKY_JD=<jd>` | asset dir (default `data/assets`) / interactive start instant |
+
+See `packages/sky.app/README.md` for the full QA section and
+`~/.hermes/plans/2026-12-25_142512-wave4-skiesabove-app.md` for the plan and
+execution record. `packages/sky.data/README.md` documents the data layer.

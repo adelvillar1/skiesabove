@@ -1,0 +1,748 @@
+/// Line-oriented scripted QA driver for `sky.app`.
+///
+/// Format (one statement per line, `#` comment lines and blank lines ignored):
+///
+///   msg <verb> [args...]        drive the real app update path (`on_msg` /
+///                               deterministic model actions)
+///   expect <field> [args...]    assert app state / sky readout (PASS/FAIL row)
+///   capture <path.png>          render the current frame headlessly and save
+///                               it with `golden.capture_png` (handled by main)
+///
+/// Message verbs (`msg`):
+///   snap <deg>             cardinal/heading snap (N/E/S/W = 0/90/180/270)
+///   pan <dyaw> <dpitch>    arrow-key look step in degrees
+///   wheel <dy>             wheel zoom delta (FOV += dy * 0.05, clamp 20..110)
+///   look <yaw> <pitch>     set the look directly (keeps FOV)
+///   set_jd <jd>            set the instant keeping playback state
+///   toggle <layer>         lines|names|planets|comets|daylight|terrain|osm|horizon
+///   preset <index>         preset select (0..9)
+///   draft_lat <deg>        set the lat draft (clamped to +-89.5)
+///   draft_lon <deg>        set the lon draft (clamped to +-180)
+///   nudge_lat <d>          lat draft stepper (+-1 / +-0.1)
+///   nudge_lon <d>          lon draft stepper
+///   apply                  APPLY observer drafts (creates a Custom observer)
+///   toggle_playing         PAUSE/PLAY
+///   speed <x>             1 / 60 / 600 (other values ignored by the model)
+///   tod <minutes>         time-of-day slider UTC minutes (0..1439)
+///   shift_day <days>      -1d / +1d buttons (signed integer)
+///   click <x> <y>         press+release at a point (click-to-face)
+///   drag <x1> <y1> <x2> <y2>  drag-look gesture (press, move, release)
+///   dial <x> <y>          facing-dial pointer pick (local dial pixels)
+///   strip <x> <y>         altitude-strip pointer pick
+///   release               pointer release
+///   toggle_sky / toggle_layers / toggle_preset / close_preset / pick_map
+///   eclipse               SHOW NEXT ECLIPSE
+///   advance <dt_s>        deterministic playback tick (synthetic clock)
+///   now_ms <unix_ms>      NOW at a fixed epoch-millisecond stamp
+///   now / tick            wall-clock NOW / Tick through the update path
+///
+/// Expect fields (`expect`):
+///   yaw|pitch|fov|jd|lat|lon|draft_lat|draft_lon|sun_alt|sun_az|moon_alt|
+///   moon_az|coverage <value> [tol]
+///   speed <x>; tris <n>
+///   playing|sky_open|layers_open|preset_open on|off
+///   layer <name> on|off
+///   observer|facing|sun_phase|sun_alt_text|sun_az_text|planets|constellations|
+///   when|jd_label|eclipse_status|eclipse_note|eclipse_badge|moon_illum|
+///   moon_elong|status_osm|status_horizon <rest of line>
+///
+/// Stateful `msg` verbs honour the same update function as the interactive
+/// Runner; main refuses `SKY_QA_SCRIPT` unless `SKY_STORE_DIR` or
+/// `SKY_DATA_FIXTURES` is set so QA scripts never touch the real app store.
+namespace sky.app
+
+/// One scripted app action.
+@derive(Copy)
+pub enum QaAction {
+    Msg(sky.hud.Msg)
+    SetJd(f64)
+    LookAt(f64, f64)
+    DraftLat(f64)
+    DraftLon(f64)
+    Click(f32, f32)
+    Drag(f32, f32, f32, f32)
+    Advance(f64)
+    NowMs(f64)
+}
+
+/// Text-valued `expect` fields (exact string compare).
+@derive(Copy, Eq)
+pub enum QaTextField {
+    Observer,
+    Facing,
+    SunPhase,
+    SunAltText,
+    SunAzText,
+    Planets,
+    Constellations,
+    When,
+    JdLabel,
+    EclipseStatus,
+    EclipseNote,
+    EclipseBadge,
+    MoonIllum,
+    MoonElong,
+    StatusOsm,
+    StatusHorizon
+}
+
+/// One scripted assertion.
+pub enum QaExpect {
+    Yaw(f64, f64),
+    Pitch(f64, f64),
+    Fov(f64, f64),
+    Jd(f64, f64),
+    Lat(f64, f64),
+    Lon(f64, f64),
+    DraftLat(f64, f64),
+    DraftLon(f64, f64),
+    SunAlt(f64, f64),
+    SunAz(f64, f64),
+    MoonAlt(f64, f64),
+    MoonAz(f64, f64),
+    Coverage(f64, f64),
+    Speed(f64),
+    Tris(u64),
+    Playing(bool),
+    SkyOpen(bool),
+    LayersOpen(bool),
+    PresetOpen(bool),
+    Layer(sky.model.Layer, bool),
+    Text(QaTextField, str)
+}
+
+/// Statement kind.
+pub enum QaStepKind {
+    Action(QaAction)
+    Expect(QaExpect)
+    Capture(str)
+}
+
+/// One parsed statement with its source line (1-based).
+pub struct QaStep {
+    pub line: u64
+    pub kind: QaStepKind
+}
+
+/// Parse error for one source line.
+pub struct QaError {
+    pub line: u64,
+    pub message: str
+}
+
+/// Parsed script: valid steps in order plus any per-line errors.
+pub struct QaScript {
+    pub steps: Vec<QaStep>,
+    pub errors: Vec<QaError>
+}
+
+/// One scripted run's state: the live app, a deterministic synthetic clock
+/// stamp for click/tick gestures, and accumulated results.
+pub struct QaRunner {
+    pub app: AppState
+    pub now_ns: u64
+    pub results: Vec<QaResult>
+    pub passed: u64,
+    pub failed: u64
+}
+
+/// Result of one statement.
+pub struct QaResult {
+    pub line: u64,
+    pub ok: bool,
+    pub detail: str
+}
+
+/// What the caller must do for a step (capture needs a headless window).
+pub enum QaApply {
+    Done
+    Capture { path: str }
+}
+
+/// Synthetic clock origin for QA scripts (5 s in ns; `qa_new` seeds
+/// `app.last_tick_ns` with it so the first `advance` moves the clock instead
+/// of only seeding it).
+pub const QA_CLOCK_START_NS: u64 = 5_000_000_000u64
+
+// ---------------------------------------------------------------- parsing helpers
+
+priv fn add_error(mut errors: Vec<QaError>, line: u64, message: str) {
+    errors.push(QaError { line: line, message: message.clone() })
+}
+
+priv fn parse_f64(tok: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(tok)?) } catch { _ => .None }
+}
+
+priv fn parse_u64(tok: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(tok)?) } catch { _ => .None }
+}
+
+priv fn parse_bool(tok: str) -> Option<bool> {
+    if tok == "on" || tok == "true" || tok == "1" { return .Some(true) }
+    if tok == "off" || tok == "false" || tok == "0" { return .Some(false) }
+    .None
+}
+
+pub fn parse_layer_name(tok: str) -> Option<sky.model.Layer> {
+    if tok == "lines" { return .Some(.Lines) }
+    if tok == "names" { return .Some(.Names) }
+    if tok == "planets" { return .Some(.Planets) }
+    if tok == "comets" { return .Some(.Comets) }
+    if tok == "daylight" { return .Some(.Daylight) }
+    if tok == "terrain" { return .Some(.Terrain) }
+    if tok == "osm" { return .Some(.Osm) }
+    if tok == "horizon" { return .Some(.Horizon) }
+    .None
+}
+
+priv fn words(line: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(8)
+    for part in line.split(" ") {
+        let w = part.trim()
+        if w.len() > 0u64 { out.push(w.clone()) }
+    }
+    out
+}
+
+priv fn rest_from(ws: [str], start: u64) -> str {
+    let out = "".clone()
+    let i = start
+    while i < ws.len() {
+        if i > start { std.text.push(mut out, " ") }
+        std.text.push(mut out, ws[i])
+        i += 1u64
+    }
+    out
+}
+
+/// Split `<field> <value> [tol]` into `(value, tol)` or `.None` for a bad
+/// number/arity. Default tolerance when omitted: `1e-6`.
+priv fn expect_num(ws: [str], default_tol: f64) -> Option<(f64, f64)> {
+    if ws.len() < 3u64 || ws.len() > 4u64 { return .None }
+    let v = parse_f64(ws[2u64]) ?? return .None
+    let tol = if ws.len() == 4u64 {
+        parse_f64(ws[3u64]) ?? return .None
+    } else {
+        default_tol
+    }
+    .Some((v, tol))
+}
+
+// ---------------------------------------------------------------- msg parsing
+
+priv fn parse_msg(ws: [str]) -> Option<QaAction> {
+    if ws.len() < 2u64 { return .None }
+    let verb = ws[1u64]
+    if verb == "snap" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.SnapHeading(v)))
+    }
+    if verb == "pan" {
+        if ws.len() != 4u64 { return .None }
+        let a = parse_f64(ws[2u64]) ?? return .None
+        let b = parse_f64(ws[3u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.PanKey(a, b)))
+    }
+    if verb == "wheel" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.Wheel(v.to_f32())))
+    }
+    if verb == "look" {
+        if ws.len() != 4u64 { return .None }
+        let a = parse_f64(ws[2u64]) ?? return .None
+        let b = parse_f64(ws[3u64]) ?? return .None
+        return .Some(QaAction.LookAt(a, b))
+    }
+    if verb == "set_jd" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.SetJd(v))
+    }
+    if verb == "toggle" {
+        if ws.len() != 3u64 { return .None }
+        match parse_layer_name(ws[2u64]) {
+            .Some(l) => return .Some(QaAction.Msg(sky.hud.Msg.ToggleLayer(l))),
+            .None => return .None
+        }
+    }
+    if verb == "preset" {
+        if ws.len() != 3u64 { return .None }
+        let i = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.SetPreset(i)))
+    }
+    if verb == "draft_lat" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.DraftLat(v))
+    }
+    if verb == "draft_lon" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.DraftLon(v))
+    }
+    if verb == "nudge_lat" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.NudgeLat(v)))
+    }
+    if verb == "nudge_lon" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.NudgeLon(v)))
+    }
+    if verb == "apply" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ApplyObserver))
+    }
+    if verb == "toggle_playing" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.TogglePlaying))
+    }
+    if verb == "speed" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.SetSpeed(v)))
+    }
+    if verb == "tod" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.SetTimeOfDay(v)))
+    }
+    if verb == "shift_day" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.ShiftDay(std.f64.round(v).to_i64())))
+    }
+    if verb == "click" {
+        if ws.len() != 4u64 { return .None }
+        let x = parse_f64(ws[2u64]) ?? return .None
+        let y = parse_f64(ws[3u64]) ?? return .None
+        return .Some(QaAction.Click(x.to_f32(), y.to_f32()))
+    }
+    if verb == "drag" {
+        if ws.len() != 6u64 { return .None }
+        let x1 = parse_f64(ws[2u64]) ?? return .None
+        let y1 = parse_f64(ws[3u64]) ?? return .None
+        let x2 = parse_f64(ws[4u64]) ?? return .None
+        let y2 = parse_f64(ws[5u64]) ?? return .None
+        return .Some(QaAction.Drag(x1.to_f32(), y1.to_f32(), x2.to_f32(), y2.to_f32()))
+    }
+    if verb == "dial" {
+        if ws.len() != 4u64 { return .None }
+        let x = parse_f64(ws[2u64]) ?? return .None
+        let y = parse_f64(ws[3u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.DialPick(x.to_f32(), y.to_f32())))
+    }
+    if verb == "strip" {
+        if ws.len() != 4u64 { return .None }
+        let x = parse_f64(ws[2u64]) ?? return .None
+        let y = parse_f64(ws[3u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.StripPick(x.to_f32(), y.to_f32())))
+    }
+    if verb == "release" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.PointerRelease))
+    }
+    if verb == "toggle_sky" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ToggleSky))
+    }
+    if verb == "toggle_layers" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ToggleLayers))
+    }
+    if verb == "toggle_preset" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.TogglePreset))
+    }
+    if verb == "close_preset" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ClosePreset))
+    }
+    if verb == "pick_map" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.PickOnMap))
+    }
+    if verb == "eclipse" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.NextEclipse))
+    }
+    if verb == "cancel" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.SkyCancel))
+    }
+    if verb == "advance" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.Advance(v))
+    }
+    if verb == "now_ms" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.NowMs(v))
+    }
+    if verb == "now" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.Now))
+    }
+    if verb == "tick" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.Tick))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------- expect parsing
+
+priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
+    if ws.len() < 2u64 { return .None }
+    let f = ws[1u64]
+    if f == "yaw" {
+        match expect_num(ws, 1.0e-6) { .Some((v, t)) => return .Some(QaExpect.Yaw(v, t)), .None => return .None }
+    }
+    if f == "pitch" {
+        match expect_num(ws, 1.0e-6) { .Some((v, t)) => return .Some(QaExpect.Pitch(v, t)), .None => return .None }
+    }
+    if f == "fov" {
+        match expect_num(ws, 1.0e-6) { .Some((v, t)) => return .Some(QaExpect.Fov(v, t)), .None => return .None }
+    }
+    if f == "jd" {
+        match expect_num(ws, 1.0e-6) { .Some((v, t)) => return .Some(QaExpect.Jd(v, t)), .None => return .None }
+    }
+    if f == "lat" {
+        match expect_num(ws, 1.0e-6) { .Some((v, t)) => return .Some(QaExpect.Lat(v, t)), .None => return .None }
+    }
+    if f == "lon" {
+        match expect_num(ws, 1.0e-6) { .Some((v, t)) => return .Some(QaExpect.Lon(v, t)), .None => return .None }
+    }
+    if f == "draft_lat" {
+        match expect_num(ws, 1.0e-6) { .Some((v, t)) => return .Some(QaExpect.DraftLat(v, t)), .None => return .None }
+    }
+    if f == "draft_lon" {
+        match expect_num(ws, 1.0e-6) { .Some((v, t)) => return .Some(QaExpect.DraftLon(v, t)), .None => return .None }
+    }
+    if f == "sun_alt" {
+        match expect_num(ws, 0.05) { .Some((v, t)) => return .Some(QaExpect.SunAlt(v, t)), .None => return .None }
+    }
+    if f == "sun_az" {
+        match expect_num(ws, 0.05) { .Some((v, t)) => return .Some(QaExpect.SunAz(v, t)), .None => return .None }
+    }
+    if f == "moon_alt" {
+        match expect_num(ws, 0.05) { .Some((v, t)) => return .Some(QaExpect.MoonAlt(v, t)), .None => return .None }
+    }
+    if f == "moon_az" {
+        match expect_num(ws, 0.05) { .Some((v, t)) => return .Some(QaExpect.MoonAz(v, t)), .None => return .None }
+    }
+    if f == "coverage" {
+        match expect_num(ws, 0.05) { .Some((v, t)) => return .Some(QaExpect.Coverage(v, t)), .None => return .None }
+    }
+    if f == "speed" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.Speed(v))
+    }
+    if f == "tris" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.Tris(v))
+    }
+    if f == "playing" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.Playing(b))
+    }
+    if f == "sky_open" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SkyOpen(b))
+    }
+    if f == "layers_open" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.LayersOpen(b))
+    }
+    if f == "preset_open" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.PresetOpen(b))
+    }
+    if f == "layer" {
+        if ws.len() != 4u64 { return .None }
+        let l = parse_layer_name(ws[2u64]) ?? return .None
+        let b = parse_bool(ws[3u64]) ?? return .None
+        return .Some(QaExpect.Layer(l, b))
+    }
+    // Text fields compare the rest of the line (may be empty).
+    let expected = rest_from(ws, 2u64)
+    if f == "observer" { return .Some(QaExpect.Text(.Observer, expected.clone())) }
+    if f == "facing" { return .Some(QaExpect.Text(.Facing, expected.clone())) }
+    if f == "sun_phase" { return .Some(QaExpect.Text(.SunPhase, expected.clone())) }
+    if f == "sun_alt_text" { return .Some(QaExpect.Text(.SunAltText, expected.clone())) }
+    if f == "sun_az_text" { return .Some(QaExpect.Text(.SunAzText, expected.clone())) }
+    if f == "planets" { return .Some(QaExpect.Text(.Planets, expected.clone())) }
+    if f == "constellations" { return .Some(QaExpect.Text(.Constellations, expected.clone())) }
+    if f == "when" { return .Some(QaExpect.Text(.When, expected.clone())) }
+    if f == "jd_label" { return .Some(QaExpect.Text(.JdLabel, expected.clone())) }
+    if f == "eclipse_status" { return .Some(QaExpect.Text(.EclipseStatus, expected.clone())) }
+    if f == "eclipse_note" { return .Some(QaExpect.Text(.EclipseNote, expected.clone())) }
+    if f == "eclipse_badge" { return .Some(QaExpect.Text(.EclipseBadge, expected.clone())) }
+    if f == "moon_illum" { return .Some(QaExpect.Text(.MoonIllum, expected.clone())) }
+    if f == "moon_elong" { return .Some(QaExpect.Text(.MoonElong, expected.clone())) }
+    if f == "status_osm" { return .Some(QaExpect.Text(.StatusOsm, expected.clone())) }
+    if f == "status_horizon" { return .Some(QaExpect.Text(.StatusHorizon, expected.clone())) }
+    .None
+}
+
+/// Parse a whole script text. Unknown verbs/fields or malformed arguments are
+/// collected per line in `errors`; valid lines still produce steps.
+pub fn parse_script(text: str) -> QaScript {
+    let steps = Vec.with_capacity<QaStep>(32)
+    let errors = Vec.with_capacity<QaError>(4)
+    let line_no = 0u64
+    for raw in text.split("\n") {
+        line_no += 1u64
+        let line = raw.trim()
+        if line.len() == 0u64 || line.starts_with("#") { continue }
+        let ws = words(line)
+        if ws.len() == 0u64 { continue }
+        let verb = ws[0u64]
+        let kind: Option<QaStepKind> = .None
+        if verb == "msg" {
+            match parse_msg(ws.view_of()) {
+                .Some(a) => { kind = .Some(QaStepKind.Action(a)) }
+                .None => add_error(mut errors, line_no, "invalid msg statement: ${line}")
+            }
+        } else if verb == "expect" {
+            match parse_expect(ws.view_of()) {
+                .Some(e) => { kind = .Some(QaStepKind.Expect(e)) }
+                .None => add_error(mut errors, line_no, "invalid expect statement: ${line}")
+            }
+        } else if verb == "capture" {
+            if ws.len() != 2u64 {
+                add_error(mut errors, line_no, "capture takes one path: ${line}")
+            } else {
+                kind = .Some(QaStepKind.Capture(ws[1u64].clone()))
+            }
+        } else if verb == "print" {
+            // Informational line; ignored by the executor (kept valid so
+            // scripts can carry notes). `#` comments are preferred.
+        } else {
+            add_error(mut errors, line_no, "unknown statement: ${line}")
+        }
+        match kind {
+            .Some(k) => steps.push(QaStep { line: line_no, kind: k }),
+            .None => ()
+        }
+    }
+    QaScript { steps: steps, errors: errors }
+}
+
+// ---------------------------------------------------------------- execution
+
+/// Fresh runner over `app` with the synthetic clock seeded.
+pub fn qa_new(move app: AppState) -> QaRunner {
+    let a = app
+    a.last_tick_ns = QA_CLOCK_START_NS
+    QaRunner {
+        app: a,
+        now_ns: QA_CLOCK_START_NS,
+        results: Vec.with_capacity<QaResult>(32),
+        passed: 0u64,
+        failed: 0u64
+    }
+}
+
+priv fn approx(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn f4(x: f64) -> str {
+    sky.hud.fixed(x, 4u64)
+}
+
+priv fn bool_word(b: bool) -> str {
+    if b { "on" } else { "off" }
+}
+
+priv fn num_result(line: u64, field: str, got: f64, want: f64, tol: f64) -> QaResult {
+    if approx(got, want, tol) {
+        QaResult { line: line, ok: true, detail: "${field}=${f4(got)}" }
+    } else {
+        QaResult { line: line, ok: false, detail: "${field} expected ${f4(want)} +- ${f4(tol)} got ${f4(got)}" }
+    }
+}
+
+priv fn bool_result(line: u64, field: str, got: bool, want: bool) -> QaResult {
+    if got == want {
+        QaResult { line: line, ok: true, detail: "${field}=${bool_word(got)}" }
+    } else {
+        QaResult { line: line, ok: false, detail: "${field} expected ${bool_word(want)} got ${bool_word(got)}" }
+    }
+}
+
+priv fn quoted(t: str) -> str {
+    "\"${t}\""
+}
+
+priv fn text_result(line: u64, field: str, got: str, want: str) -> QaResult {
+    if got == want {
+        QaResult { line: line, ok: true, detail: "${field}=${got}" }
+    } else {
+        QaResult { line: line, ok: false, detail: "${field} expected ${quoted(want)} got ${quoted(got)}" }
+    }
+}
+
+priv fn readout_of(app: AppState) -> sky.hud.SkyReadout {
+    let up = constellation_up_count(app.state.observer.lat_lon(), app.state.time.jd, app.assets.constellations)
+    sky.hud.readout(app.state, up)
+}
+
+priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult {
+    match e {
+        .Yaw(v, t) => num_result(line, "yaw", r.app.state.look.yaw_deg, v, t),
+        .Pitch(v, t) => num_result(line, "pitch", r.app.state.look.pitch_deg, v, t),
+        .Fov(v, t) => num_result(line, "fov", r.app.state.look.fov_deg, v, t),
+        .Jd(v, t) => num_result(line, "jd", r.app.state.time.jd, v, t),
+        .Lat(v, t) => num_result(line, "lat", r.app.state.observer.lat_deg, v, t),
+        .Lon(v, t) => num_result(line, "lon", r.app.state.observer.lon_deg, v, t),
+        .DraftLat(v, t) => num_result(line, "draft_lat", r.app.hud.lat_draft, v, t),
+        .DraftLon(v, t) => num_result(line, "draft_lon", r.app.hud.lon_draft, v, t),
+        .SunAlt(v, t) => {
+            let rd = readout_of(r.app)
+            num_result(line, "sun_alt", rd.sun_alt_deg, v, t)
+        }
+        .SunAz(v, t) => {
+            let rd = readout_of(r.app)
+            num_result(line, "sun_az", rd.sun_az_deg, v, t)
+        }
+        .MoonAlt(v, t) => {
+            let rd = readout_of(r.app)
+            num_result(line, "moon_alt", rd.moon_alt_deg, v, t)
+        }
+        .MoonAz(v, t) => {
+            let rd = readout_of(r.app)
+            num_result(line, "moon_az", rd.moon_az_deg, v, t)
+        }
+        .Coverage(v, t) => {
+            let rd = readout_of(r.app)
+            num_result(line, "coverage", rd.coverage, v, t)
+        }
+        .Speed(v) => num_result(line, "speed", r.app.state.time.speed, v, 1.0e-9),
+        .Tris(v) => {
+            let view = view_for(r.app.state, r.app.width.to_f64(), r.app.height.to_f64())
+            let fb = build_frame_data(r.app.state, view, r.app.assets, r.app.state.layers, .Some(frame_data(r.app)))
+            if fb.stats.total_tris == v {
+                QaResult { line: line, ok: true, detail: "tris=${v}" }
+            } else {
+                QaResult { line: line, ok: false, detail: "tris expected ${v} got ${fb.stats.total_tris}" }
+            }
+        }
+        .Playing(b) => bool_result(line, "playing", r.app.state.time.playing, b),
+        .SkyOpen(b) => bool_result(line, "sky_open", r.app.hud.sky_open, b),
+        .LayersOpen(b) => bool_result(line, "layers_open", r.app.hud.layers_open, b),
+        .PresetOpen(b) => bool_result(line, "preset_open", r.app.hud.preset_open, b),
+        .Layer(layer, b) => bool_result(line, "layer", sky.model.Layers.is_on(r.app.state.layers, layer), b),
+        .Text(field, want) => {
+            let rd = readout_of(r.app)
+            match field {
+                .Observer => text_result(line, "observer", r.app.state.observer.name.clone(), want),
+                .Facing => text_result(line, "facing", sky.hud.facing_detail_text(r.app.state.look), want),
+                .SunPhase => text_result(line, "sun_phase", rd.sun_phase.clone(), want),
+                .SunAltText => text_result(line, "sun_alt_text", rd.sun_alt_text.clone(), want),
+                .SunAzText => text_result(line, "sun_az_text", rd.sun_az_text.clone(), want),
+                .Planets => text_result(line, "planets", rd.planets_text.clone(), want),
+                .Constellations => text_result(line, "constellations", rd.constellation_text.clone(), want),
+                .When => text_result(line, "when", rd.when_text.clone(), want),
+                .JdLabel => text_result(line, "jd_label", rd.jd_text.clone(), want),
+                .EclipseStatus => text_result(line, "eclipse_status", rd.eclipse_status.clone(), want),
+                .EclipseNote => text_result(line, "eclipse_note", r.app.hud.next_eclipse_note.clone(), want),
+                .EclipseBadge => text_result(line, "eclipse_badge", rd.eclipse_badge.clone(), want),
+                .MoonIllum => text_result(line, "moon_illum", rd.moon_illum_text.clone(), want),
+                .MoonElong => text_result(line, "moon_elong", rd.moon_elong_text.clone(), want),
+                .StatusOsm => text_result(line, "status_osm", r.app.status_osm.clone(), want),
+                .StatusHorizon => text_result(line, "status_horizon", r.app.status_horizon.clone(), want)
+            }
+        }
+    }
+}
+
+priv fn apply_action(mut r: QaRunner, a: QaAction) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match a {
+        .Msg(m) => on_msg(mut r.app, m, ui.Cmds.new<sky.hud.Msg>()),
+        .SetJd(jd) => {
+            r.app.state = sky.model.reduce(r.app.state.clone(), sky.model.Action.SetJd(jd))
+        }
+        .LookAt(yaw, pitch) => {
+            r.app.state = sky.model.reduce(r.app.state.clone(), sky.model.Action.LookAt(yaw, pitch))
+        }
+        .DraftLat(v) => { r.app.hud.lat_draft = geom.clamp(v, -89.5, 89.5) }
+        .DraftLon(v) => { r.app.hud.lon_draft = geom.clamp(v, -180.0, 180.0) }
+        .Click(x, y) => {
+            let t0 = r.now_ns
+            r.now_ns += 100_000_000u64
+            on_msg(mut r.app, sky.hud.Msg.SkyDown(x, y, t0), ui.Cmds.new<sky.hud.Msg>())
+            on_msg(mut r.app, sky.hud.Msg.SkyUp(x, y, r.now_ns), ui.Cmds.new<sky.hud.Msg>())
+        }
+        .Drag(x1, y1, x2, y2) => {
+            let t0 = r.now_ns
+            r.now_ns += 50_000_000u64
+            on_msg(mut r.app, sky.hud.Msg.SkyDown(x1, y1, t0), ui.Cmds.new<sky.hud.Msg>())
+            on_msg(mut r.app, sky.hud.Msg.SkyMove(x2, y2), ui.Cmds.new<sky.hud.Msg>())
+            r.now_ns += 50_000_000u64
+            on_msg(mut r.app, sky.hud.Msg.SkyUp(x2, y2, r.now_ns), ui.Cmds.new<sky.hud.Msg>())
+        }
+        .Advance(dt) => {
+            let ns = (dt * 1_000_000_000.0).to_u64()
+            r.now_ns += ns
+            apply_tick(mut r.app, r.now_ns)
+        }
+        .NowMs(ms) => apply_now(mut r.app, ms)
+    }
+}
+
+priv fn record(mut r: QaRunner, res: QaResult) {
+    if res.ok { r.passed += 1u64 } else { r.failed += 1u64 }
+    r.results.push(res.clone())
+}
+
+/// Apply one parsed step. Expect steps record a pass/fail result and return
+/// `.Done`; capture steps return `.Capture` so the host can render/capture
+/// with a headless window and then call `qa_record_capture`.
+pub fn qa_apply(mut r: QaRunner, step: QaStep) -> QaApply needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    let line = step.line
+    match step.kind {
+        .Action(a) => {
+            apply_action(mut r, a)
+            QaApply.Done
+        }
+        .Expect(e) => {
+            let res = eval_expect(r, e, line)
+            record(mut r, res)
+            QaApply.Done
+        }
+        .Capture(path) => QaApply.Capture { path: path.clone() }
+    }
+}
+
+/// Record the result of a host-executed capture step.
+pub fn qa_record_capture(mut r: QaRunner, line: u64, path: str, ok: bool) {
+    if ok {
+        record(mut r, QaResult { line: line, ok: true, detail: "captured ${path}" })
+    } else {
+        record(mut r, QaResult { line: line, ok: false, detail: "capture failed: ${path}" })
+    }
+}
+
+/// Printable result line: `ok L: detail` or `FAIL L: detail`.
+pub fn qa_result_line(res: QaResult) -> str {
+    if res.ok {
+        "ok ${res.line}: ${res.detail}"
+    } else {
+        "FAIL ${res.line}: ${res.detail}"
+    }
+}

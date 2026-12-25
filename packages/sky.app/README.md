@@ -1,22 +1,41 @@
 # sky.app — native sky renderer (`pkg/ui` app)
 
-`sky.app` is the native macOS `pkg/ui` entry for Skies Above (Phase 2, refined
-in Phase 2.1, data layers wired in Phase 3): it loads the committed
-star/constellation/comet assets once (through `sky.data.load_assets`), renders
-one 1280×880 sky frame into `ui.engine.TriInst` triangles with `micro3d` v0.2.0
-+ `ui3d` v0.2.0, submits it to the window through `ui.View.tris`
-(`ui3d.submit_tris`), and renders optional Phase-3 OSM building/road geometry
-and the real-horizon curtain when those layers are on and ready. The
-interactive HUD/controls remain Phase 4; `sky.hud` is still a placeholder (see
-the plan `~/.hermes/plans/2026-12-25_142512-wave4-skiesabove-app.md`).
+`sky.app` is the native macOS `pkg/ui` entry for Skies Above: it loads the
+committed star/constellation/comet assets once (through `sky.data.load_assets`),
+renders one 1280×880 sky frame into `ui.engine.TriInst` triangles with `micro3d`
+v0.2.0 + `ui3d` v0.2.0, submits it to the window through `ui.View.tris`
+(`ui3d.submit_tris`), renders optional Phase-3 OSM building/road geometry and
+the real-horizon curtain when those layers are on and ready, and owns the
+Phase-4 HUD overlay (title, facing dial/strip, observer panel, time dock,
+sky-state panel, layers drawer, constellation labels, status/credits strip),
+pointer/keyboard interactions, eclipse jump, and the Phase-4b QA hooks
+(selftest, scripted driver, golden capture matrix).
 
 ## Manifest
 
 `packages/sky.app/package.blood` sets `entry: "sky.app.main"` and depends on
 workspace Plasma members (`geom`, `geodesy`, `astro`, `starcat`, `micro3d`,
-`ui3d`, `golden`, `osmgeo`, `dem`) plus locked `.Blood` `ui` (with
+`ui3d`, `golden`, `osmgeo`, `dem`, `overlay`) plus locked `.Blood` `ui` (with
 `blood_ui_live_relayout_cb`) and `ui.app`, and sibling `sky.{model,data,scene,hud}`
 path deps.
+
+## Source files
+
+- `src/main.blood` — entry, window/runner wiring, headless capture, bench, QA
+  entries (`SKY_QA=selftest`, `SKY_QA_SCRIPT`, `SKY_QA_MATRIX`) and the
+  `frame_data` → `build_frame_data` draw path.
+- `src/state.blood` — `AppState`/`DataConfig`, `on_msg` update function
+  (HUD messages + data loads + playback tick), `apply_tick`/`apply_now`,
+  observer/layer/eclipses/click helpers, web-parity status strings.
+- `src/render.blood` — pure scene/geometry/projection/conversion pipeline,
+  `build_frame_data`, `tri_checksum`, `constellation_up_count`, `pick_target`
+  (+ `pick_priority` table).
+- `src/qa.blood` — line-oriented scripted QA driver (`parse_script`,
+  `qa_new`, `qa_apply`, `qa_record_capture`, `qa_result_line`); grammar is
+  documented at the top of the file.
+- `src/selftest.blood` — `run_selftest(assets, store_dir, fixtures_dir)` →
+  `SelftestReport` with 57 named `CheckResult`s (pure state/effects, callable
+  from tests with `provide { std.sys.Host }`).
 
 ## Render pipeline contract (`src/render.blood`, namespace `sky.app`)
 
@@ -227,3 +246,117 @@ assets loader; render integration (Phase-2 counts preserved with layers off;
 horizon/osm added in paint order when on+ready; partial data); palette
 formulas + status copy; app toggle/offline state; committed Phase-3 PNG vs
 Phase-2 pixel diff, hashes and NOTES check.
+
+`tests/p4_hud_tests.blood` (Phase 4a): formatting/readout/eclipse-search/gauge
+plan/label rules, interaction reducers, click-to-face, HUD panel wiring, and
+committed HUD capture checks.
+
+`tests/p4b_qa_tests.blood` (Phase 4b): `run_selftest` returns 57 distinct
+checks all ok; QA script parser (verbs/fields/text/errors) and executor
+(pass/fail/capture records); matrix `report.json` decodes as
+`golden.report.v1` with all 6 rows PASS and zero diff metrics; the six
+baselines decode with day > dusk > night mean-luma ordering; NOTES hashes match
+actual files; HUD coord copy fix; example script/capture checks; dusk Sun
+altitude ≈ −4°.
+
+## Phase 4b — QA hooks, selftest, scripted driver, golden matrix
+
+### `SKY_QA=selftest`
+
+`src/selftest.blood` implements `run_selftest(assets, store_dir, fixtures_dir)
+-> SelftestReport { checks: Vec<CheckResult { name, ok, detail }> }` — 57 named
+checks driving the real `AppState`/`on_msg`/render-frame paths (groups:
+presets & observer/APPLY/coords; all 8 layer toggles incl. fixture-backed OSM
+68 faces / horizon 1440 faces and offline failures; time slider/ticks 1×/60×/
+600× with clamp/NOW/±1d/UTC round-trip; look drag/arrows/wheel/FOV bounds/
+snaps/dial/strip/facing copy; click-to-face Sun/Moon/Mars/label/star +
+priority table; readout vs `astro` day/night/DAYLIGHT OFF; eclipse none/Dallas
+total/Chicago partial/SHOW NEXT ECLIPSE/bounded none; labels fade/cull/
+declutter/obstacles; saved-places store missing/round-trip/corrupt; gauge plan
+caps and over-cap split; render determinism; layers-never-change-astronomy;
+fixtures seeded).
+
+The binary entry opens a headless 1280×880 window, draws one HUD frame through
+`step_host_with`, closes it, runs the checks, prints `ok N name` or
+`FAIL N name: detail` and `selftest: P/P passed`, and exits 0/1. Store: 
+`SKY_STORE_DIR` else `$TMPDIR/skiesabove-qa-store`; fixtures:
+`SKY_DATA_FIXTURES` else the committed `tests/fixtures/phase3` relative to cwd.
+
+```sh
+SKY_STORE_DIR=$(mktemp -d) SKY_DATA_FIXTURES=tests/fixtures/phase3 \
+  SKY_QA=selftest /tmp/skyapp
+```
+
+Native `selftest.ts` parity: every in-scope control is covered; GRID and MILKY
+WAY toggles are dropped with those layers; DOM class/visibility checks are
+replaced by model state + render triangle checks.
+
+### `SKY_QA_SCRIPT=<file>`
+
+`src/qa.blood` parses a line-oriented script (documented at the top of the
+file): blank/`#` lines ignored; `msg <verb> [args]` drives `on_msg` / the model
+reducer / synthetic-clock `advance` and click/drag gestures; `expect <field>
+[args]` asserts state or sky readout (`yaw/pitch/fov/jd/lat/lon/draft_lat/
+draft_lon/sun_alt/sun_az/moon_alt/moon_az/coverage/speed/tris`, `playing`,
+`sky_open`/`layers_open`/`preset_open`, `layer <name> on|off`, and text fields
+`observer/facing/sun_phase/sun_alt_text/sun_az_text/planets/constellations/
+when/jd_label/eclipse_status/eclipse_note/eclipse_badge/moon_illum/moon_elong/
+status_osm/status_horizon` compared exactly with the rest of the line; empty
+value allowed); `capture <path.png>` renders the current frame headlessly via
+`step_host_with` + `golden.capture_png`. Parse errors are reported with line
+numbers and exit 2. Stateful `msg` verbs are refused unless `SKY_STORE_DIR` or
+`SKY_DATA_FIXTURES` is set (exit 2) so scripts never touch the real app store.
+
+Example: `tests/fixtures/phase4/qa/qa_day_night.script` (50 assertions +
+capture of the post-eclipse frame); run:
+
+```sh
+SKY_STORE_DIR=$(mktemp -d) SKY_DATA_FIXTURES=tests/fixtures/phase3 \
+  SKY_QA_SCRIPT=tests/fixtures/phase4/qa/qa_day_night.script /tmp/skyapp
+# ok N: detail … ; qa script: 50/50 passed
+```
+
+### `SKY_QA_MATRIX=1` (golden capture matrix)
+
+`src/main.blood` `qa_matrix` captures the 6-frame HUD matrix (day JD
+`2461213.25`, dusk JD `2461213.576388889` — 2026-06-22 01:50 UTC, Sun −3.996°
+at Chicago, night JD `2461395.75`; sizes 1280×880 and 1024×768), each with
+HUD on, both panels open (`sky`+`layers`), default layers, Chicago preset and
+default look. Each fresh capture is compared against the baseline PNG with
+`golden.mean_diff` + `golden.Threshold` (thresholds `MATRIX_MAX_MEAN_ABS = 0.5`
+and `MATRIX_MAX_CHANGED_FRAC = 0.002`) and evaluated with `golden.evaluate`;
+rows go into a `golden.Report` written by `golden.write_report` as
+`tests/fixtures/phase4/matrix/report.json` (schema `golden.report.v1`). With no
+baseline present the frame self-compares (PASS, zero metrics) — baseline
+generation; on a re-capture the verdict is PASS with
+`mean_rgb=0.0 changed_fraction=0.0 bytes_identical=true`. On FAIL the committed
+baseline bytes are kept on disk. Default out dir is the baseline dir;
+`SKY_MATRIX_OUT=<dir>` writes fresh captures + report there instead;
+`SKY_MATRIX_DIR=<dir>` overrides the baseline dir.
+
+```sh
+SKY_QA_MATRIX=1 /tmp/skyapp
+# matrix day_1280x880: 1280x880 mean_rgb=0.0 changed_fraction=0.0 verdict=Pass bytes_identical=true baseline=true
+# … (6 rows) … matrix: 6/6 passed, report tests/fixtures/phase4/matrix/report.json
+```
+
+### HUD copy fix
+
+`sky.hud.coord_component_text(deg, is_lat)` formats one coordinate as
+magnitude + hemisphere (`41.88° N`, `87.63° W`; zero → `N`/`E`).
+`observer_coord_text` and the Observer panel draft rows (`draw.blood`) both use
+it, so the rows no longer render `-87.63° W`; `tests/fixtures/phase4/
+hud_{day,night}.png` were recaptured (new sha256 in `NOTES.md`; the 1280×880
+matrix day/night frames share those bytes). Optional credits/layers font bump
+was skipped to avoid layout churn.
+
+### QA env reference
+
+`SKY_QA` (`selftest`|`script`|`matrix`), `SKY_QA_SCRIPT=<file>`,
+`SKY_QA_MATRIX=1`, `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>`,
+`SKY_STORE_DIR=<dir>`, `SKY_DATA_FIXTURES=<dir>`, `SKY_OFFLINE=1`,
+`SKY_LAYERS=<csv>`, `SKY_HUD=1`, `SKY_HUD_PANELS=sky,layers`, 
+`SKY_CAPTURE_PNG=<path>` (+ `SKY_CAPTURE_JD`, `SKY_CAPTURE_SIZE`),
+`SKY_BENCH=1` (+ `SKY_BENCH_ITERS`), `SKY_JD`, `SKY_ASSETS_DIR`.
+Evidence/provenance: `tests/fixtures/phase4/NOTES.md` and
+`tests/fixtures/phase4/matrix/NOTES.md`.

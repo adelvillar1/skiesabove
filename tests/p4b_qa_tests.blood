@@ -1,0 +1,458 @@
+// Phase 4b tests: selftest core (>=34 named checks), scripted QA driver
+// parser/executor, golden capture matrix report + baseline PNG checks, HUD
+// copy fix and committed evidence hashes.
+
+priv fn p4b_luma(img: png.Image) -> (f64, f64) {
+    let n = (img.w * img.h).to_f64()
+    let sum = 0.0
+    let i = 0u64
+    while i < img.w * img.h {
+        let at = i * 4u64
+        sum += 0.713 * img.rgba[at].to_f64() + 0.285 * img.rgba[at + 1u64].to_f64()
+        i += 1u64
+    }
+    let mean = sum / n
+    let v = 0.0
+    let j = 0u64
+    while j < img.w * img.h {
+        let at = j * 4u64
+        let l = 0.713 * img.rgba[at].to_f64() + 0.285 * img.rgba[at + 1u64].to_f64()
+        v += (l - mean) * (l - mean)
+        j += 1u64
+    }
+    (mean, v / n)
+}
+
+priv fn p4b_hex(d: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for x in d {
+        let hi = (x >> 4u8).to_u64()
+        let lo = (x & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    out.to_str() ?? "".clone()
+}
+
+priv fn p4b_sha(bytes: [u8]) -> str {
+    p4b_hex(std.crypto.sha256(bytes))
+}
+
+// ---------------------------------------------------------------- selftest core
+
+test "p4b selftest core runs >=34 named checks all ok" {
+    provide { std.sys.Host } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let td = std.r#test.TempDir.with_prefix("p4bself")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let report = sky.app.run_selftest(assets, td.path().clone(), .Some("../tests/fixtures/phase3".clone()))
+        let n = report.checks.len()
+        assert n >= 34u64
+        assert n == 57u64
+        let ok = 0u64
+        let failed = 0u64
+        for c in report.checks {
+            if c.ok { ok += 1u64 } else { failed += 1u64 }
+        }
+        assert ok == n && failed == 0u64
+        // Every check name is distinct and non-empty.
+        let unique = true
+        let i = 0u64
+        while i < n {
+            let a = report.checks[i].name
+            if a.len() == 0u64 { unique = false }
+            let j = i + 1u64
+            while j < n {
+                if a == report.checks[j].name { unique = false }
+                j += 1u64
+            }
+            i += 1u64
+        }
+        assert unique
+        assert report.checks[0u64].name == "presets count"
+        assert report.checks[n - 1u64].name == "fixtures seeded"
+    }
+}
+
+// ---------------------------------------------------------------- QA script parser
+
+test "p4b qa script parser: verbs, fields, text with spaces, errors" {
+    let text = "# comment\n  \nmsg snap 90\nmsg pan -5 3\nexpect yaw 90\nexpect yaw 90 0.01\nexpect pitch 29.3561 0.001\nexpect facing 90° E · 26°\nexpect status_osm OSM: 6 buildings · 2 roads within 350 m\nexpect status_osm\nexpect observer São Paulo\nexpect playing off\nexpect layer lines on\nexpect speed 60\nexpect tris 1625\nmsg toggle osm\nmsg drag 600 400 650 400\ncapture out/cap.png\n"
+    let s = sky.app.parse_script(text)
+    assert s.errors.len() == 0u64
+    assert s.steps.len() == 16u64
+    assert s.steps[0u64].line == 3u64
+    match s.steps[0u64].kind {
+        .Action(a) => match a {
+            .Msg(m) => match m {
+                .SnapHeading(v) => assert v == 90.0,
+                _ => assert false
+            },
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[1u64].kind {
+        .Action(a) => match a {
+            .Msg(m) => match m {
+                .PanKey(dy, dp) => assert dy == -5.0 && dp == 3.0,
+                _ => assert false
+            },
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[2u64].kind {
+        .Expect(e) => match e {
+            .Yaw(v, t) => assert v == 90.0 && t == 1.0e-6,
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[3u64].kind {
+        .Expect(e) => match e {
+            .Yaw(v, t) => assert v == 90.0 && t == 0.01,
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[5u64].kind {
+        .Expect(e) => match e {
+            .Text(f, want) => {
+                assert f is sky.app.QaTextField.Facing
+                assert want == "90° E · 26°"
+            }
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[6u64].kind {
+        .Expect(e) => match e {
+            .Text(f, want) => {
+                assert f is sky.app.QaTextField.StatusOsm
+                assert want == "OSM: 6 buildings · 2 roads within 350 m"
+            }
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[7u64].kind {
+        .Expect(e) => match e {
+            .Text(f, want) => {
+                assert f is sky.app.QaTextField.StatusOsm
+                assert want == ""
+            }
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[8u64].kind {
+        .Expect(e) => match e {
+            .Text(f, want) => {
+                assert f is sky.app.QaTextField.Observer
+                assert want == "São Paulo"
+            }
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[9u64].kind {
+        .Expect(e) => match e {
+            .Playing(b) => assert !b,
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[10u64].kind {
+        .Expect(e) => match e {
+            .Layer(l, b) => assert l is .Lines && b,
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[11u64].kind {
+        .Expect(e) => match e {
+            .Speed(v) => assert v == 60.0,
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[12u64].kind {
+        .Expect(e) => match e {
+            .Tris(v) => assert v == 1625u64,
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[13u64].kind {
+        .Action(a) => match a {
+            .Msg(m) => match m {
+                .ToggleLayer(l) => assert l is .Osm,
+                _ => assert false
+            },
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[14u64].kind {
+        .Action(a) => match a {
+            .Drag(x1, y1, x2, y2) => assert x1 == 600.0 && y1 == 400.0 && x2 == 650.0 && y2 == 400.0,
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[15u64].kind {
+        .Capture(p) => assert p == "out/cap.png",
+        _ => assert false
+    }
+
+    let bad = sky.app.parse_script("msg bogus\nfoo bar\nexpect yaw notanum\ncapture\nmsg snap\ncapture a.png b.png")
+    assert bad.errors.len() == 6u64
+    assert bad.errors[0u64].line == 1u64
+    assert bad.errors[1u64].line == 2u64
+    assert bad.errors[2u64].line == 3u64
+    assert bad.errors[3u64].line == 4u64
+    assert bad.errors[4u64].line == 5u64
+    assert bad.errors[5u64].line == 6u64
+    assert bad.steps.len() == 0u64
+}
+
+test "p4b qa script parser covers numeric and action verbs" {
+    let s = sky.app.parse_script("msg set_jd 2461213.25\nmsg look 10 20\nmsg wheel -200\nmsg tod 720\nmsg shift_day -1\nmsg advance 0.05\nmsg now_ms 0\nmsg draft_lat 32.7767\nmsg draft_lon -96.797\nmsg apply\nmsg click 640 440\nmsg dial 160 84\nmsg strip 30 8\nmsg release\nmsg eclipse\nmsg toggle_sky\nexpect jd 2461213.25 0.000001\nexpect tris 1625\nexpect sky_open on\n")
+    assert s.errors.len() == 0u64
+    assert s.steps.len() == 19u64
+    match s.steps[0u64].kind { .Action(a) => match a { .SetJd(v) => assert v == 2461213.25, _ => assert false }, _ => assert false }
+    match s.steps[1u64].kind { .Action(a) => match a { .LookAt(y, p) => assert y == 10.0 && p == 20.0, _ => assert false }, _ => assert false }
+    match s.steps[2u64].kind { .Action(a) => match a { .Msg(m) => match m { .Wheel(d) => assert d == -200.0, _ => assert false }, _ => assert false }, _ => assert false }
+    match s.steps[3u64].kind { .Action(a) => match a { .Msg(m) => match m { .SetTimeOfDay(v) => assert v == 720.0, _ => assert false }, _ => assert false }, _ => assert false }
+    match s.steps[4u64].kind { .Action(a) => match a { .Msg(m) => match m { .ShiftDay(v) => assert v == -1, _ => assert false }, _ => assert false }, _ => assert false }
+    match s.steps[5u64].kind { .Action(a) => match a { .Advance(v) => assert v == 0.05, _ => assert false }, _ => assert false }
+    match s.steps[6u64].kind { .Action(a) => match a { .NowMs(v) => assert v == 0.0, _ => assert false }, _ => assert false }
+    match s.steps[7u64].kind { .Action(a) => match a { .DraftLat(v) => assert v == 32.7767, _ => assert false }, _ => assert false }
+    match s.steps[8u64].kind { .Action(a) => match a { .DraftLon(v) => assert v == -96.797, _ => assert false }, _ => assert false }
+    match s.steps[9u64].kind { .Action(a) => match a { .Msg(m) => match m { .ApplyObserver => assert true, _ => assert false }, _ => assert false }, _ => assert false }
+    match s.steps[10u64].kind { .Action(a) => match a { .Click(x, y) => assert x == 640.0 && y == 440.0, _ => assert false }, _ => assert false }
+    match s.steps[11u64].kind { .Action(a) => match a { .Msg(m) => match m { .DialPick(x, y) => assert x == 160.0 && y == 84.0, _ => assert false }, _ => assert false }, _ => assert false }
+    match s.steps[12u64].kind { .Action(a) => match a { .Msg(m) => match m { .StripPick(x, y) => assert x == 30.0 && y == 8.0, _ => assert false }, _ => assert false }, _ => assert false }
+    match s.steps[13u64].kind { .Action(a) => match a { .Msg(m) => match m { .PointerRelease => assert true, _ => assert false }, _ => assert false }, _ => assert false }
+    match s.steps[14u64].kind { .Action(a) => match a { .Msg(m) => match m { .NextEclipse => assert true, _ => assert false }, _ => assert false }, _ => assert false }
+    match s.steps[15u64].kind { .Action(a) => match a { .Msg(m) => match m { .ToggleSky => assert true, _ => assert false }, _ => assert false }, _ => assert false }
+    match s.steps[16u64].kind { .Expect(e) => match e { .Jd(v, t) => assert v == 2461213.25 && t == 1.0e-6, _ => assert false }, _ => assert false }
+    match s.steps[17u64].kind { .Expect(e) => match e { .Tris(v) => assert v == 1626u64 - 1u64, _ => assert false }, _ => assert false }
+    match s.steps[18u64].kind { .Expect(e) => match e { .SkyOpen(b) => assert b, _ => assert false }, _ => assert false }
+}
+
+// ---------------------------------------------------------------- QA script executor
+
+test "p4b qa script executor drives app, records pass/fail and capture steps" {
+    provide { std.sys.Host } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let td = std.r#test.TempDir.with_prefix("p4bqa")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = sky.app.DataConfig { store_dir: td.path().clone(), fixtures_dir: .None, allow_network: false }
+        let app0 = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
+        app0.hud_on = true
+        app0.cfg = cfg
+        let qs = sky.app.qa_new(move app0)
+        assert qs.passed == 0u64 && qs.failed == 0u64 && qs.now_ns == sky.app.QA_CLOCK_START_NS
+        let text = "msg snap 90\nexpect yaw 90\nexpect facing 90° E · 26°\nmsg pan -5 3\nexpect yaw 85\nexpect pitch 29.3561 0.001\nmsg toggle lines\nexpect layer lines off\nexpect tris 1226\nmsg set_jd 2461395.75\nexpect when 2026-12-21 06:00 UTC\nexpect observer Chicago\nexpect status_osm\ncapture out/cap.png\nexpect yaw 0\nexpect layer lines on\n"
+        let script = sky.app.parse_script(text)
+        assert script.errors.len() == 0u64
+        let caps = 0u64
+        for step in script.steps {
+            let line = step.line
+            match sky.app.qa_apply(mut qs, step) {
+                .Capture { path } => {
+                    assert path == "out/cap.png"
+                    caps += 1u64
+                    sky.app.qa_record_capture(mut qs, line, path, true)
+                }
+                .Done => ()
+            }
+        }
+        assert caps == 1u64
+        assert qs.passed == 10u64
+        assert qs.failed == 2u64
+        assert qs.results.len() == 12u64
+        // Formatting: ok lines and FAIL lines name the expected/got values.
+        let first = sky.app.qa_result_line(qs.results[0u64].clone())
+        assert first.starts_with("ok 2: yaw=90.0000")
+        let bad = sky.app.qa_result_line(qs.results[10u64].clone())
+        assert bad.starts_with("FAIL 15: yaw expected 0.0000")
+        assert bad.contains("got 85.0000")
+        let cap_line = sky.app.qa_result_line(qs.results[9u64].clone())
+        assert cap_line == "ok 14: captured out/cap.png"
+    }
+}
+
+// ---------------------------------------------------------------- golden matrix
+
+test "p4b golden matrix report schema and verdicts are all PASS" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("../tests/fixtures/phase4/matrix/report.json")?
+        let report = std.json.decode<golden.Report>(text)?
+        assert report.schema == golden.REPORT_SCHEMA
+        assert report.schema == "golden.report.v1"
+        assert report.rows.len() == 6u64
+        let names: [str; 6] = ["day_1280x880", "dusk_1280x880", "night_1280x880", "day_1024x768", "dusk_1024x768", "night_1024x768"]
+        let i = 0u64
+        while i < 6u64 {
+            let row = report.rows[i]
+            assert row.view == names[i]
+            assert row.pass && row.verdict is golden.Verdict.Pass
+            assert row.mean_rgb == 0.0 && row.changed_fraction == 0.0
+            if i < 3u64 {
+                assert row.width == 1280u64 && row.height == 880u64
+            } else {
+                assert row.width == 1024u64 && row.height == 768u64
+            }
+            i += 1u64
+        }
+    }
+}
+
+test "p4b committed matrix baselines decode, palette ordering holds, NOTES hashes match" {
+    provide { std.sys.Host } {
+        let d128 = png.decode(std.sys.Fs.read("../tests/fixtures/phase4/matrix/day_1280x880.png")?)?
+        let u128 = png.decode(std.sys.Fs.read("../tests/fixtures/phase4/matrix/dusk_1280x880.png")?)?
+        let n128 = png.decode(std.sys.Fs.read("../tests/fixtures/phase4/matrix/night_1280x880.png")?)?
+        let d102 = png.decode(std.sys.Fs.read("../tests/fixtures/phase4/matrix/day_1024x768.png")?)?
+        let u102 = png.decode(std.sys.Fs.read("../tests/fixtures/phase4/matrix/dusk_1024x768.png")?)?
+        let n102 = png.decode(std.sys.Fs.read("../tests/fixtures/phase4/matrix/night_1024x768.png")?)?
+        assert d128.w == 1280u64 && d128.h == 880u64 && d128.rgba.len() == 1280u64 * 880u64 * 4u64
+        assert u128.w == 1280u64 && u128.h == 880u64
+        assert n128.w == 1280u64 && n128.h == 880u64
+        assert d102.w == 1024u64 && d102.h == 768u64 && d102.rgba.len() == 1024u64 * 768u64 * 4u64
+        assert u102.w == 1024u64 && u102.h == 768u64
+        assert n102.w == 1024u64 && n102.h == 768u64
+
+        let (dm, dv) = p4b_luma(d128)
+        let (um, uv) = p4b_luma(u128)
+        let (nm, nv) = p4b_luma(n128)
+        assert dv > 50.0 && uv > 50.0 && nv > 50.0
+        // Palette ordering: day brighter than dusk brighter than night.
+        assert dm > um && um > nm
+        let (dm2, dv2) = p4b_luma(d102)
+        let (um2, uv2) = p4b_luma(u102)
+        let (nm2, nv2) = p4b_luma(n102)
+        assert dv2 > 50.0 && uv2 > 50.0 && nv2 > 50.0
+        assert dm2 > um2 && um2 > nm2
+
+        // Committed hashes documented in NOTES.md.
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase4/NOTES.md")?
+        let paths: [str; 9] = [
+            "../tests/fixtures/phase4/matrix/day_1280x880.png",
+            "../tests/fixtures/phase4/matrix/dusk_1280x880.png",
+            "../tests/fixtures/phase4/matrix/night_1280x880.png",
+            "../tests/fixtures/phase4/matrix/day_1024x768.png",
+            "../tests/fixtures/phase4/matrix/dusk_1024x768.png",
+            "../tests/fixtures/phase4/matrix/night_1024x768.png",
+            "../tests/fixtures/phase4/matrix/report.json",
+            "../tests/fixtures/phase4/qa/qa_day_night.script",
+            "../tests/fixtures/phase4/qa/qa_script_capture.png"
+        ]
+        for p in paths {
+            let bytes = std.sys.Fs.read(p)?
+            let sha = p4b_sha(bytes.view_of())
+            assert notes.contains(sha)
+        }
+        assert notes.contains("2461213.576388889")
+        assert notes.contains("−3.996°")
+        assert notes.contains("max_mean_abs = 0.5")
+        assert notes.contains("SKY_QA_MATRIX=1")
+        assert notes.contains("SKY_QA=selftest")
+        assert notes.contains("SKY_QA_SCRIPT")
+    }
+}
+
+// ---------------------------------------------------------------- HUD copy + evidence
+
+test "p4b HUD observer coordinate copy is magnitude + hemisphere" {
+    provide { std.sys.Host } {
+        assert sky.hud.observer_coord_text(sky.model.Observer { name: "Chicago", lat_deg: 41.8781, lon_deg: -87.6298, zone: "" }) == "41.88° N, 87.63° W"
+        assert sky.hud.observer_coord_text(sky.model.Observer { name: "Sydney", lat_deg: -33.8688, lon_deg: 151.2093, zone: "" }) == "33.87° S, 151.21° E"
+        assert sky.hud.observer_coord_text(sky.model.Observer { name: "Zero", lat_deg: 0.0, lon_deg: 0.0, zone: "" }) == "0.00° N, 0.00° E"
+        let south = sky.model.preset(9u64)
+        match south {
+            .Some(o) => {
+                assert o.name == "South Pole"
+                assert sky.hud.observer_coord_text(o) == "89.98° S, 0.00° E"
+            }
+            .None => assert false
+        }
+        // Row component format (used by the Observer panel lat/lon rows): no
+        // signed-magnitude + hemisphere double sign.
+        assert sky.hud.coord_component_text(-87.6298, false) == "87.63° W"
+        assert sky.hud.coord_component_text(41.8781, true) == "41.88° N"
+        assert sky.hud.coord_component_text(-33.8688, true) == "33.87° S"
+        assert sky.hud.coord_component_text(151.2093, false) == "151.21° E"
+        assert sky.hud.coord_component_text(-0.0, false) == "0.00° E"
+        // Draw source uses the shared helper (source-grep wiring).
+        let draw = std.sys.Fs.read_text("../packages/sky.hud/src/draw.blood")?
+        assert draw.contains("coord_component_text(val, is_lat)")
+        assert !draw.contains("fixed(val, 2u64)")
+    }
+}
+
+test "p4b committed HUD captures match matrix 1280 frames and NOTES hashes" {
+    provide { std.sys.Host } {
+        let day = std.sys.Fs.read("../tests/fixtures/phase4/hud_day.png")?
+        let night = std.sys.Fs.read("../tests/fixtures/phase4/hud_night.png")?
+        let mday = std.sys.Fs.read("../tests/fixtures/phase4/matrix/day_1280x880.png")?
+        let mnight = std.sys.Fs.read("../tests/fixtures/phase4/matrix/night_1280x880.png")?
+        let dsha = p4b_sha(day.view_of())
+        let nsha = p4b_sha(night.view_of())
+        assert dsha == p4b_sha(mday.view_of())
+        assert nsha == p4b_sha(mnight.view_of())
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase4/NOTES.md")?
+        assert notes.contains(dsha)
+        assert notes.contains(nsha)
+        assert notes.contains("41.88° N")
+        assert notes.contains("87.63° W")
+        // Phase-2/3 sky-only captures unchanged.
+        let p2day = p4b_sha(std.sys.Fs.read("../tests/fixtures/phase2/chicago_day.png")?.view_of())
+        let p2night = p4b_sha(std.sys.Fs.read("../tests/fixtures/phase2/chicago_night.png")?.view_of())
+        let p3 = p4b_sha(std.sys.Fs.read("../tests/fixtures/phase3/chicago_osm_horizon.png")?.view_of())
+        assert p2day.starts_with("57a2169d")
+        assert p2night.starts_with("9e06f424")
+        assert p3.starts_with("3f7d8071")
+    }
+}
+
+test "p4b example QA script parses and its committed capture decodes" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("../tests/fixtures/phase4/qa/qa_day_night.script")?
+        let script = sky.app.parse_script(text)
+        assert script.errors.len() == 0u64
+        assert script.steps.len() >= 40u64
+        let mut_has_capture = false
+        for step in script.steps {
+            match step.kind {
+                .Capture(p) => {
+                    assert p == "tests/fixtures/phase4/qa/qa_script_capture.png"
+                    mut_has_capture = true
+                }
+                _ => ()
+            }
+        }
+        assert mut_has_capture
+        let bytes = std.sys.Fs.read("../tests/fixtures/phase4/qa/qa_script_capture.png")?
+        let img = png.decode(bytes)?
+        assert img.w == 1280u64 && img.h == 880u64
+        let (mean, var) = p4b_luma(img)
+        assert var > 50.0 && mean > 5.0
+        let sha = p4b_sha(bytes.view_of())
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase4/NOTES.md")?
+        assert notes.contains(sha)
+    }
+}
+
+test "p4b dusk matrix instant has Sun altitude near -4 degrees at Chicago" {
+    let obs = astro.Observer { lat_deg: 41.8781, lon_deg: -87.6298 }
+    let alt = astro.sky_state(obs, sky.app.DUSK_JD).sun.alt_rad / astro.DEG
+    assert alt > -4.1 && alt < -3.9
+    assert sky.model.when_utc(sky.app.DUSK_JD) == "2026-06-22 01:50 UTC"
+    assert sky.app.MATRIX_MAX_MEAN_ABS == 0.5
+    assert sky.app.MATRIX_MAX_CHANGED_FRAC == 0.002
+}
