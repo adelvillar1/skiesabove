@@ -1,0 +1,86 @@
+/// Offline fixture cache seeding for QA captures and tests. Copies committed
+/// fixture files into the shared cache under the exact keys the OSM and
+/// terrain clients use, so the clients can run with `allow_network = false`
+/// and still return `.Ready` from cache.
+namespace sky.data
+
+/// Result of seeding fixtures into a cache root.
+@derive(Copy, Eq)
+pub struct FixtureSeed {
+    pub osm_seeded: bool
+    pub tiles_seeded: u64
+    pub tiles_expected: u64
+}
+
+/// Seeds the OSM fixture (`<fixtures_dir>/overpass_chicago.json` under
+/// `osm.cache_key(bbox_for(center, osm_radius_m), osm_radius_m)`) and every
+/// terrarium tile (`<fixtures_dir>/terrain/<z>_<x>_<y>.png` under
+/// `tiles.cache_key(terrarium_source(), coord)`) into `<cache_root>`.
+/// Missing files are counted/skipped; never panics or fails.
+pub fn seed_fixture_cache(
+    cache_root: str,
+    fixtures_dir: str,
+    center: geodesy.LatLon,
+    osm_radius_m: f64,
+    terrain: TerrainOptions
+) -> FixtureSeed needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(c) = open_shared_cache(cache_root, 33_554_432u64, 0u64) else {
+        return FixtureSeed { osm_seeded: false, tiles_seeded: 0u64, tiles_expected: 0u64 }
+    }
+    let osm_seeded = seed_osm_fixture(mut c, fixtures_dir.clone(), center, osm_radius_m)
+    let source = terrarium_source()
+    let coords = tile_coords(center, terrain)
+    let expected = coords.len()
+    let seeded: u64 = 0u64
+    let terrain_dir = std.path.join(fixtures_dir, "terrain")
+    for coord in coords {
+        let name = "${coord.z}_${coord.x}_${coord.y}.png"
+        let path = std.path.join(terrain_dir.clone(), name)
+        let exists = std.sys.Fs.exists(path.clone()) ?? false
+        if !exists {
+            continue
+        }
+        let raw = try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { .. } => []
+        }
+        if raw.len() == 0u64 {
+            continue
+        }
+        let ok = try {
+            cache.put(mut c, tiles.cache_key(source, coord), raw)?
+            true
+        } catch {
+            cache.CacheError.InvalidRoot => false,
+            cache.CacheError.Io { .. } => false,
+            cache.CacheError.TooLarge { .. } => false
+        }
+        if ok {
+            seeded += 1u64
+        }
+    }
+    FixtureSeed { osm_seeded: osm_seeded, tiles_seeded: seeded, tiles_expected: expected }
+}
+
+priv fn seed_osm_fixture(mut c: cache.Cache, fixtures_dir: str, center: geodesy.LatLon, osm_radius_m: f64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(fixtures_dir, "overpass_chicago.json")
+    let exists = std.sys.Fs.exists(path.clone()) ?? false
+    if !exists {
+        return false
+    }
+    let raw = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => []
+    }
+    if raw.len() == 0u64 {
+        return false
+    }
+    let bbox = bbox_for(center, osm_radius_m)
+    let key = cache_key(bbox, osm_radius_m)
+    try {
+        cache.put(mut c, key, raw)?
+        true
+    } catch {
+        cache.CacheError.InvalidRoot => false,
+        cache.CacheError.Io { .. } => false,
+        cache.CacheError.TooLarge { .. } => false
+    }
+}

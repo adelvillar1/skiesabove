@@ -24,6 +24,30 @@ pub fn osm_to_mesh(g: osmgeo.Geometry, palette: [micro3d.Ink]) -> micro3d.Mesh {
     mesh
 }
 
+/// `osm_to_mesh` with surface-aware inks: triangles whose surface is `.Road`
+/// get `road_ink`; building wall/roof faces index `palette` by `Tri.tint`
+/// (modulo palette length, opaque white when the palette is empty).
+/// Triangle order and vertex count are preserved.
+pub fn osm_to_mesh_palette(g: osmgeo.Geometry, palette: [micro3d.Ink], road_ink: micro3d.Ink) -> micro3d.Mesh {
+    let mesh = micro3d.Mesh.with_capacity(g.verts.len(), g.tris.len())
+    for v in g.verts {
+        mesh.verts.push(micro3d.V3.new(v.x.to_f32(), v.y.to_f32(), v.z.to_f32()))
+    }
+    let plen = palette.len()
+    for t in g.tris {
+        let ink = match t.surface {
+            .Road => road_ink,
+            .Wall | .Roof => if plen > 0 {
+                palette[(t.tint.to_u64()) % plen]
+            } else {
+                micro3d.Ink.white()
+            }
+        }
+        mesh.faces.push(micro3d.Face.with_ink(t.a, t.b, t.c, ink))
+    }
+    mesh
+}
+
 /// Convert a `dem.Mesh` (f64 world metres: x east, y up, z south, `tris` as
 /// triples of vertex indices) into a `micro3d.Mesh` with no per-face ink
 /// (faces get `.None`; the frame's default ink applies). Trailing indices

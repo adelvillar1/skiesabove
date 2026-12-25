@@ -1,0 +1,701 @@
+/// Phase 3 tests for `sky.data` + app integration: OSM client offline +
+/// cache-first, typed failure mapping, terrarium terrain client offline
+/// (fixture-seeded cache, non-flat horizon, missing/corrupt tiles), saved
+/// places store, geocode wrapper against recorded fixtures, sky.data assets
+/// loader, render integration (OSM/horizon layers only when on+ready, paint
+/// order, counts), palette + web status strings, app toggle/offline state,
+/// and the committed fixture-driven capture (decoded PNG checks + NOTES
+/// hashes).
+namespace sky.tests
+
+priv fn p3_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn p3_ink_close(a: micro3d.Ink, b: micro3d.Ink) -> bool {
+    p3_close(a.r.to_f64(), b.r.to_f64(), 1.0e-6)
+        && p3_close(a.g.to_f64(), b.g.to_f64(), 1.0e-6)
+        && p3_close(a.b.to_f64(), b.b.to_f64(), 1.0e-6)
+        && p3_close(a.a.to_f64(), b.a.to_f64(), 1.0e-6)
+}
+
+priv fn p3_expect_osm_failure(o: sky.data.OsmOutcome) -> sky.data.OsmFailure {
+    match o {
+        .Unavailable { failure } => failure,
+        .Ready { .. } => {
+            assert false
+            sky.data.OsmFailure.Transport
+        }
+    }
+}
+
+priv fn p3_expect_terrain_failure(o: sky.data.TerrainOutcome) -> sky.data.TerrainFailure {
+    match o {
+        .Unavailable { failure } => failure,
+        .Ready { .. } => {
+            assert false
+            sky.data.TerrainFailure.Offline
+        }
+    }
+}
+
+priv fn p3_hex_digits(d: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for x in d {
+        let hi = (x >> 4u8).to_u64()
+        let lo = (x & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    let s = out.to_str() ?? "".clone()
+    s
+}
+
+priv fn p3_luma(r: f64, g: f64, b: f64) -> f64 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+priv fn p3_luma_stats(img: png.Image) -> (f64, f64) {
+    let n = img.w * img.h
+    let sum: f64 = 0.0
+    let sumsq: f64 = 0.0
+    let i: u64 = 0u64
+    while i < n {
+        let at = i * 4u64
+        let r = img.rgba[at].to_f64()
+        let g = img.rgba[at + 1u64].to_f64()
+        let b = img.rgba[at + 2u64].to_f64()
+        let l = p3_luma(r, g, b)
+        sum += l
+        sumsq += l * l
+        i += 1u64
+    }
+    let mean = sum / n.to_f64()
+    let var = sumsq / n.to_f64() - mean * mean
+    (mean, var)
+}
+
+priv fn p3_tris_finite(tris: [ui.engine.TriInst]) -> bool {
+    for t in tris {
+        let pa = std.simd.f32x2.to_array(t.a)
+        let pb = std.simd.f32x2.to_array(t.b)
+        let pc = std.simd.f32x2.to_array(t.c)
+        if !(std.f32.is_finite(pa[0u64]) && std.f32.is_finite(pa[1u64])
+            && std.f32.is_finite(pb[0u64]) && std.f32.is_finite(pb[1u64])
+            && std.f32.is_finite(pc[0u64]) && std.f32.is_finite(pc[1u64])) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn p3_tri_first_matches(t: ui.engine.TriInst, s: micro3d.ScreenTri) -> bool {
+    let pa = std.simd.f32x2.to_array(t.a)
+    pa[0u64] == s.a.x && pa[1u64] == s.a.y
+}
+
+priv fn p3_pixel_diff(a: png.Image, b: png.Image) -> u64 {
+    let n = a.w * a.h
+    let diff: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let at = i * 4u64
+        if a.rgba[at] != b.rgba[at] || a.rgba[at + 1u64] != b.rgba[at + 1u64] || a.rgba[at + 2u64] != b.rgba[at + 2u64] {
+            diff += 1u64
+        }
+        i += 1u64
+    }
+    diff
+}
+
+priv fn p3_center() -> geodesy.LatLon {
+    geodesy.LatLon.new(41.8781, -87.6298)
+}
+
+priv fn p3_load_fixture_geometry(cache_root: str, center: geodesy.LatLon) -> osmgeo.Geometry needs { std.sys.Fs, std.sys.Clock } {
+    let raw = std.sys.Fs.read("../tests/fixtures/phase3/overpass_chicago.json") ?? []
+    let outcome = sky.data.load_osm(center, cache_root.clone(), sky.data.OsmOptions.default(), true, { req =>
+        net.Response { status: 200u32, body: raw.clone(), class: .Ok }
+    })
+    match move outcome {
+        .Ready { geometry, .. } => geometry,
+        .Unavailable { .. } => {
+            assert false
+            osmgeo.Geometry { verts: [], tris: [] }
+        }
+    }
+}
+
+priv fn p3_ready_app(state: sky.model.State, assets: sky.data.Assets, geo: osmgeo.Geometry, mesh: dem.Mesh) -> sky.app.AppState {
+    let app = sky.app.new_app(state, assets, 1280.0, 880.0)
+    app.osm = sky.app.OsmLoad.Ready { geometry: geo.clone(), buildings: 6u64, roads: 2u64, from_cache: true }
+    app.horizon = sky.app.HorizonLoad.Ready {
+        mesh: mesh.clone(),
+        max_angle_deg: 6.7,
+        max_azimuth_deg: 337.0,
+        observer_elev_m: 181.0,
+        from_cache: true
+    }
+    app
+}
+
+test "p3 osm pure builders: query, url, key, request" {
+    let bbox = sky.data.bbox_for(p3_center(), sky.data.OSM_RADIUS_M)
+    assert bbox.min_lat < 41.8781 && bbox.max_lat > 41.8781
+    assert bbox.min_lon < -87.6298 && bbox.max_lon > -87.6298
+    let q = sky.data.overpass_query(bbox)
+    assert q.starts_with("[out:json][timeout:25];\n(\nway[\"building\"]")
+    assert q.contains("way[\"highway\"~")
+    assert q.ends_with(");\nout tags geom;")
+    let key = sky.data.cache_key(bbox, sky.data.OSM_RADIUS_M)
+    assert key.starts_with("sky-osm/v1:overpass:350.0:")
+    assert key.contains("${bbox.min_lat}")
+    assert sky.data.OSM_CACHE_VERSION == "sky-osm/v1"
+    let url = sky.data.request_url(sky.data.OSM_DEFAULT_ENDPOINT, q)
+    assert url.starts_with("https://overpass-api.de/api/interpreter?data=")
+    assert url.contains("%5Bout%3Ajson%5D")
+    assert !url.contains(" ")
+    let req = sky.data.build_request(url, sky.data.OsmOptions.default())
+    assert req.timeout_s == 45u64
+    assert req.max_bytes == 4_194_304u64
+    assert req.user_agent.is_some()
+    assert req.headers.len() == 1u64
+}
+
+test "p3 osm client parses fixture, extrudes geometry, caches and is cache-first" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("p3osm")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache_root = td.join("cache")?
+        let center = p3_center()
+        let opts = sky.data.OsmOptions.default()
+        let raw = std.sys.Fs.read("../tests/fixtures/phase3/overpass_chicago.json")?
+        let first = sky.data.load_osm(center, cache_root.clone(), opts, true, { req =>
+            net.Response { status: 200u32, body: raw.clone(), class: .Ok }
+        })
+        let geo = match move first {
+            .Ready { geometry, buildings, roads, from_cache } => {
+                assert buildings == 6u64
+                assert roads == 2u64
+                assert !from_cache
+                geometry
+            }
+            .Unavailable { failure } => {
+                let _ = failure
+                assert false
+                osmgeo.Geometry { verts: [], tris: [] }
+            }
+        }
+        let tris_len = geo.tris.len()
+        assert geo.verts.len() > 50u64
+        assert tris_len == 68u64
+        let road_tris: u64 = 0u64
+        let wall_tris: u64 = 0u64
+        let roof_tris: u64 = 0u64
+        for t in geo.tris {
+            match t.surface {
+                .Road => road_tris += 1u64,
+                .Wall => wall_tris += 1u64,
+                .Roof => roof_tris += 1u64
+            }
+        }
+        assert road_tris == 8u64
+        assert wall_tris == 48u64
+        assert roof_tris == 12u64
+        // World metres: x east, y up, z south. Buildings sit north (z < 0) of
+        // the observer and reach the synthetic 96 m tower height.
+        let min_y: f64 = 1.0e9
+        let max_y: f64 = -1.0e9
+        let min_z: f64 = 1.0e9
+        let max_x: f64 = -1.0e9
+        for v in geo.verts {
+            if v.y < min_y { min_y = v.y }
+            if v.y > max_y { max_y = v.y }
+            if v.z < min_z { min_z = v.z }
+            if v.x > max_x { max_x = v.x }
+        }
+        assert min_y >= -0.01 && min_y <= 0.1
+        assert max_y > 90.0 && max_y < 100.0
+        assert min_z < -50.0
+        assert max_x > 50.0 && max_x < 800.0
+
+        // Second call: cache-first, no transport (the fetch closure would
+        // return `.Network` and make the call fail if it were invoked).
+        let second = sky.data.load_osm(center, cache_root, opts, true, { req =>
+            net.Response { status: 0u32, body: [], class: net.ResponseClass.Network }
+        })
+        match move second {
+            .Ready { geometry, from_cache, buildings, roads } => {
+                assert from_cache
+                assert buildings == 6u64 && roads == 2u64
+                assert geometry.tris.len() == tris_len
+            }
+            .Unavailable { .. } => assert false
+        }
+    }
+}
+
+test "p3 osm client maps transport/http/offline/parse failures to typed unavailable" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("p3osmfail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.join("cache")?
+        let center = p3_center()
+        let opts = sky.data.OsmOptions.default()
+        let try_fail: [net.Response; 6] = [
+            net.Response { status: 0u32, body: [], class: .Network },
+            net.Response { status: 429u32, body: [], class: .Overloaded },
+            net.Response { status: 403u32, body: [], class: .Forbidden },
+            net.Response { status: 404u32, body: [], class: .NotFound },
+            net.Response { status: 200u32, body: [], class: .Ok },
+            net.Response { status: 200u32, body: std.bytes.of_str("not overpass json"), class: .Ok }
+        ]
+        let want: [sky.data.OsmFailure; 6] = [
+            sky.data.OsmFailure.Transport,
+            sky.data.OsmFailure.Busy,
+            sky.data.OsmFailure.Denied,
+            sky.data.OsmFailure.HttpStatus { status: 404u32 },
+            sky.data.OsmFailure.BadPayload,
+            sky.data.OsmFailure.BadPayload
+        ]
+        let i: u64 = 0u64
+        while i < 6u64 {
+            let res = try_fail[i]
+            let out = sky.data.load_osm(center, root.clone(), opts, true, { req =>
+                net.Response { status: res.status, body: res.body.clone(), class: res.class }
+            })
+            let failure = p3_expect_osm_failure(out)
+            assert failure == want[i]
+            i += 1u64
+        }
+        // Offline: miss with network disallowed never calls the closure.
+        let offline = sky.data.load_osm(center, root, opts, false, { req =>
+            net.Response { status: 200u32, body: std.bytes.of_str("[]"), class: .Ok }
+        })
+        assert p3_expect_osm_failure(offline) == sky.data.OsmFailure.Offline
+    }
+}
+
+test "p3 terrain client seeds fixture tiles, marches non-flat horizon, is cache-first" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("p3terrain")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache_root = td.join("cache")?
+        let center = p3_center()
+        let opts = sky.data.TerrainOptions.default()
+        assert sky.data.TERRARIUM_TEMPLATE == "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+        let coords = sky.data.tile_coords(center, opts)
+        assert coords.len() == 9u64
+        let seed = sky.data.seed_fixture_cache(cache_root.clone(), "../tests/fixtures/phase3", center, sky.data.OSM_RADIUS_M, opts)
+        assert seed.osm_seeded
+        assert seed.tiles_expected == 9u64 && seed.tiles_seeded == 9u64
+
+        let out = sky.data.load_terrain(center, cache_root.clone(), sky.data.terrarium_source(), opts, false)
+        match move out {
+            .Ready { mesh, profile, max_angle_deg, max_azimuth_deg, observer_elev_m, tiles_used, tiles_from_cache, from_cache } => {
+                assert tiles_used == 9u64 && tiles_from_cache == 9u64 && from_cache
+                assert profile.elevations_deg.len() == 720u64
+                assert mesh.verts.len() == 2u64 * (720u64 + 1u64)
+                assert mesh.tris.len() == 6u64 * 720u64
+                assert max_angle_deg > 4.0 && max_angle_deg < 12.0
+                assert max_azimuth_deg > 320.0 && max_azimuth_deg < 350.0
+                assert observer_elev_m > 170.0 && observer_elev_m < 190.0
+                let min_a: f64 = 90.0
+                let negatives: u64 = 0u64
+                for e in profile.elevations_deg {
+                    if e < min_a { min_a = e }
+                    if e < 0.0 { negatives += 1u64 }
+                }
+                assert min_a < 0.0 && negatives > 100u64
+                assert max_angle_deg - min_a > 4.0
+            }
+            .Unavailable { .. } => assert false
+        }
+        // The same load again is served from cache with allow_network=false
+        // (tiles.fetch never calls net.get on a hit).
+        let again = sky.data.load_terrain(center, cache_root, sky.data.terrarium_source(), opts, false)
+        match move again {
+            .Ready { tiles_from_cache, from_cache, .. } => {
+                assert tiles_from_cache == 9u64 && from_cache
+            }
+            .Unavailable { .. } => assert false
+        }
+    }
+}
+
+test "p3 terrain client reports unavailable on missing or corrupt tiles without panic" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("p3terrainfail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let center = p3_center()
+        let opts = sky.data.TerrainOptions.default()
+        let source = sky.data.terrarium_source()
+        // Empty cache + network denied -> Offline (no panic).
+        let empty = sky.data.load_terrain(center, td.join("cache")?, source, opts, false)
+        assert p3_expect_terrain_failure(empty) == sky.data.TerrainFailure.Offline
+
+        // Cap exceeded -> TooManyTiles (checked before any cache/network use).
+        let tiny = sky.data.TerrainOptions { max_tiles: 2u64, ..sky.data.TerrainOptions.default() }
+        let too_many = sky.data.load_terrain(center, td.join("cache")?, source, tiny, false)
+        assert p3_expect_terrain_failure(too_many) == sky.data.TerrainFailure.TooManyTiles { count: 9u64 }
+
+        // Seeded cache with one tile removed -> unavailable, no panic.
+        let cache_root = td.join("cache")?
+        let seed = sky.data.seed_fixture_cache(cache_root.clone(), "../tests/fixtures/phase3", center, sky.data.OSM_RADIUS_M, opts)
+        assert seed.tiles_seeded == 9u64
+        let coords = sky.data.tile_coords(center, opts)
+        let c = cache.open(cache.CacheOpts { root: cache_root.clone(), budget_bytes: 1_048_576u64, ttl_ms: 0u64 })?
+        let removed = cache.remove(mut c, tiles.cache_key(source, coords[0u64]))
+        assert removed
+        let missing = sky.data.load_terrain(center, cache_root.clone(), source, opts, false)
+        assert p3_expect_terrain_failure(missing) == sky.data.TerrainFailure.Offline
+
+        // Corrupt (non-PNG) cached tile -> Decode failure.
+        let bad_root = td.join("bad-cache")?
+        let seed2 = sky.data.seed_fixture_cache(bad_root.clone(), "../tests/fixtures/phase3", center, sky.data.OSM_RADIUS_M, opts)
+        assert seed2.tiles_seeded == 9u64
+        let c2 = cache.open(cache.CacheOpts { root: bad_root.clone(), budget_bytes: 1_048_576u64, ttl_ms: 0u64 })?
+        cache.put(mut c2, tiles.cache_key(source, coords[0u64]), std.bytes.of_str("not a png"))?
+        let corrupt = sky.data.load_terrain(center, bad_root, source, opts, false)
+        assert p3_expect_terrain_failure(corrupt) == sky.data.TerrainFailure.Decode
+    }
+}
+
+test "p3 settings saved places round-trip, atomic write, missing file, corrupt errors" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("p3store")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.join("store")?
+        // Missing file/dir -> empty list.
+        let none = sky.data.load_saved_places(dir.clone())?
+        assert none.len() == 0u64
+        assert sky.data.saved_places_path(dir.clone()) == "${dir}/saved_places.json"
+        assert sky.data.cache_dir(dir.clone()) == "${dir}/cache"
+
+        let places: Vec<sky.model.SavedPlace> = [
+            sky.model.SavedPlace.new("Chicago", 41.8781, -87.6298, "America/Chicago"),
+            sky.model.SavedPlace.new("Reykjavík", 64.1466, -21.9426, "Atlantic/Reykjavik")
+        ]
+        sky.data.save_saved_places(dir.clone(), places.clone())?
+        let back = sky.data.load_saved_places(dir.clone())?
+        assert back.len() == 2u64
+        assert back[0u64].name == "Chicago" && back[0u64].lat_deg == 41.8781 && back[0u64].zone == "America/Chicago"
+        assert back[1u64].name == "Reykjavík" && back[1u64].lon_deg == -21.9426
+
+        // Overwrite + atomic write leaves exactly one store file (no temp).
+        let one: Vec<sky.model.SavedPlace> = [places[1u64].clone()]
+        sky.data.save_saved_places(dir.clone(), one)?
+        let shorter = sky.data.load_saved_places(dir.clone())?
+        assert shorter.len() == 1u64 && shorter[0u64].name == "Reykjavík"
+        let entries = std.sys.Fs.list(dir.clone())?
+        assert entries.len() == 1u64
+        assert std.sys.Fs.exists(sky.data.saved_places_path(dir.clone()))?
+
+        // Corrupt JSON -> typed BadJson; lenient wrapper -> empty.
+        std.sys.Fs.write(sky.data.saved_places_path(dir.clone()), std.bytes.of_str("{not valid json"))?
+        let corrupt_bad = try {
+            let ps = sky.data.load_saved_places(dir.clone())?
+            let _ = ps
+            false
+        } catch {
+            sky.data.StoreError.BadJson => true,
+            sky.data.StoreError.Io => false
+        }
+        assert corrupt_bad
+        assert sky.data.load_saved_places_or_empty(dir.clone()).len() == 0u64
+        assert sky.data.StoreError.message(.BadJson) == "saved places file is not valid JSON"
+    }
+}
+
+test "p3 places wrapper parses geocode fixtures and uses cache" {
+    provide { std.sys.Host } {
+        let search_bytes = std.sys.Fs.read("../plasma/geocode/tests/fixtures/search_chicago.json")?
+        let places = sky.data.search_places_fetch("  Chicago ", 2u64, { req =>
+            net.Response { status: 200u32, body: search_bytes.clone(), class: .Ok }
+        })?
+        assert places.len() == 1u64
+        assert places[0u64].name == "Chicago"
+        assert places[0u64].lat_deg > 41.8 && places[0u64].lat_deg < 41.9
+        assert sky.data.normalize_query("  Chicago ") == "Chicago"
+
+        let rev_bytes = std.sys.Fs.read("../plasma/geocode/tests/fixtures/reverse_chicago.json")?
+        let rev = sky.data.reverse_place_fetch(41.8781, -87.6298, { req =>
+            net.Response { status: 200u32, body: rev_bytes.clone(), class: .Ok }
+        })?
+        let .Some(place) = rev else {
+            assert false
+            return
+        }
+        assert place.place_id == 370854118i64
+        assert place.name == "314"
+        assert place.kind == "building"
+
+        // Cache-first wrapper: pre-seeded geocode key returns without network.
+        let td = std.r#test.TempDir.with_prefix("p3places")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache_root = td.join("cache")?
+        let c = cache.open(cache.CacheOpts { root: cache_root, budget_bytes: 1_048_576u64, ttl_ms: 0u64 })?
+        let key = geocode.cache_key("Chicago", 2u64)
+        cache.put(mut c, key, search_bytes)?
+        let cached = sky.data.search_places(mut c, "  Chicago ", 2u64)?
+        assert cached.len() == 1u64
+        assert cached[0u64].name == "Chicago"
+    }
+}
+
+test "p3 assets loader lives in sky.data" {
+    provide { std.sys.Host } {
+        let assets = sky.data.load_assets("../data/assets")?
+        assert assets.catalog.len() == 2851u64
+        assert assets.constellations.len() == 89u64
+        assert assets.comets.len() == 10u64
+    }
+}
+
+test "p3 render integrates horizon and osm only when on+ready, paint order and counts" {
+    provide { std.sys.Host } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let td = std.r#test.TempDir.with_prefix("p3render")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache_root = td.join("cache")?
+        let center = p3_center()
+        let seed = sky.data.seed_fixture_cache(cache_root.clone(), "../tests/fixtures/phase3", center, sky.data.OSM_RADIUS_M, sky.data.TerrainOptions.default())
+        assert seed.osm_seeded && seed.tiles_seeded == 9u64
+        let geo = p3_load_fixture_geometry(cache_root.clone(), center)
+        let t_out = sky.data.load_terrain(center, cache_root, sky.data.terrarium_source(), sky.data.TerrainOptions.default(), false)
+        let hm = match move t_out {
+            .Ready { mesh, .. } => mesh,
+            .Unavailable { .. } => {
+                assert false
+                dem.Mesh { verts: [], tris: [] }
+            }
+        }
+        let state = sky.model.State.default(sky.app.DEFAULT_JD)
+        let view = sky.app.view_for(state, 1280.0, 880.0)
+        let base = sky.app.build_frame(state, view, assets, state.layers)
+        assert base.stats.total_tris == 1625u64
+        assert base.stats.horizon_faces == 0u64 && base.stats.osm_faces == 0u64
+
+        // Layers OFF with ready data -> app.frame_data hides both; frame is
+        // byte-identical in counts/checksum to the Phase-2 frame.
+        let app_off = p3_ready_app(state, assets, geo.clone(), hm.clone())
+        let d_off = sky.app.frame_data(app_off)
+        assert d_off.osm.is_none() && d_off.horizon.is_none()
+        let off_frame = sky.app.build_frame_data(state, view, assets, state.layers, .Some(d_off))
+        assert off_frame.stats == base.stats
+        assert sky.app.tri_checksum(off_frame.tris) == sky.app.tri_checksum(base.tris)
+
+        // Layers ON: frame_data includes both ready meshes.
+        let on = state.layers.with(.Osm, true).with(.Horizon, true)
+        let app_on = p3_ready_app(state, assets, geo.clone(), hm.clone())
+        app_on.state.layers = on
+        let d_on = sky.app.frame_data(app_on)
+        assert d_on.osm.is_some() && d_on.horizon.is_some()
+        let on_frame = sky.app.build_frame_data(state, view, assets, on, .Some(d_on))
+        assert p3_tris_finite(on_frame.tris)
+        let st = on_frame.stats
+        assert st.osm_faces == geo.tris.len()
+        assert st.osm_faces == 68u64
+        assert st.horizon_faces == hm.tris.len() / 3u64
+        assert st.horizon_faces == 1440u64
+        assert st.osm_screen_tris > 0u64 && st.osm_screen_tris <= st.osm_faces
+        assert st.horizon_screen_tris > 0u64 && st.horizon_screen_tris <= st.horizon_faces
+        assert st.mesh_screen_tris == st.dome_screen_tris + st.ground_screen_tris + st.ridge_screen_tris + st.horizon_screen_tris + st.osm_screen_tris
+        assert st.total_tris == st.mesh_screen_tris + st.star_tris + st.line_tris + st.body_tris
+        assert st.total_tris == on_frame.tris.len()
+        assert st.total_tris > base.stats.total_tris
+        assert sky.app.tri_checksum(on_frame.tris) != sky.app.tri_checksum(base.tris)
+
+        // Paint order: ... -> ridge -> real horizon -> osm (osm topmost tail).
+        let inputs = sky.app.build_scene(state, view, assets, on)
+        let geom = sky.app.build_geometry_data(view, inputs, .Some(sky.app.FrameData { osm: .Some(geo.clone()), horizon: .Some(hm.clone()) }))
+        let screen = sky.app.project_frame(view, inputs, geom)
+        let dome_conv = ui3d.convert_mesh_tris(screen.dome_tris)
+        let star_conv = ui3d.convert_sprites(screen.stars, sky.app.STAR_SPRITE_SEGMENTS)
+        let line_conv = ui3d.convert_lines(screen.lines, sky.app.LINE_WIDTH_PX)
+        let body_conv = ui3d.convert_sprites(screen.bodies, sky.app.BODY_SPRITE_SEGMENTS)
+        let ground_conv = ui3d.convert_mesh_tris(screen.ground_tris)
+        let ridge_conv = ui3d.convert_mesh_tris(screen.ridge_tris)
+        let horizon_conv = ui3d.convert_mesh_tris(screen.horizon_tris)
+        let osm_conv = ui3d.convert_mesh_tris(screen.osm_tris)
+        let fb = sky.app.convert_frame(screen)
+        let o_ground = dome_conv.len() + star_conv.len() + line_conv.len() + body_conv.len()
+        let o_ridge = o_ground + ground_conv.len()
+        let o_horizon = o_ridge + ridge_conv.len()
+        let o_osm = o_horizon + horizon_conv.len()
+        assert fb.tris.len() == o_osm + osm_conv.len()
+        assert p3_tri_first_matches(fb.tris[o_horizon], screen.horizon_tris[0u64])
+        assert p3_tri_first_matches(fb.tris[o_osm], screen.osm_tris[0u64])
+        assert fb.tris.len() == on_frame.tris.len()
+
+        // Partial data: horizon only / osm only render just their own layers.
+        let only_h = sky.app.build_frame_data(state, view, assets, on, .Some(sky.app.FrameData { osm: .None, horizon: .Some(hm.clone()) }))
+        assert only_h.stats.horizon_faces == 1440u64 && only_h.stats.osm_faces == 0u64 && only_h.stats.osm_screen_tris == 0u64
+        let only_o = sky.app.build_frame_data(state, view, assets, on, .Some(sky.app.FrameData { osm: .Some(geo), horizon: .None }))
+        assert only_o.stats.osm_faces == 68u64 && only_o.stats.horizon_faces == 0u64 && only_o.stats.horizon_screen_tris == 0u64
+        assert only_h.stats.total_tris < on_frame.stats.total_tris
+        assert only_o.stats.total_tris < on_frame.stats.total_tris
+    }
+}
+
+test "p3 palette formulas and web-parity status strings" {
+    // Day Chicago spec: day_amt 1, dim 1, lit 0. Wall #585f68 x TINTS[0] white.
+    let day_spec = sky.scene.ground_spec(71.48889630191226, 0.0)
+    assert p3_close(day_spec.day_amt, 1.0, 1.0e-12)
+    let day_pal = sky.app.osm_palette(day_spec)
+    assert day_pal.len() == 6u64
+    let wall_r = 0x58u32.to_f64() / 255.0
+    let wall_g = 0x5fu32.to_f64() / 255.0
+    let wall_b = 0x68u32.to_f64() / 255.0
+    let expect_day0 = sky.app.ink_from_rgb(sky.scene.Rgb.new(wall_r, wall_g, wall_b), 1.0)
+    assert p3_ink_close(day_pal[0u64], expect_day0)
+
+    // Night Chicago spec: day_amt 0, lit 1, glow 0.55, shade 0.35.
+    let night_spec = sky.scene.ground_spec(-71.40132669727353, 0.0)
+    assert p3_close(night_spec.day_amt, 0.0, 1.0e-12)
+    let night_pal = sky.app.osm_palette(night_spec)
+    let expect_night_r = wall_r * 0.35 + 1.0 * 0.55
+    let expect_night_g = wall_g * 0.35 + (0xb8u32.to_f64() / 255.0) * 0.55
+    let expect_night_b = wall_b * 0.35 + (0x77u32.to_f64() / 255.0) * 0.55
+    let expect_night0 = sky.app.ink_from_rgb(sky.scene.Rgb.new(expect_night_r, expect_night_g, expect_night_b), 1.0)
+    assert p3_ink_close(night_pal[0u64], expect_night0)
+    assert night_pal[0u64].r > day_pal[0u64].r
+
+    // Roads: k = 0.12 + 0.88*day_amt*dim; RGB = (0.105k, 0.110k, 0.118k).
+    let day_road = sky.app.osm_road_ink(day_spec)
+    assert p3_ink_close(day_road, sky.app.ink_from_rgb(sky.scene.Rgb.new(0.105, 0.110, 0.118), 1.0))
+    let night_road = sky.app.osm_road_ink(night_spec)
+    assert p3_ink_close(night_road, sky.app.ink_from_rgb(sky.scene.Rgb.new(0.105 * 0.12, 0.110 * 0.12, 0.118 * 0.12), 1.0))
+    assert night_road.r < day_road.r
+
+    // Horizon ink = mid of horizon_low/high.
+    let hi = sky.app.horizon_ink(day_spec)
+    let mid = sky.scene.Rgb.new(
+        (day_spec.horizon_low.r + day_spec.horizon_high.r) * 0.5,
+        (day_spec.horizon_low.g + day_spec.horizon_high.g) * 0.5,
+        (day_spec.horizon_low.b + day_spec.horizon_high.b) * 0.5
+    )
+    assert p3_ink_close(hi, sky.app.ink_from_rgb(mid, 1.0))
+
+    // Web-parity strings (src/viewer.ts).
+    assert sky.app.OSM_STATUS_LOADING == "querying OpenStreetMap…"
+    assert sky.app.OSM_STATUS_UNAVAILABLE == "OSM unavailable — click the toggle to retry"
+    assert sky.app.TERRAIN_STATUS_LOADING == "reading terrain…"
+    assert sky.app.TERRAIN_STATUS_UNAVAILABLE == "terrain unavailable — illustrative ridges remain"
+    assert sky.app.osm_ready_status(6u64, 2u64, 350.0) == "OSM: 6 buildings · 2 roads within 350 m"
+    assert sky.app.osm_ready_status(0u64, 0u64, 350.0) == "OSM: nothing mapped within 350 m"
+    assert sky.app.horizon_ready_status(6.7, 337.0, 181.0) == "real horizon · max 6.7° at 337° · ground 181 m"
+    assert sky.app.fix1(0.0) == "0.0"
+    assert sky.app.fix1(6.75) == "6.8"
+    assert sky.app.fix1(-1.2) == "-1.2"
+}
+
+test "p3 app state loads on toggle, hides off, and reports unavailable offline" {
+    provide { std.sys.Host } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let td = std.r#test.TempDir.with_prefix("p3app")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let center = p3_center()
+        let seed = sky.data.seed_fixture_cache(td.join("cache")?, "../tests/fixtures/phase3", center, sky.data.OSM_RADIUS_M, sky.data.TerrainOptions.default())
+        assert seed.osm_seeded && seed.tiles_seeded == 9u64
+        let cfg = sky.app.DataConfig { store_dir: td.path().clone(), fixtures_dir: .None, allow_network: false }
+        let state = sky.model.State.default(sky.app.DEFAULT_JD)
+        // Default boot: layers off, idle, empty statuses, no data I/O.
+        let app = sky.app.new_app(state, assets, 1280.0, 880.0)
+        assert !app.state.layers.osm && !app.state.layers.horizon
+        assert app.status_osm == "" && app.status_horizon == ""
+        let d0 = sky.app.frame_data(app)
+        assert d0.osm.is_none() && d0.horizon.is_none()
+
+        // Toggle OSM on -> loads from fixture-seeded cache (offline).
+        sky.app.set_layer(mut app, .Osm, true, cfg)
+        assert app.state.layers.osm
+        assert app.status_osm == "OSM: 6 buildings · 2 roads within 350 m"
+        match app.osm {
+            .Ready { buildings, roads, from_cache, .. } => {
+                assert buildings == 6u64 && roads == 2u64 && from_cache
+            }
+            _ => assert false
+        }
+        assert app.status_horizon == ""
+        let d1 = sky.app.frame_data(app)
+        assert d1.osm.is_some() && d1.horizon.is_none()
+
+        // Toggle off hides it and clears the status line.
+        sky.app.set_layer(mut app, .Osm, false, cfg)
+        assert !app.state.layers.osm && app.status_osm == ""
+        assert sky.app.frame_data(app).osm.is_none()
+
+        // Toggle horizon on -> real horizon ready status.
+        sky.app.set_layer(mut app, .Horizon, true, cfg)
+        assert app.state.layers.horizon
+        assert app.status_horizon.starts_with("real horizon · max ")
+        assert app.status_horizon.contains("ground 181 m")
+        match app.horizon {
+            .Ready { from_cache, .. } => assert from_cache,
+            _ => assert false
+        }
+        assert sky.app.frame_data(app).horizon.is_some()
+
+        // Offline failure: empty store, network denied -> clean status, no crash.
+        let td2 = std.r#test.TempDir.with_prefix("p3appoff")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let cfg_off = sky.app.DataConfig { store_dir: td2.path().clone(), fixtures_dir: .None, allow_network: false }
+        let app2 = sky.app.new_app(state, assets, 1280.0, 880.0)
+        sky.app.set_layer(mut app2, .Osm, true, cfg_off)
+        assert app2.status_osm == sky.app.OSM_STATUS_UNAVAILABLE
+        match app2.osm {
+            .Failed { failure } => assert failure == sky.data.OsmFailure.Offline,
+            _ => assert false
+        }
+        assert sky.app.frame_data(app2).osm.is_none()
+        sky.app.set_layer(mut app2, .Horizon, true, cfg_off)
+        assert app2.status_horizon == sky.app.TERRAIN_STATUS_UNAVAILABLE
+        match app2.horizon {
+            .Failed { failure } => assert failure == sky.data.TerrainFailure.Offline,
+            _ => assert false
+        }
+        assert sky.app.frame_data(app2).horizon.is_none()
+    }
+}
+
+test "p3 committed fixture capture decodes, differs from phase2, and NOTES hashes match" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("../tests/fixtures/phase3/chicago_osm_horizon.png")?
+        let img = png.decode(bytes)?
+        assert img.w == 1280u64 && img.h == 880u64
+        assert img.rgba.len() == 1280u64 * 880u64 * 4u64
+        let (mean, var) = p3_luma_stats(img)
+        assert var > 100.0 && mean > 50.0
+        // Distinct from the Phase-2 plain day frame (real horizon, OSM
+        // structures and the two status lines all change pixels).
+        let p2_bytes = std.sys.Fs.read("../tests/fixtures/phase2/chicago_day.png")?
+        let p2 = png.decode(p2_bytes)?
+        let diff = p3_pixel_diff(img, p2)
+        assert diff > 1000u64
+        // Ground remains the palette-exact day ground at a bottom-centre pixel.
+        let at = (860u64 * 1280u64 + 640u64) * 4u64
+        assert img.rgba[at] >= 200u8 && img.rgba[at + 1u64] >= 215u8 && img.rgba[at + 2u64] >= 180u8
+
+        // NOTES records the capture + fixture sha256 hashes and reproduction.
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase3/NOTES.md")?
+        let png_sha = p3_hex_digits(std.crypto.sha256(bytes.view_of()))
+        assert png_sha == "3f7d80719fade2e77aa740de8f0307012ab3bdcc0f90b0bc796c702e0b94841e"
+        assert notes.contains(png_sha)
+        assert notes.contains("SKY_DATA_FIXTURES=tests/fixtures/phase3")
+        assert notes.contains("SKY_LAYERS=osm,horizon")
+        assert notes.contains("SKY_CAPTURE_PNG=tests/fixtures/phase3/chicago_osm_horizon.png")
+        assert notes.contains("SKY_CAPTURE_JD=2461213.25")
+        assert notes.contains("1280x880")
+        assert notes.contains("synthetic") && notes.contains("not live captures")
+        let osm_bytes = std.sys.Fs.read("../tests/fixtures/phase3/overpass_chicago.json")?
+        let osm_sha = p3_hex_digits(std.crypto.sha256(osm_bytes.view_of()))
+        assert notes.contains(osm_sha)
+        let tile_bytes = std.sys.Fs.read("../tests/fixtures/phase3/terrain/10_262_380.png")?
+        let tile_sha = p3_hex_digits(std.crypto.sha256(tile_bytes.view_of()))
+        assert notes.contains(tile_sha)
+        // Offline QA command documented.
+        assert notes.contains("SKY_OFFLINE=1")
+    }
+}

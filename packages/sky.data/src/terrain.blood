@@ -1,0 +1,214 @@
+/// OpenStreetMap terrain client: observer + radius → tile set at chosen zoom
+/// (`tiles.tiles_for_radius`) → Mapzen terrarium `TileSource` template →
+/// cache-first `tiles.fetch` per tile → `dem.decode_terrarium_png` →
+/// `dem.ElevationSet` → `dem.horizon_profile` → `dem.horizon_mesh`.
+///
+/// Offline tests and fixture QA seed the cache (see `fixtures.blood`) and pass
+/// `allow_network = false`: a cache hit never calls `net.get`, and a miss
+/// returns `.Offline` without spawning curl or panicking.
+namespace sky.data
+
+/// Mapzen/AWS terrarium tile URL template used by the reference app.
+pub const TERRARIUM_TEMPLATE: str = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+/// Default horizon march radius in metres (reference 35 km).
+pub const TERRAIN_RADIUS_M: f64 = 35000.0
+/// Default slippy zoom for the march (reference 10).
+pub const TERRAIN_ZOOM: u32 = 10
+/// Default azimuth samples (reference 720).
+pub const TERRAIN_AZIMUTHS: u64 = 720
+/// Observer eye height above ground in metres (reference 1.7).
+pub const TERRAIN_EYE_M: f64 = 1.7
+/// Curtain radius in metres (reference `buildHorizonMesh(profile, 1250)`).
+pub const TERRAIN_MESH_RADIUS_M: f64 = 1250.0
+/// Hard cap on tiles fetched per load (guards runaway bbox/zoom combinations).
+pub const TERRAIN_TILE_CAP: u64 = 64
+
+/// Tunables for one terrain load.
+pub struct TerrainOptions {
+    pub radius_m: f64 = 35000.0
+    pub zoom: u32 = 10
+    pub azimuth_count: u64 = 720
+    pub eye_height_m: f64 = 1.7
+    pub mesh_radius_m: f64 = 1250.0
+    pub max_tiles: u64 = 64
+}
+
+/// Reference defaults (`computeHorizon` 720 azimuths, 35 km, zoom 10, 1.7 m eye;
+/// curtain radius 1250 m).
+pub fn TerrainOptions.default() -> TerrainOptions {
+    TerrainOptions {
+        radius_m: 35000.0,
+        zoom: 10,
+        azimuth_count: 720,
+        eye_height_m: 1.7,
+        mesh_radius_m: 1250.0,
+        max_tiles: 64
+    }
+}
+
+/// Terrarium `tiles.TileSource` (template + identifying UA, 20 s timeout,
+/// 1 MiB cap).
+pub fn terrarium_source() -> tiles.TileSource {
+    tiles.TileSource {
+        url_template: "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png".clone(),
+        min_z: 0u32,
+        max_z: 19u32,
+        headers: [],
+        user_agent: .Some("skiesabove-blood/0.1 (local desktop; terrain)".clone()),
+        timeout_s: 20u64,
+        max_bytes: 1_048_576u64
+    }
+}
+
+/// Tiles covering the observer's `radius_m` window at `opts.zoom` (row-major;
+/// same corner-tile selection as the reference server's bounding box warm-up).
+pub fn tile_coords(center: geodesy.LatLon, opts: TerrainOptions) -> Vec<geodesy.TileCoord> {
+    tiles.tiles_for_radius(center, opts.radius_m, opts.zoom)
+}
+
+/// Cache key for one terrarium tile (owned by `tiles`, includes the template).
+pub fn tile_cache_key(source: tiles.TileSource, coord: geodesy.TileCoord) -> str {
+    tiles.cache_key(source, coord)
+}
+
+/// Typed reasons a terrain load did not produce a horizon mesh.
+@derive(Copy, Eq)
+pub enum TerrainFailure {
+    /// All-request miss with `allow_network == false`.
+    Offline,
+    /// One required tile was missing from cache and/or transport failed.
+    TileUnavailable { z: u32, x: u32, y: u32, class: net.ResponseClass },
+    /// Tile set exceeded `TerrainOptions.max_tiles`.
+    TooManyTiles { count: u64 },
+    /// No tiles cover the window at this zoom.
+    Empty,
+    /// PNG/terrarium decode failed (`dem.Error`).
+    Decode,
+    /// Horizon profile march failed (`dem.Error`).
+    Horizon,
+    /// Horizon curtain mesh build failed (`dem.Error`).
+    Mesh,
+    /// Cache root could not be opened.
+    CacheUnavailable
+}
+
+/// Human-readable failure text (diagnostics/QA; the HUD uses web-parity copy).
+pub fn TerrainFailure.message(f: TerrainFailure) -> str {
+    match f {
+        .Offline => "terrain offline (cache miss)".clone(),
+        .TileUnavailable { z, x, y, class } => match class {
+            .Network => "terrain tile ${z}/${x}/${y} unreachable",
+            .NotFound => "terrain tile ${z}/${x}/${y} missing (404)",
+            .Overloaded => "terrain tile service busy (429/503)",
+            .Forbidden => "terrain tile request denied",
+            .Ok => "terrain tile ${z}/${x}/${y} unavailable",
+            .Other => "terrain tile ${z}/${x}/${y} failed"
+        },
+        .TooManyTiles { count } => "terrain window needs ${count} tiles (over cap)",
+        .Empty => "terrain window has no tiles".clone(),
+        .Decode => "terrain tile decode failed".clone(),
+        .Horizon => "terrain horizon march failed".clone(),
+        .Mesh => "terrain horizon mesh build failed".clone(),
+        .CacheUnavailable => "terrain cache unavailable".clone()
+    }
+}
+
+/// Outcome of one terrain load: ready mesh + profile, or typed failure.
+pub enum TerrainOutcome {
+    Ready {
+        mesh: dem.Mesh,
+        profile: dem.HorizonProfile,
+        max_angle_deg: f64,
+        max_azimuth_deg: f64,
+        observer_elev_m: f64,
+        tiles_used: u64,
+        tiles_from_cache: u64,
+        from_cache: bool
+    }
+    Unavailable { failure: TerrainFailure }
+}
+
+/// Cache-first terrain load over the injected `tiles.TileSource` and
+/// `<cache_root>`. Every tile in `tile_coords(center, opts)` must be present
+/// (from cache, or via `tiles.fetch` when `allow_network`); missing/decode
+/// failures return `.Unavailable` and never panic. Decodes via `png`/`dem`,
+/// samples the observer ground elevation, marches the horizon profile and
+/// builds the curtain mesh at `opts.mesh_radius_m`.
+pub fn load_terrain(
+    center: geodesy.LatLon,
+    cache_root: str,
+    source: tiles.TileSource,
+    opts: TerrainOptions,
+    allow_network: bool
+) -> TerrainOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let coords = tile_coords(center, opts)
+    let n = coords.len()
+    if n == 0u64 {
+        return .Unavailable { failure: .Empty }
+    }
+    if n > opts.max_tiles {
+        return .Unavailable { failure: .TooManyTiles { count: n } }
+    }
+    let .Some(c) = open_shared_cache(cache_root, 33_554_432u64, 0u64) else {
+        return .Unavailable { failure: .CacheUnavailable }
+    }
+    let located = Vec.with_capacity<dem.LocatedTile>(n)
+    let cached_count: u64 = 0u64
+    for coord in coords {
+        let f = tiles.fetch(mut c, source, coord, allow_network)
+        let .Some(raw) = f.data else {
+            let failure = if !allow_network && f.class == net.ResponseClass.Network {
+                TerrainFailure.Offline
+            } else {
+                TerrainFailure.TileUnavailable { z: coord.z, x: coord.x, y: coord.y, class: f.class }
+            }
+            return .Unavailable { failure: failure }
+        }
+        if f.from_cache {
+            cached_count += 1u64
+        }
+        let tile = try {
+            dem.decode_terrarium_png(raw.view_of())?
+        } catch {
+            _ => { return .Unavailable { failure: .Decode } }
+        }
+        located.push(dem.LocatedTile { coord: coord, tile: tile })
+    }
+    let set = dem.ElevationSet.from_tiles(move located)
+    let eye_ground = match set.sample(center.lat_deg, center.lon_deg, opts.zoom) {
+        .Some(v) => v,
+        .None => 0.0
+    }
+    let profile = try {
+        dem.horizon_profile(center, opts.eye_height_m, opts.radius_m, opts.azimuth_count, opts.zoom, set)?
+    } catch {
+        _ => { return .Unavailable { failure: .Horizon } }
+    }
+    let mesh = try {
+        dem.horizon_mesh(profile, opts.mesh_radius_m)?
+    } catch {
+        _ => { return .Unavailable { failure: .Mesh } }
+    }
+    let n_az = profile.elevations_deg.len()
+    let max_deg: f64 = -90.0
+    let max_az: f64 = 0.0
+    let i: u64 = 0u64
+    while i < n_az {
+        let e = profile.elevations_deg[i]
+        if e > max_deg {
+            max_deg = e
+            max_az = (i.to_f64() / n_az.to_f64()) * 360.0
+        }
+        i += 1u64
+    }
+    .Ready {
+        mesh: mesh,
+        profile: profile,
+        max_angle_deg: max_deg,
+        max_azimuth_deg: max_az,
+        observer_elev_m: eye_ground,
+        tiles_used: n,
+        tiles_from_cache: cached_count,
+        from_cache: cached_count == n
+    }
+}

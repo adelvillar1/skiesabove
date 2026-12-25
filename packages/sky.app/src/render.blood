@@ -18,11 +18,22 @@
 ///   `build_frame`    runs all four stages
 ///
 /// Paint order (bottom to top, submission order == pkg/ui paint order):
-///   dome → stars → constellation lines → bodies → ground → ridge
+///   dome → stars → constellation lines → bodies → ground → ridge →
+///   real horizon curtain → OSM buildings/roads
 /// The web relies on a depth test; this painter order reproduces it for the
-/// opaque foreground: ground and ridge are submitted last (topmost) so the
-/// ridge silhouette occludes stars/lines/bodies behind it. Within each mesh
+/// opaque foreground: ground and ridge are submitted late (topmost), then the
+/// real horizon (when the HORIZON layer is on+ready) and finally OSM
+/// structures (nearest, on top). Within each mesh
 /// layer `micro3d.Frame.finish` painter-sorts far-to-near.
+///
+/// OSM ink approximation: unlit palette faces (no textures/PBR, plan R3).
+/// Walls use the web facade wall `#585f68` × the six reference `TINTS`,
+/// attenuated by `0.35 + 0.65 * day_amt * dim` and blended with the warm
+/// emissive window tint `#ffb877` by `glow = clamp((1 - day_amt) * 1.5, 0, 1)
+/// * 0.55` (reference `lit` / `emissiveIntensity = lit * 0.55`). Roads use the
+/// web `roadMaterial` formula `k = 0.12 + 0.88 * day_amt * dim`,
+/// RGB `(0.105k, 0.110k, 0.118k)`. Real horizon uses the mid of
+/// `ground_spec.horizon_low/high` as one flat ink.
 ///
 /// Ink: `sky.scene` palette values are display-referred sRGB floats in [0, 1].
 /// pkg/ui's `ui.Color` is linear sRGB and its surface/present path writes an
@@ -117,13 +128,66 @@ pub struct SceneInputs {
     pub ridge_near: Vec<sky.scene.RidgePoint>
 }
 
+/// Optional Phase-3 data geometry for one frame (ready OSM structures and/or
+/// real-horizon mesh, already gated by their layer flags by the caller).
+/// Absent layers stay `.None` so Phase-2 calls without data are unchanged.
+pub struct FrameData {
+    pub osm: Option<osmgeo.Geometry>,
+    pub horizon: Option<dem.Mesh>
+}
+
+/// Real-horizon curtain ink: mid of `ground_spec.horizon_low/high`.
+pub fn horizon_ink(spec: sky.scene.GroundSpec) -> micro3d.Ink {
+    let mid = sky.scene.Rgb.new(
+        (spec.horizon_low.r + spec.horizon_high.r) * 0.5,
+        (spec.horizon_low.g + spec.horizon_high.g) * 0.5,
+        (spec.horizon_low.b + spec.horizon_high.b) * 0.5
+    )
+    ink_from_rgb(mid, 1.0)
+}
+
+priv fn building_ink(spec: sky.scene.GroundSpec, tint_r: f64, tint_g: f64, tint_b: f64) -> micro3d.Ink {
+    let wall_r = 0x58u32.to_f64() / 255.0
+    let wall_g = 0x5fu32.to_f64() / 255.0
+    let wall_b = 0x68u32.to_f64() / 255.0
+    let lit = geom.clamp((1.0 - spec.day_amt) * 1.5, 0.0, 1.0)
+    let glow = lit * 0.55
+    let shade = 0.35 + 0.65 * spec.day_amt * spec.dim
+    let r = geom.clamp(wall_r * tint_r * shade + 1.0 * glow, 0.0, 1.0)
+    let g = geom.clamp(wall_g * tint_g * shade + (0xb8u32.to_f64() / 255.0) * glow, 0.0, 1.0)
+    let b = geom.clamp(wall_b * tint_b * shade + (0x77u32.to_f64() / 255.0) * glow, 0.0, 1.0)
+    ink_from_rgb(sky.scene.Rgb.new(r, g, b), 1.0)
+}
+
+/// Six-ink OSM building palette (`osmgeo.TINT_COUNT`) for the current
+/// day/night `ground_spec` (display sRGB → linear ink).
+pub fn osm_palette(spec: sky.scene.GroundSpec) -> Vec<micro3d.Ink> {
+    let out = Vec.with_capacity<micro3d.Ink>(6u64)
+    out.push(building_ink(spec, 1.0, 1.0, 1.0))
+    out.push(building_ink(spec, 0xf1u32.to_f64() / 255.0, 0xebu32.to_f64() / 255.0, 0xe3u32.to_f64() / 255.0))
+    out.push(building_ink(spec, 0xe6u32.to_f64() / 255.0, 0xe0u32.to_f64() / 255.0, 0xd6u32.to_f64() / 255.0))
+    out.push(building_ink(spec, 0xd9u32.to_f64() / 255.0, 0xddu32.to_f64() / 255.0, 0xe2u32.to_f64() / 255.0))
+    out.push(building_ink(spec, 0xe8u32.to_f64() / 255.0, 0xddu32.to_f64() / 255.0, 0xcfu32.to_f64() / 255.0))
+    out.push(building_ink(spec, 0xdcu32.to_f64() / 255.0, 0xd9u32.to_f64() / 255.0, 0xd4u32.to_f64() / 255.0))
+    out
+}
+
+/// OSM road ink from the web `roadMaterial` formula
+/// (`0.105k, 0.110k, 0.118k`, `k = 0.12 + 0.88 * day_amt * dim`).
+pub fn osm_road_ink(spec: sky.scene.GroundSpec) -> micro3d.Ink {
+    let k = 0.12 + 0.88 * spec.day_amt * spec.dim
+    ink_from_rgb(sky.scene.Rgb.new(0.105 * k, 0.110 * k, 0.118 * k), 1.0)
+}
+
 /// Tessellated world-space meshes (unlit emissive dome, ground disc, ridge
-/// curtain). Pushed through `micro3d` in unlit mode so face inks are emitted
-/// byte-exact; the lit path stays available for future lit meshes (OSM).
+/// curtain, optional real-horizon curtain and OSM structures). Pushed through
+/// `micro3d` in unlit mode so face inks are emitted byte-exact.
 pub struct Geometry {
     pub dome: micro3d.Mesh
     pub ground: micro3d.Mesh
     pub ridge: micro3d.Mesh
+    pub horizon: micro3d.Mesh
+    pub osm: micro3d.Mesh
 }
 
 /// Screen-space records plus the metadata `convert_frame` needs for stats.
@@ -135,14 +199,18 @@ pub struct ScreenFrame {
     pub day_fade: f64
     pub planet_fade: f64
     pub line_alpha: f64
-    pub dome_faces: u64
-    pub ground_faces: u64
-    pub ridge_faces: u64
-    pub mesh_stats: micro3d.FrameStats
-    pub dome_tris: Vec<micro3d.ScreenTri>
-    pub ground_tris: Vec<micro3d.ScreenTri>
-    pub ridge_tris: Vec<micro3d.ScreenTri>
-    pub stars_in: u64
+    pub dome_faces: u64,
+    pub ground_faces: u64,
+    pub ridge_faces: u64,
+    pub horizon_faces: u64,
+    pub osm_faces: u64,
+    pub mesh_stats: micro3d.FrameStats,
+    pub dome_tris: Vec<micro3d.ScreenTri>,
+    pub ground_tris: Vec<micro3d.ScreenTri>,
+    pub ridge_tris: Vec<micro3d.ScreenTri>,
+    pub horizon_tris: Vec<micro3d.ScreenTri>,
+    pub osm_tris: Vec<micro3d.ScreenTri>,
+    pub stars_in: u64,
     pub stars: Vec<micro3d.ScreenSprite>
     pub bodies_in: u64
     pub bodies: Vec<micro3d.ScreenSprite>
@@ -162,6 +230,10 @@ pub struct RenderStats {
     pub dome_screen_tris: u64,
     pub ground_screen_tris: u64,
     pub ridge_screen_tris: u64,
+    pub horizon_faces: u64,
+    pub osm_faces: u64,
+    pub horizon_screen_tris: u64,
+    pub osm_screen_tris: u64,
     pub mesh_screen_tris: u64,
     pub star_sprites: u64,
     pub star_tris: u64,
@@ -194,7 +266,7 @@ pub fn view_for(state: sky.model.State, width: f64, height: f64) -> sky.scene.Vi
 /// which neutral records are produced (lines, ridge profiles, daylight palette
 /// and its fades); the astronomy inputs (`observer`, `jd`, `look`, `view`) are
 /// never changed.
-pub fn build_scene(state: sky.model.State, view: sky.scene.View, assets: Assets, layers: sky.model.Layers) -> SceneInputs {
+pub fn build_scene(state: sky.model.State, view: sky.scene.View, assets: sky.data.Assets, layers: sky.model.Layers) -> SceneInputs {
     let observer = state.observer.lat_lon()
     let jd = state.time.jd
     let field0 = sky.scene.body_field(observer, jd, assets.comets, view)
@@ -389,18 +461,48 @@ priv fn build_ridge_mesh(
     mesh
 }
 
+priv fn empty_mesh() -> micro3d.Mesh {
+    micro3d.Mesh.with_capacity(0u64, 0u64)
+}
+
 /// Stage 2: tessellate all sky meshes for `inputs` (dome/ground always, ridge
 /// only when the terrain profiles are present). Every mesh is emissive: its
 /// face ink is the raw display palette converted to linear sRGB by
 /// `ink_from_rgb`, and the mesh is pushed unlit in `project_frame`. The dome
 /// colour includes the additive azimuth-relative `sky.scene.dusk_glow` term
 /// per face (cheap: one exp per face, only meaningful near sun altitude 0).
+/// Phase-2 entry point without data meshes (horizon/OSM empty).
 pub fn build_geometry(view: sky.scene.View, inputs: SceneInputs) -> Geometry {
+    build_geometry_data(view, inputs, .None)
+}
+
+/// `build_geometry` with optional Phase-3 data meshes: a ready real-horizon
+/// `dem.Mesh` (flat `horizon_ink` from `ground_spec.horizon_low/high`) and a
+/// ready OSM `osmgeo.Geometry` (building palette + road ink from
+/// `ground_spec`; `sky.scene.osm_to_mesh_palette`).
+pub fn build_geometry_data(view: sky.scene.View, inputs: SceneInputs, data: Option<FrameData>) -> Geometry {
     let _ = view
     let dome = build_dome_mesh(inputs.render_sun_alt_deg, inputs.sun_az_deg)
     let ground = build_ground_mesh(inputs.ground)
     let ridge = build_ridge_mesh(inputs.ground, inputs.ridge_far, inputs.ridge_near)
-    Geometry { dome, ground, ridge }
+    let horizon_curtain = empty_mesh()
+    let osm_mesh = empty_mesh()
+    if data is .Some(d) {
+        if d.horizon is .Some(m) {
+            horizon_curtain = sky.scene.horizon_to_mesh_with_ink(m, horizon_ink(inputs.ground))
+        }
+        if d.osm is .Some(g) {
+            let palette = osm_palette(inputs.ground)
+            osm_mesh = sky.scene.osm_to_mesh_palette(g, palette.view_of(), osm_road_ink(inputs.ground))
+        }
+    }
+    Geometry {
+        dome: dome,
+        ground: ground,
+        ridge: ridge,
+        horizon: horizon_curtain,
+        osm: osm_mesh
+    }
 }
 
 priv fn body_included(kind: sky.scene.BodyKind, layers: sky.model.Layers) -> bool {
@@ -452,10 +554,18 @@ priv fn add_stats(a: micro3d.FrameStats, b: micro3d.FrameStats) -> micro3d.Frame
 /// fresh frame (or `reset` on a reused one) starts lit for later lit meshes
 /// (OSM buildings).
 priv fn project_mesh(cam: micro3d.Camera, rect: geom.Rect, mesh: micro3d.Mesh, cap: u64) -> (Vec<micro3d.ScreenTri>, micro3d.FrameStats) {
+    project_mesh_cull(cam, rect, mesh, cap, micro3d.CullMode.Back)
+}
+
+/// `project_mesh` with an explicit cull mode. The real-horizon curtain from
+/// `dem.horizon_mesh` winds opposite to the illustrative ridge rings (camera
+/// looks from inside the closed strip), so it is projected with
+/// `CullMode.None`; all other meshes keep back-face culling.
+priv fn project_mesh_cull(cam: micro3d.Camera, rect: geom.Rect, mesh: micro3d.Mesh, cap: u64, cull: micro3d.CullMode) -> (Vec<micro3d.ScreenTri>, micro3d.FrameStats) {
     let raw = Vec.with_capacity<micro3d.ScreenTri>(cap)
     let frame = micro3d.Frame.new(cam, rect)
     frame.set_unlit(true)
-    frame.set_cull(micro3d.CullMode.Back)
+    frame.set_cull(cull)
     frame.push_mesh(mesh)
     let dummy_sprites = Vec.with_capacity<micro3d.ScreenSprite>(0u64)
     let dummy_lines = Vec.with_capacity<micro3d.ScreenLine>(0u64)
@@ -492,7 +602,23 @@ pub fn project_frame(view: sky.scene.View, inputs: SceneInputs, geometry: Geomet
     }
     let ridge_st = ridge_pair.1
     let ridge_tris = ridge_pair.0
-    let mesh_stats = add_stats(add_stats(dome_st, ground_st), ridge_st)
+    let horizon_cap = geometry.horizon.faces.len()
+    let horizon_pair: (Vec<micro3d.ScreenTri>, micro3d.FrameStats) = if horizon_cap > 0u64 {
+        project_mesh_cull(cam, rect, geometry.horizon, horizon_cap, micro3d.CullMode.None)
+    } else {
+        (Vec.with_capacity<micro3d.ScreenTri>(0u64), micro3d.FrameStats.empty())
+    }
+    let horizon_st = horizon_pair.1
+    let horizon_tris = horizon_pair.0
+    let osm_cap = geometry.osm.faces.len()
+    let osm_pair: (Vec<micro3d.ScreenTri>, micro3d.FrameStats) = if osm_cap > 0u64 {
+        project_mesh(cam, rect, geometry.osm, osm_cap)
+    } else {
+        (Vec.with_capacity<micro3d.ScreenTri>(0u64), micro3d.FrameStats.empty())
+    }
+    let osm_st = osm_pair.1
+    let osm_tris = osm_pair.0
+    let mesh_stats = add_stats(add_stats(add_stats(add_stats(dome_st, ground_st), ridge_st), horizon_st), osm_st)
 
     let star_in = Vec.with_capacity<micro3d.Sprite>(inputs.stars.len())
     if inputs.day_fade >= sky.scene.STAR_FADE_SKIP {
@@ -550,10 +676,14 @@ pub fn project_frame(view: sky.scene.View, inputs: SceneInputs, geometry: Geomet
         dome_faces: geometry.dome.faces.len(),
         ground_faces: geometry.ground.faces.len(),
         ridge_faces: geometry.ridge.faces.len(),
+        horizon_faces: geometry.horizon.faces.len(),
+        osm_faces: geometry.osm.faces.len(),
         mesh_stats,
         dome_tris,
         ground_tris,
         ridge_tris,
+        horizon_tris,
+        osm_tris,
         stars_in: star_count,
         stars,
         bodies_in: body_count,
@@ -563,10 +693,11 @@ pub fn project_frame(view: sky.scene.View, inputs: SceneInputs, geometry: Geomet
 }
 
 /// Stage 4: convert screen records with `ui3d` and concatenate them in paint
-/// order: dome → stars → constellation lines → bodies → ground → ridge. Mesh
-/// triangles use `ui3d.convert_mesh_tris` (all three edges carry
-/// `MESH_SHARP_FLAGS`, so shared mesh edges cover exactly once: no seams, no
-/// double-blend); sprites use `convert_sprites`; lines use `convert_lines`.
+/// order: dome → stars → constellation lines → bodies → ground → ridge →
+/// real horizon curtain → OSM structures. Mesh triangles use
+/// `ui3d.convert_mesh_tris` (all three edges carry `MESH_SHARP_FLAGS`, so
+/// shared mesh edges cover exactly once: no seams, no double-blend); sprites
+/// use `convert_sprites`; lines use `convert_lines`.
 pub fn convert_frame(screen: ScreenFrame) -> FrameBuild {
     let dome_conv = ui3d.convert_mesh_tris(screen.dome_tris)
     let star_conv = ui3d.convert_sprites(screen.stars, STAR_SPRITE_SEGMENTS)
@@ -574,7 +705,9 @@ pub fn convert_frame(screen: ScreenFrame) -> FrameBuild {
     let body_conv = ui3d.convert_sprites(screen.bodies, BODY_SPRITE_SEGMENTS)
     let ground_conv = ui3d.convert_mesh_tris(screen.ground_tris)
     let ridge_conv = ui3d.convert_mesh_tris(screen.ridge_tris)
-    let total = dome_conv.len() + star_conv.len() + line_conv.len() + body_conv.len() + ground_conv.len() + ridge_conv.len()
+    let horizon_conv = ui3d.convert_mesh_tris(screen.horizon_tris)
+    let osm_conv = ui3d.convert_mesh_tris(screen.osm_tris)
+    let total = dome_conv.len() + star_conv.len() + line_conv.len() + body_conv.len() + ground_conv.len() + ridge_conv.len() + horizon_conv.len() + osm_conv.len()
     let out = Vec.with_capacity<ui.engine.TriInst>(total)
     for t in dome_conv { out.push(t) }
     for t in star_conv { out.push(t) }
@@ -582,6 +715,8 @@ pub fn convert_frame(screen: ScreenFrame) -> FrameBuild {
     for t in body_conv { out.push(t) }
     for t in ground_conv { out.push(t) }
     for t in ridge_conv { out.push(t) }
+    for t in horizon_conv { out.push(t) }
+    for t in osm_conv { out.push(t) }
     let stats = RenderStats {
         dome_faces: screen.dome_faces,
         ground_faces: screen.ground_faces,
@@ -593,6 +728,10 @@ pub fn convert_frame(screen: ScreenFrame) -> FrameBuild {
         dome_screen_tris: dome_conv.len(),
         ground_screen_tris: ground_conv.len(),
         ridge_screen_tris: ridge_conv.len(),
+        horizon_faces: screen.horizon_faces,
+        osm_faces: screen.osm_faces,
+        horizon_screen_tris: horizon_conv.len(),
+        osm_screen_tris: osm_conv.len(),
         mesh_screen_tris: screen.mesh_stats.tris_out,
         star_sprites: screen.stars_in,
         star_tris: star_conv.len(),
@@ -615,10 +754,22 @@ pub fn convert_frame(screen: ScreenFrame) -> FrameBuild {
 }
 
 /// Full pure pipeline for one frame: scene inputs → meshes → projection →
-/// pkg/ui triangle instances. No window or I/O required.
-pub fn build_frame(state: sky.model.State, view: sky.scene.View, assets: Assets, layers: sky.model.Layers) -> FrameBuild {
+/// pkg/ui triangle instances (no data layers; Phase-2 entry point).
+pub fn build_frame(state: sky.model.State, view: sky.scene.View, assets: sky.data.Assets, layers: sky.model.Layers) -> FrameBuild {
+    build_frame_data(state, view, assets, layers, .None)
+}
+
+/// `build_frame` with optional Phase-3 data geometry (`FrameData` with ready
+/// OSM structures and/or real-horizon mesh); `.None` is identical to Phase 2.
+pub fn build_frame_data(
+    state: sky.model.State,
+    view: sky.scene.View,
+    assets: sky.data.Assets,
+    layers: sky.model.Layers,
+    data: Option<FrameData>
+) -> FrameBuild {
     let inputs = build_scene(state, view, assets, layers)
-    let geometry = build_geometry(view, inputs)
+    let geometry = build_geometry_data(view, inputs, data)
     let screen = project_frame(view, inputs, geometry)
     convert_frame(screen)
 }

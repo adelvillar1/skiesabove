@@ -1,0 +1,133 @@
+/// App-support directory helper and the local saved-places JSON store.
+///
+/// Store dir: `SKY_STORE_DIR` when non-empty (tests/QA override), else
+/// `<HOME>/Library/Application Support/SkiesAbove`. Saved places live at
+/// `<dir>/saved_places.json`; the byte cache used by OSM/terrain/geocode is
+/// `<dir>/cache`. No secrets are stored here.
+///
+/// `save_saved_places` writes through `std.sys.Fs.write_atomic` (sibling temp
+/// file + rename; no fsync durability claim). A missing file loads as an empty
+/// list; a corrupt file fails with the typed `StoreError.BadJson` (callers that
+/// prefer resilience catch it and treat the list as empty).
+namespace sky.data
+
+/// Saved-places store error (typed, no panics).
+@derive(Copy, Eq)
+pub enum StoreError {
+    /// Directory create/read/write failed (`std.sys.IoError`).
+    Io,
+    /// The file exists but is not valid UTF-8 or valid `Vec<SavedPlace>` JSON.
+    BadJson
+}
+
+/// Human-readable store error text.
+pub fn StoreError.message(e: StoreError) -> str {
+    match e {
+        .Io => "saved places I/O failed".clone(),
+        .BadJson => "saved places file is not valid JSON".clone()
+    }
+}
+
+/// File name of the saved-places store inside the store dir.
+pub const SAVED_PLACES_FILE: str = "saved_places.json"
+/// Subdirectory name for the shared byte cache inside the store dir.
+pub const CACHE_SUBDIR: str = "cache"
+/// Shared cache byte budget (64 MiB).
+pub const STORE_CACHE_BUDGET_BYTES: u64 = 67_108_864
+
+/// Store directory: `SKY_STORE_DIR` env override, else
+/// `<HOME>/Library/Application Support/SkiesAbove`; `.None` when neither is set.
+pub fn app_support_dir() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("SKY_STORE_DIR") {
+        .Some(dir) => { return .Some(dir) }
+        .None => ()
+    }
+    match std.sys.Env.var_non_empty("HOME") {
+        .Some(home) => .Some(std.path.join(home, "Library/Application Support/SkiesAbove")),
+        .None => .None
+    }
+}
+
+/// Path of `saved_places.json` inside `dir`.
+pub fn saved_places_path(dir: str) -> str {
+    std.path.join(dir.clone(), "saved_places.json")
+}
+
+/// Path of the shared byte cache inside `dir`.
+pub fn cache_dir(dir: str) -> str {
+    std.path.join(dir.clone(), "cache")
+}
+
+/// Opens the shared store cache (`<store_dir>/cache`, 64 MiB budget, no TTL
+/// expiry so offline fixtures and cached responses stay warm). `.None` on a
+/// cache open error.
+pub fn open_store_cache(store_dir: str) -> Option<cache.Cache> needs { std.sys.Fs, std.sys.Clock } {
+    open_shared_cache(cache_dir(store_dir), 67_108_864u64, 0u64)
+}
+
+/// Shared internal helper: open a cache root with a budget and TTL, mapping
+/// any `cache.CacheError` to `.None`.
+priv fn open_shared_cache(root: str, budget_bytes: u64, ttl_ms: u64) -> Option<cache.Cache> needs { std.sys.Fs, std.sys.Clock } {
+    if root.len() == 0u64 {
+        return .None
+    }
+    try {
+        .Some(cache.open(cache.CacheOpts { root: root.clone(), budget_bytes: budget_bytes, ttl_ms: ttl_ms })?)
+    } catch {
+        _ => .None
+    }
+}
+
+/// Loads saved places from `<dir>/saved_places.json`.
+///
+/// Missing directory/file → empty `Vec`. I/O or invalid UTF-8/JSON →
+/// `StoreError.Io` / `StoreError.BadJson` (typed; callers choose whether to
+/// surface or treat as empty).
+pub fn load_saved_places(dir: str) -> Vec<sky.model.SavedPlace> needs { std.sys.Fs } fails { StoreError } {
+    let path = saved_places_path(dir)
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch {
+        std.sys.IoError { .. } => { fail .Io }
+    }
+    if !exists {
+        return []
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { fail .Io },
+        std.Malformed { .. } => { fail .BadJson }
+    }
+    try {
+        std.json.decode<Vec<sky.model.SavedPlace>>(text)?
+    } catch {
+        std.json.Bad { .. } => { fail .BadJson }
+    }
+}
+
+/// Atomically writes `places` to `<dir>/saved_places.json` (creates `dir`;
+/// `std.sys.Fs.write_atomic` = sibling temp file + rename; existing file stays
+/// intact on a pre-rename failure).
+pub fn save_saved_places(dir: str, places: Vec<sky.model.SavedPlace>) -> () needs { std.sys.Fs } fails { StoreError } {
+    try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io }
+    }
+    let text = std.json.encode(places)
+    let path = saved_places_path(dir)
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+    } catch {
+        std.sys.IoError { .. } => { fail .Io }
+    }
+}
+
+/// Tolerant convenience wrapper: returns `[]` on any `StoreError` (missing,
+/// I/O, or corrupt file). The typed `load_saved_places` remains available for
+/// callers that want to report corruption.
+pub fn load_saved_places_or_empty(dir: str) -> Vec<sky.model.SavedPlace> needs { std.sys.Fs } {
+    try {
+        load_saved_places(dir)?
+    } catch {
+        StoreError.Io => [],
+        StoreError.BadJson => []
+    }
+}

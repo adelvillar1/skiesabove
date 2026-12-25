@@ -1,0 +1,321 @@
+/// App state, on-demand data loading and web-parity status strings for the
+/// Phase-3 data layer.
+///
+/// Layers `osm` and `horizon` default OFF (`sky.model.Layers.default()`), so a
+/// plain boot never opens the cache or touches the network. Toggling a layer
+/// ON (`set_layer(mut app, .Osm | .Horizon, true, cfg)`, or starting with
+/// `SKY_LAYERS=osm,horizon` for QA) runs the synchronous loader once; toggling
+/// OFF only hides the layer (its loaded data stays cached in state). A failed
+/// load stores a typed failure + the web unavailable copy; toggling OFF then
+/// ON retries.
+///
+/// Blocking note (plan R2): `net`/`tiles` block on curl; loaders run
+/// synchronously before the first frame in QA and on the toggle path, with the
+/// `loading` copy stored in state (`querying OpenStreetMap…` / `reading
+/// terrain…`). Phase 4's scheduler owns moving these off the UI thread with a
+/// visible loading/busy state; no network ever happens at boot.
+namespace sky.app
+
+/// OSM structure load state.
+pub enum OsmLoad {
+    Idle
+    Ready {
+        geometry: osmgeo.Geometry,
+        buildings: u64,
+        roads: u64,
+        from_cache: bool
+    }
+    Failed { failure: sky.data.OsmFailure }
+}
+
+/// Real-horizon load state (curtain mesh + summary metrics for status copy).
+pub enum HorizonLoad {
+    Idle
+    Ready {
+        mesh: dem.Mesh,
+        max_angle_deg: f64,
+        max_azimuth_deg: f64,
+        observer_elev_m: f64,
+        from_cache: bool
+    }
+    Failed { failure: sky.data.TerrainFailure }
+}
+
+/// Message type for the Phase-3 window (no HUD controls yet; Phase 4 adds
+/// layer toggles wired to `sky.app.set_layer`).
+@derive(Copy, Eq)
+pub enum Msg {
+    Noop
+}
+
+/// Owned app state: pure model state, loaded assets, window size, data-layer
+/// load states and the web-parity status lines (Phase-4 HUD reads these).
+pub struct AppState {
+    pub state: sky.model.State
+    pub assets: sky.data.Assets
+    pub width: f32
+    pub height: f32
+    pub osm: OsmLoad
+    pub horizon: HorizonLoad
+    pub status_osm: str
+    pub status_horizon: str
+}
+
+/// Runtime data configuration (store/cache root, optional fixtures dir, and
+/// whether network transport is permitted).
+pub struct DataConfig {
+    pub store_dir: str
+    pub fixtures_dir: Option<str>
+    pub allow_network: bool
+}
+
+/// Web-parity loading copy (`src/viewer.ts`).
+pub const OSM_STATUS_LOADING: str = "querying OpenStreetMap…"
+/// Web-parity unavailable copy (`src/viewer.ts`).
+pub const OSM_STATUS_UNAVAILABLE: str = "OSM unavailable — click the toggle to retry"
+/// Web-parity loading copy (`src/viewer.ts`).
+pub const TERRAIN_STATUS_LOADING: str = "reading terrain…"
+/// Web-parity unavailable copy (`src/viewer.ts`).
+pub const TERRAIN_STATUS_UNAVAILABLE: str = "terrain unavailable — illustrative ridges remain"
+
+/// Fresh app state: data layers idle (off), empty status strings.
+pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, height: f32) -> AppState {
+    AppState {
+        state: state.clone(),
+        assets: assets.clone(),
+        width: width,
+        height: height,
+        osm: OsmLoad.Idle,
+        horizon: HorizonLoad.Idle,
+        status_osm: "".clone(),
+        status_horizon: "".clone()
+    }
+}
+
+/// Data configuration from the environment: `SKY_STORE_DIR` (else the
+/// app-support dir), `SKY_DATA_FIXTURES` (fixture cache seeding; forces
+/// offline), `SKY_OFFLINE=1` (network denied).
+pub fn data_config() -> DataConfig needs { std.sys.Env } {
+    let store = match sky.data.app_support_dir() {
+        .Some(d) => d,
+        .None => ".skiesabove".clone()
+    }
+    let fixtures = std.sys.Env.var_non_empty("SKY_DATA_FIXTURES")
+    let offline = std.sys.Env.var_non_empty("SKY_OFFLINE").is_some()
+    let fixtures_present = fixtures.is_some()
+    DataConfig {
+        store_dir: store,
+        fixtures_dir: fixtures,
+        allow_network: !offline && !fixtures_present
+    }
+}
+
+/// Optional `SKY_LAYERS=lines,osm,horizon,...` comma list applied to the
+/// default layers (QA/phase captures); `.None` when unset.
+pub fn layers_from_env() -> Option<sky.model.Layers> needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("SKY_LAYERS") {
+        .Some(spec) => {
+            let l = sky.model.Layers.default()
+            for part in spec.split(",") {
+                let name = part.trim()
+                if name == "lines" {
+                    l = l.with(.Lines, true)
+                } else if name == "names" {
+                    l = l.with(.Names, true)
+                } else if name == "planets" {
+                    l = l.with(.Planets, true)
+                } else if name == "comets" {
+                    l = l.with(.Comets, true)
+                } else if name == "daylight" {
+                    l = l.with(.Daylight, true)
+                } else if name == "terrain" {
+                    l = l.with(.Terrain, true)
+                } else if name == "osm" {
+                    l = l.with(.Osm, true)
+                } else if name == "horizon" {
+                    l = l.with(.Horizon, true)
+                }
+            }
+            .Some(l)
+        }
+        .None => .None
+    }
+}
+
+/// OSM ready copy: `OSM: N buildings · M roads within R m` or
+/// `OSM: nothing mapped within R m`.
+pub fn osm_ready_status(buildings: u64, roads: u64, radius_m: f64) -> str {
+    let r = std.f64.round(radius_m).to_i64()
+    if buildings == 0u64 {
+        "OSM: nothing mapped within ${r} m"
+    } else {
+        "OSM: ${buildings} buildings · ${roads} roads within ${r} m"
+    }
+}
+
+/// One-decimal fixed formatting for the horizon max-angle copy.
+pub fn fix1(x: f64) -> str {
+    let scaled = std.f64.round(x * 10.0)
+    let neg = scaled < 0.0
+    let a = std.f64.abs(scaled).to_u64()
+    let whole = a / 10u64
+    let frac = a % 10u64
+    if neg {
+        "-${whole}.${frac}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+/// Real-horizon ready copy:
+/// `real horizon · max M.M° at A° · ground G m`.
+pub fn horizon_ready_status(max_angle_deg: f64, max_azimuth_deg: f64, observer_elev_m: f64) -> str {
+    let az = std.f64.round(max_azimuth_deg).to_i64()
+    let ground = std.f64.round(observer_elev_m).to_i64()
+    "real horizon · max ${fix1(max_angle_deg)}° at ${az}° · ground ${ground} m"
+}
+
+/// Seeds committed fixtures into `<store_dir>/cache` when
+/// `cfg.fixtures_dir` is set (no-op otherwise). Never fails/panics.
+pub fn seed_fixtures(cfg: DataConfig, center: geodesy.LatLon) -> () needs { std.sys.Fs, std.sys.Clock } {
+    if cfg.fixtures_dir is .Some(dir) {
+        let cache_root = sky.data.cache_dir(cfg.store_dir.clone())
+        let _ = sky.data.seed_fixture_cache(
+            cache_root,
+            dir,
+            center,
+            sky.data.OSM_RADIUS_M,
+            sky.data.TerrainOptions.default()
+        )
+    }
+}
+
+/// Loads OSM structures for the current observer (synchronous; cache-first).
+/// On success sets `OsmLoad.Ready` + ready copy; on any typed failure sets
+/// `OsmLoad.Failed` + the web unavailable copy. Never panics.
+pub fn load_osm_data(mut app: AppState, cfg: DataConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let center = app.state.observer.lat_lon()
+    let cache_root = sky.data.cache_dir(cfg.store_dir.clone())
+    let opts = sky.data.OsmOptions.default()
+    app.status_osm = OSM_STATUS_LOADING.clone()
+    let outcome = sky.data.load_osm(center, cache_root, opts, cfg.allow_network, { req => net.get(req) })
+    match outcome {
+        .Ready { geometry, buildings, roads, from_cache } => {
+            app.status_osm = osm_ready_status(buildings, roads, opts.radius_m)
+            app.osm = OsmLoad.Ready {
+                geometry: geometry,
+                buildings: buildings,
+                roads: roads,
+                from_cache: from_cache
+            }
+        }
+        .Unavailable { failure } => {
+            app.osm = OsmLoad.Failed { failure: failure }
+            app.status_osm = OSM_STATUS_UNAVAILABLE.clone()
+        }
+    }
+}
+
+/// Loads the real horizon for the current observer (synchronous; cache-first).
+/// On success sets `HorizonLoad.Ready` + ready copy; on any typed failure sets
+/// `HorizonLoad.Failed` + the web unavailable copy. Never panics.
+pub fn load_horizon_data(mut app: AppState, cfg: DataConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let center = app.state.observer.lat_lon()
+    let cache_root = sky.data.cache_dir(cfg.store_dir.clone())
+    let source = sky.data.terrarium_source()
+    let opts = sky.data.TerrainOptions.default()
+    app.status_horizon = TERRAIN_STATUS_LOADING.clone()
+    let outcome = sky.data.load_terrain(center, cache_root, source, opts, cfg.allow_network)
+    match outcome {
+        .Ready { mesh, max_angle_deg, max_azimuth_deg, observer_elev_m, from_cache, .. } => {
+            app.status_horizon = horizon_ready_status(max_angle_deg, max_azimuth_deg, observer_elev_m)
+            app.horizon = HorizonLoad.Ready {
+                mesh: mesh,
+                max_angle_deg: max_angle_deg,
+                max_azimuth_deg: max_azimuth_deg,
+                observer_elev_m: observer_elev_m,
+                from_cache: from_cache
+            }
+        }
+        .Unavailable { failure } => {
+            app.horizon = HorizonLoad.Failed { failure: failure }
+            app.status_horizon = TERRAIN_STATUS_UNAVAILABLE.clone()
+        }
+    }
+}
+
+/// Loads anything required by layers that are currently ON and still idle
+/// (used after applying `SKY_LAYERS` at startup). Default off -> no-op.
+pub fn load_layers_if_needed(mut app: AppState, cfg: DataConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let layers = app.state.layers
+    let need_osm = layers.osm && (match app.osm {
+        .Idle => true,
+        _ => false
+    })
+    if need_osm {
+        load_osm_data(mut app, cfg)
+    }
+    let need_horizon = layers.horizon && (match app.horizon {
+        .Idle => true,
+        _ => false
+    })
+    if need_horizon {
+        load_horizon_data(mut app, cfg)
+    }
+}
+
+/// Layer toggle entry point: updates `layers`; a false→true edge on `.Osm` or
+/// `.Horizon` resets that load to Idle and loads it on demand (never at
+/// boot; defaults are off). Toggling OFF hides the layer without discarding
+/// loaded data; toggling back ON when the state is not Idle keeps it ready,
+/// while after a failure the next OFF→ON retries.
+pub fn set_layer(mut app: AppState, layer: sky.model.Layer, on: bool, cfg: DataConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let was_on = sky.model.Layers.is_on(app.state.layers, layer)
+    app.state.layers = sky.model.Layers.with(app.state.layers, layer, on)
+    if !on && was_on {
+        match layer {
+            .Osm => { app.status_osm = "".clone() },
+            .Horizon => { app.status_horizon = "".clone() },
+            _ => ()
+        }
+    }
+    if on && !was_on {
+        match layer {
+            .Osm => {
+                app.osm = OsmLoad.Idle
+                app.status_osm = "".clone()
+                load_osm_data(mut app, cfg)
+            }
+            .Horizon => {
+                app.horizon = HorizonLoad.Idle
+                app.status_horizon = "".clone()
+                load_horizon_data(mut app, cfg)
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Renderer data for the current frame: ready geometry/mesh only when its
+/// layer is ON (OFF hides it even when loaded).
+pub fn frame_data(s: AppState) -> FrameData {
+    let osm_opt: Option<osmgeo.Geometry> = .None
+    let horizon_opt: Option<dem.Mesh> = .None
+    match s.osm {
+        .Ready { geometry, .. } => {
+            if s.state.layers.osm {
+                osm_opt = .Some(geometry.clone())
+            }
+        }
+        _ => ()
+    }
+    match s.horizon {
+        .Ready { mesh, .. } => {
+            if s.state.layers.horizon {
+                horizon_opt = .Some(mesh.clone())
+            }
+        }
+        _ => ()
+    }
+    FrameData { osm: osm_opt, horizon: horizon_opt }
+}

@@ -1,0 +1,45 @@
+/// Thin app-facing wrapper over plasma `geocode` (Nominatim search/reverse).
+/// Pure query normalisation + cache-first search; tests inject recorded bodies
+/// through `search_places_fetch` / `reverse_place_fetch` (no live network).
+namespace sky.data
+
+/// Trims surrounding whitespace; `geocode` validates emptiness/length.
+pub fn normalize_query(query: str) -> str {
+    query.trim()
+}
+
+/// Search against an injected transport (tests/fixtures): builds the Nominatim
+/// request via `geocode.search_fetch` and parses the response.
+pub fn search_places_fetch(
+    query: str,
+    limit: u64,
+    fetch: net.Request -> net.Response
+) -> Vec<geocode.Place> fails { geocode.Error } {
+    geocode.search_fetch(normalize_query(query), limit, fetch)?
+}
+
+/// Cache-first place search over an opened store cache
+/// (`sky.data.open_store_cache(store_dir)`); delegates to `geocode.search_cached`
+/// with the normalised query. Nominatim policy: <= 1 request/second; prefer
+/// cached searches.
+pub fn search_places(
+    mut c: cache.Cache,
+    query: str,
+    limit: u64
+) -> Vec<geocode.Place> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { geocode.Error } {
+    geocode.search_cached(mut c, normalize_query(query), limit)?
+}
+
+/// Reverse geocode one coordinate via `geocode.reverse` (one `net.get`).
+pub fn reverse_place(lat_deg: f64, lon_deg: f64) -> Option<geocode.Place> needs { std.sys.Process } fails { geocode.Error } {
+    geocode.reverse(lat_deg, lon_deg)?
+}
+
+/// Reverse geocode against an injected transport (tests/fixtures).
+pub fn reverse_place_fetch(
+    lat_deg: f64,
+    lon_deg: f64,
+    fetch: net.Request -> net.Response
+) -> Option<geocode.Place> fails { geocode.Error } {
+    geocode.reverse_fetch(lat_deg, lon_deg, fetch)?
+}

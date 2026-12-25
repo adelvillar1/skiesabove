@@ -1,0 +1,209 @@
+/// OpenStreetMap structures client: observer + radius → `geodesy.bbox_of_radius`
+/// → combined Overpass query (`osmgeo.query_buildings` + `osmgeo.query_roads`)
+/// → cache-first fetch (namespaced key with version/bbox/radius) → injected
+/// `fetch` closure on a miss (or `.Offline` when network is disallowed) →
+/// `osmgeo.parse_overpass` → `osmgeo.build_geometry` → `osmgeo.Geometry`.
+///
+/// Cache key: `sky-osm/v1:overpass:<radius_m>:<min_lat>,<min_lon>,<max_lat>,<max_lon>`.
+/// Only raw `.Ok` response bodies are cached; typed failures are never cached.
+namespace sky.data
+
+/// Default search radius in metres (reference `loadOsm(350)`).
+pub const OSM_RADIUS_M: f64 = 350.0
+/// Cache key namespace/version.
+pub const OSM_CACHE_VERSION: str = "sky-osm/v1"
+/// Default Overpass interpreter endpoint (GET `?data=<encoded query>`).
+pub const OSM_DEFAULT_ENDPOINT: str = "https://overpass-api.de/api/interpreter"
+/// Identifying User-Agent sent with Overpass requests.
+pub const OSM_USER_AGENT: str = "skiesabove-blood/0.1 (local desktop; Overpass)"
+/// Whole-request timeout in seconds.
+pub const OSM_TIMEOUT_S: u64 = 45
+/// Response body cap in bytes (4 MiB).
+pub const OSM_MAX_BYTES: u64 = 4_194_304
+
+/// Tunables for one OSM load.
+pub struct OsmOptions {
+    pub radius_m: f64 = 350.0
+    pub endpoint: str = "https://overpass-api.de/api/interpreter"
+    pub timeout_s: u64 = 45
+    pub max_bytes: u64 = 4_194_304
+    pub user_agent: str = "skiesabove-blood/0.1 (local desktop; Overpass)"
+}
+
+/// Reference defaults (350 m radius, overpass-api.de GET, 45 s timeout, 4 MiB cap).
+pub fn OsmOptions.default() -> OsmOptions {
+    OsmOptions {
+        radius_m: 350.0,
+        endpoint: "https://overpass-api.de/api/interpreter".clone(),
+        timeout_s: 45,
+        max_bytes: 4_194_304,
+        user_agent: "skiesabove-blood/0.1 (local desktop; Overpass)".clone()
+    }
+}
+
+/// Typed reasons an OSM load did not produce geometry. Custom variant names
+/// avoid the reserved `.NotFound` spelling.
+@derive(Copy, Eq)
+pub enum OsmFailure {
+    /// Cache miss with `allow_network == false` (no transport attempted).
+    Offline,
+    /// Transport failure with no HTTP status (`net.ResponseClass.Network`).
+    Transport,
+    /// HTTP 429/503 (`Overloaded`).
+    Busy,
+    /// HTTP 401/403 (`Forbidden`).
+    Denied,
+    /// Other HTTP status (404/5xx/…) with the reported code.
+    HttpStatus { status: u32 },
+    /// Body was not valid UTF-8 Overpass JSON or failed `osmgeo.parse_overpass`.
+    BadPayload,
+    /// Cache root could not be opened.
+    CacheUnavailable
+}
+
+/// Human-readable failure text (diagnostics/QA; the HUD uses the web-parity
+/// unavailable copy from `sky.app` instead).
+pub fn OsmFailure.message(f: OsmFailure) -> str {
+    match f {
+        .Offline => "OSM offline (cache miss)".clone(),
+        .Transport => "OSM transport failed".clone(),
+        .Busy => "OSM service busy (429/503)".clone(),
+        .Denied => "OSM request denied".clone(),
+        .HttpStatus { status } => "OSM HTTP ${status}",
+        .BadPayload => "OSM payload could not be parsed".clone(),
+        .CacheUnavailable => "OSM cache unavailable".clone()
+    }
+}
+
+/// Outcome of one OSM load: ready geometry (never `.Unavailable` + geometry).
+pub enum OsmOutcome {
+    Ready {
+        geometry: osmgeo.Geometry,
+        buildings: u64,
+        roads: u64,
+        from_cache: bool
+    }
+    Unavailable { failure: OsmFailure }
+}
+
+/// Bounding box for an observer and radius (pure `geodesy.bbox_of_radius`).
+pub fn bbox_for(center: geodesy.LatLon, radius_m: f64) -> geodesy.BBox {
+    geodesy.bbox_of_radius(center.lat_deg, center.lon_deg, radius_m)
+}
+
+/// Combined Overpass QL union query built from the `osmgeo` building and road
+/// query strings (one request, mirroring the reference server union query).
+pub fn overpass_query(bbox: geodesy.BBox) -> str {
+    let bq = osmgeo.query_buildings(bbox)
+    let rq = osmgeo.query_roads(bbox)
+    let bl = bq.split("\n")
+    let rl = rq.split("\n")
+    if bl.len() < 2u64 || rl.len() < 2u64 {
+        return bq
+    }
+    "[out:json][timeout:25];\n(\n${bl[1u64]}\n${rl[1u64]}\n);\nout tags geom;"
+}
+
+/// Deterministic cache key for one bbox/radius load (version + radius + bbox).
+pub fn cache_key(bbox: geodesy.BBox, radius_m: f64) -> str {
+    "sky-osm/v1:overpass:${radius_m}:${bbox.min_lat},${bbox.min_lon},${bbox.max_lat},${bbox.max_lon}"
+}
+
+/// Overpass GET URL: `<endpoint>?data=<percent-encoded query>`.
+pub fn request_url(endpoint: str, query: str) -> str {
+    let url = endpoint.clone()
+    url.push("?data=")
+    std.enc.push_percent(mut url, query, std.enc.PercentSet.Component)
+    url
+}
+
+/// `net.Request` for an Overpass GET: Accept JSON, identifying UA, bounded
+/// timeout/bytes, no other headers.
+pub fn build_request(url: str, opts: OsmOptions) -> net.Request {
+    let headers = Vec.with_capacity<net.Header>(1u64)
+    headers.push(net.Header { name: "Accept".clone(), value: "application/json".clone() })
+    net.Request {
+        url: url.clone(),
+        headers: headers,
+        user_agent: .Some(opts.user_agent.clone()),
+        timeout_s: opts.timeout_s,
+        max_bytes: opts.max_bytes
+    }
+}
+
+/// Cache-first OSM load. Opens `<cache_root>` (creating it), returns cached
+/// geometry without calling `fetch` on a hit; on a miss with
+/// `allow_network == false` returns `.Offline` without calling `fetch`;
+/// otherwise calls `fetch(req)`, caches only `.Ok` non-empty bodies, and
+/// parses + extrudes them. `fetch` is the injectable transport (production:
+/// `{ req => net.get(req) }`; tests: canned `net.Response` literals).
+pub fn load_osm(
+    center: geodesy.LatLon,
+    cache_root: str,
+    opts: OsmOptions,
+    allow_network: bool,
+    fetch: net.Request -> net.Response
+) -> OsmOutcome needs { std.sys.Fs, std.sys.Clock } {
+    let bbox = bbox_for(center, opts.radius_m)
+    let key = cache_key(bbox, opts.radius_m)
+    let .Some(c) = open_shared_cache(cache_root, 33_554_432u64, 0u64) else {
+        return .Unavailable { failure: .CacheUnavailable }
+    }
+    if cache.get(mut c, key.clone()) is .Some(raw) {
+        return parse_outcome(raw, center, true)
+    }
+    if !allow_network {
+        return .Unavailable { failure: .Offline }
+    }
+    let req = build_request(request_url(opts.endpoint.clone(), overpass_query(bbox)), opts)
+    let res = fetch(req)
+    if res.class != net.ResponseClass.Ok {
+        let failure = match res.class {
+            .Ok => OsmFailure.Transport,
+            .Network => OsmFailure.Transport,
+            .Overloaded => OsmFailure.Busy,
+            .Forbidden => OsmFailure.Denied,
+            .NotFound => OsmFailure.HttpStatus { status: res.status },
+            .Other => OsmFailure.HttpStatus { status: res.status }
+        }
+        return .Unavailable { failure: failure }
+    }
+    if res.body.len() == 0u64 {
+        return .Unavailable { failure: .BadPayload }
+    }
+    // Only cache bodies that parse into valid structures (a corrupt/HTML
+    // Overpass response must never poison the cache).
+    let outcome = parse_outcome(res.body, center, false)
+    let parsed_ok = match outcome {
+        .Ready { .. } => true,
+        .Unavailable { .. } => false
+    }
+    if parsed_ok {
+        let _ = try {
+            cache.put(mut c, key.clone(), res.body)?
+            true
+        } catch {
+            cache.CacheError.InvalidRoot => false,
+            cache.CacheError.Io { .. } => false,
+            cache.CacheError.TooLarge { .. } => false
+        }
+    }
+    outcome
+}
+
+priv fn parse_outcome(raw: Vec<u8>, origin: geodesy.LatLon, from_cache: bool) -> OsmOutcome {
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch {
+        std.Malformed { .. } => { return .Unavailable { failure: .BadPayload } }
+    }
+    let structures = try {
+        osmgeo.parse_overpass(text, origin, osmgeo.HeightPolicy.default())?
+    } catch {
+        osmgeo.Error.BadJson => { return .Unavailable { failure: .BadPayload } },
+        osmgeo.Error.MissingElements => { return .Unavailable { failure: .BadPayload } },
+        osmgeo.Error.MissingNode { .. } => { return .Unavailable { failure: .BadPayload } }
+    }
+    let buildings = structures.buildings.len()
+    let roads = structures.roads.len()
+    let geometry = osmgeo.build_geometry(structures, osmgeo.RoadPolicy.default())
+    .Ready { geometry: geometry, buildings: buildings, roads: roads, from_cache: from_cache }
+}

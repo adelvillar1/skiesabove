@@ -3,15 +3,20 @@
 /// Modes (environment driven):
 ///   default                  open a 1280×880 `pkg/ui` window showing the sky
 ///                            (ui.app.run; closes normally)
-///   SKY_CAPTURE_PNG=<path>   open a 1280×880 headless surface (`SurfaceMode.Headless
+///   SKY_CAPTURE_PNG=<path>   open a headless surface (`SurfaceMode.Headless
 ///                            { scale: Scale1x }`), render one frame, save a PNG
 ///                            via `golden.capture_png`, exit 0/2/3
 ///                            optional: SKY_CAPTURE_JD=<jd>, SKY_CAPTURE_SIZE=WxH
-///   SKY_BENCH=1              run the 41-iteration CPU bench for the day and night
-///                            Chicago scenes and print per-stage medians/means
+///   SKY_BENCH=1              run the CPU bench for the day and night Chicago
+///                            scenes and print per-stage medians/means
 ///                            optional: SKY_BENCH_ITERS=<n>
 ///   SKY_JD=<jd>              instant for the interactive window
 ///   SKY_ASSETS_DIR=<dir>     asset directory (default `data/assets`)
+///   SKY_LAYERS=<csv>         initial layers to turn ON, e.g. `osm,horizon`
+///   SKY_DATA_FIXTURES=<dir>  seed the cache from committed fixture files and
+///                            force offline (fixture QA capture)
+///   SKY_OFFLINE=1            deny all network transport (cache-only)
+///   SKY_STORE_DIR=<dir>      store/cache root override (default app support)
 namespace sky.app
 
 /// Fixed instant for the daytime Chicago capture: 2026-06-21T18:00Z.
@@ -24,38 +29,46 @@ pub const BENCH_WIDTH: f64 = 1280.0
 pub const BENCH_HEIGHT: f64 = 880.0
 pub const DEFAULT_BENCH_ITERS: u64 = 41u64
 
-/// Message type for the Phase-2 window (no HUD controls yet).
-@derive(Copy, Eq)
-pub enum Msg {
-    Noop
-}
-
-/// Owned app state: the pure model state plus loaded assets and window size.
-pub struct AppState {
-    pub state: sky.model.State
-    pub assets: Assets
-    pub width: f32
-    pub height: f32
-}
-
 priv fn print_out(line: str) needs { std.sys.Stdio } {
     let _ = (std.sys.Stdio.write_out(std.bytes.of_str(line)) ?? ())
 }
 
 /// Draws the sky triangles into a full-viewport container so `TriInst`
-/// coordinates (viewport pixels) map 1:1 to window content pixels.
+/// coordinates (viewport pixels) map 1:1 to window content pixels. When data
+/// status lines exist they are drawn as a tiny bottom-left text overlay over
+/// the sky (Phase 4 owns the real HUD).
 pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
     let vp = v.vp()
     let view = view_for(s.state, vp.w.to_f64(), vp.h.to_f64())
-    let fb = build_frame(s.state, view, s.assets, s.state.layers)
+    let data = frame_data(s)
+    let fb = build_frame_data(s.state, view, s.assets, s.state.layers, .Some(data))
     let bg = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
     let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.zero() })
-    v.col("sky", ui.Box { style: st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-        ui3d.submit_tris(mut v, fb.tris.view_of())
+    let has_status = s.status_osm.len() > 0u64 || s.status_horizon.len() > 0u64
+    if !has_status {
+        v.col("sky", ui.Box { style: st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            ui3d.submit_tris(mut v, fb.tris.view_of())
+        }
+        return
+    }
+    let status_st = v.style(ui.Style {
+        color: .Some(ui.Color { r: 0.93, g: 0.95, b: 1.0, a: 0.92 }),
+        font: ui.Font.sized(11.0, 0u8),
+        pad: ui.Insets.all(12.0)
+    })
+    v.zstack() { mut v =>
+        v.col("sky", ui.Box { style: st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            ui3d.submit_tris(mut v, fb.tris.view_of())
+        }
+        v.col("status_layer", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.End, align: ui.Align.Start }) { mut v =>
+            v.text("status_osm", s.status_osm, status_st)
+            v.text("status_horizon", s.status_horizon, status_st)
+        }
     }
 }
 
-/// Update function: no interactive controls in Phase 2.
+/// Update function: no interactive controls until Phase 4 (HUD toggles will
+/// call `sky.app.set_layer`).
 pub fn on_app(mut s: AppState, move m: Msg, mut cmds: ui.Cmds<Msg>) {
     let _ = s
     let _ = cmds
@@ -95,8 +108,27 @@ priv fn parse_size(text: str) -> (f32, f32) {
     (w.to_f32(), h.to_f32())
 }
 
-priv fn try_load(dir: str) -> Option<Assets> needs { std.sys.Fs } {
-    try { .Some(load_assets(dir)?) } catch { _ => .None }
+priv fn try_load(dir: str) -> Option<sky.data.Assets> needs { std.sys.Fs } {
+    try { .Some(sky.data.load_assets(dir)?) } catch { _ => .None }
+}
+
+/// Builds the initial app state for `jd`: applies `SKY_LAYERS`, seeds fixture
+/// cache when configured, and loads data for any layer that starts ON.
+/// Default layers have osm/horizon off, so a plain boot does zero data I/O.
+priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: DataConfig) -> AppState needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process
+} {
+    let st0 = sky.model.State.default(jd)
+    let st = st0
+    match layers_from_env() {
+        .Some(l) => { st.layers = l },
+        .None => ()
+    }
+    let center = st.observer.lat_lon()
+    seed_fixtures(cfg, center)
+    let app = new_app(st, assets, w, h)
+    load_layers_if_needed(mut app, cfg)
+    app
 }
 
 // ---------------------------------------------------------------- capture
@@ -104,16 +136,20 @@ priv fn try_load(dir: str) -> Option<Assets> needs { std.sys.Fs } {
 /// Opens a headless `Scale1x` surface (backing pixels == logical points ==
 /// capture PNG pixels), renders one frame through the standard Scene/Window
 /// path, and saves it with `golden.capture_png`.
-priv fn capture_once(path: str, jd: f64, w: f32, h: f32, move assets: Assets) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
-    let sh = ui.Window.open(w, h, "Skies Above capture", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+priv fn capture_once(path: str, move app: AppState) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    if app.status_osm.len() > 0u64 {
+        print_out("sky.app: status_osm=${app.status_osm}\n")
+    }
+    if app.status_horizon.len() > 0u64 {
+        print_out("sky.app: status_horizon=${app.status_horizon}\n")
+    }
+    let sh = ui.Window.open(app.width, app.height, "Skies Above capture", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
     if !sh.is_open() {
         print_out("sky.app: headless window failed to open\n")
         return 2u8
     }
     defer sh.close()
-    let state = sky.model.State.default(jd)
-    let app = AppState { state, assets, width: w, height: h }
-    let scene = ui.Scene.open<Msg>(64u64, w, h)
+    let scene = ui.Scene.open<Msg>(64u64, app.width, app.height)
     scene.prefer(ui.MotionPref.Instant)
     let kind = scene.step_with(app, mut sh, ui.OutlineText {}, draw_app)
     let _ = ui.Window.present(mut sh, mut scene, kind, true)
@@ -122,16 +158,14 @@ priv fn capture_once(path: str, jd: f64, w: f32, h: f32, move assets: Assets) ->
         print_out("sky.app: capture_png failed for ${path}\n")
         return 3u8
     }
-    print_out("sky.app: captured ${path} (${w.to_u32()}x${h.to_u32()} px, jd ${jd}, headless)\n")
+    print_out("sky.app: captured ${path} (${app.width.to_u32()}x${app.height.to_u32()} px, headless)\n")
     0u8
 }
 
 // ---------------------------------------------------------------- interactive
 
-priv fn run_interactive(jd: f64, w: f32, h: f32, move assets: Assets) -> u8 needs { ui.WindowHost } {
-    let state = sky.model.State.default(jd)
-    let app = AppState { state, assets, width: w, height: h }
-    ui.app.run<AppState, Msg>("Skies Above", w, h, move app, draw_app, on_app)
+priv fn run_interactive(move app: AppState) -> u8 needs { ui.WindowHost } {
+    ui.app.run<AppState, Msg>("Skies Above", app.width, app.height, move app, draw_app, on_app)
 }
 
 // ---------------------------------------------------------------- bench
@@ -163,7 +197,7 @@ priv fn mean_ns(xs: Vec<u64>) -> f64 {
     sum.to_f64() / n.to_f64()
 }
 
-priv fn bench_case(label: str, jd: f64, assets: Assets, iters: u64) needs { std.sys.Stdio } {
+priv fn bench_case(label: str, jd: f64, assets: sky.data.Assets, iters: u64) needs { std.sys.Stdio } {
     let state = sky.model.State.default(jd)
     let view = view_for(state, BENCH_WIDTH, BENCH_HEIGHT)
     let layers = state.layers
@@ -221,12 +255,12 @@ priv fn bench_case(label: str, jd: f64, assets: Assets, iters: u64) needs { std.
     print_out("${label} median: scene=${ms_text(median_ns(mut scene_s))} ms geometry=${ms_text(median_ns(mut geom_s))} ms project=${ms_text(median_ns(mut proj_s))} ms convert=${ms_text(median_ns(mut conv_s))} ms total=${ms_text(median_ns(mut total_s))} ms\n")
     print_out("${label} mean: scene=${ms_text(scene_mean)} ms geometry=${ms_text(geom_mean)} ms project=${ms_text(proj_mean)} ms convert=${ms_text(conv_mean)} ms total=${ms_text(total_mean)} ms\n")
     match last_stats {
-        .Some(st) => print_out("${label} counts: total_tris=${st.total_tris} mesh_screen_tris=${st.mesh_screen_tris} dome_screen_tris=${st.dome_screen_tris} ground_screen_tris=${st.ground_screen_tris} ridge_screen_tris=${st.ridge_screen_tris} dome_faces=${st.dome_faces} ground_faces=${st.ground_faces} ridge_faces=${st.ridge_faces} star_sprites=${st.star_sprites} star_tris=${st.star_tris} body_sprites=${st.body_sprites} body_tris=${st.body_tris} line_segments=${st.line_segments} line_tris=${st.line_tris} mesh_tris_in=${st.mesh_tris_in} mesh_tris_clipped_out=${st.mesh_tris_clipped_out} mesh_tris_culled=${st.mesh_tris_culled} mesh_verts=${st.mesh_verts}\n"),
+        .Some(st) => print_out("${label} counts: total_tris=${st.total_tris} mesh_screen_tris=${st.mesh_screen_tris} dome_screen_tris=${st.dome_screen_tris} ground_screen_tris=${st.ground_screen_tris} ridge_screen_tris=${st.ridge_screen_tris} horizon_screen_tris=${st.horizon_screen_tris} osm_screen_tris=${st.osm_screen_tris} dome_faces=${st.dome_faces} ground_faces=${st.ground_faces} ridge_faces=${st.ridge_faces} horizon_faces=${st.horizon_faces} osm_faces=${st.osm_faces} star_sprites=${st.star_sprites} star_tris=${st.star_tris} body_sprites=${st.body_sprites} body_tris=${st.body_tris} line_segments=${st.line_segments} line_tris=${st.line_tris} mesh_tris_in=${st.mesh_tris_in} mesh_tris_clipped_out=${st.mesh_tris_clipped_out} mesh_tris_culled=${st.mesh_tris_culled} mesh_verts=${st.mesh_verts}\n"),
         .None => ()
     }
 }
 
-priv fn run_bench(assets: Assets, iters: u64) needs { std.sys.Stdio } {
+priv fn run_bench(assets: sky.data.Assets, iters: u64) needs { std.sys.Stdio } {
     let n = if iters == 0u64 { DEFAULT_BENCH_ITERS } else { iters }
     bench_case("day", DEFAULT_JD, assets, n)
     bench_case("night", NIGHT_JD, assets, n)
@@ -234,7 +268,7 @@ priv fn run_bench(assets: Assets, iters: u64) needs { std.sys.Stdio } {
 
 // ---------------------------------------------------------------- main
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
     let assets_dir = env_or("SKY_ASSETS_DIR", "data/assets")
     let assets = match try_load(assets_dir) {
         .Some(a) => a,
@@ -248,17 +282,20 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
         run_bench(assets, iters)
         return 0u8
     }
+    let cfg = data_config()
     if std.sys.Env.var_non_empty("SKY_CAPTURE_PNG") is .Some(path) {
         let jd = parse_f64_or(env_or("SKY_CAPTURE_JD", "2461213.25"), DEFAULT_JD)
         let (w, h) = parse_size(env_or("SKY_CAPTURE_SIZE", "1280x880"))
+        let app = prepare_app(jd, move assets, w, h, cfg)
         let rc = provide { ui.WindowHost } {
-            capture_once(path, jd, w, h, move assets)
+            capture_once(path, move app)
         }
         return rc
     }
     let jd = parse_f64_or(env_or("SKY_JD", "2461213.25"), DEFAULT_JD)
+    let app = prepare_app(jd, move assets, DEFAULT_WIDTH, DEFAULT_HEIGHT, cfg)
     let rc = provide { ui.WindowHost } {
-        run_interactive(jd, DEFAULT_WIDTH, DEFAULT_HEIGHT, move assets)
+        run_interactive(move app)
     }
     rc
 }
