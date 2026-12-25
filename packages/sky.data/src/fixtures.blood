@@ -61,6 +61,114 @@ pub fn seed_fixture_cache(
     FixtureSeed { osm_seeded: osm_seeded, tiles_seeded: seeded, tiles_expected: expected }
 }
 
+/// Lists `dir` or returns an empty vector when it is missing/unreadable.
+priv fn list_or_empty(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    try { std.sys.Fs.list(dir)? } catch { _ => Vec.new<std.sys.DirEntry>() }
+}
+
+priv fn parse_u32_or(s: str) -> Option<u32> {
+    try { .Some(std.num.parse_u32(s)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}
+
+/// Seeds Phase-5 synthetic OSM tile fixtures from `<fixtures_dir>/tiles/<z>/<x>/<y>.png`
+/// into `<cache_root>` under the exact key the OSM tile loader uses
+/// (`tiles.cache_key(osm_tile_source(), coord)`). Returns `(seeded, expected)`:
+/// files found under the tiles tree and files successfully written. Missing
+/// directories return `(0, 0)`; unreadable/oversized files are skipped.
+/// Never fails or panics.
+pub fn seed_osm_tile_fixtures(cache_root: str, fixtures_dir: str) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let tiles_root = std.path.join(fixtures_dir, "tiles".clone())
+    let exists = std.sys.Fs.exists(tiles_root.clone()) ?? false
+    if !exists {
+        return (0u64, 0u64)
+    }
+    let .Some(c) = open_shared_cache(cache_root, 67_108_864u64, 0u64) else {
+        return (0u64, 0u64)
+    }
+    let source = osm_tile_source()
+    let seeded = 0u64
+    let expected = 0u64
+    for zd in list_or_empty(tiles_root.clone()) {
+        let z = match parse_u32_or(zd.name.clone()) {
+            .Some(v) => v,
+            .None => continue
+        }
+        let z_dir = std.path.join(tiles_root.clone(), zd.name.clone())
+        for xd in list_or_empty(z_dir.clone()) {
+            let x = match parse_u32_or(xd.name.clone()) {
+                .Some(v) => v,
+                .None => continue
+            }
+            let x_dir = std.path.join(z_dir.clone(), xd.name.clone())
+            for yd in list_or_empty(x_dir.clone()) {
+                let name = yd.name.clone()
+                if !name.ends_with(".png") {
+                    continue
+                }
+                let stem: str = name[0u64..name.len() - 4u64].clone()
+                let y = match parse_u32_or(stem) {
+                    .Some(v) => v,
+                    .None => continue
+                }
+                expected += 1u64
+                let path = std.path.join(x_dir.clone(), name.clone())
+                let raw = try { std.sys.Fs.read(path)? } catch {
+                    std.sys.IoError { .. } => []
+                }
+                if raw.len() == 0u64 {
+                    continue
+                }
+                let coord = geodesy.TileCoord.new(z, x, y)
+                let ok = try {
+                    cache.put(mut c, tiles.cache_key(source, coord), raw)?
+                    true
+                } catch {
+                    cache.CacheError.InvalidRoot => false,
+                    cache.CacheError.Io { .. } => false,
+                    cache.CacheError.TooLarge { .. } => false
+                }
+                if ok {
+                    seeded += 1u64
+                }
+            }
+        }
+    }
+    (seeded, expected)
+}
+
+/// Seeds one recorded Nominatim jsonv2 response file into `<cache_root>` under
+/// `geocode.cache_key(query, limit)` so `search_cached` / the offline
+/// cache-only search can serve it without a network request. Returns true when
+/// written; missing/unreadable files return false.
+pub fn seed_search_fixture(
+    cache_root: str,
+    file_path: str,
+    query: str,
+    limit: u64,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let raw = try { std.sys.Fs.read(file_path)? } catch {
+        std.sys.IoError { .. } => []
+    }
+    if raw.len() == 0u64 {
+        return false
+    }
+    let .Some(c) = open_shared_cache(cache_root, 67_108_864u64, 0u64) else {
+        return false
+    }
+    let key = geocode.cache_key(query, limit)
+    try {
+        cache.put(mut c, key, raw)?
+        true
+    } catch {
+        cache.CacheError.InvalidRoot => false,
+        cache.CacheError.Io { .. } => false,
+        cache.CacheError.TooLarge { .. } => false
+    }
+}
+
 priv fn seed_osm_fixture(mut c: cache.Cache, fixtures_dir: str, center: geodesy.LatLon, osm_radius_m: f64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let path = std.path.join(fixtures_dir, "overpass_chicago.json")
     let exists = std.sys.Fs.exists(path.clone()) ?? false

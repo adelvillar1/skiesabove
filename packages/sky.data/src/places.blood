@@ -18,6 +18,74 @@ pub fn search_places_fetch(
     geocode.search_fetch(normalize_query(query), limit, fetch)?
 }
 
+/// Cache-first search over an opened store cache with no network fallback:
+/// looks up `geocode.cache_key(query, limit)` in `c` only (never calls
+/// `net.get`) and parses a cached body. Used by the offline QA/capture path
+/// (`allow_network == false`) so a cache miss cannot trigger a live request.
+/// Fails `.Empty` on a cache miss.
+pub fn search_places_cache_only(
+    mut c: cache.Cache,
+    query: str,
+    limit: u64,
+) -> Vec<geocode.Place> needs { std.sys.Fs, std.sys.Clock } fails { geocode.Error } {
+    let q = normalize_query(query)
+    let key = geocode.cache_key(q.clone(), limit)
+    match cache.get(mut c, key) {
+        .Some(raw) => geocode.parse_search(std.text.from_utf8_lossy(raw))?,
+        .None => fail geocode.Error.Empty
+    }
+}
+
+/// Place-search result fields exposed to UI/app code (no geocode type
+/// dependency for consumers).
+@derive(Eq)
+pub struct PlaceHit {
+    pub name: str,
+    pub display_name: str,
+    pub lat_deg: f64,
+    pub lon_deg: f64
+}
+
+/// Maps parsed geocode places to the first `limit` `PlaceHit`s in order.
+pub fn place_hits(places: [geocode.Place], limit: u64) -> Vec<PlaceHit> {
+    let cap = if limit < 8u64 { limit } else { 8u64 }
+    let out = Vec.with_capacity<PlaceHit>(cap)
+    let i = 0u64
+    while i < places.len() && out.len() < limit {
+        let p = places[i]
+        out.push(PlaceHit {
+            name: p.name.clone(),
+            display_name: p.display_name.clone(),
+            lat_deg: p.lat_deg,
+            lon_deg: p.lon_deg
+        })
+        i += 1u64
+    }
+    out
+}
+
+/// Cache-only search returning at most `limit` `PlaceHit`s (never touches the
+/// network). Fails `.Empty` on a cache miss and propagates `geocode.Error`.
+pub fn search_hits_cache_only(
+    mut c: cache.Cache,
+    query: str,
+    limit: u64,
+) -> Vec<PlaceHit> needs { std.sys.Fs, std.sys.Clock } fails { geocode.Error } {
+    let places = search_places_cache_only(mut c, query, limit)?
+    place_hits(places.view_of(), limit)
+}
+
+/// Cache-first search with network fallback (one Nominatim request on a
+/// miss), returning at most `limit` `PlaceHit`s.
+pub fn search_hits(
+    mut c: cache.Cache,
+    query: str,
+    limit: u64,
+) -> Vec<PlaceHit> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { geocode.Error } {
+    let places = search_places(mut c, query, limit)?
+    place_hits(places.view_of(), limit)
+}
+
 /// Cache-first place search over an opened store cache
 /// (`sky.data.open_store_cache(store_dir)`); delegates to `geocode.search_cached`
 /// with the normalised query. Nominatim policy: <= 1 request/second; prefer
@@ -33,6 +101,18 @@ pub fn search_places(
 /// Reverse geocode one coordinate via `geocode.reverse` (one `net.get`).
 pub fn reverse_place(lat_deg: f64, lon_deg: f64) -> Option<geocode.Place> needs { std.sys.Process } fails { geocode.Error } {
     geocode.reverse(lat_deg, lon_deg)?
+}
+
+/// Reverse geocode to a place name only: the parsed `name` (falling back to
+/// the first `display_name` segment inside `geocode`), or `.None` when the
+/// response has no usable place. Blocking single `net.get`; callers gate it
+/// behind `allow_network` and fall back on any failure.
+pub fn reverse_place_name(lat_deg: f64, lon_deg: f64) -> Option<str> needs { std.sys.Process } fails { geocode.Error } {
+    let place = geocode.reverse(lat_deg, lon_deg)?
+    match place {
+        .Some(p) => if p.name.len() > 0u64 { .Some(p.name.clone()) } else { .None },
+        .None => .None
+    }
 }
 
 /// Reverse geocode against an injected transport (tests/fixtures).

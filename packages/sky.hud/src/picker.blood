@@ -1,0 +1,348 @@
+/// Phase 5 map picker state and pure helpers (viewport pan/zoom, click to
+/// lat/lon, result/saved selection, search/save copy). No I/O and no window:
+/// `sky.app` performs tile loads, geocode search, reverse naming, saved-places
+/// persistence and image uploads; the draw code lives in `picker_draw.blood`.
+namespace sky.hud
+
+/// Map drawing area width in points inside the picker modal.
+pub const PICKER_MAP_W: f32 = 468.0
+/// Map drawing area height in points inside the picker modal.
+pub const PICKER_MAP_H: f32 = 384.0
+/// Picker modal panel width in points.
+pub const PICKER_PANEL_W: f32 = 760.0
+/// Picker modal side column width in points.
+pub const PICKER_SIDE_W: f32 = 254.0
+/// Initial viewport zoom when the picker opens.
+pub const PICKER_ZOOM_INITIAL: f64 = 13.0
+/// Lowest allowed picker zoom (inclusive).
+pub const PICKER_MIN_ZOOM: f64 = 3.0
+/// Highest allowed picker zoom (inclusive).
+pub const PICKER_MAX_ZOOM: f64 = 18.0
+/// Cap passed to `maptile.load_viewport_capped` (at most this many tiles).
+pub const PICKER_MAX_TILES: u64 = 24u64
+/// Maximum search results kept in state (and shown in the list).
+pub const PICKER_RESULT_LIMIT: u64 = 5u64
+/// Wheel zoom step: one integer zoom level per wheel event (sign of `dy`).
+pub const PICKER_WHEEL_STEP: f64 = 1.0
+/// Observer name used when a map click has no reverse-geocoded name.
+pub const PICKER_FALLBACK_NAME: str = "picked location"
+/// Search status copy when the geocoder fails or is offline.
+pub const PICKER_SEARCH_UNAVAILABLE: str = "search unavailable — check network"
+/// Search status copy for a query shorter than two characters.
+pub const PICKER_SEARCH_SHORT: str = "type at least two characters"
+/// Search status copy when a search returns no places.
+pub const PICKER_SEARCH_EMPTY: str = "no place matched"
+/// Save feedback copy.
+pub const PICKER_SAVED: str = "saved"
+pub const PICKER_ALREADY_SAVED: str = "already saved"
+pub const PICKER_SAVE_FAILED: str = "could not save place"
+
+/// Zoom policy applied by picker pan/zoom/load: `3.0..=18.0`.
+pub fn picker_zoom_policy() -> maptile.ZoomPolicy {
+    maptile.ZoomPolicy { min_zoom: PICKER_MIN_ZOOM, max_zoom: PICKER_MAX_ZOOM }
+}
+
+/// A pending location picked on the map, from a search result or a saved
+/// place. `name` is the observer name that USE THIS LOCATION will apply.
+@derive(Eq)
+pub struct PickerPoint {
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub name: str
+}
+
+/// One search result row (top `PICKER_RESULT_LIMIT` kept).
+@derive(Eq)
+pub struct PickerResult {
+    pub name: str,
+    pub display_name: str,
+    pub lat_deg: f64,
+    pub lon_deg: f64
+}
+
+/// One uploaded (or awaiting-upload) map tile. `rect` is the map-local screen
+/// rectangle from `maptile.tile_layout_capped` (unclamped; the map container
+/// clips it). `rgba` holds the decoded tile until `flush_picker_uploads`
+/// uploads it and stores `image`; `key` is the `imaging.ImageStore` key.
+pub struct PickerTile {
+    pub coord: geodesy.TileCoord,
+    pub rect: geom.Rect,
+    pub key: str,
+    pub w: u64,
+    pub h: u64,
+    pub rgba: Vec<u8>,
+    pub image: Option<ui.ImageId>
+}
+
+/// Complete picker modal state. Held inside AppState; pure data only.
+pub struct PickerState {
+    /// True while the modal overlay is open (blocks the sky interactions).
+    pub open: bool,
+    /// Slippy-map viewport over the map area (`width_px = PICKER_MAP_W`,
+    /// `height_px = PICKER_MAP_H`, centre in degrees, integer zoom levels).
+    pub vp: maptile.Viewport,
+    /// Pending location shown by the crosshair and applied by USE.
+    pub pending: Option<PickerPoint>,
+    /// Search input draft (mirrored by the text field).
+    pub query: str,
+    /// Tile load status line (`picker_tile_status`).
+    pub status: str,
+    /// Search status / error line.
+    pub search_status: str,
+    /// Save feedback line.
+    pub saved_note: str,
+    /// Search results list.
+    pub results: Vec<PickerResult>,
+    /// Saved places loaded from `<store_dir>/saved_places.json`.
+    pub saved: Vec<sky.model.SavedPlace>,
+    /// Pointer drag capture over the map.
+    pub dragging: bool,
+    pub down_x: f32,
+    pub down_y: f32,
+    pub last_x: f32,
+    pub last_y: f32,
+    pub down_ns: u64,
+    /// Loaded map tiles in layout row-major order.
+    pub tiles: Vec<PickerTile>,
+    /// Placements without tile bytes in the last load.
+    pub missing: u64,
+    /// Placements whose bytes failed PNG decoding in the last load.
+    pub bad: u64,
+    /// Total placements in the last (capped) layout.
+    pub layout_tiles: u64,
+    /// Incremented on every tile reload (tests/keys).
+    pub load_rev: u64
+}
+
+/// Closed picker state (neutral viewport over Null Island at initial zoom).
+pub fn PickerState.closed() -> PickerState {
+    let vp = maptile.clamp_view(
+        maptile.Viewport.new(
+            geodesy.LatLon.new(0.0, 0.0),
+            PICKER_ZOOM_INITIAL,
+            PICKER_MAP_W.to_f64(),
+            PICKER_MAP_H.to_f64()
+        ),
+        picker_zoom_policy()
+    )
+    PickerState {
+        open: false,
+        vp: vp,
+        pending: .None,
+        query: "".clone(),
+        status: "".clone(),
+        search_status: "".clone(),
+        saved_note: "".clone(),
+        results: Vec.new<PickerResult>(),
+        saved: Vec.new<sky.model.SavedPlace>(),
+        dragging: false,
+        down_x: 0.0,
+        down_y: 0.0,
+        last_x: 0.0,
+        last_y: 0.0,
+        down_ns: 0u64,
+        tiles: Vec.new<PickerTile>(),
+        missing: 0u64,
+        bad: 0u64,
+        layout_tiles: 0u64,
+        load_rev: 0u64
+    }
+}
+
+/// Open picker state centred on `obs` at `PICKER_ZOOM_INITIAL`, pending =
+/// the observer itself (name preserved). Saved places / tiles are filled by
+/// `sky.app`.
+pub fn PickerState.open_for(obs: sky.model.Observer) -> PickerState {
+    let vp = maptile.clamp_view(
+        maptile.Viewport.new(
+            obs.lat_lon(),
+            PICKER_ZOOM_INITIAL,
+            PICKER_MAP_W.to_f64(),
+            PICKER_MAP_H.to_f64()
+        ),
+        picker_zoom_policy()
+    )
+    let p = PickerState.closed()
+    p.open = true
+    p.vp = vp
+    p.pending = .Some(PickerPoint {
+        lat_deg: obs.lat_deg,
+        lon_deg: obs.lon_deg,
+        name: obs.name.clone()
+    })
+    p
+}
+
+/// Tile status line, e.g. `tiles: 6 loaded · 0 missing · zoom 13`; adds
+/// `· N bad` when corrupt tiles were skipped and `— map unavailable offline`
+/// when nothing loaded and tiles are missing.
+pub fn picker_tile_status(loaded: u64, missing: u64, bad: u64, zoom: f64) -> str {
+    let z = std.f64.round(zoom).to_i64()
+    let out = "tiles: ${loaded} loaded · ${missing} missing · zoom ${z}"
+    let res = out
+    if bad > 0u64 {
+        res = "${res} · ${bad} bad"
+    }
+    if loaded == 0u64 && missing > 0u64 {
+        res = "${res} — map unavailable offline"
+    }
+    res
+}
+
+/// Shift every loaded tile's screen rectangle by `(dx, dy)` points (used by
+/// drag panning so the map moves with the pointer before the settle reload).
+pub fn picker_shift_tiles(mut p: PickerState, dx: f64, dy: f64) {
+    let i = 0u64
+    while i < p.tiles.len() {
+        let r = p.tiles[i].rect
+        p.tiles[i].rect = geom.Rect.new(r.x + dx, r.y + dy, r.w, r.h)
+        i += 1u64
+    }
+}
+
+/// Pan the picker viewport so the map content moves by `(dx, dy)` points,
+/// shifting the already-loaded tile rectangles by the same delta. Does not
+/// reload tiles (the app reloads on drag release).
+pub fn picker_pan(mut p: PickerState, dx: f64, dy: f64) {
+    p.vp = maptile.pan_by(p.vp, dx, dy)
+    picker_shift_tiles(mut p, dx, dy)
+}
+
+/// Zoom by `delta_zoom` around map-local anchor `(ax, ay)` under the picker
+/// zoom policy. Returns true when the viewport zoom changed (the app reloads
+/// tiles on true; the app passes an integer `delta_zoom`).
+pub fn picker_zoom(mut p: PickerState, ax: f64, ay: f64, delta_zoom: f64) -> bool {
+    let next = maptile.zoom_by_policy(p.vp, delta_zoom, ax, ay, picker_zoom_policy())
+    let changed = next.zoom != p.vp.zoom
+    p.vp = next
+    changed
+}
+
+/// Convert a map-local click `(x, y)` to a pending point named with the
+/// fallback copy (`picked location`). The app may replace the name with a
+/// reverse-geocoded one when network is allowed.
+pub fn picker_click_at(mut p: PickerState, x: f64, y: f64) -> PickerPoint {
+    let ll = maptile.screen_to_lonlat(p.vp, x, y)
+    let point = PickerPoint {
+        lat_deg: ll.lat_deg,
+        lon_deg: ll.lon_deg,
+        name: PICKER_FALLBACK_NAME.clone()
+    }
+    p.pending = .Some(point.clone())
+    point
+}
+
+/// Re-center the viewport on `(lat, lon)` keeping the current zoom, clamped
+/// by the picker zoom policy.
+pub fn picker_center_on(mut p: PickerState, lat_deg: f64, lon_deg: f64) {
+    p.vp = maptile.clamp_view(
+        maptile.Viewport.new(
+            geodesy.LatLon.new(lat_deg, lon_deg),
+            p.vp.zoom,
+            PICKER_MAP_W.to_f64(),
+            PICKER_MAP_H.to_f64()
+        ),
+        picker_zoom_policy()
+    )
+}
+
+/// Pick result `i`: pending becomes the place (its name), viewport centers
+/// there, results and search status clear. Returns false for a bad index.
+pub fn picker_pick_result(mut p: PickerState, i: u64) -> bool {
+    if i >= p.results.len() {
+        return false
+    }
+    let r = p.results[i].clone()
+    let nm = if r.name.len() > 0u64 { r.name.clone() } else { r.display_name.clone() }
+    p.pending = .Some(PickerPoint { lat_deg: r.lat_deg, lon_deg: r.lon_deg, name: nm })
+    picker_center_on(mut p, r.lat_deg, r.lon_deg)
+    p.results = Vec.new<PickerResult>()
+    p.search_status = "".clone()
+    p.saved_note = "".clone()
+    true
+}
+
+/// Pick saved place `i`: pending becomes the saved name/coords, viewport
+/// centers there, results clear. Returns false for a bad index.
+pub fn picker_pick_saved(mut p: PickerState, i: u64) -> bool {
+    if i >= p.saved.len() {
+        return false
+    }
+    let sp = p.saved[i].clone()
+    let nm = if sp.name.len() > 0u64 { sp.name.clone() } else { "saved place".clone() }
+    p.pending = .Some(PickerPoint { lat_deg: sp.lat_deg, lon_deg: sp.lon_deg, name: nm })
+    picker_center_on(mut p, sp.lat_deg, sp.lon_deg)
+    p.results = Vec.new<PickerResult>()
+    p.search_status = "".clone()
+    p.saved_note = "".clone()
+    true
+}
+
+/// Index of a saved place matching `(lat, lon)` within `1e-5` degrees
+/// (~1 m), or `.None`.
+pub fn picker_saved_index(saved: [sky.model.SavedPlace], lat_deg: f64, lon_deg: f64) -> Option<u64> {
+    let i = 0u64
+    while i < saved.len() {
+        if std.f64.abs(saved[i].lat_deg - lat_deg) <= 1.0e-5
+            && std.f64.abs(saved[i].lon_deg - lon_deg) <= 1.0e-5 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Append `place` to `saved` unless a place within `1e-5` degrees of its
+/// coordinates exists. Returns true when appended.
+pub fn picker_saved_add(mut saved: Vec<sky.model.SavedPlace>, move place: sky.model.SavedPlace) -> bool {
+    if picker_saved_index(saved.view_of(), place.lat_deg, place.lon_deg) is .Some(_) {
+        return false
+    }
+    saved.push(move place)
+    true
+}
+
+/// Pending coordinate copy (magnitude + hemisphere, via
+/// `coord_component_text`), e.g. `41.88° N, 87.63° W`, or `no location picked`.
+pub fn picker_pending_coords_text(p: PickerState) -> str {
+    let pend = p.pending.clone()
+    match pend {
+        .Some(pt) => coord_pair_text(pt.lat_deg, pt.lon_deg),
+        .None => "no location picked".clone()
+    }
+}
+
+/// Coordinate pair copy shared by the picker footer and tests.
+pub fn coord_pair_text(lat_deg: f64, lon_deg: f64) -> str {
+    "${coord_component_text(lat_deg, true)}, ${coord_component_text(lon_deg, false)}"
+}
+
+/// Pending location name (fallback `picked location`), or `—` when none.
+pub fn picker_pending_name(p: PickerState) -> str {
+    let pend = p.pending.clone()
+    match pend {
+        .Some(pt) => if pt.name.len() > 0u64 { pt.name.clone() } else { PICKER_FALLBACK_NAME.clone() },
+        .None => "—".clone()
+    }
+}
+
+/// Result display name: `name` when present, else `display_name`.
+pub fn picker_result_name(r: PickerResult) -> str {
+    if r.name.len() > 0u64 { r.name.clone() } else { r.display_name.clone() }
+}
+
+/// Character-safe truncation to at most `max_chars` scalars, appending `…`
+/// when shortened. Never slices inside a UTF-8 scalar.
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    let out = "".clone()
+    let n = 0u64
+    for c: u32 in s.chars() {
+        if n >= max_chars {
+            std.text.push(mut out, "…")
+            return out
+        }
+        std.text.push_scalar(mut out, c)
+        n += 1u64
+    }
+    out
+}

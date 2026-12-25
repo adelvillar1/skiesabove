@@ -36,6 +36,17 @@
 ///   now_ms <unix_ms>      NOW at a fixed epoch-millisecond stamp
 ///   now / tick            wall-clock NOW / Tick through the update path
 ///
+/// Phase-5 map picker verbs (`msg`):
+///   picker_open / picker_close         open (PickOnMap) / close modal
+///   picker_click <x> <y>              click at map-local pixels (picks lat/lon)
+///   picker_drag <x1> <y1> <x2> <y2>  drag pan (move + release reloads tiles)
+///   picker_wheel <x> <y> <dy>         wheel zoom at pointer (+-1 level/event)
+///   picker_search <text>              set query draft + run search
+///   picker_pick_result <i>            pick search result index
+///   picker_pick_saved <i>             pick saved place index
+///   picker_save                       SAVE THIS PLACE
+///   picker_apply                      USE THIS LOCATION
+///
 /// Expect fields (`expect`):
 ///   yaw|pitch|fov|jd|lat|lon|draft_lat|draft_lon|sun_alt|sun_az|moon_alt|
 ///   moon_az|coverage <value> [tol]
@@ -46,13 +57,20 @@
 ///   when|jd_label|eclipse_status|eclipse_note|eclipse_badge|moon_illum|
 ///   moon_elong|status_osm|status_horizon <rest of line>
 ///
+/// Phase-5 picker expect fields:
+///   picker_open on|off
+///   picker_lat|picker_lon|picker_zoom <value> [tol]
+///   picker_tiles|picker_results|picker_saved|picker_missing <count>
+///   picker_status|picker_search_status|picker_saved_note|picker_pending_name|
+///   picker_coords|picker_result0|picker_saved0 <rest of line>
+///
 /// Stateful `msg` verbs honour the same update function as the interactive
 /// Runner; main refuses `SKY_QA_SCRIPT` unless `SKY_STORE_DIR` or
 /// `SKY_DATA_FIXTURES` is set so QA scripts never touch the real app store.
 namespace sky.app
 
 /// One scripted app action.
-@derive(Copy)
+@derive(Eq)
 pub enum QaAction {
     Msg(sky.hud.Msg)
     SetJd(f64)
@@ -63,6 +81,11 @@ pub enum QaAction {
     Drag(f32, f32, f32, f32)
     Advance(f64)
     NowMs(f64)
+    // Phase 5 map picker gestures (map-local coordinates):
+    PickerClick(f32, f32)
+    PickerDrag(f32, f32, f32, f32)
+    PickerWheel(f32, f32, f32)
+    PickerSearch(str)
 }
 
 /// Text-valued `expect` fields (exact string compare).
@@ -83,7 +106,15 @@ pub enum QaTextField {
     MoonIllum,
     MoonElong,
     StatusOsm,
-    StatusHorizon
+    StatusHorizon,
+    // Phase 5 map picker text fields
+    PickerStatus,
+    PickerSearchStatus,
+    PickerSavedNote,
+    PickerPendingName,
+    PickerCoords,
+    PickerResult0,
+    PickerSaved0
 }
 
 /// One scripted assertion.
@@ -108,6 +139,14 @@ pub enum QaExpect {
     LayersOpen(bool),
     PresetOpen(bool),
     Layer(sky.model.Layer, bool),
+    PickerOpen(bool),
+    PickerLat(f64, f64),
+    PickerLon(f64, f64),
+    PickerZoom(f64, f64),
+    PickerTiles(u64),
+    PickerResults(u64),
+    PickerSaved(u64),
+    PickerMissing(u64),
     Text(QaTextField, str)
 }
 
@@ -392,6 +431,57 @@ priv fn parse_msg(ws: [str]) -> Option<QaAction> {
         if ws.len() != 2u64 { return .None }
         return .Some(QaAction.Msg(sky.hud.Msg.Tick))
     }
+    // Phase 5 map picker verbs:
+    if verb == "picker_open" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.PickOnMap))
+    }
+    if verb == "picker_close" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.PickerClose))
+    }
+    if verb == "picker_save" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.PickerSavePlace))
+    }
+    if verb == "picker_apply" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.PickerApply))
+    }
+    if verb == "picker_click" {
+        if ws.len() != 4u64 { return .None }
+        let x = parse_f64(ws[2u64]) ?? return .None
+        let y = parse_f64(ws[3u64]) ?? return .None
+        return .Some(QaAction.PickerClick(x.to_f32(), y.to_f32()))
+    }
+    if verb == "picker_drag" {
+        if ws.len() != 6u64 { return .None }
+        let x1 = parse_f64(ws[2u64]) ?? return .None
+        let y1 = parse_f64(ws[3u64]) ?? return .None
+        let x2 = parse_f64(ws[4u64]) ?? return .None
+        let y2 = parse_f64(ws[5u64]) ?? return .None
+        return .Some(QaAction.PickerDrag(x1.to_f32(), y1.to_f32(), x2.to_f32(), y2.to_f32()))
+    }
+    if verb == "picker_wheel" {
+        if ws.len() != 5u64 { return .None }
+        let x = parse_f64(ws[2u64]) ?? return .None
+        let y = parse_f64(ws[3u64]) ?? return .None
+        let dy = parse_f64(ws[4u64]) ?? return .None
+        return .Some(QaAction.PickerWheel(x.to_f32(), y.to_f32(), dy.to_f32()))
+    }
+    if verb == "picker_search" {
+        return .Some(QaAction.PickerSearch(rest_from(ws, 2u64)))
+    }
+    if verb == "picker_pick_result" {
+        if ws.len() != 3u64 { return .None }
+        let i = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.PickerResultPick(i)))
+    }
+    if verb == "picker_pick_saved" {
+        if ws.len() != 3u64 { return .None }
+        let i = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.PickerSavedPick(i)))
+    }
     .None
 }
 
@@ -475,6 +565,40 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         let b = parse_bool(ws[3u64]) ?? return .None
         return .Some(QaExpect.Layer(l, b))
     }
+    if f == "picker_open" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.PickerOpen(b))
+    }
+    if f == "picker_lat" {
+        match expect_num(ws, 1.0e-6) { .Some((v, t)) => return .Some(QaExpect.PickerLat(v, t)), .None => return .None }
+    }
+    if f == "picker_lon" {
+        match expect_num(ws, 1.0e-6) { .Some((v, t)) => return .Some(QaExpect.PickerLon(v, t)), .None => return .None }
+    }
+    if f == "picker_zoom" {
+        match expect_num(ws, 1.0e-6) { .Some((v, t)) => return .Some(QaExpect.PickerZoom(v, t)), .None => return .None }
+    }
+    if f == "picker_tiles" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.PickerTiles(v))
+    }
+    if f == "picker_results" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.PickerResults(v))
+    }
+    if f == "picker_saved" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.PickerSaved(v))
+    }
+    if f == "picker_missing" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.PickerMissing(v))
+    }
     // Text fields compare the rest of the line (may be empty).
     let expected = rest_from(ws, 2u64)
     if f == "observer" { return .Some(QaExpect.Text(.Observer, expected.clone())) }
@@ -493,6 +617,13 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     if f == "moon_elong" { return .Some(QaExpect.Text(.MoonElong, expected.clone())) }
     if f == "status_osm" { return .Some(QaExpect.Text(.StatusOsm, expected.clone())) }
     if f == "status_horizon" { return .Some(QaExpect.Text(.StatusHorizon, expected.clone())) }
+    if f == "picker_status" { return .Some(QaExpect.Text(.PickerStatus, expected.clone())) }
+    if f == "picker_search_status" { return .Some(QaExpect.Text(.PickerSearchStatus, expected.clone())) }
+    if f == "picker_saved_note" { return .Some(QaExpect.Text(.PickerSavedNote, expected.clone())) }
+    if f == "picker_pending_name" { return .Some(QaExpect.Text(.PickerPendingName, expected.clone())) }
+    if f == "picker_coords" { return .Some(QaExpect.Text(.PickerCoords, expected.clone())) }
+    if f == "picker_result0" { return .Some(QaExpect.Text(.PickerResult0, expected.clone())) }
+    if f == "picker_saved0" { return .Some(QaExpect.Text(.PickerSaved0, expected.clone())) }
     .None
 }
 
@@ -595,6 +726,28 @@ priv fn text_result(line: u64, field: str, got: str, want: str) -> QaResult {
     }
 }
 
+priv fn count_result(line: u64, field: str, got: u64, want: u64) -> QaResult {
+    if got == want {
+        QaResult { line: line, ok: true, detail: "${field}=${got}" }
+    } else {
+        QaResult { line: line, ok: false, detail: "${field} expected ${want} got ${got}" }
+    }
+}
+
+priv fn qa_picker_lat(app: AppState) -> f64 {
+    match app.picker.pending.clone() {
+        .Some(pt) => pt.lat_deg,
+        .None => 0.0
+    }
+}
+
+priv fn qa_picker_lon(app: AppState) -> f64 {
+    match app.picker.pending.clone() {
+        .Some(pt) => pt.lon_deg,
+        .None => 0.0
+    }
+}
+
 priv fn readout_of(app: AppState) -> sky.hud.SkyReadout {
     let up = constellation_up_count(app.state.observer.lat_lon(), app.state.time.jd, app.assets.constellations)
     sky.hud.readout(app.state, up)
@@ -645,6 +798,14 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult {
         .LayersOpen(b) => bool_result(line, "layers_open", r.app.hud.layers_open, b),
         .PresetOpen(b) => bool_result(line, "preset_open", r.app.hud.preset_open, b),
         .Layer(layer, b) => bool_result(line, "layer", sky.model.Layers.is_on(r.app.state.layers, layer), b),
+        .PickerOpen(b) => bool_result(line, "picker_open", r.app.picker.open, b),
+        .PickerLat(v, t) => num_result(line, "picker_lat", qa_picker_lat(r.app), v, t),
+        .PickerLon(v, t) => num_result(line, "picker_lon", qa_picker_lon(r.app), v, t),
+        .PickerZoom(v, t) => num_result(line, "picker_zoom", r.app.picker.vp.zoom, v, t),
+        .PickerTiles(v) => count_result(line, "picker_tiles", r.app.picker.tiles.len(), v),
+        .PickerResults(v) => count_result(line, "picker_results", r.app.picker.results.len(), v),
+        .PickerSaved(v) => count_result(line, "picker_saved", r.app.picker.saved.len(), v),
+        .PickerMissing(v) => count_result(line, "picker_missing", r.app.picker.missing, v),
         .Text(field, want) => {
             let rd = readout_of(r.app)
             match field {
@@ -663,15 +824,36 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult {
                 .MoonIllum => text_result(line, "moon_illum", rd.moon_illum_text.clone(), want),
                 .MoonElong => text_result(line, "moon_elong", rd.moon_elong_text.clone(), want),
                 .StatusOsm => text_result(line, "status_osm", r.app.status_osm.clone(), want),
-                .StatusHorizon => text_result(line, "status_horizon", r.app.status_horizon.clone(), want)
+                .StatusHorizon => text_result(line, "status_horizon", r.app.status_horizon.clone(), want),
+                .PickerStatus => text_result(line, "picker_status", r.app.picker.status.clone(), want),
+                .PickerSearchStatus => text_result(line, "picker_search_status", r.app.picker.search_status.clone(), want),
+                .PickerSavedNote => text_result(line, "picker_saved_note", r.app.picker.saved_note.clone(), want),
+                .PickerPendingName => text_result(line, "picker_pending_name", sky.hud.picker_pending_name(r.app.picker.clone()), want),
+                .PickerCoords => text_result(line, "picker_coords", sky.hud.picker_pending_coords_text(r.app.picker.clone()), want),
+                .PickerResult0 => {
+                    let got = if r.app.picker.results.len() > 0u64 {
+                        sky.hud.picker_result_name(r.app.picker.results[0u64].clone())
+                    } else {
+                        "".clone()
+                    }
+                    text_result(line, "picker_result0", got, want)
+                }
+                .PickerSaved0 => {
+                    let got = if r.app.picker.saved.len() > 0u64 {
+                        r.app.picker.saved[0u64].name.clone()
+                    } else {
+                        "".clone()
+                    }
+                    text_result(line, "picker_saved0", got, want)
+                }
             }
         }
     }
 }
 
-priv fn apply_action(mut r: QaRunner, a: QaAction) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    match a {
-        .Msg(m) => on_msg(mut r.app, m, ui.Cmds.new<sky.hud.Msg>()),
+priv fn apply_action(mut r: QaRunner, move a: QaAction) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match move a {
+        .Msg(m) => on_msg(mut r.app, move m, ui.Cmds.new<sky.hud.Msg>()),
         .SetJd(jd) => {
             r.app.state = sky.model.reduce(r.app.state.clone(), sky.model.Action.SetJd(jd))
         }
@@ -700,6 +882,27 @@ priv fn apply_action(mut r: QaRunner, a: QaAction) needs { std.sys.Fs, std.sys.C
             apply_tick(mut r.app, r.now_ns)
         }
         .NowMs(ms) => apply_now(mut r.app, ms)
+        .PickerClick(x, y) => {
+            let t0 = r.now_ns
+            r.now_ns += 50_000_000u64
+            on_msg(mut r.app, sky.hud.Msg.PickerMapDown(x, y, t0), ui.Cmds.new<sky.hud.Msg>())
+            on_msg(mut r.app, sky.hud.Msg.PickerMapUp(x, y, r.now_ns), ui.Cmds.new<sky.hud.Msg>())
+        }
+        .PickerDrag(x1, y1, x2, y2) => {
+            let t0 = r.now_ns
+            r.now_ns += 50_000_000u64
+            on_msg(mut r.app, sky.hud.Msg.PickerMapDown(x1, y1, t0), ui.Cmds.new<sky.hud.Msg>())
+            on_msg(mut r.app, sky.hud.Msg.PickerMapMove(x2, y2), ui.Cmds.new<sky.hud.Msg>())
+            r.now_ns += 100_000_000u64
+            on_msg(mut r.app, sky.hud.Msg.PickerMapUp(x2, y2, r.now_ns), ui.Cmds.new<sky.hud.Msg>())
+        }
+        .PickerWheel(x, y, dy) => {
+            on_msg(mut r.app, sky.hud.Msg.PickerMapWheel(x, y, dy), ui.Cmds.new<sky.hud.Msg>())
+        }
+        .PickerSearch(q) => {
+            on_msg(mut r.app, sky.hud.Msg.PickerQueryInput(q), ui.Cmds.new<sky.hud.Msg>())
+            on_msg(mut r.app, sky.hud.Msg.PickerSearch, ui.Cmds.new<sky.hud.Msg>())
+        }
     }
 }
 
@@ -717,7 +920,7 @@ pub fn qa_apply(mut r: QaRunner, step: QaStep) -> QaApply needs {
     let line = step.line
     match step.kind {
         .Action(a) => {
-            apply_action(mut r, a)
+            apply_action(mut r, a.clone())
             QaApply.Done
         }
         .Expect(e) => {

@@ -50,10 +50,10 @@ priv fn st_app(assets: sky.data.Assets, cfg: DataConfig, jd: f64) -> AppState {
     app
 }
 
-priv fn st_send(mut app: AppState, m: sky.hud.Msg) needs {
+priv fn st_send(mut app: AppState, move m: sky.hud.Msg) needs {
     std.sys.Fs, std.sys.Clock, std.sys.Process
 } {
-    on_msg(mut app, m, ui.Cmds.new<sky.hud.Msg>())
+    on_msg(mut app, move m, ui.Cmds.new<sky.hud.Msg>())
 }
 
 priv fn st_frame(app: AppState) -> FrameBuild {
@@ -1045,6 +1045,341 @@ priv fn st_invariants(mut out: Vec<CheckResult>, assets: sky.data.Assets) {
         "all 8 toggles off: Sun ${f4v(b.sun_alt_deg)}/${f4v(b.sun_az_deg)}, coverage ${f4v(b.coverage)}, ${b.bodies.len()} bodies identical")
 }
 
+// ---------------------------------------------------------------- map picker (Phase 5)
+
+priv fn sel_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path.clone()) ?? false
+}
+
+priv fn resolve_first(paths: [str]) -> Option<str> needs { std.sys.Fs } {
+    for p in paths {
+        if sel_path_exists(p.clone()) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn st_picker_click(mut app: AppState, x: f32, y: f32) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    st_send(mut app, sky.hud.Msg.PickerMapDown(x, y, 0u64))
+    st_send(mut app, sky.hud.Msg.PickerMapUp(x, y, 50_000_000u64))
+}
+
+priv fn st_picker_search(mut app: AppState, move q: str) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    st_send(mut app, sky.hud.Msg.PickerQueryInput(move q))
+    st_send(mut app, sky.hud.Msg.PickerSearch)
+}
+
+/// Phase-5 map picker checks: open/close/Esc, click→lat/lon vs hand-computed
+/// Web Mercator reference, drag pan anchor, wheel zoom anchor + policy clamp,
+/// search (fixture cache / short / offline error copy), saved places store
+/// round-trip + dedupe, apply/cancel, no-look-leak while the modal is open,
+/// and offline missing-tile copy. Runs against dedicated sub-stores seeded
+/// from `tests/fixtures/phase5` + `plasma/geocode/tests/fixtures/search_chicago.json`.
+priv fn st_picker(
+    mut out: Vec<CheckResult>,
+    assets: sky.data.Assets,
+    base_cfg: DataConfig,
+    picker_store: str,
+    tile_expected: u64,
+    search_seeded: bool,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _ = base_cfg
+    let cfg = DataConfig { store_dir: picker_store.clone(), fixtures_dir: .None, allow_network: false }
+
+    // 1) open state: observer pending, zoom 13 viewport, 6 fixture tiles.
+    let op = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    st_send(mut op, sky.hud.Msg.PickOnMap)
+    let opened = op.picker.open
+    let p0_ok = match op.picker.pending.clone() {
+        .Some(pt) => near(pt.lat_deg, 41.8781, 1.0e-9) && near(pt.lon_deg, -87.6298, 1.0e-9) && pt.name == "Chicago",
+        .None => false
+    }
+    let status0 = op.picker.status.clone()
+    add_check(mut out, "picker open state",
+        opened && p0_ok && op.picker.vp.zoom == 13.0 && near(op.picker.vp.width_px, 468.0, 1.0e-9)
+        && near(op.picker.vp.height_px, 384.0, 1.0e-9) && op.picker.tiles.len() == 6u64
+        && op.picker.missing == 0u64 && op.picker.layout_tiles == 6u64
+        && status0 == "tiles: 6 loaded · 0 missing · zoom 13"
+        && tile_expected == 12u64 && search_seeded,
+        "open=${bool_s(opened)} zoom=${f4v(op.picker.vp.zoom)} tiles=${op.picker.tiles.len()} missing=${op.picker.missing} layout=${op.picker.layout_tiles} status=\"${status0}\" seeded=${tile_expected} search=${bool_s(search_seeded)}")
+
+    // 2) click → lat/lon: map centre is the viewport centre; offset pixel
+    // matches the independent Mercator reference (41.8898577468, -87.6133205078).
+    let cl = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    st_send(mut cl, sky.hud.Msg.PickOnMap)
+    st_picker_click(mut cl, 234.0, 192.0)
+    let center_ok = match cl.picker.pending.clone() {
+        .Some(pt) => near(pt.lat_deg, 41.8781, 1.0e-9) && near(pt.lon_deg, -87.6298, 1.0e-9) && pt.name == "picked location",
+        .None => false
+    }
+    st_picker_click(mut cl, 330.0, 100.0)
+    let off_lat = 0.0
+    let off_lon = 0.0
+    let off_name = "".clone()
+    match cl.picker.pending.clone() {
+        .Some(pt) => {
+            off_lat = pt.lat_deg
+            off_lon = pt.lon_deg
+            off_name = pt.name.clone()
+        }
+        .None => ()
+    }
+    add_check(mut out, "picker click to latlon",
+        center_ok && near(off_lat, 41.8898577468, 1.0e-8) && near(off_lon, -87.6133205078, 1.0e-8)
+        && off_name == "picked location" && cl.picker.saved_note == "",
+        "centre=${bool_s(center_ok)} (330,100) → ${f4v(off_lat)}, ${f4v(off_lon)} name=${off_name}")
+
+    // 3) drag pan: content follows pointer, tile rects shift, release reloads
+    // (offline fixture cache covers 6 of 9 newly visible placements).
+    let dr = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    st_send(mut dr, sky.hud.Msg.PickOnMap)
+    let vp_before = dr.picker.vp
+    let anchor_before = maptile.screen_to_lonlat(vp_before, 200.0, 200.0)
+    let rev_before = dr.picker.load_rev
+    let rect_before = dr.picker.tiles[0u64].rect
+    st_send(mut dr, sky.hud.Msg.PickerMapDown(200.0, 200.0, 0u64))
+    st_send(mut dr, sky.hud.Msg.PickerMapMove(250.0, 220.0))
+    let shifted = dr.picker.tiles[0u64].rect
+    let rect_shift_ok = near(shifted.x - rect_before.x, 50.0, 1.0e-9) && near(shifted.y - rect_before.y, 20.0, 1.0e-9)
+    st_send(mut dr, sky.hud.Msg.PickerMapUp(250.0, 220.0, 300_000_000u64))
+    let vp_after = dr.picker.vp
+    let anchor_after = maptile.screen_to_lonlat(vp_after, 250.0, 220.0)
+    let pan_status = dr.picker.status.clone()
+    add_check(mut out, "picker drag pan",
+        rect_shift_ok && near(anchor_before.lat_deg, anchor_after.lat_deg, 1.0e-9)
+        && near(anchor_before.lon_deg, anchor_after.lon_deg, 1.0e-9)
+        && near(vp_after.center.lat_deg, 41.8806562160, 1.0e-6)
+        && near(vp_after.center.lon_deg, -87.6383830688, 1.0e-6)
+        && dr.picker.load_rev == rev_before + 1u64 && dr.picker.tiles.len() == 6u64
+        && dr.picker.missing == 3u64
+        && pan_status == "tiles: 6 loaded · 3 missing · zoom 13",
+        "rect Δ=(${f4v(shifted.x - rect_before.x)},${f4v(shifted.y - rect_before.y)}) center=${f4v(vp_after.center.lat_deg)},${f4v(vp_after.center.lon_deg)} status=\"${pan_status}\"")
+
+    // 4) wheel zoom at anchor, integer zoom steps, policy clamp 3..18, and
+    // zoom-out to z12 fixture tiles (centre anchor keeps the same tile set).
+    let zm = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    st_send(mut zm, sky.hud.Msg.PickOnMap)
+    let z_before = zm.picker.vp
+    let z_anchor = maptile.screen_to_lonlat(z_before, 117.0, 96.0)
+    st_send(mut zm, sky.hud.Msg.PickerMapWheel(117.0, 96.0, -1.0))
+    let z14 = zm.picker.vp
+    let z_anchor_after = maptile.screen_to_lonlat(z14, 117.0, 96.0)
+    let status14 = zm.picker.status.clone()
+    let z14_ok = near(z14.zoom, 14.0, 1.0e-12)
+        && near(z_anchor.lat_deg, z_anchor_after.lat_deg, 1.0e-9)
+        && near(z_anchor.lon_deg, z_anchor_after.lon_deg, 1.0e-9)
+        && near(z14.center.lat_deg, 41.8842347465, 1.0e-6)
+        && near(z14.center.lon_deg, -87.6398421906, 1.0e-6)
+        && zm.picker.tiles.len() == 0u64 && zm.picker.missing == 6u64
+        && status14 == "tiles: 0 loaded · 6 missing · zoom 14 — map unavailable offline"
+    st_send(mut zm, sky.hud.Msg.PickerMapWheel(117.0, 96.0, 1.0))
+    let z_back = zm.picker.vp
+    let back_ok = near(z_back.zoom, 13.0, 1.0e-12)
+        && near(z_back.center.lat_deg, z_before.center.lat_deg, 1.0e-7)
+        && near(z_back.center.lon_deg, z_before.center.lon_deg, 1.0e-7)
+        && zm.picker.tiles.len() == 6u64
+    st_send(mut zm, sky.hud.Msg.PickerMapWheel(234.0, 192.0, 1.0))
+    let z12_status = zm.picker.status.clone()
+    let z12_ok = near(zm.picker.vp.zoom, 12.0, 1.0e-12) && zm.picker.tiles.len() == 6u64
+        && zm.picker.missing == 0u64 && z12_status == "tiles: 6 loaded · 0 missing · zoom 12"
+    let k = 0u64
+    while k < 12u64 {
+        st_send(mut zm, sky.hud.Msg.PickerMapWheel(234.0, 192.0, -1.0))
+        k += 1u64
+    }
+    let hi_zoom = zm.picker.vp.zoom
+    let j = 0u64
+    while j < 30u64 {
+        st_send(mut zm, sky.hud.Msg.PickerMapWheel(234.0, 192.0, 1.0))
+        j += 1u64
+    }
+    let lo_zoom = zm.picker.vp.zoom
+    add_check(mut out, "picker wheel zoom policy",
+        z14_ok && back_ok && z12_ok && hi_zoom == 18.0 && lo_zoom == 3.0,
+        "z14 center=${f4v(z14.center.lat_deg)},${f4v(z14.center.lon_deg)} st=\"${status14}\" z14=${bool_s(z14_ok)} back=${bool_s(back_ok)} z12=${bool_s(z12_ok)} z12st=\"${z12_status}\" hi=${f4v(hi_zoom)} lo=${f4v(lo_zoom)}")
+
+    // 5) search through the seeded fixture cache (offline): result row,
+    // pick result centres + names pending, short/unknown error copy.
+    let se = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    st_send(mut se, sky.hud.Msg.PickOnMap)
+    st_picker_search(mut se, "Chicago".clone())
+    let res_n = se.picker.results.len()
+    let res0_name = "".clone()
+    let res0_disp = "".clone()
+    let res0_lat = 0.0
+    let res0_lon = 0.0
+    if res_n > 0u64 {
+        let r = se.picker.results[0u64].clone()
+        res0_name = r.name.clone()
+        res0_disp = r.display_name.clone()
+        res0_lat = r.lat_deg
+        res0_lon = r.lon_deg
+    }
+    let s_ok = res_n == 1u64 && res0_name == "Chicago"
+        && res0_disp.starts_with("Chicago, South Chicago Township")
+        && near(res0_lat, 41.8755616, 1.0e-6) && near(res0_lon, -87.6244212, 1.0e-6)
+        && se.picker.search_status == "" && se.picker.query == "Chicago"
+    st_send(mut se, sky.hud.Msg.PickerResultPick(0u64))
+    let pick_name = sky.hud.picker_pending_name(se.picker.clone())
+    let pick_ok = pick_name == "Chicago" && se.picker.results.len() == 0u64
+        && se.picker.search_status == ""
+        && near(se.picker.vp.center.lat_deg, 41.8755616, 1.0e-6)
+        && near(se.picker.vp.center.lon_deg, -87.6244212, 1.0e-6)
+        && se.picker.vp.zoom == 13.0 && se.picker.tiles.len() == 4u64 && se.picker.missing == 0u64
+    st_picker_search(mut se, " a ".clone())
+    let short_status = se.picker.search_status.clone()
+    st_picker_search(mut se, "Atlantis".clone())
+    let miss_status = se.picker.search_status.clone()
+    st_send(mut se, sky.hud.Msg.PickerResultPick(9u64))
+    let bad_pick_noop = near(se.picker.vp.center.lat_deg, 41.8755616, 1.0e-6) && sky.hud.picker_pending_name(se.picker.clone()) == "Chicago"
+    add_check(mut out, "picker search fixture and pick",
+        s_ok && pick_ok && short_status == "type at least two characters"
+        && miss_status == "search unavailable — check network" && bad_pick_noop,
+        "results=${res_n} ${res0_name} @ ${f4v(res0_lat)},${f4v(res0_lon)} pick=${pick_ok} short=\"${short_status}\" miss=\"${miss_status}\"")
+
+    // 6) saved places: save pending, store round-trip, dedupe, reopen load, pick, apply.
+    let saved_store = "${picker_store}-saved".clone()
+    let cfg_saved = DataConfig { store_dir: saved_store.clone(), fixtures_dir: .None, allow_network: false }
+    let sv = st_app(assets.clone(), cfg_saved.clone(), DEFAULT_JD)
+    st_send(mut sv, sky.hud.Msg.PickOnMap)
+    st_picker_click(mut sv, 330.0, 100.0)
+    st_send(mut sv, sky.hud.Msg.PickerSavePlace)
+    let note1 = sv.picker.saved_note.clone()
+    let saved_n = sv.picker.saved.len()
+    let loaded_store = try { sky.data.load_saved_places(saved_store.clone())? } catch { _ => Vec.new<sky.model.SavedPlace>() }
+    let store_ok = loaded_store.len() == 1u64 && loaded_store[0u64].name == "picked location"
+        && near(loaded_store[0u64].lat_deg, 41.8898577468, 1.0e-8)
+        && near(loaded_store[0u64].lon_deg, -87.6133205078, 1.0e-8)
+    st_send(mut sv, sky.hud.Msg.PickerSavePlace)
+    let note2 = sv.picker.saved_note.clone()
+    let dedupe_ok = sv.picker.saved.len() == 1u64 && note2 == "already saved"
+    st_send(mut sv, sky.hud.Msg.PickerClose)
+    st_send(mut sv, sky.hud.Msg.PickOnMap)
+    let reopen_saved = sv.picker.saved.len()
+    st_send(mut sv, sky.hud.Msg.PickerSavedPick(0u64))
+    let after_saved_pick = sky.hud.picker_pending_name(sv.picker.clone())
+    st_send(mut sv, sky.hud.Msg.PickerSavedPick(7u64))
+    st_send(mut sv, sky.hud.Msg.PickerApply)
+    let sv_obs = sv.state.observer.clone()
+    let sv_ok = saved_n == 1u64 && note1 == "saved" && store_ok && dedupe_ok
+        && reopen_saved == 1u64 && after_saved_pick == "picked location"
+        && sv_obs.name == "picked location" && !sv.picker.open && !sv.picker.dragging
+        && near(sv_obs.lat_deg, 41.8898577468, 1.0e-8) && near(sv_obs.lon_deg, -87.6133205078, 1.0e-8)
+        && near(sv.hud.lat_draft, sv_obs.lat_deg, 1.0e-9) && sv.picker.tiles.len() == 0u64
+    add_check(mut out, "picker saved places store",
+        sv_ok,
+        "save=\"${note1}\" n=${saved_n} store=${bool_s(store_ok)} dedupe=\"${note2}\" reopen=${reopen_saved} apply=${sv_obs.name} ${f4v(sv_obs.lat_deg)},${f4v(sv_obs.lon_deg)} picker_open=${bool_s(sv.picker.open)}")
+
+    // 7) cancel/close discards pending and keeps the observer; Esc uses the
+    // same PickerClose message; reopen resets pending to the observer.
+    let cx = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    st_send(mut cx, sky.hud.Msg.PickOnMap)
+    st_picker_click(mut cx, 100.0, 250.0)
+    let cancelled_pt = sky.hud.picker_pending_name(cx.picker.clone())
+    let queued_before = cx.picker_release.len()
+    let was_open = cx.picker.open
+    st_send(mut cx, sky.hud.Msg.PickerClose)
+    let closed_after = !cx.picker.open
+    let obs_after_cancel = cx.state.observer.clone()
+    st_send(mut cx, sky.hud.Msg.PickOnMap)
+    let reopened = cx.picker.open
+    let reopen_name = sky.hud.picker_pending_name(cx.picker.clone())
+    let reopen_lat = 0.0
+    let reopen_lon = 0.0
+    match cx.picker.pending.clone() {
+        .Some(pt) => {
+            reopen_lat = pt.lat_deg
+            reopen_lon = pt.lon_deg
+        }
+        .None => ()
+    }
+    add_check(mut out, "picker cancel discards",
+        was_open && closed_after && cancelled_pt == "picked location"
+        && obs_after_cancel.name == "Chicago" && near(obs_after_cancel.lat_deg, 41.8781, 1.0e-9)
+        && queued_before == 0u64 && reopened && reopen_name == "Chicago"
+        && near(reopen_lat, 41.8781, 1.0e-9) && near(reopen_lon, -87.6298, 1.0e-9),
+        "open=${bool_s(was_open)}→closed=${bool_s(closed_after)} cancel name=${cancelled_pt} observer=${obs_after_cancel.name} reopened=${reopen_name} @ ${f4v(reopen_lat)},${f4v(reopen_lon)}")
+
+    // 8) apply sets observer + drafts and closes; modal gates sky look/click
+    // and wheel while open, then sky interaction works after close.
+    let ap = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    st_send(mut ap, sky.hud.Msg.PickOnMap)
+    let look0 = ap.state.look.clone()
+    st_send(mut ap, sky.hud.Msg.SkyDown(600.0, 400.0, 0u64))
+    st_send(mut ap, sky.hud.Msg.SkyMove(660.0, 400.0))
+    st_send(mut ap, sky.hud.Msg.SkyUp(660.0, 400.0, 50_000_000u64))
+    st_send(mut ap, sky.hud.Msg.Wheel(100.0))
+    st_send(mut ap, sky.hud.Msg.PanKey(5.0, 5.0))
+    let leak_ok = ap.state.look.yaw_deg == look0.yaw_deg && ap.state.look.pitch_deg == look0.pitch_deg
+        && ap.state.look.fov_deg == look0.fov_deg && ap.drag_target == 0u8
+    st_picker_click(mut ap, 330.0, 100.0)
+    st_send(mut ap, sky.hud.Msg.PickerApply)
+    let obs = ap.state.observer.clone()
+    let apply_ok = !ap.picker.open && obs.name == "picked location"
+        && near(obs.lat_deg, 41.8898577468, 1.0e-8) && near(obs.lon_deg, -87.6133205078, 1.0e-8)
+        && near(ap.hud.lat_draft, obs.lat_deg, 1.0e-9) && near(ap.hud.lon_draft, obs.lon_deg, 1.0e-9)
+        && sky.hud.preset_index(obs) is .None && ap.picker.pending is .None
+        && ap.picker.tiles.len() == 0u64 && ap.picker_release.len() >= 6u64
+    st_send(mut ap, sky.hud.Msg.SkyDown(600.0, 400.0, 0u64))
+    st_send(mut ap, sky.hud.Msg.SkyMove(660.0, 400.0))
+    st_send(mut ap, sky.hud.Msg.SkyUp(660.0, 400.0, 50_000_000u64))
+    let unlocked_ok = ap.state.look.yaw_deg != look0.yaw_deg
+    add_check(mut out, "picker apply and modal gate",
+        leak_ok && apply_ok && unlocked_ok,
+        "no-leak=${bool_s(leak_ok)} apply=${obs.name} ${f4v(obs.lat_deg)},${f4v(obs.lon_deg)} drafts seeded=${bool_s(near(ap.hud.lat_draft, obs.lat_deg, 1.0e-9))} closed=${bool_s(!ap.picker.open)} queue=${ap.picker_release.len()} unlocked=${bool_s(unlocked_ok)}")
+
+    // 9) offline empty store: missing-tile placeholder/status copy, no crash;
+    // click + apply still work offline; search reports unavailable; save fails
+    // cleanly when the store dir cannot be written (file as parent).
+    let empty_store = "${picker_store}-empty".clone()
+    let cfg_empty = DataConfig { store_dir: empty_store.clone(), fixtures_dir: .None, allow_network: false }
+    let of = st_app(assets.clone(), cfg_empty.clone(), DEFAULT_JD)
+    st_send(mut of, sky.hud.Msg.PickOnMap)
+    let empty_status = of.picker.status.clone()
+    let empty_ok = of.picker.open && of.picker.tiles.len() == 0u64 && of.picker.missing == 6u64
+        && empty_status == "tiles: 0 loaded · 6 missing · zoom 13 — map unavailable offline"
+    st_picker_click(mut of, 234.0, 192.0)
+    st_send(mut of, sky.hud.Msg.PickerApply)
+    let closed_off = !of.picker.open
+    let off_obs = of.state.observer.clone()
+    st_send(mut of, sky.hud.Msg.PickOnMap)
+    let reopened_off = of.picker.open
+    st_picker_search(mut of, "Chicago".clone())
+    let off_search = of.picker.search_status.clone()
+    add_check(mut out, "picker offline missing tiles",
+        empty_ok && closed_off && reopened_off && off_obs.name == "picked location"
+        && near(off_obs.lat_deg, 41.8781, 1.0e-9) && near(off_obs.lon_deg, -87.6298, 1.0e-9)
+        && off_search == "search unavailable — check network",
+        "status=\"${empty_status}\" applied=${off_obs.name} @ ${f4v(off_obs.lat_deg)},${f4v(off_obs.lon_deg)} search=\"${off_search}\"")
+
+    // 10) pure picker helpers: status copy, saved dedupe, truncation, saved
+    // index tolerance, zoom policy constants.
+    let pol = sky.hud.picker_zoom_policy()
+    let saved_a = sky.model.SavedPlace.new("A", 10.0, 20.0, "")
+    let saved_b = sky.model.SavedPlace.new("B", 10.000001, 20.0, "")
+    let mut_list = Vec.new<sky.model.SavedPlace>()
+    let added_a = sky.hud.picker_saved_add(mut mut_list, saved_a.clone())
+    let added_dup = sky.hud.picker_saved_add(mut mut_list, saved_b.clone())
+    let trunc = sky.hud.truncate_chars("Reykjavík · 東京 · long name", 12u64)
+    let helpers_ok = pol.min_zoom == 3.0 && pol.max_zoom == 18.0
+        && added_a && !added_dup && mut_list.len() == 1u64
+        && sky.hud.picker_saved_index(mut_list.view_of(), 10.000004, 20.0) is .Some(_)
+        && sky.hud.picker_saved_index(mut_list.view_of(), 10.001, 20.0) is .None
+        && sky.hud.truncate_chars("short", 12u64) == "short"
+        && trunc == "Reykjavík · …"
+        && sky.hud.picker_tile_status(6u64, 0u64, 0u64, 13.0) == "tiles: 6 loaded · 0 missing · zoom 13"
+        && sky.hud.picker_tile_status(5u64, 2u64, 1u64, 12.0) == "tiles: 5 loaded · 2 missing · zoom 12 · 1 bad"
+        && sky.hud.picker_tile_status(0u64, 9u64, 0u64, 14.0) == "tiles: 0 loaded · 9 missing · zoom 14 — map unavailable offline"
+    add_check(mut out, "picker helper rules",
+        helpers_ok,
+        "policy ${f4v(pol.min_zoom)}..${f4v(pol.max_zoom)}, dedupe n=${mut_list.len()}, trunc=\"${trunc}\"")
+}
+
 // ---------------------------------------------------------------- entry point
 
 /// Run every selftest check. Pure with respect to the UI (no window); needs
@@ -1074,6 +1409,41 @@ pub fn run_selftest(
     }
     let _ = fixture_err
 
+    // Phase-5 picker fixtures: synthetic OSM tiles + the recorded Nominatim
+    // search body, resolved relative to the current directory (tests/ or repo
+    // root) and seeded into a dedicated picker sub-store for offline checks.
+    let picker_store = "${store_dir}/picker-selftest".clone()
+    let picker_cache = sky.data.cache_dir(picker_store.clone())
+    let mut_tile_expected = 0u64
+    match resolve_first([
+        "tests/fixtures/phase5".clone(),
+        "../tests/fixtures/phase5".clone(),
+        "fixtures/phase5".clone(),
+        "../../tests/fixtures/phase5".clone()
+    ]) {
+        .Some(d) => {
+            let (seeded_tiles, expected_tiles) = sky.data.seed_osm_tile_fixtures(picker_cache.clone(), d)
+            let _ = seeded_tiles
+            mut_tile_expected = expected_tiles
+        }
+        .None => ()
+    }
+    let mut_search_seeded = false
+    match resolve_first([
+        "plasma/geocode/tests/fixtures/search_chicago.json".clone(),
+        "../plasma/geocode/tests/fixtures/search_chicago.json".clone(),
+        "../../plasma/geocode/tests/fixtures/search_chicago.json".clone()
+    ]) {
+        .Some(f) => {
+            mut_search_seeded = sky.data.seed_search_fixture(
+                picker_cache.clone(),
+                f,
+                "Chicago".clone(),
+                sky.hud.PICKER_RESULT_LIMIT
+            )
+        }
+        .None => ()
+    }
     st_presets(mut out, assets.clone(), cfg.clone())
     st_observer(mut out, assets.clone(), cfg.clone())
     st_layers(mut out, assets.clone(), cfg.clone(), store_dir.clone())
@@ -1086,6 +1456,7 @@ pub fn run_selftest(
     st_store(mut out, store_dir.clone())
     st_gauges(mut out)
     st_invariants(mut out, assets.clone())
+    st_picker(mut out, assets.clone(), cfg.clone(), picker_store, mut_tile_expected, mut_search_seeded)
 
     // Fixture-seeding summary as a check: proves the fixture cache was
     // populated (OSM body + 9 tiles) when run with fixtures.

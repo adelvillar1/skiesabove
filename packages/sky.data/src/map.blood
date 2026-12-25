@@ -1,0 +1,115 @@
+/// Slippy-map viewport loading over the OpenStreetMap raster tile source
+/// (Phase 5 map picker): cache-first `maptile.load_viewport_capped` with the
+/// shared store cache, returning decoded tiles with their screen rectangles.
+///
+/// Tile URL template `https://tile.openstreetmap.org/{z}/{x}/{y}.png`;
+/// attribution is carried in the app credits strip ("Map tiles ©
+/// OpenStreetMap contributors"). Requests send the identifying User-Agent
+/// `OSM_TILE_USER_AGENT`; tile bytes (successful responses only) are cached
+/// under `tiles.cache_key(osm_tile_source(), coord)`.
+namespace sky.data
+
+/// OpenStreetMap standard raster tile URL template.
+pub const OSM_TILE_TEMPLATE: str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+/// Identifying User-Agent sent with OSM tile requests.
+pub const OSM_TILE_USER_AGENT: str = "SkiesAboveBlood/0.1 (native Blood app; https://www.openstreetmap.org/copyright)"
+/// Highest accepted tile zoom for the OSM template.
+pub const MAP_TILE_MAX_Z: u32 = 19u32
+/// Per-request tile timeout in seconds.
+pub const MAP_TILE_TIMEOUT_S: u64 = 15u64
+/// Per-request response byte cap (512 KiB).
+pub const MAP_TILE_MAX_BYTES: u64 = 524_288u64
+
+/// The OpenStreetMap standard raster tile source descriptor.
+pub fn osm_tile_source() -> tiles.TileSource {
+    tiles.TileSource {
+        url_template: OSM_TILE_TEMPLATE.clone(),
+        min_z: 0u32,
+        max_z: MAP_TILE_MAX_Z,
+        headers: Vec.new<net.Header>(),
+        user_agent: Option<str>.Some(OSM_TILE_USER_AGENT.clone()),
+        timeout_s: MAP_TILE_TIMEOUT_S,
+        max_bytes: MAP_TILE_MAX_BYTES
+    }
+}
+
+/// Cache key for one OSM tile under the shared store cache
+/// (`tiles.cache_key` of `osm_tile_source()`; `tiles/v1:...|z/x/y`).
+pub fn osm_tile_cache_key(coord: geodesy.TileCoord) -> str {
+    tiles.cache_key(osm_tile_source(), coord)
+}
+
+/// One decoded, visible map tile and the screen rectangle where it is drawn
+/// (map-local pixels; the rect may extend beyond the map area and is clipped
+/// by the drawing container).
+pub struct MapTile {
+    /// Canonical tile address.
+    pub coord: geodesy.TileCoord
+    /// Screen rectangle in map-local points (never clamped).
+    pub rect: geom.Rect
+    /// Decoded RGBA8 tile image (full tile, stretched to `rect`).
+    pub image: png.Image
+}
+
+/// Result of loading the visible OSM tiles for a map viewport.
+pub struct MapView {
+    /// Normalised viewport used for the layout (clamped zoom/lat/lon).
+    pub vp: maptile.Viewport
+    /// Decoded tiles in layout row-major order.
+    pub tiles: Vec<MapTile>
+    /// Placements with no bytes (offline cache miss / HTTP failure).
+    pub missing: u64
+    /// Placements with bytes that failed PNG decoding (evicted from cache).
+    pub bad: u64
+    /// Total placements in the (possibly capped) layout.
+    pub layout_tiles: u64
+}
+
+/// Intersect a tile rectangle with the map area `[0, w) x [0, h)`; `.None`
+/// when there is no positive-area overlap or any coordinate is NaN. Pure.
+pub fn map_clip_rect(r: geom.Rect, w: f64, h: f64) -> Option<geom.Rect> {
+    let x0 = if r.x > 0.0 { r.x } else { 0.0 }
+    let y0 = if r.y > 0.0 { r.y } else { 0.0 }
+    let rx = r.x + r.w
+    let ry = r.y + r.h
+    let x1 = if rx < w { rx } else { w }
+    let y1 = if ry < h { ry } else { h }
+    if x1 > x0 && y1 > y0 {
+        .Some(geom.Rect.new(x0, y0, x1 - x0, y1 - y0))
+    } else {
+        .None
+    }
+}
+
+/// Load every visible OSM tile for `vp` (map-sized, in map-local pixels)
+/// through the shared store cache at `<store_dir>/cache`, capped to at most
+/// `max_tiles` placements (coarser tiles at a lower zoom when needed).
+///
+/// `.None` when the store cache cannot be opened. Never fails/panics: missing
+/// and undecodable tiles are counted in `missing` / `bad` and skipped.
+pub fn load_map_view(
+    store_dir: str,
+    vp: maptile.Viewport,
+    allow_network: bool,
+    max_tiles: u64,
+) -> Option<MapView> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let .Some(c) = open_store_cache(store_dir.clone()) else { return .None }
+    let clamped = maptile.clamp_view(vp, maptile.ZoomPolicy.default())
+    let load = maptile.load_viewport_capped(mut c, osm_tile_source(), clamped, allow_network, max_tiles)
+    let maptile.ViewportLoad { tiles: ltiles, missing: lmissing, bad: lbad } = load
+    let loaded_n = ltiles.len()
+    let missing_n = lmissing.len()
+    let bad_n = lbad.len()
+    let tiles = Vec.with_capacity<MapTile>(loaded_n)
+    for lt in move ltiles {
+        let maptile.LoadedTile { coord, rect, image } = lt
+        tiles.push(MapTile { coord: coord, rect: rect, image: image })
+    }
+    .Some(MapView {
+        vp: clamped,
+        tiles: tiles,
+        missing: missing_n,
+        bad: bad_n,
+        layout_tiles: loaded_n + missing_n + bad_n
+    })
+}

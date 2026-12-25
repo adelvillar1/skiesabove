@@ -1,0 +1,332 @@
+/// Phase 5 map picker modal drawing: full-viewport overlay (scrim + centered
+/// panel), map container with absolutely placed `View.image` tiles clipped to
+/// the map area, canvas crosshair marker, search field + results, saved
+/// places list and the footer actions (SAVE THIS PLACE / CANCEL /
+/// USE THIS LOCATION).
+///
+/// Tile placement technique (probe R1): each decoded tile is uploaded once
+/// (`imaging.ImageStore`/`Window.upload_image`) and drawn with `View.image`
+/// inside a transparent wrapper: a fill `col` whose `justify` + `Box.pad`
+/// positions the row vertically, and a fill `row` whose `justify` + `Box.pad`
+/// positions the image horizontally. Positive offsets use leading padding
+/// with `Justify.Start`; negative offsets use trailing padding
+/// (`span - (offset + size)`) with `Justify.End`, because `Insets` negative
+/// padding is clamped to 0 by layout. The parent map container has
+/// `clip_children: true`, so tiles that extend past any map edge are clipped
+/// exactly by pkg/ui. Integer zoom levels keep tile size 256 px < map size,
+/// so the trailing-pad formula is always non-negative.
+namespace sky.hud
+
+/// Draw just the map container (fixed `PICKER_MAP_W` x `PICKER_MAP_H`,
+/// clipped): background, tile images at their `rect`s, crosshair canvas, and
+/// pointer/wheel input mapped to picker messages. Exposed so tests can render
+/// it in a known offset container and inspect the `ImageInst` rect/clip.
+pub fn draw_picker_map(mut v: ui.View<Msg>, p: PickerState) {
+    let map_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(12u8, 18u8, 28u8, 1.0)),
+        radius: 8.0,
+        border_w: 1.0,
+        border: .Some(c_hairline()),
+        clip_children: true
+    })
+    let pressed = p.dragging
+    let vp = p.vp
+    let pending = p.pending.clone()
+    let tile_count = p.tiles.len()
+    let rects = Vec.with_capacity<geom.Rect>(tile_count)
+    let ids = Vec.with_capacity<Option<ui.ImageId>>(tile_count)
+    let i = 0u64
+    while i < tile_count {
+        rects.push(p.tiles[i].rect)
+        ids.push(p.tiles[i].image)
+        i += 1u64
+    }
+    v.col("picker_map", ui.Box { style: map_st, w: .Fixed { pt: PICKER_MAP_W }, h: .Fixed { pt: PICKER_MAP_H } }) { mut v =>
+        v.stack("picker_map_stack", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let j = 0u64
+            while j < rects.len() {
+                match ids[j] {
+                    .Some(id) => {
+                        let r = rects[j]
+                        picker_abs_image(mut v, "tile_${j}", r.x, r.y, r.w, r.h, id)
+                    }
+                    .None => ()
+                }
+                j += 1u64
+            }
+            v.canvas("picker_marker", ui.Size { w: PICKER_MAP_W, h: PICKER_MAP_H }) { mut c, _ =>
+                paint_picker_marker(mut c, vp, pending)
+            }
+        }
+    }
+    v.on_input(|move ev: ui.InputEvent| -> ui.Reply<Msg> {
+        let ex = ev.x
+        let ey = ev.y
+        let tns = ev.time_ns
+        match move ev.kind {
+            .Down { .. } => .Send(Msg.PickerMapDown(ex, ey, tns)),
+            .Move => if pressed { .Send(Msg.PickerMapMove(ex, ey)) } else { .Pass },
+            .Up { .. } => .Send(Msg.PickerMapUp(ex, ey, tns)),
+            .Cancel => .Send(Msg.PickerMapCancel),
+            .Wheel { dx: _, dy, precise: _ } => .Send(Msg.PickerMapWheel(ex, ey, dy)),
+            _ => .Pass
+        }
+    })
+}
+
+/// Place an uploaded image at map-local `(x, y)` with size `(w, h)`; negative
+/// offsets are realised with `Justify.End` + trailing pad. Call only inside a
+/// `PICKER_MAP_W x PICKER_MAP_H` clipped container.
+priv fn picker_abs_image(mut v: ui.View<Msg>, key: str, x: f64, y: f64, w: f64, h: f64, id: ui.ImageId) {
+    let xf = x.to_f32()
+    let yf = y.to_f32()
+    let wf = w.to_f32()
+    let hf = h.to_f32()
+    let top_pad: f32 = if yf >= 0.0 { yf } else { 0.0 }
+    let mut_bot: f32 = 0.0
+    if yf < 0.0 {
+        let b = PICKER_MAP_H - (yf + hf)
+        if b > 0.0 { mut_bot = b }
+    }
+    let jy = if yf >= 0.0 { ui.Justify.Start } else { ui.Justify.End }
+    let left_pad: f32 = if xf >= 0.0 { xf } else { 0.0 }
+    let mut_right: f32 = 0.0
+    if xf < 0.0 {
+        let r = PICKER_MAP_W - (xf + wf)
+        if r > 0.0 { mut_right = r }
+    }
+    let jx = if xf >= 0.0 { ui.Justify.Start } else { ui.Justify.End }
+    v.col(key, ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: jy,
+        pad: ui.Insets { left: 0.0, top: top_pad, right: 0.0, bottom: mut_bot, specified: true }
+    }) { mut v =>
+        v.row("r", ui.Box {
+            w: .Fill,
+            h: .Fixed { pt: hf },
+            justify: jx,
+            pad: ui.Insets { left: left_pad, top: 0.0, right: mut_right, bottom: 0.0, specified: true }
+        }) { mut v =>
+            v.image("img", ui.Size { w: wf, h: hf }, id)
+        }
+    }
+}
+
+/// Paint the pending-location crosshair (two lines + centre diamond, dark
+/// underlay for contrast) on a map-sized canvas.
+priv fn paint_picker_marker(mut c: ui.canvas.Ctx, vp: maptile.Viewport, pending: Option<PickerPoint>) {
+    let .Some(pt) = pending else { return }
+    let (sx, sy) = maptile.lonlat_to_screen(vp, pt.lat_deg, pt.lon_deg)
+    let x = sx.to_f32()
+    let y = sy.to_f32()
+    let ink = c_gold()
+    let shadow = ui.Color.srgb(6u8, 9u8, 15u8, 0.92)
+    let under = ui.canvas.StrokeStyle { width: 5.2, ink: shadow, caps: ui.CAP_ROUND }
+    let st = ui.canvas.StrokeStyle { width: 2.4, ink: ink, caps: ui.CAP_ROUND }
+    let ax0 = ui.canvas.Pt.new(x - 13.0, y)
+    let ax1 = ui.canvas.Pt.new(x + 13.0, y)
+    let ay0 = ui.canvas.Pt.new(x, y - 13.0)
+    let ay1 = ui.canvas.Pt.new(x, y + 13.0)
+    c.line(ax0, ax1, under)
+    c.line(ay0, ay1, under)
+    c.line(ax0, ax1, st)
+    c.line(ay0, ay1, st)
+    // Solid gold diamond with a dark halo so the pick point reads on any tile.
+    let r = 6.0
+    let dtop = ui.canvas.Pt.new(x, y - r - 1.5)
+    let dright = ui.canvas.Pt.new(x + r + 1.5, y)
+    let dbottom = ui.canvas.Pt.new(x, y + r + 1.5)
+    let dleft = ui.canvas.Pt.new(x - r - 1.5, y)
+    c.tri_solid(dtop, dright, dbottom, shadow, 0u32)
+    c.tri_solid(dtop, dbottom, dleft, shadow, 0u32)
+    let top = ui.canvas.Pt.new(x, y - r)
+    let right = ui.canvas.Pt.new(x + r, y)
+    let bottom = ui.canvas.Pt.new(x, y + r)
+    let left = ui.canvas.Pt.new(x - r, y)
+    c.tri_solid(top, right, bottom, ink, 0u32)
+    c.tri_solid(top, bottom, left, ink, 0u32)
+}
+
+// ---------------------------------------------------------------- modal pieces
+
+priv fn draw_picker_header(mut v: ui.View<Msg>, p: PickerState) {
+    let title_st = style_text(mut v, 13.0, ui.FACE_SEMIBOLD, c_gold())
+    let hint_st = style_text(mut v, 9.0, ui.FACE_MONO, c_faint())
+    let _ = p
+    v.row("picker_header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.text("title", "PICK A LOCATION", title_st)
+        v.space()
+        v.text("hint", "ESC closes · drag pans · wheel zooms · click picks", hint_st)
+    }
+}
+
+priv fn draw_picker_search(mut v: ui.View<Msg>, p: PickerState) {
+    let field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.07)),
+        radius: 6.0,
+        border_w: 1.0,
+        border: .Some(c_hairline()),
+        color: .Some(c_ink()),
+        font: ui.Font.sized(11.0, ui.FACE_MONO),
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let btn_st = style_btn(mut v, true)
+    let spec = ui.FieldSpec {
+        w: .Fill,
+        h: .Fixed { pt: 30.0 },
+        font: Option<ui.Font>.Some(ui.Font.sized(11.0, ui.FACE_MONO)),
+        style: field_st
+    }
+    let query = p.query.clone()
+    v.row("picker_search_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.field("picker_search", "Search places", query, spec, |move text| Msg.PickerQueryInput(text))
+        v.on_key(.Enter, ui.Mods {}, Msg.PickerSearch)
+        v.button_box("picker_go", "SEARCH", .Fixed { pt: 84.0 }, .Fixed { pt: 30.0 }, btn_st, Msg.PickerSearch)
+    }
+}
+
+priv fn draw_picker_side(mut v: ui.View<Msg>, p: PickerState) {
+    let sec_st = style_text(mut v, 9.0, ui.FACE_MONO, c_gold())
+    let cap_st = style_text(mut v, 8.6, ui.FACE_REGULAR, c_faint())
+    let note_st = style_text(mut v, 8.6, ui.FACE_MONO, c_dim())
+    let err_st = style_text(mut v, 9.0, ui.FACE_MONO, c_gold())
+    let btn_st = style_btn(mut v, false)
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.05)),
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.11)),
+        radius: 6.0,
+        border_w: 1.0,
+        border: .Some(c_hairline()),
+        pad: ui.Insets.xy(6.0, 4.0)
+    })
+    let res_name_st = style_text(mut v, 10.0, ui.FACE_MONO, c_ink())
+    let res_disp_st = style_text(mut v, 8.4, ui.FACE_MONO, c_dim())
+    let saved_len = p.saved.len()
+    let results_len = p.results.len()
+    let search_status = p.search_status.clone()
+    let saved_note = p.saved_note.clone()
+    v.col("picker_side", ui.Box { w: .Fixed { pt: PICKER_SIDE_W }, h: .Fixed { pt: PICKER_MAP_H }, gap: 4.0 }) { mut v =>
+        v.row("saved_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("l", "SAVED PLACES", sec_st)
+            v.space()
+            if saved_note.len() > 0u64 {
+                v.text("note", saved_note, note_st)
+            }
+        }
+        if saved_len == 0u64 {
+            v.text("saved_empty", "no saved places yet — pick a point and SAVE THIS PLACE", cap_st)
+        } else {
+            let max_saved = 4u64
+            let i = 0u64
+            while i < saved_len && i < max_saved {
+                let sp = p.saved[i].clone()
+                let nm = if sp.name.len() > 0u64 {
+                    truncate_chars(sp.name.clone(), 24u64)
+                } else {
+                    "saved place".clone()
+                }
+                v.button_box("saved_${i}", nm, .Fill, .Hug, btn_st, Msg.PickerSavedPick(i))
+                i += 1u64
+            }
+            if saved_len > max_saved {
+                v.text("saved_more", "+${saved_len - max_saved} more saved", cap_st)
+            }
+        }
+        v.row("res_hdr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("l", "SEARCH RESULTS", sec_st)
+        }
+        if results_len == 0u64 {
+            if search_status.len() > 0u64 {
+                v.text("search_status", search_status, err_st)
+            } else {
+                v.text("res_hint", "search by city, address or landmark", cap_st)
+            }
+        } else {
+            let i = 0u64
+            while i < results_len && i < PICKER_RESULT_LIMIT {
+                let r = p.results[i].clone()
+                let nm = truncate_chars(picker_result_name(r.clone()), 30u64)
+                let disp = truncate_chars(r.display_name.clone(), 42u64)
+                v.col("res_${i}", ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                    v.text("name", nm, res_name_st)
+                    v.text("disp", disp, res_disp_st)
+                }
+                v.on_click(Msg.PickerResultPick(i))
+                i += 1u64
+            }
+        }
+    }
+}
+
+priv fn draw_picker_footer(mut v: ui.View<Msg>, p: PickerState) {
+    let line_st = style_text(mut v, 10.5, ui.FACE_MONO, c_ink())
+    let st_st = style_text(mut v, 9.0, ui.FACE_MONO, c_dim())
+    let save_st = style_btn(mut v, false)
+    let cancel_st = style_btn(mut v, false)
+    let has_pending = p.pending is .Some(_)
+    let use_st = if has_pending { style_btn(mut v, true) } else { style_btn_disabled(mut v) }
+    let coords = picker_pending_coords_text(p)
+    let name = picker_pending_name(p)
+    let status = p.status.clone()
+    v.row("picker_footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.col("picker_summary", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("picked", "PICKED ${coords} · ${name}", line_st)
+            if status.len() > 0u64 {
+                v.text("status", status, st_st)
+            }
+        }
+        v.button_box("picker_save", "SAVE THIS PLACE", .Hug, .Hug, save_st, Msg.PickerSavePlace)
+        v.button_box("picker_cancel", "CANCEL", .Hug, .Hug, cancel_st, Msg.PickerClose)
+        v.button_box("picker_use", "USE THIS LOCATION", .Hug, .Hug, use_st, Msg.PickerApply)
+    }
+}
+
+/// Draw the whole picker modal overlay (full-viewport scrim + centered panel).
+/// Call as a direct child of the root `zstack`; when `p.open` is false this
+/// declares nothing.
+pub fn draw_picker(mut v: ui.View<Msg>, p: PickerState) {
+    if !p.open {
+        return
+    }
+    let scrim = ui.Color.srgb(0u8, 0u8, 0u8, 0.62)
+    let stack_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(scrim)
+    })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let panel_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(ui.Color.srgb(10u8, 14u8, 22u8, 0.98)),
+        border_w: 1.0,
+        border: .Some(c_gold_a(0.28)),
+        radius: 12.0,
+        pad: ui.Insets.all(14.0)
+    })
+    let inner = p.clone()
+    v.stack("picker_overlay", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+        v.rect("picker_backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(Msg.PickerClose)
+        v.decorative()
+        v.col("picker_center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("picker_middle", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                v.col("picker_panel", ui.Box { style: panel_st, w: .Fixed { pt: PICKER_PANEL_W }, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.key(.Escape, ui.Mods {}, Msg.PickerClose)
+                    draw_picker_header(mut v, inner.clone())
+                    draw_picker_search(mut v, inner.clone())
+                    v.row("picker_body", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Start }) { mut v =>
+                        draw_picker_map(mut v, inner.clone())
+                        draw_picker_side(mut v, inner.clone())
+                    }
+                    draw_picker_footer(mut v, inner.clone())
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}

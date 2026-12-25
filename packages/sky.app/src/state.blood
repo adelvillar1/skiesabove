@@ -69,7 +69,19 @@ pub struct AppState {
     /// Monotonic clock stamp of the previous playback tick (0 = none yet).
     pub last_tick_ns: u64,
     /// Runtime data configuration (store/cache root, fixtures, network).
-    pub cfg: DataConfig
+    pub cfg: DataConfig,
+    /// Phase-5 map picker modal state (closed until PICK ON MAP).
+    pub picker: sky.hud.PickerState,
+    /// Uploaded picker tile handles keyed by `PickerTile.key`.
+    pub picker_images: imaging.ImageStore,
+    /// Tile upload keys queued for release on the next window flush.
+    pub picker_release: Vec<str>,
+    /// Monotonic key sequence for picker tile uploads.
+    pub picker_key_seq: u64,
+    /// Phase-5 PICK ON MAP button style: true in interactive runs and when
+    /// `SKY_HUD_PICKER=1` (phase5 capture); false by default so Phase-4
+    /// HUD golden captures stay byte-identical.
+    pub picker_ready: bool
 }
 
 /// Runtime data configuration (store/cache root, optional fixtures dir, and
@@ -110,7 +122,12 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         sky_last_y: 0.0,
         sky_down_ns: 0u64,
         last_tick_ns: 0u64,
-        cfg: DataConfig { store_dir: "".clone(), fixtures_dir: .None, allow_network: false }
+        cfg: DataConfig { store_dir: "".clone(), fixtures_dir: .None, allow_network: false },
+        picker: sky.hud.PickerState.closed(),
+        picker_images: imaging.ImageStore.new(),
+        picker_release: Vec.new<str>(),
+        picker_key_seq: 0u64,
+        picker_ready: false
     }
 }
 
@@ -124,7 +141,8 @@ pub fn data_config() -> DataConfig needs { std.sys.Env } {
     }
     let fixtures = std.sys.Env.var_non_empty("SKY_DATA_FIXTURES")
     let offline = std.sys.Env.var_non_empty("SKY_OFFLINE").is_some()
-    let fixtures_present = fixtures.is_some()
+    let tile_fixtures = std.sys.Env.var_non_empty("SKY_TILE_FIXTURES").is_some()
+    let fixtures_present = fixtures.is_some() || tile_fixtures
     DataConfig {
         store_dir: store,
         fixtures_dir: fixtures,
@@ -451,6 +469,307 @@ pub fn apply_sky_click(mut app: AppState, x: f32, y: f32, travel_x: f64, travel_
     }
 }
 
+// ---------------------------------------------------------------- map picker (Phase 5)
+
+/// Seeds picker offline fixtures from env (no-op unless set):
+/// `SKY_TILE_FIXTURES=<dir>` seeds `<dir>/tiles/<z>/<x>/<y>.png` into the
+/// shared store cache under `tiles.cache_key(osm_tile_source(), coord)`;
+/// `SKY_SEARCH_FIXTURE=<file>` seeds a recorded Nominatim jsonv2 search body
+/// under `geocode.cache_key("Chicago", 5)`. Never fails. Used by the QA script
+/// and capture commands; tests call the `sky.data` seeders directly.
+pub fn seed_phase5_fixtures(cfg: DataConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let cache_root = sky.data.cache_dir(cfg.store_dir.clone())
+    match std.sys.Env.var_non_empty("SKY_TILE_FIXTURES") {
+        .Some(dir) => {
+            let _ = sky.data.seed_osm_tile_fixtures(cache_root.clone(), dir)
+        }
+        .None => ()
+    }
+    match std.sys.Env.var_non_empty("SKY_SEARCH_FIXTURE") {
+        .Some(file) => {
+            let _ = sky.data.seed_search_fixture(
+                cache_root.clone(),
+                file,
+                "Chicago".clone(),
+                sky.hud.PICKER_RESULT_LIMIT
+            )
+        }
+        .None => ()
+    }
+}
+
+/// Queue every loaded tile's image key for release on the next window flush.
+priv fn picker_queue_release(mut app: AppState) {
+    let i = 0u64
+    while i < app.picker.tiles.len() {
+        app.picker_release.push(app.picker.tiles[i].key.clone())
+        i += 1u64
+    }
+}
+
+/// Reload the picker's visible OSM tiles for `app.picker.vp` through the
+/// shared store cache (cache-first, capped to `PICKER_MAX_TILES`), queueing
+/// the previous tile images for release. Offline/missing tiles keep the map
+/// placeholder with the status line; never fails or panics.
+pub fn reload_picker_tiles(mut app: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    picker_queue_release(mut app)
+    app.picker.tiles = Vec.new<sky.hud.PickerTile>()
+    app.picker.missing = 0u64
+    app.picker.bad = 0u64
+    app.picker.layout_tiles = 0u64
+    app.picker.load_rev += 1u64
+    let vp = app.picker.vp
+    match sky.data.load_map_view(app.cfg.store_dir.clone(), vp, app.cfg.allow_network, sky.hud.PICKER_MAX_TILES) {
+        .Some(view) => {
+            let sky.data.MapView {
+                vp: mv_vp,
+                tiles: mv_tiles,
+                missing: mv_missing,
+                bad: mv_bad,
+                layout_tiles: mv_layout
+            } = view
+            app.picker.vp = mv_vp
+            app.picker.missing = mv_missing
+            app.picker.bad = mv_bad
+            app.picker.layout_tiles = mv_layout
+            let tiles = Vec.with_capacity<sky.hud.PickerTile>(mv_tiles.len())
+            for mt in move mv_tiles {
+                let sky.data.MapTile { coord, rect, image } = mt
+                app.picker_key_seq += 1u64
+                let key = "picker_t${app.picker_key_seq}"
+                tiles.push(sky.hud.PickerTile {
+                    coord: coord,
+                    rect: rect,
+                    key: key,
+                    w: image.w,
+                    h: image.h,
+                    rgba: image.rgba,
+                    image: .None
+                })
+            }
+            let loaded = tiles.len()
+            app.picker.tiles = tiles
+            app.picker.status = sky.hud.picker_tile_status(loaded, app.picker.missing, app.picker.bad, app.picker.vp.zoom)
+        }
+        .None => {
+            app.picker.status = "map unavailable — store cache error".clone()
+        }
+    }
+}
+
+/// Open the picker modal centred on the current observer: loads saved places
+/// from the store and the visible OSM tiles (offline-safe). No-op if already
+/// open.
+pub fn open_picker(mut app: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if app.picker.open { return }
+    let saved = sky.data.load_saved_places_or_empty(app.cfg.store_dir.clone())
+    let obs = app.state.observer.clone()
+    let p = sky.hud.PickerState.open_for(obs)
+    p.saved = saved
+    app.picker = move p
+    app.hud.preset_open = false
+    reload_picker_tiles(mut app)
+}
+
+/// Close the picker modal, discarding pending/search state and queueing the
+/// uploaded tile images for release.
+pub fn close_picker(mut app: AppState) {
+    picker_queue_release(mut app)
+    app.picker = sky.hud.PickerState.closed()
+}
+
+/// Run a place search for `app.picker.query`: offline (`allow_network ==
+/// false`) serves only a cached recorded body via `search_hits_cache_only`
+/// (never touches the network); online uses `search_hits` (cache-first, one
+/// Nominatim request on a miss — blocking, see plan R2). Top
+/// `PICKER_RESULT_LIMIT` results are stored; failures set the search status
+/// copy instead of failing or panicking.
+pub fn picker_search(mut app: AppState) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let q = sky.data.normalize_query(app.picker.query.clone())
+    app.picker.results = Vec.new<sky.hud.PickerResult>()
+    if q.len() < 2u64 {
+        app.picker.search_status = sky.hud.PICKER_SEARCH_SHORT.clone()
+        return
+    }
+    let limit = sky.hud.PICKER_RESULT_LIMIT
+    let .Some(c) = sky.data.open_store_cache(app.cfg.store_dir.clone()) else {
+        app.picker.search_status = sky.hud.PICKER_SEARCH_UNAVAILABLE.clone()
+        return
+    }
+    let hits_opt: Option<Vec<sky.data.PlaceHit>> = if app.cfg.allow_network {
+        try {
+            .Some(sky.data.search_hits(mut c, q.clone(), limit)?)
+        } catch {
+            _ => .None
+        }
+    } else {
+        try {
+            .Some(sky.data.search_hits_cache_only(mut c, q.clone(), limit)?)
+        } catch {
+            _ => .None
+        }
+    }
+    match hits_opt {
+        .Some(hits) => {
+            let out = Vec.with_capacity<sky.hud.PickerResult>(hits.len())
+            for h in hits {
+                out.push(sky.hud.PickerResult {
+                    name: h.name.clone(),
+                    display_name: h.display_name.clone(),
+                    lat_deg: h.lat_deg,
+                    lon_deg: h.lon_deg
+                })
+            }
+            let n = out.len()
+            app.picker.results = out
+            app.picker.search_status = if n == 0u64 {
+                sky.hud.PICKER_SEARCH_EMPTY.clone()
+            } else {
+                "".clone()
+            }
+        }
+        .None => {
+            app.picker.search_status = sky.hud.PICKER_SEARCH_UNAVAILABLE.clone()
+        }
+    }
+}
+
+/// Map click at map-local `(x, y)`: pending point via
+/// `maptile.screen_to_lonlat` (fallback name `picked location`); when online
+/// tries one reverse geocode for the place name (blocking, R2) and keeps the
+/// fallback on any failure.
+pub fn picker_map_click(mut app: AppState, x: f32, y: f32) needs { std.sys.Process } {
+    let pt = sky.hud.picker_click_at(mut app.picker, x.to_f64(), y.to_f64())
+    if app.cfg.allow_network {
+        let name_opt: Option<str> = try {
+            sky.data.reverse_place_name(pt.lat_deg, pt.lon_deg)?
+        } catch {
+            _ => .None
+        }
+        match name_opt {
+            .Some(nm) => {
+                if nm.len() > 0u64 {
+                    app.picker.pending = .Some(sky.hud.PickerPoint {
+                        lat_deg: pt.lat_deg,
+                        lon_deg: pt.lon_deg,
+                        name: nm
+                    })
+                }
+            }
+            .None => ()
+        }
+    }
+    app.picker.saved_note = "".clone()
+}
+
+/// SAVE THIS PLACE: append the pending location to saved places (dedupe by
+/// coordinates within 1e-5°) and write `<store_dir>/saved_places.json` via
+/// `sky.data.save_saved_places`. Sets `saved_note` (`saved`, `already saved`,
+/// `could not save place`); a failed write leaves the list unchanged.
+pub fn picker_save_place(mut app: AppState) needs { std.sys.Fs } {
+    let pend = app.picker.pending.clone()
+    match pend {
+        .Some(pt) => {
+            let nm = if pt.name.len() > 0u64 {
+                pt.name.clone()
+            } else {
+                sky.hud.PICKER_FALLBACK_NAME.clone()
+            }
+            if sky.hud.picker_saved_index(app.picker.saved.view_of(), pt.lat_deg, pt.lon_deg) is .Some(_) {
+                app.picker.saved_note = sky.hud.PICKER_ALREADY_SAVED.clone()
+                return
+            }
+            let place = sky.model.SavedPlace {
+                name: nm,
+                lat_deg: pt.lat_deg,
+                lon_deg: pt.lon_deg,
+                zone: "".clone()
+            }
+            let next = app.picker.saved.clone()
+            let _ = sky.hud.picker_saved_add(mut next, place)
+            let saved_ok = try {
+                sky.data.save_saved_places(app.cfg.store_dir.clone(), next.clone())?
+                true
+            } catch {
+                _ => false
+            }
+            if saved_ok {
+                app.picker.saved = next
+                app.picker.saved_note = sky.hud.PICKER_SAVED.clone()
+            } else {
+                app.picker.saved_note = sky.hud.PICKER_SAVE_FAILED.clone()
+            }
+        }
+        .None => {
+            app.picker.saved_note = "no location picked".clone()
+        }
+    }
+}
+
+/// USE THIS LOCATION: apply the pending point as the observer (name from the
+/// picker point, fallback `picked location`, no timezone), close the modal,
+/// and reload any ON data layers for the new place via `apply_observer`.
+pub fn picker_apply(mut app: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let pend = app.picker.pending.clone()
+    match pend {
+        .Some(pt) => {
+            let nm = if pt.name.len() > 0u64 {
+                pt.name.clone()
+            } else {
+                sky.hud.PICKER_FALLBACK_NAME.clone()
+            }
+            let obs = sky.model.Observer {
+                name: nm,
+                lat_deg: pt.lat_deg,
+                lon_deg: pt.lon_deg,
+                zone: "".clone()
+            }
+            close_picker(mut app)
+            apply_observer(mut app, obs)
+        }
+        .None => {
+            close_picker(mut app)
+        }
+    }
+}
+
+/// Upload pending picker tiles to `window` through the `imaging.ImageStore`
+/// (first releasing keys queued by close/reload), clearing each tile's RGBA
+/// buffer once uploaded. Returns true when any image was uploaded or
+/// released so the runner can invalidate and redraw. Called from the
+/// interactive loop (every turn) and from QA capture paths.
+pub fn flush_picker_uploads(mut app: AppState, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+    let changed = false
+    if app.picker_release.len() > 0u64 {
+        let pending = std.mem.replace(mut app.picker_release, Vec.new<str>())
+        for key in pending {
+            let _ = app.picker_images.release(key, mut window)
+        }
+        changed = true
+    }
+    let i = 0u64
+    while i < app.picker.tiles.len() {
+        if app.picker.tiles[i].image is .None {
+            let key = app.picker.tiles[i].key.clone()
+            let w = app.picker.tiles[i].w
+            let h = app.picker.tiles[i].h
+            let rgba = app.picker.tiles[i].rgba.clone()
+            if rgba.len() > 0u64 {
+                match app.picker_images.upload(key, rgba.view_of(), w, h, mut window) {
+                    .Some(id) => {
+                        app.picker.tiles[i].image = .Some(id)
+                        app.picker.tiles[i].rgba = Vec.new<u8>()
+                        changed = true
+                    }
+                    .None => ()
+                }
+            }
+        }
+        i += 1u64
+    }
+    changed
+}
+
 /// HUD / interaction message update. Pure state transitions plus the Phase-3
 /// synchronous data loads (services `Fs`, `Clock`, `Process`) and the clock
 /// reads for NOW/Tick.
@@ -460,7 +779,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
     let _ = cmds
     match m {
         .Noop => ()
-        .PickOnMap => ()
+        .PickOnMap => open_picker(mut app)
         .ToggleSky => { app.hud.sky_open = !app.hud.sky_open }
         .ToggleLayers => { app.hud.layers_open = !app.hud.layers_open }
         .TogglePreset => { app.hud.preset_open = !app.hud.preset_open }
@@ -497,7 +816,11 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             reduce_state(mut app, sky.model.Action.SetJd(jd))
         }
         .SnapHeading(h) => reduce_state(mut app, sky.model.Action.SnapHeading(h))
-        .PanKey(dyaw, dpitch) => reduce_state(mut app, sky.model.Action.PanLook(dyaw, dpitch))
+        .PanKey(dyaw, dpitch) => {
+            if !app.picker.open {
+                reduce_state(mut app, sky.model.Action.PanLook(dyaw, dpitch))
+            }
+        }
         .DialPick(x, y) => {
             app.drag_target = 2u8
             match sky.hud.dial_yaw_from_point(x, y) {
@@ -517,15 +840,17 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
         }
         .PointerRelease => { app.drag_target = 0u8 }
         .SkyDown(x, y, t) => {
-            app.drag_target = 1u8
-            app.sky_down_x = x
-            app.sky_down_y = y
-            app.sky_last_x = x
-            app.sky_last_y = y
-            app.sky_down_ns = t
+            if !app.picker.open {
+                app.drag_target = 1u8
+                app.sky_down_x = x
+                app.sky_down_y = y
+                app.sky_last_x = x
+                app.sky_last_y = y
+                app.sky_down_ns = t
+            }
         }
         .SkyMove(x, y) => {
-            if app.drag_target == 1u8 {
+            if app.drag_target == 1u8 && !app.picker.open {
                 let dx = (x - app.sky_last_x).to_f64()
                 let dy = (y - app.sky_last_y).to_f64()
                 app.sky_last_x = x
@@ -535,7 +860,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             }
         }
         .SkyUp(x, y, t) => {
-            if app.drag_target == 1u8 {
+            if app.drag_target == 1u8 && !app.picker.open {
                 app.drag_target = 0u8
                 let travel_x = (x - app.sky_down_x).to_f64()
                 let travel_y = (y - app.sky_down_y).to_f64()
@@ -547,8 +872,78 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
                 let _ = apply_sky_click(mut app, x, y, travel_x, travel_y, ms)
             }
         }
-        .SkyCancel => { app.drag_target = 0u8 }
-        .Wheel(dy) => reduce_state(mut app, sky.model.Action.Zoom(dy.to_f64()))
+        .SkyCancel => {
+            if !app.picker.open {
+                app.drag_target = 0u8
+            }
+        }
+        .Wheel(dy) => {
+            if !app.picker.open {
+                reduce_state(mut app, sky.model.Action.Zoom(dy.to_f64()))
+            }
+        }
+        .PickerClose => close_picker(mut app)
+        .PickerQueryInput(text) => { app.picker.query = text }
+        .PickerSearch => picker_search(mut app)
+        .PickerResultPick(i) => {
+            if sky.hud.picker_pick_result(mut app.picker, i) {
+                reload_picker_tiles(mut app)
+            }
+        }
+        .PickerSavedPick(i) => {
+            if sky.hud.picker_pick_saved(mut app.picker, i) {
+                reload_picker_tiles(mut app)
+            }
+        }
+        .PickerSavePlace => picker_save_place(mut app)
+        .PickerApply => picker_apply(mut app)
+        .PickerMapDown(x, y, t) => {
+            if app.picker.open {
+                app.picker.dragging = true
+                app.picker.down_x = x
+                app.picker.down_y = y
+                app.picker.last_x = x
+                app.picker.last_y = y
+                app.picker.down_ns = t
+            }
+        }
+        .PickerMapMove(x, y) => {
+            if app.picker.open && app.picker.dragging {
+                let dx = (x - app.picker.last_x).to_f64()
+                let dy = (y - app.picker.last_y).to_f64()
+                app.picker.last_x = x
+                app.picker.last_y = y
+                if dx != 0.0 || dy != 0.0 {
+                    sky.hud.picker_pan(mut app.picker, dx, dy)
+                }
+            }
+        }
+        .PickerMapUp(x, y, t) => {
+            if app.picker.open && app.picker.dragging {
+                app.picker.dragging = false
+                let travel_x = (x - app.picker.down_x).to_f64()
+                let travel_y = (y - app.picker.down_y).to_f64()
+                let ms = if t >= app.picker.down_ns {
+                    ((t - app.picker.down_ns) / 1000000u64).to_f64()
+                } else {
+                    1000.0
+                }
+                if overlay.is_click(travel_x, travel_y, ms) {
+                    picker_map_click(mut app, x, y)
+                } else {
+                    reload_picker_tiles(mut app)
+                }
+            }
+        }
+        .PickerMapCancel => { app.picker.dragging = false }
+        .PickerMapWheel(x, y, dy) => {
+            if app.picker.open && dy != 0.0 {
+                let step = if dy > 0.0 { -sky.hud.PICKER_WHEEL_STEP } else { sky.hud.PICKER_WHEEL_STEP }
+                if sky.hud.picker_zoom(mut app.picker, x.to_f64(), y.to_f64(), step) {
+                    reload_picker_tiles(mut app)
+                }
+            }
+        }
         .NextEclipse => next_eclipse(mut app)
         .Tick => {
             let now = std.sys.Clock.now()

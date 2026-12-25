@@ -15,9 +15,9 @@ pointer/keyboard interactions, eclipse jump, and the Phase-4b QA hooks
 
 `packages/sky.app/package.blood` sets `entry: "sky.app.main"` and depends on
 workspace Plasma members (`geom`, `geodesy`, `astro`, `starcat`, `micro3d`,
-`ui3d`, `golden`, `osmgeo`, `dem`, `overlay`) plus locked `.Blood` `ui` (with
-`blood_ui_live_relayout_cb`) and `ui.app`, and sibling `sky.{model,data,scene,hud}`
-path deps.
+`ui3d`, `golden`, `osmgeo`, `dem`, `overlay`, `imaging`) plus locked `.Blood`
+`ui` (with `blood_ui_live_relayout_cb`) and `ui.app`, and sibling
+`sky.{model,data,scene,hud}` path deps.
 
 ## Source files
 
@@ -25,17 +25,23 @@ path deps.
   entries (`SKY_QA=selftest`, `SKY_QA_SCRIPT`, `SKY_QA_MATRIX`) and the
   `frame_data` → `build_frame_data` draw path.
 - `src/state.blood` — `AppState`/`DataConfig`, `on_msg` update function
-  (HUD messages + data loads + playback tick), `apply_tick`/`apply_now`,
-  observer/layer/eclipses/click helpers, web-parity status strings.
+  (HUD messages + Phase-5 picker messages + data loads + playback tick),
+  `apply_tick`/`apply_now`, observer/layer/eclipses/click helpers, web-parity
+  status strings, picker I/O (`open_picker`/`close_picker`,
+  `reload_picker_tiles`, `picker_search`, `picker_map_click`,
+  `picker_save_place`, `picker_apply`, `flush_picker_uploads`,
+  `seed_phase5_fixtures`).
 - `src/render.blood` — pure scene/geometry/projection/conversion pipeline,
   `build_frame_data`, `tri_checksum`, `constellation_up_count`, `pick_target`
   (+ `pick_priority` table).
 - `src/qa.blood` — line-oriented scripted QA driver (`parse_script`,
   `qa_new`, `qa_apply`, `qa_record_capture`, `qa_result_line`); grammar is
-  documented at the top of the file.
+  documented at the top of the file (includes the Phase-5 `picker_*` verbs and
+  expectations).
 - `src/selftest.blood` — `run_selftest(assets, store_dir, fixtures_dir)` →
-  `SelftestReport` with 57 named `CheckResult`s (pure state/effects, callable
-  from tests with `provide { std.sys.Host }`).
+  `SelftestReport` with 67 named `CheckResult`s (pure state/effects, callable
+  from tests with `provide { std.sys.Host }`; includes 10 Phase-5 picker
+  checks).
 
 ## Render pipeline contract (`src/render.blood`, namespace `sky.app`)
 
@@ -251,20 +257,30 @@ Phase-2 pixel diff, hashes and NOTES check.
 plan/label rules, interaction reducers, click-to-face, HUD panel wiring, and
 committed HUD capture checks.
 
-`tests/p4b_qa_tests.blood` (Phase 4b): `run_selftest` returns 57 distinct
-checks all ok; QA script parser (verbs/fields/text/errors) and executor
-(pass/fail/capture records); matrix `report.json` decodes as
-`golden.report.v1` with all 6 rows PASS and zero diff metrics; the six
-baselines decode with day > dusk > night mean-luma ordering; NOTES hashes match
-actual files; HUD coord copy fix; example script/capture checks; dusk Sun
-altitude ≈ −4°.
+`tests/p4b_qa_tests.blood` (Phase 4b): `run_selftest` returns 67 distinct
+checks all ok (57 Phase-4 + 10 Phase-5 picker); QA script parser (verbs/fields/
+text/errors) and executor (pass/fail/capture records); matrix `report.json`
+decodes as `golden.report.v1` with all 6 rows PASS and zero diff metrics; the
+six baselines decode with day > dusk > night mean-luma ordering; NOTES hashes
+match actual files; HUD coord copy fix; example script/capture checks; dusk
+Sun altitude ≈ −4°.
+
+`tests/p5_picker_tests.blood` (Phase 5, 14 tests): synthetic tile fixture
+decode/distinctness/NOTES, placement geometry + clipping, loader offline
+fixture/missing/z14/corrupt eviction, picker state machine (open/click/apply/
+cancel/reopen), click→lat/lon hand reference, drag pan anchor + click-vs-drag,
+wheel zoom anchor + policy clamp, geocode fixture + cache-only search, picker
+search state + result pick, saved places TempDir round-trip/dedupe/corrupt
+file, modal gate (no sky look/wheel/key leak), offline missing-tile copy,
+QA picker verbs parse+execute, committed picker capture + NOTES hash +
+existing-capture hashes.
 
 ## Phase 4b — QA hooks, selftest, scripted driver, golden matrix
 
 ### `SKY_QA=selftest`
 
 `src/selftest.blood` implements `run_selftest(assets, store_dir, fixtures_dir)
--> SelftestReport { checks: Vec<CheckResult { name, ok, detail }> }` — 57 named
+-> SelftestReport { checks: Vec<CheckResult { name, ok, detail }> }` — 67 named
 checks driving the real `AppState`/`on_msg`/render-frame paths (groups:
 presets & observer/APPLY/coords; all 8 layer toggles incl. fixture-backed OSM
 68 faces / horizon 1440 faces and offline failures; time slider/ticks 1×/60×/
@@ -354,9 +370,67 @@ was skipped to avoid layout churn.
 
 `SKY_QA` (`selftest`|`script`|`matrix`), `SKY_QA_SCRIPT=<file>`,
 `SKY_QA_MATRIX=1`, `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>`,
-`SKY_STORE_DIR=<dir>`, `SKY_DATA_FIXTURES=<dir>`, `SKY_OFFLINE=1`,
-`SKY_LAYERS=<csv>`, `SKY_HUD=1`, `SKY_HUD_PANELS=sky,layers`, 
-`SKY_CAPTURE_PNG=<path>` (+ `SKY_CAPTURE_JD`, `SKY_CAPTURE_SIZE`),
-`SKY_BENCH=1` (+ `SKY_BENCH_ITERS`), `SKY_JD`, `SKY_ASSETS_DIR`.
-Evidence/provenance: `tests/fixtures/phase4/NOTES.md` and
-`tests/fixtures/phase4/matrix/NOTES.md`.
+`SKY_STORE_DIR=<dir>`, `SKY_DATA_FIXTURES=<dir>`, `SKY_TILE_FIXTURES=<dir>`,
+`SKY_SEARCH_FIXTURE=<file>`, `SKY_OFFLINE=1`, `SKY_ALLOW_NETWORK=1` (live
+smoke only), `SKY_LAYERS=<csv>`, `SKY_HUD=1`, `SKY_HUD_PANELS=sky,layers`,
+`SKY_HUD_PICKER=1`, `SKY_CAPTURE_PNG=<path>` (+ `SKY_CAPTURE_JD`,
+`SKY_CAPTURE_SIZE`), `SKY_BENCH=1` (+ `SKY_BENCH_ITERS`), `SKY_JD`,
+`SKY_ASSETS_DIR`.
+Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
+`tests/fixtures/phase4/matrix/NOTES.md` and `tests/fixtures/phase5/NOTES.md`.
+
+## Phase 5 — map picker, search, saved places
+
+- **State (`src/state.blood`).** `AppState` adds `picker: sky.hud.PickerState`,
+  `picker_images: imaging.ImageStore`, `picker_release: Vec<str>`,
+  `picker_key_seq: u64` and `picker_ready: bool` (`true` in interactive runs
+  and with `SKY_HUD_PICKER=1`; default false preserves Phase-4 HUD capture
+  pixels). `on_msg` handles `PickerClose`, `PickerQueryInput(str)`,
+  `PickerSearch`, `PickerResultPick(u64)`, `PickerSavedPick(u64)`,
+  `PickerSavePlace`, `PickerApply`, `PickerMapDown/Move/Up/Cancel/Wheel`;
+  `Msg.PickOnMap` opens the picker. While `picker.open`, `SkyDown/Move/Up/
+  Cancel`, `Wheel` and `PanKey` are ignored so no look or click-to-face leaks
+  through the modal; the overlay in `sky.hud.draw_picker` also declares
+  `blocks_input`. `Msg` lost `Copy` (Phase-5 `PickerQueryInput(str)` carries a
+  `str`; `@derive(Eq)` remains).
+- **Tile pipeline.** `reload_picker_tiles` calls
+  `sky.data.load_map_view(store_dir, vp, allow_network, PICKER_MAX_TILES)` →
+  `maptile.load_viewport_capped` over shared `store_dir/cache` with the OSM
+  tile source (`https://tile.openstreetmap.org/{z}/{x}/{y}.png`, identifying
+  User-Agent, cache key `tiles/v1:47:<template>|z/x/y`) and stores decoded
+  `png.Image` RGBA in `PickerTile`s (keys `picker_tN`). `flush_picker_uploads`
+  (called each interactive runner turn and before QA captures) uploads new
+  RGBA via `imaging.ImageStore.upload` into the main window and releases keys
+  queued on close/reload. `open_picker` loads saved places
+  (`sky.data.load_saved_places_or_empty`) and centres the viewport on the
+  observer; `close_picker` queues tile releases and resets state.
+- **Search / reverse.** `picker_search` normalises the query (`sky.data.
+  normalize_query`), rejects <2 chars, and calls `sky.data.search_hits`
+  (online, cache-first one Nominatim request) or `search_hits_cache_only`
+  (offline, never network) via the opened store cache; top 5 rows stored;
+  failures set `search unavailable — check network`. Clicking the map sets
+  pending through `sky.hud.picker_click_at` (`maptile.screen_to_lonlat`,
+  fallback name `picked location`); when online, `picker_map_click` attempts
+  one `sky.data.reverse_place_name` and keeps the fallback on failure (both
+  blocking single calls per plan R2).
+- **Saved places.** `picker_save_place` dedupes (`picker_saved_index`, 1e-5°
+  tolerance) and writes via `sky.data.save_saved_places`; feedback in
+  `saved_note`. `picker_apply` closes and calls `apply_observer` with the
+  pending coords/name (empty zone → LMT readout), reloading ON data layers.
+- **QA verbs** (`src/qa.blood`): `picker_open`, `picker_close`, `picker_click
+  x y`, `picker_drag x1 y1 x2 y2`, `picker_wheel x y dy`, `picker_search
+  <text>`, `picker_pick_result i`, `picker_pick_saved i`, `picker_save`,
+  `picker_apply`; expectations `picker_open on|off`, `picker_lat/lon/zoom v
+  tol`, integer `picker_tiles/results/saved/missing`, text `picker_status`,
+  `picker_search_status`, `picker_saved_note`, `picker_pending_name`,
+  `picker_coords`, `picker_result0`, `picker_saved0`. `SKY_QA_SCRIPT` remains
+  offline by default; `SKY_ALLOW_NETWORK=1` opts a scratch live smoke into the
+  network (ignored when offline/fixture env is present). Example + capture:
+  `tests/fixtures/phase5/qa_picker.script` (16 assertions + `picker_open.png`).
+- **Fixtures.** `SKY_TILE_FIXTURES=<dir>` (`scripts/gen_phase5_fixtures.py`,
+  12 synthetic 256×256 tiles for z13 2101–2102 × 3043–3045 and z12 1050–1051 ×
+  1521–1523) and `SKY_SEARCH_FIXTURE=<file>` (read-only reuse of
+  `plasma/geocode/tests/fixtures/search_chicago.json`) are seeded by
+  `seed_phase5_fixtures`; both force offline. `tests/fixtures/phase5/NOTES.md`
+  records hashes, hand click→lat/lon reference, R1 placement technique, the
+  live smoke and existing-capture invariance.

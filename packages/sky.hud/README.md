@@ -1,0 +1,122 @@
+# sky.hud — pure HUD model + pkg/ui views
+
+`sky.hud` holds the Phase-4 HUD (title, facing dial/altitude strip, observer
+panel, time dock, sky-state panel, layers drawer, constellation labels,
+status/credits strip) and the Phase-5 map picker modal. The package is pure
+relative to I/O: no `needs` rows, no window/network/disk access. All I/O
+(tile loads, geocode search/reverse, saved-places persistence, image uploads)
+lives in `sky.app`.
+
+## Modules
+
+- `src/sky.hud.blood` — formatting helpers (`fixed`, `coord_component_text`,
+  `observer_coord_text`, `preset_index`, `facing_text`, …), HUD readout and
+  eclipse search, gauge planning, label fade/declutter, the `HudUi`/`Msg`
+  message enum (HUD messages + Phase-5 picker messages).
+- `src/draw.blood` — `HudData { ui, model, readout, status_osm, status_horizon,
+  horizon_real, drag_target, picker, picker_ready }` and `draw_hud` (zstack +
+  `Box.pad` absolute placement). When `picker.open`, draws the picker modal at
+  the end of the HUD zstack.
+- `src/picker.blood` — Phase-5 picker state and pure helpers: `PickerState`,
+  `PickerPoint`, `PickerResult`, `PickerTile`, constants (`PICKER_MAP_W = 468`,
+  `PICKER_MAP_H = 384`, `PICKER_PANEL_W = 760`, `PICKER_SIDE_W = 254`,
+  `PICKER_ZOOM_INITIAL = 13`, `PICKER_MIN_ZOOM = 3`, `PICKER_MAX_ZOOM = 18`,
+  `PICKER_MAX_TILES = 24`, `PICKER_RESULT_LIMIT = 5`, wheel step 1 level,
+  copy constants), `picker_zoom_policy`, `PickerState.closed/open_for`,
+  `picker_pan`, `picker_shift_tiles`, `picker_zoom`, `picker_click_at`,
+  `picker_center_on`, `picker_pick_result`, `picker_pick_saved`,
+  `picker_saved_index/add`, `picker_pending_coords_text`, `coord_pair_text`,
+  `picker_pending_name`, `picker_result_name`, `picker_tile_status`,
+  `truncate_chars`.
+- `src/picker_draw.blood` — Phase-5 modal drawing: `draw_picker` (full-viewport
+  scrim + centered 760 px panel), `draw_picker_map` (468×384 clipped map
+  container with absolutely placed tile images + canvas crosshair + pointer/
+  wheel input), `draw_picker_header/search/side/footer`.
+
+## Picker contract (Phase 5)
+
+- **Open/close**: HUD `Msg.PickOnMap` (Observer panel `PICK ON MAP` button)
+  opens via `sky.app.open_picker`; `Msg.PickerClose` (Esc key, CANCEL, scrim
+  click) discards pending and releases tile images. While open the modal
+  overlay declares `overlay: true, blocks_input: true` and the app gates sky
+  drag/click/wheel/PanKey handlers so no look or click-to-face leaks. Esc is
+  bound with `View.key(.Escape, ui.Mods {}, Msg.PickerClose)` inside the modal
+  panel.
+- **Map**: `maptile.Viewport` (468×384, centre = current observer / pending
+  spot, initial zoom 13). Tiles load through `sky.app.reload_picker_tiles` →
+  `sky.data.load_map_view` → `maptile.load_viewport_capped` over the shared
+  store cache (`sky.data.open_store_cache`, cache-first, capped at 24 tiles)
+  with the OSM raster source `https://tile.openstreetmap.org/{z}/{x}/{y}.png`
+  and identifying User-Agent `sky.data.OSM_TILE_USER_AGENT`. Missing/bad tiles
+  never fail: the status line reports `tiles: N loaded · M missing · zoom Z`
+  (+ `— map unavailable offline` when nothing loaded).
+- **Placement technique**: each decoded tile RGBA is uploaded once through
+  `imaging.ImageStore` → `ui.ImageId` and drawn with `View.image(key, ui.Size
+  { w, h }, id)`. Because `View.image` is flow-laid, `picker_abs_image` wraps
+  it in a transparent fill column (`justify` + `Box.pad`) for vertical offset
+  and a fill row for horizontal offset. Positive offsets use leading padding
+  with `Justify.Start`; negative offsets (tiles starting off the map edge) use
+  trailing padding `span - (offset + size)` with `Justify.End` (negative
+  `Insets` are clamped by layout). The fixed map container has
+  `clip_children: true`, so tiles poking past any edge are clipped by pkg/ui.
+- **Interactions**:
+  - Drag: `PickerMapDown/Move/Up` with local pointer capture `down_x/y`,
+    `last_x/y`, `down_ns`; moves call `picker_pan` (viewport + tile rects
+    shift by the pointer delta); release reloads tiles. A press/release with
+    `overlay.is_click(travel_x, travel_y, ms)` (`≤ 6 px`, `≤ 400 ms`) is a
+    click; otherwise it is a pan (reload only).
+  - Click: `picker_click_at` → `maptile.screen_to_lonlat` → pending point named
+    `picked location` (sky.app may replace the name with a reverse-geocoded
+    one when online).
+  - Wheel: one integer zoom level per event, `maptile.zoom_by_policy` anchored
+    at the pointer, clamped to `3..=18`; reload on change only.
+- **Search**: text field (`View.field` keyed `picker_search`, Enter →
+  `Msg.PickerSearch`) + SEARCH button; `Msg.PickerQueryInput(str)` updates the
+  draft. `sky.app.picker_search` normalises the query, rejects < 2 chars with
+  `type at least two characters`, otherwise calls
+  `sky.data.search_hits`/`search_hits_cache_only` (top 5 results). Result rows
+  (`PickerResultPick(i)`) set pending coords/name and re-centre the viewport.
+  Failures set `search unavailable — check network` (never panic).
+- **Saved places**: loaded from `sky.data.load_saved_places_or_empty` on open
+  (sidebar rows, click → pending + centre). `SAVE THIS PLACE` writes the
+  pending place via `sky.data.save_saved_places` (`picked location` fallback
+  name), deduping by coordinates within `1e-5°`; feedback copy is `saved`,
+  `already saved`, or `could not save place`. Saved places are intentionally
+  modal-only (the Observer preset dropdown stays the 10 built-ins).
+- **Apply/Cancel**: `USE THIS LOCATION` closes and applies pending as the
+  observer (name from pending or `picked location`, timezone empty → LMT
+  readout) via `sky.app.apply_observer`, seeding the observer drafts and
+  reloading ON data layers. CANCEL/Esc discard pending and keep the observer.
+
+## Modal drawing details
+
+- Full-viewport scrim `srgb(0,0,0,0.62)` (`overlay`/`blocks_input`), backdrop
+  click → `Msg.PickerClose`, centered 760 px panel (bg `srgb(10,14,22,0.98)`,
+  12 px radius, gold hairline, 14 px pad).
+- Header: gold eyebrow `PICK A LOCATION` + shortcut hint
+  `ESC closes · drag pans · wheel zooms · click picks`.
+- Search row: 30 px-tall text field (mono 11) + SEARCH button.
+- Body: map (468×384) | side column (254 px): `SAVED PLACES` list (max 4 rows
+  + `+N more saved`), `SEARCH RESULTS` list (top 5 rows, name/truncated
+  display name) or search status/hint.
+- Footer: `PICKED <coords> · <name>` (magnitude + hemisphere via
+  `coord_pair_text`), tile status line, `SAVE THIS PLACE`, `CANCEL`,
+  `USE THIS LOCATION` (primary gold when a pending location exists).
+- Crosshair: gold cross + diamond with dark underlay strokes painted on a
+  map-sized `ui.canvas` at the pending point's map-local screen position.
+- `HudData.picker_ready` controls whether the Observer panel renders the
+  enabled `PICK ON MAP` button without the legacy caption; it is `true` in
+  interactive runs and with `SKY_HUD_PICKER=1` (Phase-5 capture), and `false`
+  by default so committed Phase-4 HUD captures stay byte-identical.
+
+## Related tests / evidence
+
+- `tests/p5_picker_tests.blood` — picker state machine, tile placement
+  geometry/clipping, loader offline/corrupt/eviction, click→lat/lon vs hand
+  reference, pan/zoom anchor invariants, search fixture + cache-only path,
+  saved places TempDir round-trip, modal gate, offline copy, QA verbs, capture
+  + NOTES hash.
+- `sky.app.selftest.blood` — 10 picker checks embedded in the 67-check
+  selftest (`SKY_QA=selftest`).
+- `tests/fixtures/phase5/` — synthetic tiles, `qa_picker.script`,
+  `picker_open.png`, `NOTES.md`.
