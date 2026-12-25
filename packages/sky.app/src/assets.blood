@@ -1,0 +1,26 @@
+/// sky.app asset loading (the only effectful asset code). Reads the committed
+/// generated assets (`data/assets/{stars.i16, constellations.json, comets.json}`)
+/// and returns decoded, owned data for the pure render pipeline.
+namespace sky.app
+
+/// Decoded asset bundle loaded once at startup and reused every frame.
+pub struct Assets {
+    pub catalog: starcat.Catalog
+    pub constellations: Vec<sky.scene.Constellation>
+    pub comets: Vec<astro.CometElements>
+}
+
+/// Loads and decodes `stars.i16`, `constellations.json` and `comets.json` from
+/// `dir`. Pure decoding (`starcat.decode_bytes_le`, `sky.scene.parse_*_json`);
+/// only the three file reads touch `std.sys.Fs`.
+pub fn load_assets(dir: str) -> Assets needs { std.sys.Fs } fails {
+    std.sys.IoError, std.Malformed, std.json.Bad, starcat.Error
+} {
+    let stars_bytes = std.sys.Fs.read(std.path.join(dir, "stars.i16"))?
+    let catalog = starcat.decode_bytes_le(stars_bytes)?
+    let const_text = std.sys.Fs.read_text(std.path.join(dir, "constellations.json"))?
+    let constellations = sky.scene.parse_constellations_json(const_text)?
+    let comets_text = std.sys.Fs.read_text(std.path.join(dir, "comets.json"))?
+    let comets = sky.scene.parse_comets_json(comets_text)?
+    Assets { catalog, constellations, comets }
+}

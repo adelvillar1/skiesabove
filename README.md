@@ -1,8 +1,8 @@
 # Skies Above — Blood app (Wave 4)
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, with OSM
-buildings and the real horizon. Consumes the 17 pinned Plasma libraries
-(`~/Projects/plasma`, `.Git` deps in `package.lock`).
+buildings and the real horizon. Consumes the 17 pinned Plasma libraries as git
+submodules under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`).
 
 ## Layout
 
@@ -25,6 +25,12 @@ cd tests && blood test .    # tests run from the tests dir (repo-relative fixtur
 
 ## Status
 
-Phase 0 (bootstrap + assets) and Phase 1 (pure `sky.model` + `sky.scene` math
-parity, fixture `tests/fixtures/phase1_parity.json`) are done. See plan
-`~/.hermes/plans/2026-12-25_142512-wave4-skiesabove-app.md`.
+Phase 0 (bootstrap + assets), Phase 1 (pure `sky.model` + `sky.scene` math
+parity, fixture `tests/fixtures/phase1_parity.json`) and **Phase 2**
+(`sky.app` `micro3d` + `ui3d` → `pkg/ui` render pipeline, single-window
+1280×880 entry, headless `golden.capture_png` captures
+`tests/fixtures/phase2/{chicago_day,chicago_night}.png` + `NOTES.md`, measured
+`BENCH.md`: 0.66 ms/frame CPU build, PASS vs 16 ms budget) are done. Phase 3
+(`sky.data` clients/cache) and Phase 4 (HUD/input/controls) remain. See plan
+`~/.hermes/plans/2026-12-25_142512-wave4-skiesabove-app.md` and
+`packages/sky.app/README.md`.

@@ -1,0 +1,651 @@
+/// sky.app render pipeline — pure geometry + projection + pkg/ui triangle
+/// conversion for the Skies Above app.
+///
+/// Everything in this file is pure: no `needs`, no `fails`, no I/O. Asset
+/// decoding lives in `assets.blood`; window / capture / bench wiring lives in
+/// `main.blood`.
+///
+/// Pipeline:
+///   `build_scene`    calls `sky.scene` (bodies, star sprites, constellation
+///                    lines, illustrative ridge profiles, ground spec)
+///   `build_geometry` tessellates the sky dome, ground disc and ridge curtains
+///                    into `micro3d.Mesh`es with per-face linear ink
+///   `project_frame`  pushes meshes / point sprites through `micro3d.Frame`s
+///                    (near clip, winding cull, painter sort)
+///   `convert_frame`  converts screen records to `ui.engine.TriInst` with
+///                    `ui3d` and concatenates them in paint order
+///   `build_frame`    runs all four stages
+///
+/// Paint order (bottom to top): dome, ground, ridge, constellation lines,
+/// stars, bodies. The caller submits the returned vector in order through
+/// `ui3d.submit_tris`; pkg/ui preserves submission order within one View node.
+namespace sky.app
+
+/// Azimuth segments around the sky dome.
+pub const DOME_AZ_SEGMENTS: u64 = 24u64
+/// Altitude bands from the lower rim to the zenith.
+pub const DOME_ALT_BANDS: u64 = 12u64
+/// Lower rim altitude of the sky dome in degrees (covers the horizon skirt).
+pub const DOME_ALT_MIN_DEG: f64 = -5.0
+/// Dome sphere radius in world units (behind the 1300-unit star sphere).
+pub const DOME_RADIUS: f64 = 1400.0
+/// Ground disc radius in world units.
+pub const GROUND_RADIUS: f64 = 1400.0
+/// Ground disc triangle count.
+pub const GROUND_SEGMENTS: u64 = 32u64
+/// Azimuth samples per illustrative ridge ring (far and near).
+pub const RIDGE_AZ_COUNT: u64 = 96u64
+/// Fan segments per star sprite (small: stars are 1–5 px discs).
+pub const STAR_SPRITE_SEGMENTS: u64 = 5u64
+/// Fan segments per Sun/Moon/planet/comet sprite.
+pub const BODY_SPRITE_SEGMENTS: u64 = 12u64
+/// Constellation line stroke width in pixels.
+pub const LINE_WIDTH_PX: f32 = 1.0
+/// Constellation line alpha (soft blue-grey lines over the dome).
+pub const LINE_ALPHA: f32 = 0.55
+/// Minimum Lambert factor kept when pre-compensating emissive mesh ink.
+pub const MIN_EMISSIVE_K: f32 = 0.02
+/// Sun altitude passed to the dome/ground palette when DAYLIGHT is off.
+pub const SUN_OFF_ALT_DEG: f64 = -18.0
+/// Documented upper bound on emitted `TriInst`s for one 1280×880 frame of the
+/// default sky (dome, ground, ridge, lines, stars, bodies). Kept generous so
+/// catalogue/rotation changes stay inside the budget.
+pub const TRI_BUDGET: u64 = 12_000u64
+
+/// Soft blue-grey constellation line colour.
+pub fn line_color() -> sky.scene.Rgb {
+    sky.scene.Rgb.new(0.55, 0.68, 0.90)
+}
+
+/// Linear RGB + straight alpha → micro3d ink (clamped to [0, 1]).
+pub fn ink_from_rgb(rgb: sky.scene.Rgb, alpha: f32) -> micro3d.Ink {
+    micro3d.Ink.new(
+        std.f32.clamp(rgb.r.to_f32(), 0.0, 1.0),
+        std.f32.clamp(rgb.g.to_f32(), 0.0, 1.0),
+        std.f32.clamp(rgb.b.to_f32(), 0.0, 1.0),
+        std.f32.clamp(alpha, 0.0, 1.0)
+    )
+}
+
+/// Neutral per-frame scene records produced by `build_scene` from `sky.scene`:
+/// Sun altitude/azimuth, dome/ground palette, star sprites, bodies,
+/// constellation lines and illustrative ridge profiles.
+pub struct SceneInputs {
+    pub view: sky.scene.View
+    pub layers: sky.model.Layers
+    /// True Sun altitude (degrees, may be below the horizon).
+    pub sun_alt_deg: f64
+    /// True Sun azimuth (degrees).
+    pub sun_az_deg: f64
+    /// Sun altitude fed to the dome/ground palette (`-18` when DAYLIGHT off).
+    pub render_sun_alt_deg: f64
+    pub ground: sky.scene.GroundSpec
+    pub stars: Vec<sky.scene.StarSpec>
+    pub bodies: Vec<sky.scene.BodySpec>
+    pub lines: Vec<sky.scene.LineSeg>
+    pub ridge_far: Vec<sky.scene.RidgePoint>
+    pub ridge_near: Vec<sky.scene.RidgePoint>
+}
+
+/// Tessellated world-space meshes (emissive dome, ground disc, ridge curtain).
+pub struct Geometry {
+    pub dome: micro3d.Mesh
+    pub ground: micro3d.Mesh
+    pub ridge: micro3d.Mesh
+}
+
+/// Screen-space records plus the metadata `convert_frame` needs for stats.
+pub struct ScreenFrame {
+    pub layers: sky.model.Layers
+    pub sun_alt_deg: f64
+    pub render_sun_alt_deg: f64
+    pub dome_faces: u64
+    pub ground_faces: u64
+    pub ridge_faces: u64
+    pub sky_stats: micro3d.FrameStats
+    pub sky_tris: Vec<micro3d.ScreenTri>
+    pub stars_in: u64
+    pub stars: Vec<micro3d.ScreenSprite>
+    pub bodies_in: u64
+    pub bodies: Vec<micro3d.ScreenSprite>
+    pub lines: Vec<micro3d.ScreenLine>
+}
+
+/// Frame counts (integers only, so two builds compare with `==`).
+@derive(Eq)
+pub struct RenderStats {
+    pub dome_faces: u64,
+    pub ground_faces: u64,
+    pub ridge_faces: u64,
+    pub sky_verts: u64,
+    pub sky_tris_in: u64,
+    pub sky_tris_clipped_out: u64,
+    pub sky_tris_culled: u64,
+    pub sky_screen_tris: u64,
+    pub star_sprites: u64,
+    pub star_tris: u64,
+    pub body_sprites: u64,
+    pub body_tris: u64,
+    pub line_segments: u64,
+    pub line_tris: u64,
+    pub total_tris: u64
+}
+
+/// The renderer's output for one frame: `tris` in paint order plus counts.
+pub struct FrameBuild {
+    pub tris: Vec<ui.engine.TriInst>
+    pub stats: RenderStats
+    pub sun_alt_deg: f64
+    pub render_sun_alt_deg: f64
+}
+
+/// Sky view for a model state and pixel viewport (fixed 78° vertical FOV).
+pub fn view_for(state: sky.model.State, width: f64, height: f64) -> sky.scene.View {
+    let look = sky.model.normalize_look(state.look)
+    sky.scene.View.new(look.yaw_deg, look.pitch_deg, sky.scene.DEFAULT_FOV_Y_DEG, width, height)
+}
+
+/// Stage 1: all `sky.scene` calls for the frame. Draw-layer switches only gate
+/// which neutral records are produced (lines, ridge profiles, daylight palette);
+/// the astronomy inputs (`observer`, `jd`, `look`, `view`) are never changed.
+pub fn build_scene(state: sky.model.State, view: sky.scene.View, assets: Assets, layers: sky.model.Layers) -> SceneInputs {
+    let observer = state.observer.lat_lon()
+    let jd = state.time.jd
+    let bodies = sky.scene.bodies(observer, jd, assets.comets, view)
+    let sun_alt_deg = match bodies.get_view(0u64) {
+        .Some(b) => b.alt_deg,
+        .None => SUN_OFF_ALT_DEG
+    }
+    let sun_az_deg = match bodies.get_view(0u64) {
+        .Some(b) => b.az_deg,
+        .None => 0.0
+    }
+    let render_sun_alt_deg = if layers.daylight { sun_alt_deg } else { SUN_OFF_ALT_DEG }
+    let ground = sky.scene.ground_spec(render_sun_alt_deg, 0.0)
+    let stars = sky.scene.star_sprites(observer, jd, view, assets.catalog)
+    let lines: Vec<sky.scene.LineSeg> = if layers.lines {
+        sky.scene.constellation_lines(observer, jd, view, assets.constellations)
+    } else {
+        []
+    }
+    let ridge_far: Vec<sky.scene.RidgePoint> = if layers.terrain {
+        sky.scene.illustrative_ridge(RIDGE_AZ_COUNT, sky.scene.ILLUSTRATIVE_SEED)
+    } else {
+        []
+    }
+    let ridge_near: Vec<sky.scene.RidgePoint> = if layers.terrain {
+        sky.scene.illustrative_ridge_near(RIDGE_AZ_COUNT, sky.scene.NEAR_SEED)
+    } else {
+        []
+    }
+    SceneInputs {
+        view,
+        layers,
+        sun_alt_deg,
+        sun_az_deg,
+        render_sun_alt_deg,
+        ground,
+        stars,
+        bodies,
+        lines,
+        ridge_far,
+        ridge_near
+    }
+}
+
+/// Camera-space light direction for a world-space light direction, normalized
+/// exactly as `micro3d.Frame.set_light` does.
+priv fn light_cam_for(basis: micro3d.Basis, world_light: micro3d.V3) -> micro3d.V3 {
+    micro3d.V3.normalize(basis.to_camera(micro3d.V3.normalize(world_light)))
+}
+
+/// World-space light from behind the camera (used for dome and ridge, whose
+/// visible faces have inward normals pointing back toward the camera side).
+priv fn sky_light_dir(basis: micro3d.Basis) -> micro3d.V3 {
+    micro3d.V3.new(0.0 - basis.forward.x, 0.0 - basis.forward.y, 0.0 - basis.forward.z)
+}
+
+/// World-space light from straight up (used for the flat ground disc).
+priv fn ground_light_dir() -> micro3d.V3 {
+    micro3d.V3.new(0.0, 1.0, 0.0)
+}
+
+/// Pre-compensates ink so `micro3d.shade_flat` returns `rgb` exactly for an
+/// emissive face. micro3d shades every mesh face by
+/// `max(0, normalize((c-a) x (b-a)) · light_cam)`. We compute the same
+/// camera-space normal and Lambert factor `k` for the frame's light and divide
+/// the palette colour by `max(k, MIN_EMISSIVE_K)`, cancelling the shading.
+/// Faces with k below the clamp are grazing/off-viewport faces and only fade.
+priv fn emissive_ink(
+    basis: micro3d.Basis,
+    light_cam: micro3d.V3,
+    a: micro3d.V3,
+    b: micro3d.V3,
+    c: micro3d.V3,
+    rgb: sky.scene.Rgb,
+    alpha: f32
+) -> micro3d.Ink {
+    let ca = basis.to_camera(a)
+    let cb = basis.to_camera(b)
+    let cc = basis.to_camera(c)
+    let normal = micro3d.V3.cross(micro3d.V3.sub(cc, ca), micro3d.V3.sub(cb, ca))
+    let n = micro3d.V3.normalize(normal)
+    let d = n.dot(light_cam)
+    let k = if d > 1.0 { 1.0 } else if d > 0.0 { d } else { 0.0 }
+    let kk = if k > MIN_EMISSIVE_K { k } else { MIN_EMISSIVE_K }
+    let s = 1.0 / kk
+    micro3d.Ink.new(
+        std.f32.clamp(rgb.r.to_f32(), 0.0, 1.0) * s,
+        std.f32.clamp(rgb.g.to_f32(), 0.0, 1.0) * s,
+        std.f32.clamp(rgb.b.to_f32(), 0.0, 1.0) * s,
+        std.f32.clamp(alpha, 0.0, 1.0)
+    )
+}
+
+priv fn build_dome_mesh(basis: micro3d.Basis, light_cam: micro3d.V3, sun_alt_deg: f64, sun_az_deg: f64) -> micro3d.Mesh {
+    let rows = DOME_ALT_BANDS + 1u64
+    let cols = DOME_AZ_SEGMENTS + 1u64
+    let vert_count = rows * cols
+    let face_count = DOME_ALT_BANDS * DOME_AZ_SEGMENTS * 2u64
+    let mesh = micro3d.Mesh.with_capacity(vert_count, face_count)
+    let r: u64 = 0u64
+    while r < rows {
+        let alt_deg = DOME_ALT_MIN_DEG + (r.to_f64() / DOME_ALT_BANDS.to_f64()) * (90.0 - DOME_ALT_MIN_DEG)
+        let c: u64 = 0u64
+        while c < cols {
+            let ci = if c == DOME_AZ_SEGMENTS { 0u64 } else { c }
+            let az_deg = (ci.to_f64() / DOME_AZ_SEGMENTS.to_f64()) * 360.0
+            let dir = sky.scene.dir_from_alt_az(alt_deg, az_deg)
+            let rr = DOME_RADIUS.to_f32()
+            mesh.verts.push(micro3d.V3.new(dir.x * rr, dir.y * rr, dir.z * rr))
+            c += 1u64
+        }
+        r += 1u64
+    }
+    let band: u64 = 0u64
+    while band < DOME_ALT_BANDS {
+        let alt0 = DOME_ALT_MIN_DEG + (band.to_f64() / DOME_ALT_BANDS.to_f64()) * (90.0 - DOME_ALT_MIN_DEG)
+        let alt1 = DOME_ALT_MIN_DEG + ((band + 1u64).to_f64() / DOME_ALT_BANDS.to_f64()) * (90.0 - DOME_ALT_MIN_DEG)
+        let mid_alt = (alt0 + alt1) * 0.5
+        let h = geom.clamp(std.f64.sin(mid_alt * sky.scene.DEG), 0.0, 1.0)
+        let base = sky.scene.dome_color_at(sun_alt_deg, h)
+        let i0 = band * cols
+        let i1 = (band + 1u64) * cols
+        let col: u64 = 0u64
+        while col < DOME_AZ_SEGMENTS {
+            let az0 = (col.to_f64() / DOME_AZ_SEGMENTS.to_f64()) * 360.0
+            let az1 = ((col + 1u64).to_f64() / DOME_AZ_SEGMENTS.to_f64()) * 360.0
+            let mid_az = (az0 + az1) * 0.5
+            let glow = sky.scene.dusk_glow(sun_alt_deg, sun_az_deg, mid_az, h)
+            let rgb = sky.scene.Rgb.new(base.r + glow.r, base.g + glow.g, base.b + glow.b)
+            let a = i0 + col
+            let b = i0 + col + 1u64
+            let c = i1 + col + 1u64
+            let d = i1 + col
+            let va = mesh.verts[a]
+            let vb = mesh.verts[b]
+            let vc = mesh.verts[c]
+            let vd = mesh.verts[d]
+            let ink1 = emissive_ink(basis, light_cam, va, vb, vc, rgb, 1.0)
+            mesh.faces.push(micro3d.Face.with_ink(a.to_u32(), b.to_u32(), c.to_u32(), ink1))
+            let ink2 = emissive_ink(basis, light_cam, va, vc, vd, rgb, 1.0)
+            mesh.faces.push(micro3d.Face.with_ink(a.to_u32(), c.to_u32(), d.to_u32(), ink2))
+            col += 1u64
+        }
+        band += 1u64
+    }
+    mesh
+}
+
+priv fn build_ground_mesh(basis: micro3d.Basis, light_cam: micro3d.V3, spec: sky.scene.GroundSpec) -> micro3d.Mesh {
+    let segs = GROUND_SEGMENTS
+    let mesh = micro3d.Mesh.with_capacity(segs + 1u64, segs)
+    let y = spec.ground_y.to_f32()
+    mesh.verts.push(micro3d.V3.new(0.0, y, 0.0))
+    let i: u64 = 0u64
+    while i < segs {
+        let az_deg = (i.to_f64() / segs.to_f64()) * 360.0
+        let dir = sky.scene.dir_from_alt_az(0.0, az_deg)
+        let rr = GROUND_RADIUS.to_f32()
+        mesh.verts.push(micro3d.V3.new(dir.x * rr, y, dir.z * rr))
+        i += 1u64
+    }
+    let rgb = spec.ground_rgb
+    let i: u64 = 0u64
+    while i < segs {
+        let p0 = 1u64 + i
+        let p1 = 1u64 + ((i + 1u64) % segs)
+        let v0 = mesh.verts[0u64]
+        let v1 = mesh.verts[p0]
+        let v2 = mesh.verts[p1]
+        // (centre, p1, p0) is counter-clockwise seen from above (+Y).
+        let ink = emissive_ink(basis, light_cam, v0, v2, v1, rgb, 1.0)
+        mesh.faces.push(micro3d.Face.with_ink(0u32, p1.to_u32(), p0.to_u32(), ink))
+        i += 1u64
+    }
+    mesh
+}
+
+priv fn push_ridge_ring(
+    mut mesh: micro3d.Mesh,
+    basis: micro3d.Basis,
+    light_cam: micro3d.V3,
+    pts: [sky.scene.RidgePoint],
+    radius_m: f64,
+    low: sky.scene.Rgb,
+    high: sky.scene.Rgb
+) {
+    let n = pts.len()
+    if n == 0u64 { return }
+    let base = mesh.verts.len()
+    let top_base = base + n + 1u64
+    let rr = radius_m.to_f32()
+    let c: u64 = 0u64
+    while c <= n {
+        let idx = if c == n { 0u64 } else { c }
+        let az_deg = (idx.to_f64() / n.to_f64()) * 360.0
+        let dir = sky.scene.dir_from_alt_az(0.0, az_deg)
+        let x = dir.x * rr
+        let z = dir.z * rr
+        mesh.verts.push(micro3d.V3.new(x, 0.0, z))
+        c += 1u64
+    }
+    let c: u64 = 0u64
+    while c <= n {
+        let idx = if c == n { 0u64 } else { c }
+        let az_deg = (idx.to_f64() / n.to_f64()) * 360.0
+        let elev_rad = pts[idx].elev_deg * sky.scene.DEG
+        let dir = sky.scene.dir_from_alt_az(0.0, az_deg)
+        let x = dir.x * rr
+        let z = dir.z * rr
+        let y = (radius_m * std.f64.tan(elev_rad)).to_f32()
+        mesh.verts.push(micro3d.V3.new(x, y, z))
+        c += 1u64
+    }
+    let mid = sky.scene.Rgb.new((low.r + high.r) * 0.5, (low.g + high.g) * 0.5, (low.b + high.b) * 0.5)
+    let col: u64 = 0u64
+    while col < n {
+        let a = base + col
+        let b = base + col + 1u64
+        let c = top_base + col + 1u64
+        let d = top_base + col
+        let va = mesh.verts[a]
+        let vb = mesh.verts[b]
+        let vc = mesh.verts[c]
+        let vd = mesh.verts[d]
+        let ink1 = emissive_ink(basis, light_cam, va, vb, vc, mid, 1.0)
+        mesh.faces.push(micro3d.Face.with_ink(a.to_u32(), b.to_u32(), c.to_u32(), ink1))
+        let ink2 = emissive_ink(basis, light_cam, va, vc, vd, mid, 1.0)
+        mesh.faces.push(micro3d.Face.with_ink(a.to_u32(), c.to_u32(), d.to_u32(), ink2))
+        col += 1u64
+    }
+}
+
+priv fn build_ridge_mesh(
+    basis: micro3d.Basis,
+    light_cam: micro3d.V3,
+    spec: sky.scene.GroundSpec,
+    far: [sky.scene.RidgePoint],
+    near: [sky.scene.RidgePoint]
+) -> micro3d.Mesh {
+    let verts = (far.len() + near.len()) * 2u64 + 2u64
+    let faces = (far.len() + near.len()) * 2u64
+    let mesh = micro3d.Mesh.with_capacity(verts, faces)
+    push_ridge_ring(mut mesh, basis, light_cam, far, sky.scene.ILLUSTRATIVE_RADIUS_M, spec.ridge_low, spec.ridge_high)
+    push_ridge_ring(mut mesh, basis, light_cam, near, sky.scene.NEAR_RADIUS_M, spec.near_low, spec.near_high)
+    mesh
+}
+
+/// Stage 2: tessellate all sky meshes for `inputs` (dome/ground always, ridge
+/// only when the terrain profiles are present). Each mesh's palette is
+/// pre-compensated for the light direction its frame later uses.
+pub fn build_geometry(view: sky.scene.View, inputs: SceneInputs) -> Geometry {
+    let cam = view.camera()
+    let basis = micro3d.Camera.basis(cam)
+    let lc_sky = light_cam_for(basis, sky_light_dir(basis))
+    let lc_ground = light_cam_for(basis, ground_light_dir())
+    let dome = build_dome_mesh(basis, lc_sky, inputs.render_sun_alt_deg, inputs.sun_az_deg)
+    let ground = build_ground_mesh(basis, lc_ground, inputs.ground)
+    let ridge = build_ridge_mesh(basis, lc_sky, inputs.ground, inputs.ridge_far, inputs.ridge_near)
+    Geometry { dome, ground, ridge }
+}
+
+priv fn body_included(kind: sky.scene.BodyKind, layers: sky.model.Layers) -> bool {
+    match kind {
+        .Sun => true,
+        .Moon => true,
+        .Planet(_) => layers.planets,
+        .Comet(_) => layers.comets
+    }
+}
+
+priv fn body_sphere_factor(kind: sky.scene.BodyKind) -> f64 {
+    match kind {
+        .Sun => sky.scene.SUN_SPHERE_FACTOR,
+        .Moon => sky.scene.MOON_SPHERE_FACTOR,
+        .Planet(_) => sky.scene.PLANET_SPHERE_FACTOR,
+        .Comet(_) => sky.scene.COMET_SPHERE_FACTOR
+    }
+}
+
+priv fn project_sprites(cam: micro3d.Camera, rect: geom.Rect, sprites_in: Vec<micro3d.Sprite>) -> Vec<micro3d.ScreenSprite> {
+    let count = sprites_in.len()
+    let frame = micro3d.Frame.new(cam, rect)
+    frame.push_sprites(sprites_in)
+    let out = Vec.with_capacity<micro3d.ScreenSprite>(count)
+    let dummy_tris = Vec.with_capacity<micro3d.ScreenTri>(0u64)
+    let dummy_lines = Vec.with_capacity<micro3d.ScreenLine>(0u64)
+    let _ = frame.finish(mut dummy_tris, mut out, mut dummy_lines)
+    out
+}
+
+/// Combines two frames' counters with the merged sorted triangle count.
+priv fn merge_stats(a: micro3d.FrameStats, b: micro3d.FrameStats, tris_out: u64) -> micro3d.FrameStats {
+    micro3d.FrameStats {
+        verts: a.verts + b.verts,
+        tris_in: a.tris_in + b.tris_in,
+        tris_clipped_out: a.tris_clipped_out + b.tris_clipped_out,
+        tris_culled: a.tris_culled + b.tris_culled,
+        tris_out,
+        sprites: a.sprites + b.sprites,
+        lines: a.lines + b.lines
+    }
+}
+
+/// Stage 3: project the tessellated meshes and point sprites through
+/// `micro3d.Frame` (near clip, back-face cull, painter sort). Dome + ridge and
+/// the flat ground disc use separate frames because their visible face normals
+/// point in opposite directions (the ground's +Y normal cannot be lit with the
+/// same directional light as the inward dome); their emitted triangles are
+/// merged and painter-sorted together. Constellation segments are already
+/// screen-space projections, emitted as `ScreenLine` records in emission order.
+pub fn project_frame(view: sky.scene.View, inputs: SceneInputs, geometry: Geometry) -> ScreenFrame {
+    let cam = view.camera()
+    let basis = micro3d.Camera.basis(cam)
+    let rect = geom.Rect.new(0.0, 0.0, view.width, view.height)
+
+    let sky_cap = DOME_AZ_SEGMENTS * DOME_ALT_BANDS + RIDGE_AZ_COUNT * 4u64
+    let sky_raw = Vec.with_capacity<micro3d.ScreenTri>(sky_cap)
+    let sky_frame = micro3d.Frame.new(cam, rect)
+    sky_frame.set_light(sky_light_dir(basis))
+    sky_frame.set_cull(micro3d.CullMode.Back)
+    sky_frame.push_mesh(geometry.dome)
+    if geometry.ridge.faces.len() > 0u64 {
+        sky_frame.push_mesh(geometry.ridge)
+    }
+    let sky_dummy_sprites = Vec.with_capacity<micro3d.ScreenSprite>(0u64)
+    let sky_dummy_lines = Vec.with_capacity<micro3d.ScreenLine>(0u64)
+    let sky_stats = sky_frame.finish(mut sky_raw, mut sky_dummy_sprites, mut sky_dummy_lines)
+
+    let ground_raw = Vec.with_capacity<micro3d.ScreenTri>(GROUND_SEGMENTS)
+    let ground_frame = micro3d.Frame.new(cam, rect)
+    ground_frame.set_light(ground_light_dir())
+    ground_frame.set_cull(micro3d.CullMode.Back)
+    ground_frame.push_mesh(geometry.ground)
+    let ground_dummy_sprites = Vec.with_capacity<micro3d.ScreenSprite>(0u64)
+    let ground_dummy_lines = Vec.with_capacity<micro3d.ScreenLine>(0u64)
+    let ground_stats = ground_frame.finish(mut ground_raw, mut ground_dummy_sprites, mut ground_dummy_lines)
+
+    let merged_count = sky_raw.len() + ground_raw.len()
+    let unsorted = Vec.with_capacity<micro3d.ScreenTri>(merged_count)
+    for t in sky_raw { unsorted.push(t) }
+    for t in ground_raw { unsorted.push(t) }
+    let sky_tris = Vec.with_capacity<micro3d.ScreenTri>(merged_count)
+    let seq: u32 = 0u32
+    for t in unsorted {
+        sky_tris.push(micro3d.ScreenTri { a: t.a, b: t.b, c: t.c, ink: t.ink, depth: t.depth, seq })
+        seq += 1u32
+    }
+    micro3d.painter_sort(mut sky_tris)
+    let mesh_stats = merge_stats(sky_stats, ground_stats, sky_tris.len())
+
+    let star_in = Vec.with_capacity<micro3d.Sprite>(inputs.stars.len())
+    for s in inputs.stars {
+        let dir = sky.scene.dir_from_alt_az(s.alt_deg, s.az_deg)
+        let r = sky.scene.STAR_SPHERE_RADIUS.to_f32()
+        star_in.push(micro3d.Sprite {
+            pos: micro3d.V3.new(dir.x * r, dir.y * r, dir.z * r),
+            radius_px: s.radius_px,
+            ink: ink_from_rgb(s.rgb, s.bright)
+        })
+    }
+    let star_count = star_in.len()
+    let stars = project_sprites(cam, rect, star_in)
+
+    let body_in = Vec.with_capacity<micro3d.Sprite>(inputs.bodies.len())
+    for b in inputs.bodies {
+        if !b.visible { continue }
+        if !body_included(b.kind, inputs.layers) { continue }
+        let factor = body_sphere_factor(b.kind)
+        let dir = sky.scene.dir_from_alt_az(b.alt_deg, b.az_deg)
+        let r = (sky.scene.SKY_RADIUS * factor).to_f32()
+        body_in.push(micro3d.Sprite {
+            pos: micro3d.V3.new(dir.x * r, dir.y * r, dir.z * r),
+            radius_px: b.radius_px,
+            ink: ink_from_rgb(b.rgb, b.bright)
+        })
+    }
+    let body_count = body_in.len()
+    let bodies = project_sprites(cam, rect, body_in)
+
+    let lines = Vec.with_capacity<micro3d.ScreenLine>(inputs.lines.len())
+    let line_ink = ink_from_rgb(line_color(), LINE_ALPHA)
+    let li: u32 = 0u32
+    for seg in inputs.lines {
+        lines.push(micro3d.ScreenLine {
+            a: micro3d.P2.new(seg.ax.to_f32(), seg.ay.to_f32()),
+            b: micro3d.P2.new(seg.bx.to_f32(), seg.by.to_f32()),
+            depth: ((seg.a_depth + seg.b_depth) * 0.5).to_f32(),
+            ink: line_ink,
+            seq: li
+        })
+        li += 1u32
+    }
+
+    ScreenFrame {
+        layers: inputs.layers,
+        sun_alt_deg: inputs.sun_alt_deg,
+        render_sun_alt_deg: inputs.render_sun_alt_deg,
+        dome_faces: geometry.dome.faces.len(),
+        ground_faces: geometry.ground.faces.len(),
+        ridge_faces: geometry.ridge.faces.len(),
+        sky_stats: mesh_stats,
+        sky_tris,
+        stars_in: star_count,
+        stars,
+        bodies_in: body_count,
+        bodies,
+        lines
+    }
+}
+
+/// Marks all three edges of a mesh triangle sharp (exact top-left shared-edge
+/// coverage) so adjacent dome/ground/ridge triangles do not blend twice or
+/// leave background-coloured hairline seams along shared edges.
+priv fn with_sharp_edges(t: ui.engine.TriInst) -> ui.engine.TriInst {
+    let m = std.simd.u32x4.to_array(t.meta)
+    let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    ui.engine.TriInst {
+        a: t.a,
+        b: t.b,
+        c: t.c,
+        ink_a: t.ink_a,
+        ink_b: t.ink_b,
+        ink_c: t.ink_c,
+        meta: std.simd.u32x4.from_array([m[0u64], m[1u64] | sharp, m[2u64], m[3u64]])
+    }
+}
+
+/// Stage 4: convert screen records with `ui3d` and concatenate them in paint
+/// order (meshes, stars, constellation lines, bodies). Mesh triangles get the
+/// three sharp-edge bits so shared mesh edges cover exactly once (no seams).
+pub fn convert_frame(screen: ScreenFrame) -> FrameBuild {
+    let sky_conv = ui3d.convert_tris(screen.sky_tris)
+    let star_conv = ui3d.convert_sprites(screen.stars, STAR_SPRITE_SEGMENTS)
+    let line_conv = ui3d.convert_lines(screen.lines, LINE_WIDTH_PX)
+    let body_conv = ui3d.convert_sprites(screen.bodies, BODY_SPRITE_SEGMENTS)
+    let total = sky_conv.len() + star_conv.len() + line_conv.len() + body_conv.len()
+    let out = Vec.with_capacity<ui.engine.TriInst>(total)
+    for t in sky_conv { out.push(with_sharp_edges(t)) }
+    for t in star_conv { out.push(t) }
+    for t in line_conv { out.push(t) }
+    for t in body_conv { out.push(t) }
+    let stats = RenderStats {
+        dome_faces: screen.dome_faces,
+        ground_faces: screen.ground_faces,
+        ridge_faces: screen.ridge_faces,
+        sky_verts: screen.sky_stats.verts,
+        sky_tris_in: screen.sky_stats.tris_in,
+        sky_tris_clipped_out: screen.sky_stats.tris_clipped_out,
+        sky_tris_culled: screen.sky_stats.tris_culled,
+        sky_screen_tris: screen.sky_stats.tris_out,
+        star_sprites: screen.stars_in,
+        star_tris: star_conv.len(),
+        body_sprites: screen.bodies_in,
+        body_tris: body_conv.len(),
+        line_segments: screen.lines.len(),
+        line_tris: line_conv.len(),
+        total_tris: total
+    }
+    FrameBuild {
+        tris: out,
+        stats,
+        sun_alt_deg: screen.sun_alt_deg,
+        render_sun_alt_deg: screen.render_sun_alt_deg
+    }
+}
+
+/// Full pure pipeline for one frame: scene inputs → meshes → projection →
+/// pkg/ui triangle instances. No window or I/O required.
+pub fn build_frame(state: sky.model.State, view: sky.scene.View, assets: Assets, layers: sky.model.Layers) -> FrameBuild {
+    let inputs = build_scene(state, view, assets, layers)
+    let geometry = build_geometry(view, inputs)
+    let screen = project_frame(view, inputs, geometry)
+    convert_frame(screen)
+}
+
+/// Order-sensitive FNV-1a-style checksum over every triangle's screen
+/// positions, meta word and first-vertex ink bits. Deterministic: two builds
+/// of the same inputs produce the same value.
+@overflow(wrap)
+pub fn tri_checksum(tris: [ui.engine.TriInst]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for t in tris {
+        let pa = std.simd.f32x2.to_array(t.a)
+        let pb = std.simd.f32x2.to_array(t.b)
+        let pc = std.simd.f32x2.to_array(t.c)
+        let meta = std.simd.u32x4.to_array(t.meta)
+        let ink = std.simd.f16x4.to_array(t.ink_a)
+        let coords: [f32; 6] = [pa[0u64], pa[1u64], pb[0u64], pb[1u64], pc[0u64], pc[1u64]]
+        for x in coords {
+            h = (h ^ std.f32.to_bits(x).to_u64()) * 1099511628211u64
+        }
+        for w in meta {
+            h = (h ^ w.to_u64()) * 1099511628211u64
+        }
+        for x in ink {
+            h = (h ^ std.f16.to_bits(x).to_u64()) * 1099511628211u64
+        }
+    }
+    h
+}

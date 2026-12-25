@@ -1,0 +1,256 @@
+/// sky.app entry, window wiring, deterministic QA capture and CPU bench.
+///
+/// Modes (environment driven):
+///   default                  open a 1280×880 `pkg/ui` window showing the sky
+///                            (ui.app.run; closes normally)
+///   SKY_CAPTURE_PNG=<path>   open a 1280×880 headless surface (`SurfaceMode.Headless
+///                            { scale: Scale1x }`), render one frame, save a PNG
+///                            via `golden.capture_png`, exit 0/2/3
+///                            optional: SKY_CAPTURE_JD=<jd>, SKY_CAPTURE_SIZE=WxH
+///   SKY_BENCH=1              run the 41-iteration CPU bench for the day and night
+///                            Chicago scenes and print per-stage medians/means
+///                            optional: SKY_BENCH_ITERS=<n>
+///   SKY_JD=<jd>              instant for the interactive window
+///   SKY_ASSETS_DIR=<dir>     asset directory (default `data/assets`)
+namespace sky.app
+
+/// Fixed instant for the daytime Chicago capture: 2026-06-21T18:00Z.
+pub const DEFAULT_JD: f64 = 2461213.25
+/// Fixed instant for the night-time Chicago capture: 2026-12-21T06:00Z.
+pub const NIGHT_JD: f64 = 2461395.75
+pub const DEFAULT_WIDTH: f32 = 1280.0
+pub const DEFAULT_HEIGHT: f32 = 880.0
+pub const BENCH_WIDTH: f64 = 1280.0
+pub const BENCH_HEIGHT: f64 = 880.0
+pub const DEFAULT_BENCH_ITERS: u64 = 41u64
+
+/// Message type for the Phase-2 window (no HUD controls yet).
+@derive(Copy, Eq)
+pub enum Msg {
+    Noop
+}
+
+/// Owned app state: the pure model state plus loaded assets and window size.
+pub struct AppState {
+    pub state: sky.model.State
+    pub assets: Assets
+    pub width: f32
+    pub height: f32
+}
+
+priv fn print_out(line: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(line)) ?? ())
+}
+
+/// Draws the sky triangles into a full-viewport container so `TriInst`
+/// coordinates (viewport pixels) map 1:1 to window content pixels.
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let view = view_for(s.state, vp.w.to_f64(), vp.h.to_f64())
+    let fb = build_frame(s.state, view, s.assets, s.state.layers)
+    let bg = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.zero() })
+    v.col("sky", ui.Box { style: st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        ui3d.submit_tris(mut v, fb.tris.view_of())
+    }
+}
+
+/// Update function: no interactive controls in Phase 2.
+pub fn on_app(mut s: AppState, move m: Msg, mut cmds: ui.Cmds<Msg>) {
+    let _ = s
+    let _ = cmds
+    match move m {
+        .Noop => ()
+    }
+}
+
+// ---------------------------------------------------------------- env parsing
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name) {
+        .Some(v) => v,
+        .None => fallback.clone()
+    }
+}
+
+priv fn parse_f64_or(text: str, fallback: f64) -> f64 {
+    try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => fallback }
+}
+
+priv fn parse_u64_or(text: str, fallback: u64) -> u64 {
+    try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } => fallback
+        std.Overflow { .. } => fallback
+    }
+}
+
+priv fn parse_size(text: str) -> (f32, f32) {
+    let parts = std.text.split(text, "x")
+    if parts.len() != 2u64 { return (DEFAULT_WIDTH, DEFAULT_HEIGHT) }
+    let w = parse_u64_or(parts[0u64], 0u64)
+    let h = parse_u64_or(parts[1u64], 0u64)
+    if w < 320u64 || h < 320u64 || w > 4096u64 || h > 4096u64 {
+        return (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+    }
+    (w.to_f32(), h.to_f32())
+}
+
+priv fn try_load(dir: str) -> Option<Assets> needs { std.sys.Fs } {
+    try { .Some(load_assets(dir)?) } catch { _ => .None }
+}
+
+// ---------------------------------------------------------------- capture
+
+/// Opens a headless `Scale1x` surface (backing pixels == logical points ==
+/// capture PNG pixels), renders one frame through the standard Scene/Window
+/// path, and saves it with `golden.capture_png`.
+priv fn capture_once(path: str, jd: f64, w: f32, h: f32, move assets: Assets) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let sh = ui.Window.open(w, h, "Skies Above capture", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        print_out("sky.app: headless window failed to open\n")
+        return 2u8
+    }
+    defer sh.close()
+    let state = sky.model.State.default(jd)
+    let app = AppState { state, assets, width: w, height: h }
+    let scene = ui.Scene.open<Msg>(64u64, w, h)
+    scene.prefer(ui.MotionPref.Instant)
+    let kind = scene.step_with(app, mut sh, ui.OutlineText {}, draw_app)
+    let _ = ui.Window.present(mut sh, mut scene, kind, true)
+    let ok = golden.capture_png(sh, path)
+    if !ok {
+        print_out("sky.app: capture_png failed for ${path}\n")
+        return 3u8
+    }
+    print_out("sky.app: captured ${path} (${w.to_u32()}x${h.to_u32()} px, jd ${jd}, headless)\n")
+    0u8
+}
+
+// ---------------------------------------------------------------- interactive
+
+priv fn run_interactive(jd: f64, w: f32, h: f32, move assets: Assets) -> u8 needs { ui.WindowHost } {
+    let state = sky.model.State.default(jd)
+    let app = AppState { state, assets, width: w, height: h }
+    ui.app.run<AppState, Msg>("Skies Above", w, h, move app, draw_app, on_app)
+}
+
+// ---------------------------------------------------------------- bench
+
+priv fn pad3(n: u64) -> str {
+    if n < 10u64 { "00${n}" } else if n < 100u64 { "0${n}" } else { "${n}" }
+}
+
+priv fn ms_text(ns: f64) -> str {
+    let us = std.f64.round(ns / 1000.0).to_u64()
+    "${us / 1000u64}.${pad3(us % 1000u64)}"
+}
+
+priv fn median_ns(mut xs: Vec<u64>) -> f64 {
+    let n = xs.len()
+    if n == 0u64 { return 0.0 }
+    xs.sort()
+    if (n % 2u64) == 1u64 {
+        return xs[n / 2u64].to_f64()
+    }
+    (xs[n / 2u64 - 1u64].to_f64() + xs[n / 2u64].to_f64()) * 0.5
+}
+
+priv fn mean_ns(xs: Vec<u64>) -> f64 {
+    let n = xs.len()
+    if n == 0u64 { return 0.0 }
+    let sum: u64 = 0u64
+    for x in xs { sum += x }
+    sum.to_f64() / n.to_f64()
+}
+
+priv fn bench_case(label: str, jd: f64, assets: Assets, iters: u64) needs { std.sys.Stdio } {
+    let state = sky.model.State.default(jd)
+    let view = view_for(state, BENCH_WIDTH, BENCH_HEIGHT)
+    let layers = state.layers
+    // Warm up code paths and allocator.
+    let warm: u64 = 0u64
+    while warm < 5u64 {
+        let fb = build_frame(state, view, assets, layers)
+        let _ = tri_checksum(fb.tris)
+        warm += 1u64
+    }
+    let scene_s = Vec.with_capacity<u64>(iters)
+    let geom_s = Vec.with_capacity<u64>(iters)
+    let proj_s = Vec.with_capacity<u64>(iters)
+    let conv_s = Vec.with_capacity<u64>(iters)
+    let total_s = Vec.with_capacity<u64>(iters)
+    let last_stats: Option<RenderStats> = .None
+    let sun_alt: f64 = 0.0
+    let sum_check: u64 = 0u64
+    let i: u64 = 0u64
+    while i < iters {
+        let t0 = std.perf.now_ns()
+        let inputs = build_scene(state, view, assets, layers)
+        let t1 = std.perf.now_ns()
+        let geometry = build_geometry(view, inputs)
+        let t2 = std.perf.now_ns()
+        let screen = project_frame(view, inputs, geometry)
+        let t3 = std.perf.now_ns()
+        let fb = convert_frame(screen)
+        let t4 = std.perf.now_ns()
+        scene_s.push(t1 - t0)
+        geom_s.push(t2 - t1)
+        proj_s.push(t3 - t2)
+        conv_s.push(t4 - t3)
+        total_s.push(t4 - t0)
+        sum_check = sum_check.wrapping_add(tri_checksum(fb.tris))
+        last_stats = .Some(fb.stats.clone())
+        sun_alt = fb.sun_alt_deg
+        i += 1u64
+    }
+    let scene_mean = mean_ns(scene_s)
+    let geom_mean = mean_ns(geom_s)
+    let proj_mean = mean_ns(proj_s)
+    let conv_mean = mean_ns(conv_s)
+    let total_mean = mean_ns(total_s)
+    let _ = sum_check
+    print_out("${label} sun_alt_deg=${sun_alt}\n")
+    print_out("${label} median: scene=${ms_text(median_ns(mut scene_s))} ms geometry=${ms_text(median_ns(mut geom_s))} ms project=${ms_text(median_ns(mut proj_s))} ms convert=${ms_text(median_ns(mut conv_s))} ms total=${ms_text(median_ns(mut total_s))} ms\n")
+    print_out("${label} mean: scene=${ms_text(scene_mean)} ms geometry=${ms_text(geom_mean)} ms project=${ms_text(proj_mean)} ms convert=${ms_text(conv_mean)} ms total=${ms_text(total_mean)} ms\n")
+    match last_stats {
+        .Some(st) => print_out("${label} counts: total_tris=${st.total_tris} sky_screen_tris=${st.sky_screen_tris} dome_faces=${st.dome_faces} ground_faces=${st.ground_faces} ridge_faces=${st.ridge_faces} star_sprites=${st.star_sprites} star_tris=${st.star_tris} body_sprites=${st.body_sprites} body_tris=${st.body_tris} line_segments=${st.line_segments} line_tris=${st.line_tris} sky_tris_in=${st.sky_tris_in} sky_tris_clipped_out=${st.sky_tris_clipped_out} sky_tris_culled=${st.sky_tris_culled} sky_verts=${st.sky_verts}\n"),
+        .None => ()
+    }
+}
+
+priv fn run_bench(assets: Assets, iters: u64) needs { std.sys.Stdio } {
+    let n = if iters == 0u64 { DEFAULT_BENCH_ITERS } else { iters }
+    bench_case("day", DEFAULT_JD, assets, n)
+    bench_case("night", NIGHT_JD, assets, n)
+}
+
+// ---------------------------------------------------------------- main
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let assets_dir = env_or("SKY_ASSETS_DIR", "data/assets")
+    let assets = match try_load(assets_dir) {
+        .Some(a) => a,
+        .None => {
+            print_out("sky.app: cannot load assets from ${assets_dir}\n")
+            return 1u8
+        }
+    }
+    if std.sys.Env.var_non_empty("SKY_BENCH") is .Some(_) {
+        let iters = parse_u64_or(env_or("SKY_BENCH_ITERS", "41"), DEFAULT_BENCH_ITERS)
+        run_bench(assets, iters)
+        return 0u8
+    }
+    if std.sys.Env.var_non_empty("SKY_CAPTURE_PNG") is .Some(path) {
+        let jd = parse_f64_or(env_or("SKY_CAPTURE_JD", "2461213.25"), DEFAULT_JD)
+        let (w, h) = parse_size(env_or("SKY_CAPTURE_SIZE", "1280x880"))
+        let rc = provide { ui.WindowHost } {
+            capture_once(path, jd, w, h, move assets)
+        }
+        return rc
+    }
+    let jd = parse_f64_or(env_or("SKY_JD", "2461213.25"), DEFAULT_JD)
+    let rc = provide { ui.WindowHost } {
+        run_interactive(jd, DEFAULT_WIDTH, DEFAULT_HEIGHT, move assets)
+    }
+    rc
+}
