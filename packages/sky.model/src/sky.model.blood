@@ -1,4 +1,376 @@
-/// sky.model — placeholder; replaced by the phase builder.
+/// sky.model — pure observer/view/time state for the Skies Above app.
+///
+/// No services, no I/O, no renderer types. The draw-layer flags live in
+/// `Layers` and never participate in any astronomy computation: they are
+/// switches of what is drawn, not of what the sky says.
 namespace sky.model
 
-pub fn placeholder() -> i64 { 0 }
+// ---------------------------------------------------------------- observers
+
+/// An observer location: display name, WGS84 coordinates in degrees, and the
+/// IANA zone kept as data for local display (unused in astronomy).
+pub struct Observer {
+    pub name: str
+    pub lat_deg: f64
+    pub lon_deg: f64
+    pub zone: str
+}
+
+/// Geographic point for astronomy/scene calls.
+pub fn Observer.lat_lon(o: Observer) -> geodesy.LatLon {
+    geodesy.LatLon.new(o.lat_deg, o.lon_deg)
+}
+
+/// The ten location presets, copied verbatim from `index.html` `#lPreset`
+/// options in the reference app (Chicago first, South Pole last).
+pub fn presets() -> Vec<Observer> {
+    let out = Vec.with_capacity<Observer>(10)
+    out.push(Observer { name: "Chicago", lat_deg: 41.8781, lon_deg: -87.6298, zone: "America/Chicago" })
+    out.push(Observer { name: "London", lat_deg: 51.5074, lon_deg: -0.1278, zone: "Europe/London" })
+    out.push(Observer { name: "New York", lat_deg: 40.7128, lon_deg: -74.006, zone: "America/New_York" })
+    out.push(Observer { name: "Tokyo", lat_deg: 35.6762, lon_deg: 139.6503, zone: "Asia/Tokyo" })
+    out.push(Observer { name: "Sydney", lat_deg: -33.8688, lon_deg: 151.2093, zone: "Australia/Sydney" })
+    out.push(Observer { name: "São Paulo", lat_deg: -23.5505, lon_deg: -46.6333, zone: "America/Sao_Paulo" })
+    out.push(Observer { name: "Reykjavík", lat_deg: 64.1466, lon_deg: -21.9426, zone: "Atlantic/Reykjavik" })
+    out.push(Observer { name: "Nairobi", lat_deg: -1.2921, lon_deg: 36.8219, zone: "Africa/Nairobi" })
+    out.push(Observer { name: "Tromsø", lat_deg: 69.6492, lon_deg: 18.9553, zone: "Europe/Oslo" })
+    out.push(Observer { name: "South Pole", lat_deg: -89.9816, lon_deg: -0.0, zone: "Antarctica/South_Pole" })
+    out
+}
+
+/// Preset by index (`presets()[i]`), or `.None` past the end.
+pub fn preset(i: u64) -> Option<Observer> {
+    presets().get_cloned(i)
+}
+
+// ---------------------------------------------------------------- layers
+
+/// One of the eight draw-layer switches in scope (web/native `ViewFlags`
+/// subset: GRID/MILKY WAY/ART/GALAXIES are dropped).
+@derive(Copy, Eq)
+pub enum Layer {
+    Lines,
+    Names,
+    Planets,
+    Comets,
+    Daylight,
+    Terrain,
+    Osm,
+    Horizon
+}
+
+/// Draw-layer switches. Defaults match the reference app: every layer on
+/// except OSM buildings and the real horizon, which start off.
+@derive(Copy, Eq)
+pub struct Layers {
+    pub lines: bool
+    pub names: bool
+    pub planets: bool
+    pub comets: bool
+    pub daylight: bool
+    pub terrain: bool
+    pub osm: bool
+    pub horizon: bool
+}
+
+pub fn Layers.default() -> Layers {
+    Layers {
+        lines: true,
+        names: true,
+        planets: true,
+        comets: true,
+        daylight: true,
+        terrain: true,
+        osm: false,
+        horizon: false
+    }
+}
+
+/// Whether a layer is currently on.
+pub fn Layers.is_on(l: Layers, layer: Layer) -> bool {
+    match layer {
+        .Lines => l.lines,
+        .Names => l.names,
+        .Planets => l.planets,
+        .Comets => l.comets,
+        .Daylight => l.daylight,
+        .Terrain => l.terrain,
+        .Osm => l.osm,
+        .Horizon => l.horizon
+    }
+}
+
+/// Copy of `l` with `layer` set to `on`.
+pub fn Layers.with(l: Layers, layer: Layer, on: bool) -> Layers {
+    match layer {
+        .Lines => Layers { lines: on, ..l },
+        .Names => Layers { names: on, ..l },
+        .Planets => Layers { planets: on, ..l },
+        .Comets => Layers { comets: on, ..l },
+        .Daylight => Layers { daylight: on, ..l },
+        .Terrain => Layers { terrain: on, ..l },
+        .Osm => Layers { osm: on, ..l },
+        .Horizon => Layers { horizon: on, ..l }
+    }
+}
+
+/// Copy of `l` with `layer` flipped.
+pub fn Layers.toggled(l: Layers, layer: Layer) -> Layers {
+    l.with(layer, !l.is_on(layer))
+}
+
+// ---------------------------------------------------------------- look
+
+/// Facing direction: azimuth `yaw_deg` (0 = north, clockwise, wrapped into
+/// `[0, 360)`) and look altitude `pitch_deg` above the horizon.
+@derive(Copy, Eq)
+pub struct Look {
+    pub yaw_deg: f64
+    pub pitch_deg: f64
+}
+
+/// Pitch limits ported from the reference viewer drag/setFacing clamp
+/// (`PITCH_MIN = -0.30` rad, `PITCH_MAX = 1.5533` rad, native viewer).
+pub const PITCH_MIN_DEG: f64 = -17.188733853924695
+/// Upper pitch clamp in degrees (`1.5533` rad ≈ 89.0°).
+pub const PITCH_MAX_DEG: f64 = 88.99753431767077
+/// Opening camera: yaw 0 (north), pitch `0.46` rad (26.36°).
+pub const LOOK_DEFAULT_PITCH_DEG: f64 = 26.35605857601787
+
+/// Normalise a look: yaw wrapped into `[0, 360)`, pitch clamped to the
+/// viewer's drag limits.
+pub fn normalize_look(l: Look) -> Look {
+    let y = ((l.yaw_deg % 360.0) + 360.0) % 360.0
+    Look { yaw_deg: y, pitch_deg: geom.clamp(l.pitch_deg, PITCH_MIN_DEG, PITCH_MAX_DEG) }
+}
+
+pub fn Look.new(yaw_deg: f64, pitch_deg: f64) -> Look {
+    normalize_look(Look { yaw_deg: yaw_deg, pitch_deg: pitch_deg })
+}
+
+/// Default look (reference opening view).
+pub fn Look.default() -> Look {
+    Look { yaw_deg: 0.0, pitch_deg: LOOK_DEFAULT_PITCH_DEG }
+}
+
+/// Drag delta in degrees; result is normalised/clamped.
+pub fn pan_look(look: Look, dyaw_deg: f64, dpitch_deg: f64) -> Look {
+    normalize_look(Look { yaw_deg: look.yaw_deg + dyaw_deg, pitch_deg: look.pitch_deg + dpitch_deg })
+}
+
+/// Turn to a compass heading (the N/E/S/W chips pass 0/90/180/270), keeping
+/// the current pitch clamped.
+pub fn snap_heading(look: Look, heading_deg: f64) -> Look {
+    normalize_look(Look { yaw_deg: heading_deg, pitch_deg: look.pitch_deg })
+}
+
+/// Cardinal snap headings as data: N/E/S/W = 0/90/180/270.
+pub const CARDINALS: [f64; 4] = [0.0, 90.0, 180.0, 270.0]
+
+// ---------------------------------------------------------------- time
+
+/// Playback speeds offered by the time bar (`data-s` 1 / 60 / 600).
+pub const SPEED_1X: f64 = 1.0
+pub const SPEED_60X: f64 = 60.0
+pub const SPEED_600X: f64 = 600.0
+
+/// Time state: Julian day (UTC), whether playback runs, and the speed
+/// multiplier.
+@derive(Copy, Eq)
+pub struct SkyTime {
+    pub jd: f64
+    pub playing: bool
+    pub speed: f64
+}
+
+/// Default time state at `jd`: playing at 1×.
+pub fn SkyTime.default(jd: f64) -> SkyTime {
+    SkyTime { jd: jd, playing: true, speed: SPEED_1X }
+}
+
+/// Advancing the clock by `dt_real_s` real seconds: while playing the JD moves
+/// by `dt * speed / 86400`; paused, nothing changes.
+pub fn advance(t: SkyTime, dt_real_s: f64) -> SkyTime {
+    if !t.playing {
+        return t
+    }
+    SkyTime { jd: t.jd + dt_real_s * t.speed / 86400.0, ..t }
+}
+
+/// Set the instant, keeping playback state.
+pub fn set_jd(t: SkyTime, jd: f64) -> SkyTime {
+    SkyTime { jd: jd, ..t }
+}
+
+/// Set the speed if it is one of 1× / 60× / 600×; otherwise unchanged.
+pub fn set_speed(t: SkyTime, speed: f64) -> SkyTime {
+    if speed == SPEED_1X || speed == SPEED_60X || speed == SPEED_600X {
+        return SkyTime { speed: speed, ..t }
+    }
+    t
+}
+
+/// Unix epoch milliseconds (UTC) → Julian day (delegates to `astro`).
+pub fn jd_from_unix_ms(ms: f64) -> f64 {
+    astro.jd_from_unix_ms(ms)
+}
+
+/// Julian day → Unix epoch milliseconds (UTC).
+pub fn unix_ms_from_jd(jd: f64) -> f64 {
+    astro.unix_ms_from_jd(jd)
+}
+
+/// Current instant from a Unix millisecond clock reading.
+pub fn now_jd(unix_ms: f64) -> f64 {
+    astro.jd_from_unix_ms(unix_ms)
+}
+
+// ---------------------------------------------------------------- formatting
+
+priv fn padded(n: i64, width: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    let i = digits.len()
+    while i < width {
+        std.text.push(mut out, "0")
+        i += 1
+    }
+    std.text.push(mut out, digits)
+    out
+}
+
+priv fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z1 = z + 719468
+    let era = if z1 >= 0 { z1 / 146097 } else { (z1 - 146096) / 146097 }
+    let doe = z1 - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + if mp < 10 { 3 } else { -9 }
+    (y + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+priv fn utc_parts(jd: f64) -> (i64, i64, i64, i64, i64, i64) {
+    let ms = astro.unix_ms_from_jd(jd)
+    let total_s = std.f64.floor(ms / 1000.0).to_i64()
+    let days = std.f64.floor((total_s.to_f64()) / 86400.0).to_i64()
+    let secs = total_s - days * 86400
+    let (y, mo, d) = civil_from_days(days)
+    (y, mo, d, secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+/// UTC wall-clock text, `YYYY-MM-DD HH:MM UTC` — the pure UTC part of the
+/// reference `localStamp` (local-zone formatting is left to the app via
+/// `std`/`tz`, since IANA rules are not pure model data).
+pub fn when_utc(jd: f64) -> str {
+    let (y, mo, d, hh, mm, _) = utc_parts(jd)
+    "$y-${padded(mo, 2)}-${padded(d, 2)} ${padded(hh, 2)}:${padded(mm, 2)} UTC"
+}
+
+/// `HH:MM` UTC text.
+pub fn utc_hhmm(jd: f64) -> str {
+    let (_, _, _, hh, mm, _) = utc_parts(jd)
+    "${padded(hh, 2)}:${padded(mm, 2)}"
+}
+
+priv fn fixed4(x: f64) -> str {
+    let neg = x < 0.0
+    let ax = if neg { -x } else { x }
+    let scaled = std.f64.round(ax * 10000.0).to_i64()
+    let whole = scaled / 10000
+    let frac = scaled % 10000
+    let sign = if neg { "-" } else { "" }
+    "$sign$whole.${padded(frac, 4)}"
+}
+
+/// Julian-day label matching the reference `tJd`: `JD 2461120.0000 · 12:00 UTC`.
+pub fn jd_label(jd: f64) -> str {
+    "JD ${fixed4(jd)} · ${utc_hhmm(jd)} UTC"
+}
+
+// ---------------------------------------------------------------- state
+
+/// Application state: observer, look, time and draw layers.
+pub struct State {
+    pub observer: Observer
+    pub look: Look
+    pub time: SkyTime
+    pub layers: Layers
+}
+
+/// Default state at `jd`: Chicago, default look, playing 1×, default layers.
+pub fn State.default(jd: f64) -> State {
+    State {
+        observer: presets()[0].clone(),
+        look: Look.default(),
+        time: SkyTime.default(jd),
+        layers: Layers.default()
+    }
+}
+
+pub fn State.new(move observer: Observer, look: Look, time: SkyTime, layers: Layers) -> State {
+    State { observer: observer, look: look, time: time, layers: layers }
+}
+
+/// All state transitions, as data.
+pub enum Action {
+    SetObserver(Observer)
+    SetLook(f64, f64)
+    PanLook(f64, f64)
+    SnapHeading(f64)
+    SetJd(f64)
+    ToggleLayer(Layer)
+    TogglePlaying
+    SetSpeed(f64)
+    SetNow(f64)
+    Tick(f64)
+}
+
+/// Pure reducer. Consumes the state and action and returns the next state.
+/// Layer actions touch only `layers`; astronomy inputs (observer, time, look)
+/// are untouched by them.
+pub fn reduce(move state: State, move action: Action) -> State {
+    match move action {
+        .SetObserver(o) => State { observer: o, look: state.look, time: state.time, layers: state.layers },
+        .SetLook(y, p) => State { observer: state.observer, look: Look.new(y, p), time: state.time, layers: state.layers },
+        .PanLook(dy, dp) => State { observer: state.observer, look: pan_look(state.look, dy, dp), time: state.time, layers: state.layers },
+        .SnapHeading(h) => State { observer: state.observer, look: snap_heading(state.look, h), time: state.time, layers: state.layers },
+        .SetJd(jd) => State { observer: state.observer, look: state.look, time: set_jd(state.time, jd), layers: state.layers },
+        .ToggleLayer(layer) => State { observer: state.observer, look: state.look, time: state.time, layers: state.layers.toggled(layer) },
+        .TogglePlaying => State {
+            observer: state.observer,
+            look: state.look,
+            time: SkyTime { playing: !state.time.playing, ..state.time },
+            layers: state.layers
+        },
+        .SetSpeed(speed) => State { observer: state.observer, look: state.look, time: set_speed(state.time, speed), layers: state.layers },
+        .SetNow(ms) => State { observer: state.observer, look: state.look, time: set_jd(state.time, now_jd(ms)), layers: state.layers },
+        .Tick(dt) => State { observer: state.observer, look: state.look, time: advance(state.time, dt), layers: state.layers }
+    }
+}
+
+// ---------------------------------------------------------------- saved places
+
+/// Persisted place record (the local saved-places store schema), JSON
+/// round-trippable through `std.json.encode` / `std.json.decode`.
+@derive(Eq, std.Json)
+pub struct SavedPlace {
+    pub name: str
+    pub lat_deg: f64
+    pub lon_deg: f64
+    pub zone: str
+}
+
+pub fn SavedPlace.new(name: str, lat_deg: f64, lon_deg: f64, zone: str) -> SavedPlace {
+    SavedPlace { name: name.clone(), lat_deg: lat_deg, lon_deg: lon_deg, zone: zone.clone() }
+}
+
+pub fn SavedPlace.from_observer(o: Observer) -> SavedPlace {
+    SavedPlace { name: o.name.clone(), lat_deg: o.lat_deg, lon_deg: o.lon_deg, zone: o.zone.clone() }
+}
+
+pub fn SavedPlace.to_observer(p: SavedPlace) -> Observer {
+    Observer { name: p.name.clone(), lat_deg: p.lat_deg, lon_deg: p.lon_deg, zone: p.zone.clone() }
+}

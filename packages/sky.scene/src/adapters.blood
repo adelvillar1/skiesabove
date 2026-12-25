@@ -1,0 +1,71 @@
+/// Renderer adapters: neutral `osmgeo.Geometry` and `dem.Mesh` into
+/// `micro3d.Mesh` (f32 world vertices on the sky/horizon frame).
+namespace sky.scene
+
+/// Convert an `osmgeo.Geometry` (f64 world metres: x east, y up, z south)
+/// into a `micro3d.Mesh` (f32). Vertex count is preserved; every triangle
+/// becomes a `micro3d.Face` whose ink is looked up from the caller's palette
+/// by `Tri.tint` (modulo palette length). An empty palette yields opaque white
+/// faces. Triangle order is preserved.
+pub fn osm_to_mesh(g: osmgeo.Geometry, palette: [micro3d.Ink]) -> micro3d.Mesh {
+    let mesh = micro3d.Mesh.with_capacity(g.verts.len(), g.tris.len())
+    for v in g.verts {
+        mesh.verts.push(micro3d.V3.new(v.x.to_f32(), v.y.to_f32(), v.z.to_f32()))
+    }
+    let plen = palette.len()
+    for t in g.tris {
+        let ink = if plen > 0 {
+            palette[(t.tint.to_u64()) % plen]
+        } else {
+            micro3d.Ink.white()
+        }
+        mesh.faces.push(micro3d.Face.with_ink(t.a, t.b, t.c, ink))
+    }
+    mesh
+}
+
+/// Convert a `dem.Mesh` (f64 world metres: x east, y up, z south, `tris` as
+/// triples of vertex indices) into a `micro3d.Mesh` with no per-face ink
+/// (faces get `.None`; the frame's default ink applies). Trailing indices
+/// not forming a triple and triples with an out-of-range vertex index are
+/// skipped rather than trapping.
+pub fn horizon_to_mesh(m: dem.Mesh) -> micro3d.Mesh {
+    let mesh = micro3d.Mesh.with_capacity(m.verts.len(), m.tris.len() / 3)
+    for v in m.verts {
+        mesh.verts.push(micro3d.V3.new(v.x.to_f32(), v.y.to_f32(), v.z.to_f32()))
+    }
+    let n = m.tris.len()
+    let vcount = mesh.verts.len()
+    let i = 0u64
+    while i + 2 < n {
+        let a = m.tris[i]
+        let b = m.tris[i + 1]
+        let c = m.tris[i + 2]
+        if a.to_u64() < vcount && b.to_u64() < vcount && c.to_u64() < vcount {
+            mesh.faces.push(micro3d.Face.new(a, b, c))
+        }
+        i += 3
+    }
+    mesh
+}
+
+/// `horizon_to_mesh` with one explicit ink for every face.
+pub fn horizon_to_mesh_with_ink(m: dem.Mesh, ink: micro3d.Ink) -> micro3d.Mesh {
+    let mesh = micro3d.Mesh.with_capacity(m.verts.len(), m.tris.len() / 3)
+    for v in m.verts {
+        mesh.verts.push(micro3d.V3.new(v.x.to_f32(), v.y.to_f32(), v.z.to_f32()))
+    }
+    let n = m.tris.len()
+    let vcount = mesh.verts.len()
+    let i = 0u64
+    while i + 2 < n {
+        let a = m.tris[i]
+        let b = m.tris[i + 1]
+        let c = m.tris[i + 2]
+        if a.to_u64() < vcount && b.to_u64() < vcount && c.to_u64() < vcount {
+            mesh.faces.push(micro3d.Face.with_ink(a, b, c, ink))
+        }
+        i += 3
+    }
+    mesh
+}

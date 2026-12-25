@@ -1,0 +1,803 @@
+/// Phase 1 tests for `sky.scene`: coordinate contract, star sprites,
+/// constellation lines/labels, bodies, dome/ground/ridge parity against the
+/// reference fixture, mesh adapters and layer-flag independence.
+namespace sky.tests
+
+priv fn close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn close_rgb(c: sky.scene.Rgb, r: f64, g: f64, b: f64, tol: f64) -> bool {
+    close(c.r, r, tol) && close(c.g, g, tol) && close(c.b, b, tol)
+}
+
+test "camera contract: facing direction projects to viewport centre" {
+    // Horizon frame maps to micro3d world: +X east, +Y up, -Z north.
+    let n = sky.scene.dir_from_alt_az(0.0, 0.0)
+    assert close(n.x.to_f64(), 0.0, 1.0e-6) && close(n.y.to_f64(), 0.0, 1.0e-6) && close(n.z.to_f64(), -1.0, 1.0e-6)
+    let e = sky.scene.dir_from_alt_az(0.0, 90.0)
+    assert close(e.x.to_f64(), 1.0, 1.0e-6) && close(e.y.to_f64(), 0.0, 1.0e-6) && close(e.z.to_f64(), 0.0, 1.0e-6)
+    let z = sky.scene.dir_from_alt_az(90.0, 0.0)
+    assert close(z.x.to_f64(), 0.0, 1.0e-6) && close(z.y.to_f64(), 1.0, 1.0e-6) && close(z.z.to_f64(), 0.0, 1.0e-6)
+
+    let yaws: [f64; 4] = [0.0, 37.0, 180.0, 270.0]
+    let pitches: [f64; 3] = [-10.0, 0.0, 45.0]
+    for yaw in yaws {
+        for pitch in pitches {
+            let view = sky.scene.View.new(yaw, pitch, 78.0, 1280.0, 880.0)
+            let cam = view.camera()
+            let p = sky.scene.project_sky_dir(cam, pitch, yaw, sky.scene.SKY_RADIUS, view.width, view.height)
+            if p is .Some(pt) {
+                assert close(pt.x, 640.0, 0.05)
+                assert close(pt.y, 440.0, 0.05)
+                assert pt.depth > 1299.0
+            } else {
+                assert false
+            }
+        }
+    }
+
+    // Screen axes: with yaw 0 pitch 0, east is to the right and up is upward.
+    let cam0 = sky.scene.View.new(0.0, 0.0, 78.0, 1280.0, 880.0).camera()
+    let right = sky.scene.project_sky_dir(cam0, 0.0, 10.0, sky.scene.SKY_RADIUS, 1280.0, 880.0)
+    if right is .Some(pt) {
+        assert pt.x > 640.0
+        assert close(pt.y, 440.0, 0.05)
+    } else {
+        assert false
+    }
+    let up = sky.scene.project_sky_dir(cam0, 10.0, 0.0, sky.scene.SKY_RADIUS, 1280.0, 880.0)
+    if up is .Some(pt) {
+        assert pt.y < 440.0
+        assert close(pt.x, 640.0, 0.05)
+    } else {
+        assert false
+    }
+    // A direction behind the camera does not project.
+    let behind = sky.scene.project_sky_dir(cam0, 0.0, 180.0, sky.scene.SKY_RADIUS, 1280.0, 880.0)
+    assert behind is .None
+    // FOV: a point 39° above centre sits at the top edge for fov 78.
+    let edge = sky.scene.project_sky_dir(cam0, 39.0, 0.0, sky.scene.SKY_RADIUS, 1280.0, 880.0)
+    if edge is .Some(pt) {
+        assert close(pt.y, 0.0, 0.2)
+    } else {
+        assert false
+    }
+}
+
+test "star size and brightness rules" {
+    let s = sky.scene.star_size_px(-1.4)
+    assert close(s, 5.337142857142857, 1.0e-9)
+    assert close(sky.scene.star_brightness(-1.4), 1.3, 1.0e-9)
+    assert close(sky.scene.star_size_px(-2.0), 5.4, 1.0e-12)
+    assert close(sky.scene.star_size_px(6.0), 1.0, 1.0e-12)
+    assert close(sky.scene.star_brightness(6.0), 0.465, 1.0e-9)
+    assert close(sky.scene.star_brightness(10.0), 0.24, 1.0e-12)
+
+    let mag = -2.0
+    let prev_size = sky.scene.star_size_px(mag)
+    let prev_bright = sky.scene.star_brightness(mag)
+    let i = 0u64
+    while i < 16 {
+        let m = -2.0 + i.to_f64() * 0.5
+        let cur = sky.scene.star_size_px(m)
+        let b = sky.scene.star_brightness(m)
+        assert cur <= prev_size + 1.0e-12
+        assert b <= prev_bright + 1.0e-12
+        assert cur >= 1.0 && cur <= 5.4
+        assert b >= 0.24 && b <= 1.3
+        prev_size = cur
+        prev_bright = b
+        i += 1
+    }
+}
+
+test "bodies parity against the reference fixture" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../tests/fixtures/phase1_parity.json")?
+        let comets_raw = std.sys.Fs.read_text("../data/assets/comets.json")?
+        let comets = sky.scene.parse_comets_json(comets_raw)?
+        assert comets.len() == 10
+
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        let arr = root.field("bodies")?
+        let view = sky.scene.View.new(0.0, 26.35605857601787, 78.0, 1280.0, 880.0)
+        let rows = 0u64
+        while true {
+            let nxt = arr.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(row) {
+                rows += 1
+                let lat = row.field("lat")?.as_f64()?
+                let lon = row.field("lon")?.as_f64()?
+                let jd = row.field("jd")?.as_f64()?
+                let instant = row.field("instant")?.as_str()?
+                let obs = geodesy.LatLon.new(lat, lon)
+                let bodies = sky.scene.bodies(obs, jd, comets, view)
+                assert bodies.len() >= 9
+                assert bodies[0].name == "Sun"
+                assert bodies[1].name == "Moon"
+
+                let sun = row.field("sun")?
+                let sun_alt = sun.field("alt")?.as_f64()?
+                let sun_az = sun.field("az")?.as_f64()?
+                assert close(bodies[0].alt_deg * sky.scene.DEG, sun_alt, 2.0e-8)
+                assert close(bodies[0].az_deg * sky.scene.DEG, sun_az, 2.0e-8)
+
+                let moon = row.field("moon")?
+                assert close(bodies[1].alt_deg * sky.scene.DEG, moon.field("alt")?.as_f64()?, 2.0e-8)
+                assert close(bodies[1].az_deg * sky.scene.DEG, moon.field("az")?.as_f64()?, 2.0e-8)
+
+                let plarr = row.field("planets")?
+                let pi = 0u64
+                while true {
+                    let pn = plarr.next_elem()?
+                    if pn is .None { break }
+                    if pn is .Some(pr) {
+                        let nm = pr.field("name")?.as_str()?
+                        assert bodies[2 + pi].name == nm
+                        assert close(bodies[2 + pi].alt_deg * sky.scene.DEG, pr.field("alt")?.as_f64()?, 2.0e-8)
+                        assert close(bodies[2 + pi].az_deg * sky.scene.DEG, pr.field("az")?.as_f64()?, 2.0e-8)
+                        if bodies[2 + pi].mag is .Some(mg) {
+                            assert close(mg, pr.field("mag")?.as_f64()?, 1.0e-9)
+                        } else {
+                            assert false
+                        }
+                        pi += 1
+                    }
+                }
+                assert pi == 7
+
+                // Comets: every reference comet appears in the body list after
+                // the planets (order preserved, unpropagatable ones omitted).
+                let carr = row.field("comets")?
+                let cref = 0u64
+                while true {
+                    let cn = carr.next_elem()?
+                    if cn is .None { break }
+                    if cn is .Some(cr) {
+                        cref += 1
+                        let cname = cr.field("name")?.as_str()?
+                        let found = 0u64
+                        for b in bodies {
+                            if b.name == cname {
+                                found += 1
+                                // Known reference-solver divergence (inherited
+                                // from the astro parity notes): the reference
+                                // bare Newton for 1P/Halley (e >= 0.8, seed pi)
+                                // diverges near M ~ -pi at 2026-12-21T06:00Z.
+                                // Alt/az/mag for that one cell are not parity.
+                                let skip_halley = cname == "1P/Halley" && instant == "2026-12-21T06:00:00Z"
+                                if !skip_halley {
+                                    assert close(b.alt_deg * sky.scene.DEG, cr.field("alt")?.as_f64()?, 5.0e-5)
+                                    assert close(b.az_deg * sky.scene.DEG, cr.field("az")?.as_f64()?, 5.0e-5)
+                                    let fmag = cr.opt_f64("mag")?
+                                    if b.mag is .Some(bm) {
+                                        if fmag is .Some(am) {
+                                            assert close(bm, am, 2.0e-3)
+                                        } else {
+                                            assert false
+                                        }
+                                    } else {
+                                        if fmag is .Some(_) {
+                                            assert false
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert found == 1
+                    }
+                }
+                assert bodies.len() == 9 + cref
+
+                // Facing the Sun: its sprite is visible and centred.
+                if rows == 1 {
+                    let yaw = bodies[0].az_deg
+                    let pitch = geom.clamp(bodies[0].alt_deg, -17.0, 88.0)
+                    let v2 = sky.scene.View.new(yaw, pitch, 78.0, 1280.0, 880.0)
+                    let b2 = sky.scene.bodies(obs, jd, comets, v2)
+                    assert b2[0].visible
+                    assert close(b2[0].x, 640.0, 0.3)
+                    assert close(b2[0].y, 440.0, 0.3)
+                    assert b2[0].radius_px > 0.0
+                    assert close(b2[0].rgb.r, sky.scene.sun_color().r, 1.0e-9)
+                }
+            }
+        }
+        assert rows == 16
+    }
+}
+
+test "star sprites parity, culling and visible count" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../tests/fixtures/phase1_parity.json")?
+        let data = std.sys.Fs.read("../data/assets/stars.i16")?
+        let cat = starcat.decode_bytes_le(data)?
+        assert cat.len() == 2851
+
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        let arr = root.field("stars")?
+        let view = sky.scene.View.default(1280.0, 880.0)
+        let cases = 0u64
+        while true {
+            let nxt = arr.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(case_row) {
+                cases += 1
+                let lat = case_row.field("lat")?.as_f64()?
+                let lon = case_row.field("lon")?.as_f64()?
+                let jd = case_row.field("jd")?.as_f64()?
+                let obs = geodesy.LatLon.new(lat, lon)
+                let rowarr = case_row.field("stars")?
+                let row = 0u64
+                while true {
+                    let rn = rowarr.next_elem()?
+                    if rn is .None { break }
+                    if rn is .Some(sr) {
+                        row += 1
+                        let index = sr.field("index")?.as_u64()?
+                        assert index < cat.len()
+                        let maybe_star = cat.get(index)
+                        if maybe_star is .Some(star) {
+                            let h = sky.scene.j2000_alt_az(obs, jd, star.ra_deg, star.dec_deg)
+                            assert close(sr.field("ra")?.as_f64()?, star.ra_deg, 1.0e-9)
+                            assert close(sr.field("dec")?.as_f64()?, star.dec_deg, 1.0e-9)
+                            // Reference fixture stars come from the viewer's
+                            // f32 vertex array (buildStars.vec), so alt/az
+                            // parity tolerance is 2e-6 rad (~1.1e-4 deg).
+                            assert close(h.alt_deg * sky.scene.DEG, sr.field("alt")?.as_f64()?, 2.0e-6)
+                            assert close(h.az_deg * sky.scene.DEG, sr.field("az")?.as_f64()?, 2.0e-6)
+                            let size = sky.scene.star_size_px(star.mag)
+                            assert close(size, sr.field("size_px")?.as_f64()?, 1.0e-4)
+                            assert close(sky.scene.star_brightness(star.mag), sr.field("bright")?.as_f64()?, 1.0e-4)
+                            let rgb = astro.bv_color(star.bv)
+                            let rgbf = sr.field("rgb")?
+                            assert close(rgb.r, rgbf.index(0)?.as_f64()?, 1.0e-5)
+                            assert close(rgb.g, rgbf.index(1)?.as_f64()?, 1.0e-5)
+                            assert close(rgb.b, rgbf.index(2)?.as_f64()?, 1.0e-5)
+                            let should_be_visible = h.alt_deg * sky.scene.DEG >= sky.scene.CULL_ALT_RAD
+                            let marked = sr.field("visible")?.as_bool()?
+                            assert should_be_visible == marked
+                        } else {
+                            assert false
+                        }
+                    }
+                }
+                assert row == 200
+
+                // star_sprites: every returned sprite is above the cull, matches
+                // its catalog star's horizon position and pixel/colour attributes.
+                let sprites = sky.scene.star_sprites(obs, jd, view, cat)
+                assert sprites.len() > 0
+                let below = 0u64
+                for sp in sprites {
+                    assert sp.index < cat.len()
+                    assert sp.alt_deg * sky.scene.DEG >= sky.scene.CULL_ALT_RAD
+                    if sp.alt_deg * sky.scene.DEG < sky.scene.CULL_ALT_RAD {
+                        below += 1
+                    }
+                    let maybe_star2 = cat.get(sp.index)
+                    if maybe_star2 is .Some(star) {
+                        let h = sky.scene.j2000_alt_az(obs, jd, star.ra_deg, star.dec_deg)
+                        assert close(sp.alt_deg, h.alt_deg, 1.0e-6)
+                        assert close(sp.az_deg, h.az_deg, 1.0e-6)
+                        assert close(sp.radius_px.to_f64() * 2.0, sky.scene.star_size_px(star.mag), 1.0e-4)
+                        assert close(sp.bright.to_f64(), sky.scene.star_brightness(star.mag), 1.0e-4)
+                        let rgb = astro.bv_color(star.bv)
+                        assert close(sp.rgb.r, rgb.r, 1.0e-9)
+                    } else {
+                        assert false
+                    }
+                }
+                assert below == 0
+
+                // First fixture case: full-catalog count cross-check.
+                if cases == 1 {
+                    let count = 0u64
+                    let i = 0u64
+                    while i < cat.len() {
+                        let maybe_s = cat.get(i)
+                        if maybe_s is .Some(star) {
+                            let h = sky.scene.j2000_alt_az(obs, jd, star.ra_deg, star.dec_deg)
+                            if h.alt_deg * sky.scene.DEG >= sky.scene.CULL_ALT_RAD {
+                                count += 1
+                            }
+                        } else {
+                            assert false
+                        }
+                        i += 1
+                    }
+                    assert sky.scene.star_count_visible(obs, jd, cat) == count
+                    assert count >= sprites.len()
+                }
+            }
+        }
+        assert cases == 4
+    }
+}
+
+test "constellation data, line/label parity and projection" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../tests/fixtures/phase1_parity.json")?
+        let asset = std.sys.Fs.read_text("../data/assets/constellations.json")?
+        let cs = sky.scene.parse_constellations_json(asset)?
+        assert cs.len() == 89
+        assert cs[0].name == "Andromeda"
+        assert cs[1].name == "Antlia"
+        assert cs[2].name == "Apus"
+        assert cs[0].lines.len() == 5
+
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        let arr = root.field("constellation_lines")?
+        let view = sky.scene.View.default(1280.0, 880.0)
+        let cases = 0u64
+        while true {
+            let nxt = arr.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(case_row) {
+                cases += 1
+                let lat = case_row.field("lat")?.as_f64()?
+                let lon = case_row.field("lon")?.as_f64()?
+                let jd = case_row.field("jd")?.as_f64()?
+                let obs = geodesy.LatLon.new(lat, lon)
+                let carr = case_row.field("constellations")?
+                let ci = 0u64
+                while true {
+                    let cn = carr.next_elem()?
+                    if cn is .None { break }
+                    if cn is .Some(crow) {
+                        let name = crow.field("name")?.as_str()?
+                        assert name == cs[ci].name
+                        let larr = crow.field("polylines")?
+                        let li = 0u64
+                        while true {
+                            let ln = larr.next_elem()?
+                            if ln is .None { break }
+                            if ln is .Some(poly) {
+                                assert cs[ci].lines.len() == 0 || li < cs[ci].lines.len()
+                                let pts = 0u64
+                                while true {
+                                    let pn = poly.next_elem()?
+                                    if pn is .None { break }
+                                    if pn is .Some(pt) {
+                                        pts += 1
+                                        let ra = pt.field("ra")?.as_f64()?
+                                        let dec = pt.field("dec")?.as_f64()?
+                                        let h = sky.scene.j2000_alt_az(obs, jd, ra, dec)
+                                        assert close(h.alt_deg * sky.scene.DEG, pt.field("alt")?.as_f64()?, 2.0e-8)
+                                        assert close(h.az_deg * sky.scene.DEG, pt.field("az")?.as_f64()?, 2.0e-8)
+                                    }
+                                }
+                                assert pts == cs[ci].lines[li].points.len()
+                                li += 1
+                            }
+                        }
+                        ci += 1
+                    }
+                }
+                assert ci == 3
+
+                // Real-data lines and labels in the default view: labels match
+                // centre projection, lines are finite and above the cull.
+                let lines = sky.scene.constellation_lines(obs, jd, view, cs)
+                let labels = sky.scene.constellation_labels(obs, jd, view, cs)
+                assert lines.len() > 0 && labels.len() > 0
+                let cam = view.camera()
+                for lab in labels {
+                    assert lab.name.len() > 0
+                    assert lab.alt_deg * sky.scene.DEG >= sky.scene.CULL_ALT_RAD
+                    let proj = sky.scene.project_sky_dir(cam, lab.alt_deg, lab.az_deg, sky.scene.LINE_SPHERE_RADIUS, view.width, view.height)
+                    if proj is .Some(p) {
+                        assert close(lab.x, p.x, 1.0e-9)
+                        assert close(lab.y, p.y, 1.0e-9)
+                    } else {
+                        assert false
+                    }
+                }
+                let prior = 0u64
+                let lp = 0u64
+                while lp < labels.len() {
+                    assert labels[lp].priority.to_u64() >= prior
+                    if lp > 0 {
+                        assert labels[lp].priority > prior
+                    }
+                    prior = labels[lp].priority.to_u64()
+                    lp += 1
+                }
+                for seg in lines {
+                    assert std.f64.is_finite(seg.ax) && std.f64.is_finite(seg.ay)
+                    assert std.f64.is_finite(seg.bx) && std.f64.is_finite(seg.by)
+                    assert seg.a_depth > 0.0 && seg.b_depth > 0.0
+                }
+            }
+        }
+        assert cases == 2
+
+        // Synthetic 2-point constellation looked at directly: the first
+        // endpoint lands on the viewport centre and the label too.
+        let obs = geodesy.LatLon.new(41.88, -87.63)
+        let jd = 2461120.0
+        let h0 = sky.scene.j2000_alt_az(obs, jd, 0.0, 60.0)
+        assert h0.alt_deg * sky.scene.DEG > sky.scene.CULL_ALT_RAD
+        let v0 = sky.scene.View.new(h0.az_deg, h0.alt_deg, 78.0, 1280.0, 880.0)
+        let pts: Vec<sky.scene.SkyPoint> = [
+            sky.scene.SkyPoint { ra_deg: 0.0, dec_deg: 60.0 },
+            sky.scene.SkyPoint { ra_deg: 5.0, dec_deg: 59.0 }
+        ]
+        let line: Vec<sky.scene.Polyline> = [sky.scene.Polyline { points: pts }]
+        let probe: Vec<sky.scene.Constellation> = [sky.scene.Constellation {
+            name: "Probe".clone(),
+            center_ra_deg: 0.0,
+            center_dec_deg: 60.0,
+            lines: line.clone()
+        }]
+        let segs = sky.scene.constellation_lines(obs, jd, v0, probe)
+        assert segs.len() == 1
+        assert close(segs[0].ax, 640.0, 0.05)
+        assert close(segs[0].ay, 440.0, 0.05)
+        let labs = sky.scene.constellation_labels(obs, jd, v0, probe)
+        assert labs.len() == 1
+        assert labs[0].name == "Probe"
+        assert close(labs[0].x, 640.0, 0.05)
+        assert close(labs[0].y, 440.0, 0.05)
+        assert labs[0].priority == 0
+
+        // Below-horizon centre: label culled.
+        let h_under = sky.scene.j2000_alt_az(obs, jd, 180.0, -60.0)
+        // The antipode of the point above is below this observer's horizon.
+        if h_under.alt_deg * sky.scene.DEG < sky.scene.CULL_ALT_RAD {
+            let probe_under: Vec<sky.scene.Constellation> = [sky.scene.Constellation {
+                name: "Under".clone(),
+                center_ra_deg: 180.0,
+                center_dec_deg: -60.0,
+                lines: line.clone()
+            }]
+            let labs2 = sky.scene.constellation_labels(obs, jd, v0, probe_under)
+            assert labs2.len() == 0
+        } else {
+            assert false
+        }
+    }
+}
+
+test "dome gradient stops and ground colours parity" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../tests/fixtures/phase1_parity.json")?
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+
+        let darr = root.field("dome_stops")?
+        let drows = 0u64
+        while true {
+            let nxt = darr.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(row) {
+                drows += 1
+                let alt = row.field("sun_alt_deg")?.as_f64()?
+                let stops = sky.scene.dome_stops(alt)
+                assert stops.len() == 5
+                let sarr = row.field("stops")?
+                let si = 0u64
+                while true {
+                    let sn = sarr.next_elem()?
+                    if sn is .None { break }
+                    if sn is .Some(sr) {
+                        assert close(stops[si].t, sr.field("t")?.as_f64()?, 1.0e-12)
+                        let rgbf = sr.field("rgb")?
+                        assert close_rgb(stops[si].rgb,
+                            rgbf.index(0)?.as_f64()?, rgbf.index(1)?.as_f64()?, rgbf.index(2)?.as_f64()?, 1.0e-6)
+                        si += 1
+                    }
+                }
+                assert si == 5
+                // dome_color_at agrees with the stop at t = 0.5.
+                let mid = sky.scene.dome_color_at(alt, 0.5)
+                assert close_rgb(mid, stops[2].rgb.r, stops[2].rgb.g, stops[2].rgb.b, 1.0e-12)
+            }
+        }
+        assert drows == 8
+
+        // Dusk glow: brightest toward the Sun azimuth at sunset, zero at night.
+        let g_sun = sky.scene.dusk_glow(-2.4, 270.0, 270.0, 0.0)
+        let g_away = sky.scene.dusk_glow(-2.4, 270.0, 90.0, 0.0)
+        assert g_sun.r > g_away.r
+        let g_night = sky.scene.dusk_glow(-18.0, 270.0, 270.0, 0.0)
+        assert g_night.r < 0.05
+        assert g_night.r < g_sun.r * 0.05
+
+        let garr = root.field("ground")?
+        let grows = 0u64
+        while true {
+            let nxt = garr.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(row) {
+                grows += 1
+                let alt = row.field("sun_alt_deg")?.as_f64()?
+                let cov = row.field("coverage")?.as_f64()?
+                let spec = sky.scene.ground_spec(alt, cov)
+                assert close(spec.day_amt, row.field("day_amt")?.as_f64()?, 1.0e-9)
+                assert close(spec.dim, row.field("dim")?.as_f64()?, 1.0e-9)
+                let hr = row.field("horizon_rgb")?
+                assert close_rgb(spec.horizon_rgb, hr.index(0)?.as_f64()?, hr.index(1)?.as_f64()?, hr.index(2)?.as_f64()?, 1.0e-6)
+                let gr = row.field("ground_rgb")?
+                assert close_rgb(spec.ground_rgb, gr.index(0)?.as_f64()?, gr.index(1)?.as_f64()?, gr.index(2)?.as_f64()?, 1.0e-6)
+                let rl = row.field("ridge_low")?
+                assert close_rgb(spec.ridge_low, rl.index(0)?.as_f64()?, rl.index(1)?.as_f64()?, rl.index(2)?.as_f64()?, 1.0e-6)
+                let rh = row.field("ridge_high")?
+                assert close_rgb(spec.ridge_high, rh.index(0)?.as_f64()?, rh.index(1)?.as_f64()?, rh.index(2)?.as_f64()?, 1.0e-6)
+                let nl = row.field("near_low")?
+                assert close_rgb(spec.near_low, nl.index(0)?.as_f64()?, nl.index(1)?.as_f64()?, nl.index(2)?.as_f64()?, 1.0e-6)
+                let nh = row.field("near_high")?
+                assert close_rgb(spec.near_high, nh.index(0)?.as_f64()?, nh.index(1)?.as_f64()?, nh.index(2)?.as_f64()?, 1.0e-6)
+                let hl = row.field("horizon_low")?
+                assert close_rgb(spec.horizon_low, hl.index(0)?.as_f64()?, hl.index(1)?.as_f64()?, hl.index(2)?.as_f64()?, 1.0e-6)
+                let hh = row.field("horizon_high")?
+                assert close_rgb(spec.horizon_high, hh.index(0)?.as_f64()?, hh.index(1)?.as_f64()?, hh.index(2)?.as_f64()?, 1.0e-6)
+                assert close(spec.ground_y, -1.6, 1.0e-12)
+                assert close(spec.eye_height_m, 1.6, 1.0e-12)
+            }
+        }
+        assert grows == 6
+    }
+}
+
+test "illustrative ridge parity and determinism" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../tests/fixtures/phase1_parity.json")?
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        let rid = root.field("ridge")?
+
+        let far = sky.scene.illustrative_ridge(720, sky.scene.ILLUSTRATIVE_SEED)
+        assert far.len() == 720
+        let farr = rid.field("far")?
+        let i = 0u64
+        while true {
+            let nxt = farr.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(row) {
+                assert close(far[i].az_deg, row.field("az_deg")?.as_f64()?, 1.0e-9)
+                assert close(far[i].elev_deg, row.field("elev_deg")?.as_f64()?, 1.0e-6)
+                i += 1
+            }
+        }
+        assert i == 720
+
+        let near = sky.scene.illustrative_ridge_near(600, sky.scene.NEAR_SEED)
+        assert near.len() == 600
+        let narr = rid.field("near")?
+        let j = 0u64
+        while true {
+            let nxt = narr.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(row) {
+                assert close(near[j].az_deg, row.field("az_deg")?.as_f64()?, 1.0e-9)
+                assert close(near[j].elev_deg, row.field("elev_deg")?.as_f64()?, 1.0e-6)
+                j += 1
+            }
+        }
+        assert j == 600
+
+        // Deterministic and total.
+        let far2 = sky.scene.illustrative_ridge(720, sky.scene.ILLUSTRATIVE_SEED)
+        assert far[0] == far2[0]
+        assert far[719] == far2[719]
+        let empty = sky.scene.illustrative_ridge(0, sky.scene.ILLUSTRATIVE_SEED)
+        assert empty.len() == 0
+        // Different seeds give a different profile.
+        let other = sky.scene.illustrative_ridge(720, 9.5)
+        assert !(close(other[10].elev_deg, far[10].elev_deg, 1.0e-9))
+        // Elevations from these low rings stay near the horizon.
+        assert far[0].elev_deg > 0.0 && far[0].elev_deg < 10.0
+        assert near[0].elev_deg > -5.0 && near[0].elev_deg < 20.0
+    }
+}
+
+test "body size and colour rules parity" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../tests/fixtures/phase1_parity.json")?
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        let br = root.field("body_rules")?
+
+        let parr = br.field("planets")?
+        let pc = 0u64
+        while true {
+            let nxt = parr.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(row) {
+                pc += 1
+                let name = row.field("name")?.as_str()?
+                let mag = row.field("mag")?.as_f64()?
+                assert close(sky.scene.planet_size_px(mag), row.field("diameter_px")?.as_f64()?, 1.0e-9)
+                assert close(sky.scene.planet_brightness(mag), row.field("bright")?.as_f64()?, 1.0e-9)
+                let col = row.field("color")?
+                let c = sky.scene.planet_color(name)
+                assert close_rgb(c, col.index(0)?.as_f64()?, col.index(1)?.as_f64()?, col.index(2)?.as_f64()?, 1.0e-9)
+            }
+        }
+        assert pc == 7
+
+        let carr = br.field("comets")?
+        let cc = 0u64
+        while true {
+            let nxt = carr.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(row) {
+                cc += 1
+                let mag = row.field("mag")?.as_f64()?
+                assert close(sky.scene.comet_size_px(.Some(mag)), row.field("diameter_px")?.as_f64()?, 1.0e-9)
+                assert close(sky.scene.comet_brightness(.Some(mag)), row.field("bright")?.as_f64()?, 1.0e-9)
+            }
+        }
+        assert cc == 8
+        // Missing magnitude uses the reference fallback 18.
+        assert sky.scene.comet_size_px(.None) == sky.scene.comet_size_px(.Some(18.0))
+        assert sky.scene.comet_brightness(.None) == sky.scene.comet_brightness(.Some(18.0))
+
+        let sc = br.field("sun_color")?
+        let sc_rgb = sky.scene.sun_color()
+        assert close_rgb(sc_rgb, sc.index(0)?.as_f64()?, sc.index(1)?.as_f64()?, sc.index(2)?.as_f64()?, 1.0e-9)
+        let mc = br.field("moon_color")?
+        let mc_rgb = sky.scene.moon_color()
+        assert close_rgb(mc_rgb, mc.index(0)?.as_f64()?, mc.index(1)?.as_f64()?, mc.index(2)?.as_f64()?, 1.0e-9)
+        let comet_rgb = sky.scene.comet_color()
+        assert close(comet_rgb.r, 0.78, 1.0e-12) && close(comet_rgb.g, 0.95, 1.0e-12) && close(comet_rgb.b, 0.86, 1.0e-12)
+    }
+}
+
+test "mesh adapters: osmgeo and dem into micro3d" {
+    // OSM: two triangles with distinct tints map to palette inks.
+    let verts: Vec<geom.Vec3> = [
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(10.0, 0.0, 0.0),
+        geom.Vec3.new(10.0, 10.0, 0.0),
+        geom.Vec3.new(0.0, 10.0, 0.0)
+    ]
+    let tris: Vec<osmgeo.Tri> = [
+        osmgeo.Tri { a: 0, b: 1, c: 2, tint: 0, surface: osmgeo.Surface.Wall, building_id: 7 },
+        osmgeo.Tri { a: 0, b: 2, c: 3, tint: 3, surface: osmgeo.Surface.Roof, building_id: 7 }
+    ]
+    let g = osmgeo.Geometry { verts: verts, tris: tris }
+    let palette: [micro3d.Ink] = [micro3d.Ink.rgb(1.0, 0.0, 0.0), micro3d.Ink.rgb(0.0, 1.0, 0.0)]
+    let mesh = sky.scene.osm_to_mesh(g, palette)
+    assert mesh.verts.len() == 4
+    assert mesh.faces.len() == 2
+    assert close(mesh.verts[1].x.to_f64(), 10.0, 1.0e-6)
+    assert mesh.faces[0].a == 0 && mesh.faces[0].b == 1 && mesh.faces[0].c == 2
+    if mesh.faces[0].ink is .Some(ink) {
+        assert close(ink.r.to_f64(), 1.0, 1.0e-6)
+        assert close(ink.g.to_f64(), 0.0, 1.0e-6)
+    } else {
+        assert false
+    }
+    if mesh.faces[1].ink is .Some(ink) {
+        // tint 3 mod palette length 2 -> palette[1] (green)
+        assert close(ink.g.to_f64(), 1.0, 1.0e-6)
+    } else {
+        assert false
+    }
+
+    // Empty palette -> opaque white ink.
+    let empty: [micro3d.Ink] = []
+    let mesh_white = sky.scene.osm_to_mesh(g, empty)
+    if mesh_white.faces[0].ink is .Some(ink) {
+        assert ink.r == 1.0 && ink.g == 1.0 && ink.b == 1.0 && ink.a == 1.0
+    } else {
+        assert false
+    }
+
+    // Real extrusions from osmgeo keep their counts and finite vertices.
+    let outline = osmgeo.normalize_ring([
+        osmgeo.Pt2.new(0.0, 0.0),
+        osmgeo.Pt2.new(10.0, 0.0),
+        osmgeo.Pt2.new(10.0, 10.0),
+        osmgeo.Pt2.new(0.0, 10.0)
+    ], true)
+    let prism = osmgeo.extrude_prism(outline.points, 10.0, 0.0, 0.0)
+    let pm = sky.scene.osm_to_mesh(prism, palette)
+    assert pm.verts.len() == prism.verts.len()
+    assert pm.faces.len() == prism.tris.len()
+    assert pm.faces.len() == 10
+    let pv = 0u64
+    while pv < pm.verts.len() {
+        let v = pm.verts[pv]
+        assert std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+        assert v.y.to_f64() >= -1.0e-4 && v.y.to_f64() <= 10.0001
+        pv += 1
+    }
+
+    // DEM horizon mesh adapter through dem.horizon_mesh.
+    let profile = dem.HorizonProfile { elevations_deg: [0.0, 0.1, 0.2] }
+    let hm = dem.horizon_mesh(profile, 1000.0)?
+    assert hm.verts.len() == 8
+    assert hm.tris.len() == 18
+    let hm_mesh = sky.scene.horizon_to_mesh(hm)
+    assert hm_mesh.verts.len() == 8
+    assert hm_mesh.faces.len() == 6
+    if hm_mesh.faces[0].ink is .Some(_) {
+        assert false
+    } else {
+        assert hm_mesh.faces[0].ink is .None
+    }
+    let ink = micro3d.Ink.rgb(0.25, 0.5, 0.75)
+    let hm_ink = sky.scene.horizon_to_mesh_with_ink(hm, ink)
+    assert hm_ink.faces.len() == 6
+    if hm_ink.faces[0].ink is .Some(i0) {
+        assert close(i0.r.to_f64(), 0.25, 1.0e-6)
+        assert close(i0.b.to_f64(), 0.75, 1.0e-6)
+    } else {
+        assert false
+    }
+    let hv = 0u64
+    while hv < hm_mesh.verts.len() {
+        let v = hm_mesh.verts[hv]
+        assert std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+        hv += 1
+    }
+
+    // Bad triangles are skipped, never trapped.
+    let dv: Vec<dem.V3> = [
+        dem.V3 { x: 0.0, y: 0.0, z: 0.0 },
+        dem.V3 { x: 1.0, y: 0.0, z: 0.0 },
+        dem.V3 { x: 0.0, y: 0.0, z: 1.0 }
+    ]
+    let bad = dem.Mesh { verts: dv, tris: [0u32, 1u32, 2u32, 0u32, 1u32, 99u32, 0u32, 1u32] }
+    let bm = sky.scene.horizon_to_mesh(bad)
+    assert bm.faces.len() == 1
+    assert bm.faces[0].a == 0 && bm.faces[0].b == 1 && bm.faces[0].c == 2
+}
+
+test "layer flags never change scene/astronomy output" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read("../data/assets/stars.i16")?
+        let cat = starcat.decode_bytes_le(data)?
+        let comets_raw = std.sys.Fs.read_text("../data/assets/comets.json")?
+        let comets = sky.scene.parse_comets_json(comets_raw)?
+        let jd = 2461120.0
+        let base = sky.model.State.default(jd)
+        let l = sky.model.Layers.default()
+        let off = l.toggled(sky.model.Layer.Lines)
+            .toggled(sky.model.Layer.Names)
+            .toggled(sky.model.Layer.Planets)
+            .toggled(sky.model.Layer.Comets)
+            .toggled(sky.model.Layer.Daylight)
+            .toggled(sky.model.Layer.Terrain)
+            .toggled(sky.model.Layer.Osm)
+            .toggled(sky.model.Layer.Horizon)
+        let s_on = sky.model.State.new(base.observer.clone(), base.look, base.time, base.layers)
+        let s_off = sky.model.State.new(base.observer.clone(), base.look, base.time, off)
+        let obs_on = geodesy.LatLon.new(s_on.observer.lat_deg, s_on.observer.lon_deg)
+        let obs_off = geodesy.LatLon.new(s_off.observer.lat_deg, s_off.observer.lon_deg)
+        let view = sky.scene.View.default(1280.0, 880.0)
+
+        let b_on = sky.scene.bodies(obs_on, s_on.time.jd, comets, view)
+        let b_off = sky.scene.bodies(obs_off, s_off.time.jd, comets, view)
+        assert b_on.len() == b_off.len()
+        for i in 0..b_on.len() {
+            assert b_on[i].name == b_off[i].name
+            assert b_on[i].alt_deg == b_off[i].alt_deg
+            assert b_on[i].az_deg == b_off[i].az_deg
+            assert b_on[i].x == b_off[i].x
+            assert b_on[i].y == b_off[i].y
+            assert b_on[i].visible == b_off[i].visible
+        }
+        let sp_on = sky.scene.star_sprites(obs_on, s_on.time.jd, view, cat)
+        let sp_off = sky.scene.star_sprites(obs_off, s_off.time.jd, view, cat)
+        assert sp_on.len() == sp_off.len()
+        assert sp_on.len() > 0
+        for i in 0..sp_on.len() {
+            assert sp_on[i].index == sp_off[i].index
+            assert sp_on[i].alt_deg == sp_off[i].alt_deg
+            assert sp_on[i].az_deg == sp_off[i].az_deg
+            assert sp_on[i].x == sp_off[i].x
+            assert sp_on[i].y == sp_off[i].y
+            assert sp_on[i].radius_px == sp_off[i].radius_px
+        }
+        assert sky.scene.star_count_visible(obs_on, s_on.time.jd, cat) == sky.scene.star_count_visible(obs_off, s_off.time.jd, cat)
+    }
+}

@@ -1,0 +1,182 @@
+/// Sun, Moon, planets and comets: positions from `astro` (topocentric where
+/// applicable) and the reference disc/point sizing and colour rules.
+namespace sky.scene
+
+/// World sphere factors used by the reference renderer.
+pub const SUN_SPHERE_FACTOR: f64 = 0.97
+pub const MOON_SPHERE_FACTOR: f64 = 0.96
+pub const PLANET_SPHERE_FACTOR: f64 = 0.99
+pub const COMET_SPHERE_FACTOR: f64 = 0.99
+/// Reference Sun sprite world diameter (`sprite.scale.setScalar(12.2)`) at
+/// `SUN_SPHERE_FACTOR * SKY_RADIUS`: radius 6.1 world units.
+pub const SUN_DISC_DIAMETER_WORLD: f64 = 12.2
+
+/// Identity of a body.
+pub enum BodyKind {
+    Sun,
+    Moon
+    Planet(str)
+    Comet(str)
+}
+
+/// One body ready for the HUD/phase-2 renderer.
+pub struct BodySpec {
+    pub kind: BodyKind
+    /// Display name ("Sun", "Moon", planet name, comet full name).
+    pub name: str
+    pub alt_deg: f64
+    pub az_deg: f64
+    pub x: f64
+    pub y: f64
+    pub depth: f64
+    /// Above the body's visibility cut and in front of the camera.
+    pub visible: bool
+    /// Sprite radius in pixels.
+    pub radius_px: f32
+    /// Brightness multiplier (planets/comets; 1 for Sun/Moon discs).
+    pub bright: f32
+    pub rgb: Rgb
+    pub mag: Option<f64>
+}
+
+pub fn planet_color(name: str) -> Rgb {
+    if name == "Mars" { return Rgb.new(1.0, 0.62, 0.45) }
+    if name == "Venus" { return Rgb.new(1.0, 0.96, 0.84) }
+    if name == "Jupiter" { return Rgb.new(1.0, 0.9, 0.74) }
+    if name == "Saturn" { return Rgb.new(0.96, 0.9, 0.74) }
+    Rgb.new(0.86, 0.88, 0.94)
+}
+
+/// Reference planet point diameter in pixels at the `PLANET_MAG` reference
+/// magnitude: `clamp(6.2 - (mag + 4.5) * 0.55, 1.6, 6.2)`.
+pub fn planet_size_px(ref_mag: f64) -> f64 {
+    geom.clamp(6.2 - (ref_mag + 4.5) * 0.55, 1.6, 6.2)
+}
+
+/// Reference planet brightness: `clamp(1.0 - (mag + 4.5) * 0.09, 0.22, 1.0)`.
+pub fn planet_brightness(ref_mag: f64) -> f64 {
+    geom.clamp(1.0 - (ref_mag + 4.5) * 0.09, 0.22, 1.0)
+}
+
+/// Comet point diameter from computed magnitude (missing → 18):
+/// `clamp(5.4 - (mag + 2) * 0.30, 0.9, 5.4)`.
+pub fn comet_size_px(mag: Option<f64>) -> f64 {
+    let m = mag ?? 18.0
+    geom.clamp(5.4 - (m + 2.0) * 0.30, 0.9, 5.4)
+}
+
+/// Comet brightness: `clamp(1.0 - (mag + 2) * 0.045, 0.05, 1.0)`.
+pub fn comet_brightness(mag: Option<f64>) -> f64 {
+    let m = mag ?? 18.0
+    geom.clamp(1.0 - (m + 2.0) * 0.045, 0.05, 1.0)
+}
+
+/// Reference body colours (sRGB-sourced constants from `scene/bodies.ts`).
+pub fn sun_color() -> Rgb { Rgb.new(255.0 / 255.0, 252.0 / 255.0, 240.0 / 255.0) }
+pub fn moon_color() -> Rgb { Rgb.new(201.0 / 255.0, 195.0 / 255.0, 182.0 / 255.0) }
+pub fn comet_color() -> Rgb { Rgb.new(0.78, 0.95, 0.86) }
+
+priv fn build_body(
+    kind: BodyKind, name: str, cam: micro3d.Camera, view: View,
+    alt_rad: f64, az_rad: f64, sphere_factor: f64, radius_px: f64, bright: f64,
+    rgb: Rgb, mag: Option<f64>, visible_cut_rad: f64
+) -> BodySpec {
+    let alt_deg = alt_rad / DEG
+    let az_deg = az_rad / DEG
+    let mut_screen = project_sky_dir(cam, alt_deg, az_deg, SKY_RADIUS * sphere_factor, view.width, view.height)
+    let visible = alt_rad > visible_cut_rad && mut_screen is .Some(_)
+    let x = if mut_screen is .Some(p) { p.x } else { 0.0 }
+    let y = if mut_screen is .Some(p) { p.y } else { 0.0 }
+    let depth = if mut_screen is .Some(p) { p.depth } else { 0.0 }
+    BodySpec {
+        kind: kind.clone(),
+        name: name.clone(),
+        alt_deg: alt_deg,
+        az_deg: az_deg,
+        x: x,
+        y: y,
+        depth: depth,
+        visible: visible,
+        radius_px: radius_px.to_f32(),
+        bright: bright.to_f32(),
+        rgb: rgb,
+        mag: mag
+    }
+}
+
+/// All bodies in fixed order: Sun, Moon, seven planets (Mercury → Neptune),
+/// then the supplied comets (propagated; unpropagatable ones are omitted by
+/// astro). `visible` is the draw flag: above the body's visibility cut
+/// (`BODY_VIS_ALT_RAD` = -0.03 rad for Sun/Moon, `CULL_ALT_RAD` = -0.02 rad
+/// for planets/comets) and in front of the camera. Bodies below the cut are
+/// still returned with `visible == false` so the HUD can name them.
+pub fn bodies(observer: geodesy.LatLon, jd: f64, comets: [astro.CometElements], view: View) -> Vec<BodySpec> {
+    let out = Vec.with_capacity<BodySpec>(10 + comets.len())
+    let aobs = astro.Observer { lat_deg: observer.lat_deg, lon_deg: observer.lon_deg }
+    let sky = astro.sky_state_with_comets(aobs, jd, comets)
+    let cam = view.camera()
+    let focal = micro3d.Camera.focal_px(cam, view.height.to_f32()).to_f64()
+
+    let sun_radius = focal * (SUN_DISC_DIAMETER_WORLD * 0.5) / (SKY_RADIUS * SUN_SPHERE_FACTOR)
+    out.push(build_body(
+        .Sun, "Sun".clone(), cam, view, sky.sun.alt_rad, sky.sun.az_rad, SUN_SPHERE_FACTOR,
+        sun_radius, 1.0, sun_color(), .None, BODY_VIS_ALT_RAD))
+
+    let moon_tan = std.f64.tan(std.f64.asin(geom.clamp(astro.R_MOON / sky.moon.dist_km, -1.0, 1.0)))
+    let moon_radius = focal * moon_tan
+    out.push(build_body(
+        .Moon, "Moon".clone(), cam, view, sky.moon.alt_rad, sky.moon.az_rad, MOON_SPHERE_FACTOR,
+        moon_radius, 1.0, moon_color(), .None, BODY_VIS_ALT_RAD))
+
+    for p in sky.planets {
+        let rmag = p.mag
+        out.push(build_body(
+            .Planet(p.name.clone()), p.name.clone(), cam, view, p.alt_rad, p.az_rad, PLANET_SPHERE_FACTOR,
+            planet_size_px(rmag) * 0.5, planet_brightness(rmag), planet_color(p.name),
+            .Some(rmag), CULL_ALT_RAD))
+    }
+
+    for c in sky.comets {
+        out.push(build_body(
+            .Comet(c.des.clone()), c.name.clone(), cam, view, c.alt_rad, c.az_rad, COMET_SPHERE_FACTOR,
+            comet_size_px(c.mag) * 0.5, comet_brightness(c.mag), comet_color(), c.mag, CULL_ALT_RAD))
+    }
+    out
+}
+
+/// Parse the committed `comets.json` (array of JPL element records) into
+/// `astro.CometElements`. Ignores extra fields; `.M1`/`.k1` may be null.
+pub fn parse_comets_json(text: str) -> Vec<astro.CometElements> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let out = Vec.with_capacity<astro.CometElements>(10)
+    while true {
+        let nxt = root.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(c) {
+            let des = c.field("des")?.as_str()?
+            let fullname = c.field("fullname")?.as_str()?
+            let e = c.field("e")?.as_f64()?
+            let q = c.field("q")?.as_f64()?
+            let i_deg = c.field("i")?.as_f64()?
+            let om_deg = c.field("om")?.as_f64()?
+            let w_deg = c.field("w")?.as_f64()?
+            let tp_jd = c.field("tp")?.as_f64()?
+            let m1 = c.opt_f64("M1")?
+            let k1 = c.opt_f64("k1")?
+            out.push(astro.CometElements {
+                des: des,
+                fullname: fullname,
+                e: e,
+                q: q,
+                i_deg: i_deg,
+                om_deg: om_deg,
+                w_deg: w_deg,
+                tp_jd: tp_jd,
+                m1: m1,
+                k1: k1
+            })
+        }
+    }
+    out
+}

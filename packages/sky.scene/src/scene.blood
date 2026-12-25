@@ -1,0 +1,158 @@
+/// sky.scene — pure scene math for the Skies Above app: horizon-frame
+/// transforms on micro3d, star sprites, constellation lines/labels, bodies,
+/// dome gradient stops, ground/ridge data and mesh adapters.
+///
+/// Coordinate contract
+/// -------------------
+/// Horizon frame: azimuth 0 = north, increasing clockwise (90 = east), altitude
+/// up, both degrees at this API. micro3d world space is right-handed, +X right,
+/// +Y up, +Z toward the viewer at yaw 0; this maps directly to the horizon
+/// frame as **+X = east, +Y = zenith (up), −Z = north** (so +Z = south), which
+/// is exactly `astro.sky_vec`. `micro3d.Camera.new(yaw, pitch, fov, near)`
+/// then looks along the horizon direction `az = yaw`, `alt = pitch`:
+/// `Camera.basis().forward = (sin yaw cos pitch, sin pitch, −cos yaw cos pitch)`.
+/// A point at `alt = pitch_deg, az = yaw_deg` therefore projects to the
+/// viewport centre. All sky geometry is placed on a sphere of radius
+/// `SKY_RADIUS` (1300) around the camera origin (the observer's eye).
+namespace sky.scene
+
+pub const TAU: f64 = 6.283185307179586
+pub const DEG: f64 = 0.017453292519943295
+/// Sky sphere radius in world units (reference `SKY_R = 1300`).
+pub const SKY_RADIUS: f64 = 1300.0
+/// Default vertical field of view in degrees (reference `fov = 78`).
+pub const DEFAULT_FOV_Y_DEG: f64 = 78.0
+/// Default camera near plane (reference `PerspectiveCamera(..., 0.5, 6000)`).
+pub const DEFAULT_NEAR: f32 = 0.5
+/// Opening look pitch in degrees (reference `pitch = 0.46` rad).
+pub const DEFAULT_PITCH_DEG: f64 = 26.35605857601787
+/// Altitude cull for stars, constellation lines and planets/comets: reference
+/// keeps points with `alt >= -0.02` rad (≈ -1.146°).
+pub const CULL_ALT_RAD: f64 = -0.02
+/// Sun/Moon visibility cut: reference shows them when `alt > -0.03` rad.
+pub const BODY_VIS_ALT_RAD: f64 = -0.03
+/// Eye height above the ground plane in metres (reference `EYE_HEIGHT`).
+pub const EYE_HEIGHT_M: f64 = 1.6
+
+/// Linear RGB colour in `[0, 1]`, f64 (renderer converts to f32 ink).
+@derive(Copy, Eq)
+pub struct Rgb {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+}
+
+pub fn Rgb.new(r: f64, g: f64, b: f64) -> Rgb {
+    Rgb { r: r, g: g, b: b }
+}
+
+/// Convert an `astro.Rgb` colour.
+pub fn Rgb.from_astro(c: astro.Rgb) -> Rgb {
+    Rgb { r: c.r, g: c.g, b: c.b }
+}
+
+/// Convert to a micro3d opaque ink with explicit alpha.
+pub fn Rgb.ink(c: Rgb, alpha: f32) -> micro3d.Ink {
+    micro3d.Ink.new(c.r.to_f32(), c.g.to_f32(), c.b.to_f32(), alpha)
+}
+
+/// Camera/view parameters: yaw (azimuth) and pitch (altitude) in degrees,
+/// vertical field of view in degrees, viewport size in pixels.
+@derive(Copy, Eq)
+pub struct View {
+    pub yaw_deg: f64
+    pub pitch_deg: f64
+    pub fov_y_deg: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub fn View.new(yaw_deg: f64, pitch_deg: f64, fov_y_deg: f64, width: f64, height: f64) -> View {
+    View { yaw_deg: yaw_deg, pitch_deg: pitch_deg, fov_y_deg: fov_y_deg, width: width, height: height }
+}
+
+/// Default view (opening look, 78° vertical FOV) for a viewport.
+pub fn View.default(width: f64, height: f64) -> View {
+    View { yaw_deg: 0.0, pitch_deg: DEFAULT_PITCH_DEG, fov_y_deg: DEFAULT_FOV_Y_DEG, width: width, height: height }
+}
+
+/// The micro3d pinhole camera for this view (near plane `DEFAULT_NEAR`).
+pub fn View.camera(v: View) -> micro3d.Camera {
+    camera_for(v.yaw_deg, v.pitch_deg, v.fov_y_deg, DEFAULT_NEAR)
+}
+
+/// Screen-space projection result: viewport-local pixels (+x right, +y down)
+/// and forward depth in world units.
+@derive(Copy)
+pub struct ScreenPoint {
+    pub x: f64
+    pub y: f64
+    pub depth: f64
+}
+
+/// Unit direction in micro3d world space for a horizon direction.
+pub fn dir_from_alt_az(alt_deg: f64, az_deg: f64) -> micro3d.V3 {
+    let v = astro.sky_vec(alt_deg * DEG, az_deg * DEG)
+    micro3d.V3.new(v.x.to_f32(), v.y.to_f32(), v.z.to_f32())
+}
+
+/// A micro3d camera looking at horizon direction `(yaw_deg, pitch_deg)`.
+pub fn camera_for(yaw_deg: f64, pitch_deg: f64, fov_y_deg: f64, near: f32) -> micro3d.Camera {
+    micro3d.Camera.new((yaw_deg * DEG).to_f32(), (pitch_deg * DEG).to_f32(), (fov_y_deg * DEG).to_f32(), near)
+}
+
+/// Project a world-space point to viewport pixels.
+pub fn project_world(cam: micro3d.Camera, world: micro3d.V3, width: f64, height: f64) -> Option<ScreenPoint> {
+    match micro3d.Camera.project(cam, world, width.to_f32(), height.to_f32()) {
+        .Some(p) => .Some(ScreenPoint { x: p.pos.x.to_f64(), y: p.pos.y.to_f64(), depth: p.depth.to_f64() }),
+        .None => .None
+    }
+}
+
+/// Project a horizon direction at `radius` world units.
+pub fn project_sky_dir(cam: micro3d.Camera, alt_deg: f64, az_deg: f64, radius: f64, width: f64, height: f64) -> Option<ScreenPoint> {
+    let v = astro.sky_vec(alt_deg * DEG, az_deg * DEG)
+    let world = micro3d.V3.new((v.x * radius).to_f32(), (v.y * radius).to_f32(), (v.z * radius).to_f32())
+    project_world(cam, world, width, height)
+}
+
+/// Horizon position in degrees: altitude above the horizon, azimuth from north
+/// clockwise in `[0, 360)`.
+@derive(Copy)
+pub struct HorizonPos {
+    pub alt_deg: f64
+    pub az_deg: f64
+}
+
+/// J2000 equatorial RA/Dec (degrees) → unit vector in the J2000 frame.
+pub fn radec_to_vec3(ra_deg: f64, dec_deg: f64) -> geom.Vec3 {
+    let ra = ra_deg * DEG
+    let dec = dec_deg * DEG
+    geom.Vec3.new(std.f64.cos(dec) * std.f64.cos(ra), std.f64.cos(dec) * std.f64.sin(ra), std.f64.sin(dec))
+}
+
+/// Julian centuries from J2000 for a Julian day.
+pub fn jd_to_t(jd: f64) -> f64 {
+    (jd - astro.JD_J2000) / 36525.0
+}
+
+/// Local sidereal time in degrees in `[0, 360)`.
+pub fn lst_deg(lon_deg: f64, jd: f64) -> f64 {
+    ((astro.gmst_deg(jd) + lon_deg) % 360.0 + 360.0) % 360.0
+}
+
+/// Topocentric (geocentric for stars) alt/az of a J2000 RA/Dec at `jd`:
+/// precess with the IAU 1976 precessor, then rotate to the local horizon.
+pub fn j2000_alt_az(observer: geodesy.LatLon, jd: f64, ra_deg: f64, dec_deg: f64) -> HorizonPos {
+    let t = jd_to_t(jd)
+    let pre = astro.make_precessor(t)
+    let v = radec_to_vec3(ra_deg, dec_deg)
+    let pv = geom.Mat3.mul_vec(pre, v)
+    let h = astro.alt_az_from_vec(pv, observer.lat_deg * DEG, lst_deg(observer.lon_deg, jd) * DEG)
+    HorizonPos { alt_deg: h.alt_rad / DEG, az_deg: h.az_rad / DEG }
+}
+
+/// Altitude cull threshold in degrees (`CULL_ALT_RAD`).
+pub fn cull_alt_deg() -> f64 {
+    CULL_ALT_RAD / DEG
+}

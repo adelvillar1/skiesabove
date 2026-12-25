@@ -1,0 +1,106 @@
+/// Sky dome gradient and ground/ridge colours as pure functions of the Sun's
+/// altitude and eclipse coverage.
+namespace sky.scene
+
+/// One dome gradient stop: `t` is the height fraction from the horizon (0) to
+/// the zenith (1); `rgb` is linear colour.
+@derive(Copy, Eq)
+pub struct GradientStop {
+    pub t: f64
+    pub rgb: Rgb
+}
+
+/// Zenith/horizon day and night colours from the reference dome shader
+/// (`src/scene/sky.ts` `DOME_FRAG`).
+pub fn night_zen() -> Rgb { Rgb.new(0.004, 0.007, 0.016) }
+pub fn night_hor() -> Rgb { Rgb.new(0.010, 0.016, 0.030) }
+pub fn day_zen() -> Rgb { Rgb.new(0.13, 0.30, 0.60) }
+pub fn day_hor() -> Rgb { Rgb.new(0.60, 0.73, 0.86) }
+
+priv fn mix_rgb(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    Rgb.new(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t)
+}
+
+/// Dome colour at height fraction `h` (0 horizon .. 1 zenith) for a Sun
+/// altitude in degrees, without the azimuth-dependent dusk glow:
+/// `day = smoothstep(-0.10, 0.20, sunAltRad)`, `col = mix(hor, zen, h^0.55)`.
+pub fn dome_color_at(sun_alt_deg: f64, h: f64) -> Rgb {
+    let day = std.f64.smoothstep(-0.10, 0.20, sun_alt_deg * DEG)
+    let zen = mix_rgb(night_zen(), day_zen(), day)
+    let hor = mix_rgb(night_hor(), day_hor(), day)
+    mix_rgb(hor, zen, std.f64.pow(geom.clamp(h, 0.0, 1.0), 0.55))
+}
+
+/// Five dome gradient stops at `t = 0, 0.25, 0.5, 0.75, 1` for a Sun altitude
+/// in degrees. The dusk glow is additive and azimuth-dependent and is provided
+/// separately by `dusk_glow`.
+pub fn dome_stops(sun_alt_deg: f64) -> Vec<GradientStop> {
+    let out = Vec.with_capacity<GradientStop>(5)
+    let ts: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0]
+    for t in ts {
+        out.push(GradientStop { t: t, rgb: dome_color_at(sun_alt_deg, t) })
+    }
+    out
+}
+
+/// Additive dusk glow term from the reference shader:
+/// `dusk = exp(-((sunAltRad + 0.04) / 0.13)^2)`,
+/// `facing = exp(-((wrapped dirAz - sunAz) / 0.85)^2)`,
+/// `rgb = (0.62, 0.26, 0.07) * dusk * facing * exp(-7 h) * 1.9`.
+pub fn dusk_glow(sun_alt_deg: f64, sun_az_deg: f64, dir_az_deg: f64, h: f64) -> Rgb {
+    let sun_alt = sun_alt_deg * DEG
+    let dusk = std.f64.exp(-std.f64.pow((sun_alt + 0.04) / 0.13, 2.0))
+    let sun_az = sun_az_deg * DEG
+    let dir_az = dir_az_deg * DEG
+    let d_az = std.f64.abs(((dir_az - sun_az + std.f64.PI) % TAU + TAU) % TAU - std.f64.PI)
+    let facing = std.f64.exp(-std.f64.pow(d_az / 0.85, 2.0))
+    let k = dusk * facing * std.f64.exp(-h * 7.0) * 1.9
+    Rgb.new(0.62 * k, 0.26 * k, 0.07 * k)
+}
+
+/// Ground, ridge and horizon colour data for the Phase-2 renderer, ported
+/// from the `updateSky` colour block in `src/viewer.ts`. `sun_alt_deg` is the
+/// rendered Sun altitude (the app passes `-18` when DAYLIGHT is off);
+/// `coverage` is the visible solar-eclipse coverage in `[0, 1]`.
+pub struct GroundSpec {
+    pub day_amt: f64
+    pub dim: f64
+    pub horizon_rgb: Rgb
+    pub ground_rgb: Rgb
+    /// Illustrative far ridge curtain low/high colours (`farRange`).
+    pub ridge_low: Rgb
+    pub ridge_high: Rgb
+    /// Illustrative near ridge curtain low/high colours (`nearRange`).
+    pub near_low: Rgb
+    pub near_high: Rgb
+    /// Real-horizon curtain low/high colours (`horizonGroup`).
+    pub horizon_low: Rgb
+    pub horizon_high: Rgb
+    /// Ground plane y in world units (`-EYE_HEIGHT`) and eye height in metres.
+    pub ground_y: f64
+    pub eye_height_m: f64
+}
+
+pub fn ground_spec(sun_alt_deg: f64, coverage: f64) -> GroundSpec {
+    let cov = geom.clamp(coverage, 0.0, 1.0)
+    let day_amt = geom.clamp((sun_alt_deg + 8.0) / 20.0, 0.0, 1.0)
+    let dim = 1.0 - cov * 0.9
+    let hz_r = (0.012 + (0.60 - 0.012) * day_amt) * dim
+    let hz_g = (0.020 + (0.73 - 0.020) * day_amt) * dim
+    let hz_b = (0.038 + (0.86 - 0.038) * day_amt) * dim
+    let gk = 0.10 + 0.90 * day_amt * dim
+    GroundSpec {
+        day_amt: day_amt,
+        dim: dim,
+        horizon_rgb: Rgb.new(hz_r, hz_g, hz_b),
+        ground_rgb: Rgb.new(0.86 * gk, 0.92 * gk, 0.78 * gk),
+        ridge_low: Rgb.new(hz_r * 0.30, hz_g * 0.34, hz_b * 0.44),
+        ridge_high: Rgb.new(hz_r * 0.60, hz_g * 0.64, hz_b * 0.76),
+        near_low: Rgb.new(hz_r * 0.14, hz_g * 0.17, hz_b * 0.22),
+        near_high: Rgb.new(hz_r * 0.34, hz_g * 0.38, hz_b * 0.46),
+        horizon_low: Rgb.new(hz_r * 0.22, hz_g * 0.26, hz_b * 0.34),
+        horizon_high: Rgb.new(hz_r * 0.50, hz_g * 0.54, hz_b * 0.66),
+        ground_y: -EYE_HEIGHT_M,
+        eye_height_m: EYE_HEIGHT_M
+    }
+}

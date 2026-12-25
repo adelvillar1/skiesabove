@@ -1,0 +1,319 @@
+/// Phase 1 tests for `sky.model`: presets, look clamps/snaps, time advance,
+/// UTC formatting, layers, reducer transitions, layer-flag independence and
+/// saved-place JSON round-trip.
+namespace sky.tests
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+test "presets: ten locations copied from the reference select" {
+    let ps = sky.model.presets()
+    assert ps.len() == 10
+
+    let c = ps[0]
+    assert c.name == "Chicago"
+    assert near(c.lat_deg, 41.8781, 1.0e-12)
+    assert near(c.lon_deg, -87.6298, 1.0e-12)
+    assert c.zone == "America/Chicago"
+
+    let london = ps[1]
+    assert london.name == "London"
+    assert near(london.lat_deg, 51.5074, 1.0e-12)
+    assert near(london.lon_deg, -0.1278, 1.0e-12)
+    assert london.zone == "Europe/London"
+
+    assert ps[2].name == "New York"
+    assert ps[2].zone == "America/New_York"
+    assert ps[3].name == "Tokyo"
+    assert ps[3].zone == "Asia/Tokyo"
+    assert ps[4].name == "Sydney"
+    assert near(ps[4].lat_deg, -33.8688, 1.0e-12)
+    assert near(ps[4].lon_deg, 151.2093, 1.0e-12)
+    assert ps[4].zone == "Australia/Sydney"
+    assert ps[5].name == "São Paulo"
+    assert ps[5].zone == "America/Sao_Paulo"
+    assert ps[6].name == "Reykjavík"
+    assert ps[6].zone == "Atlantic/Reykjavik"
+    assert ps[7].name == "Nairobi"
+    assert ps[7].zone == "Africa/Nairobi"
+    assert ps[8].name == "Tromsø"
+    assert near(ps[8].lat_deg, 69.6492, 1.0e-12)
+    assert ps[8].zone == "Europe/Oslo"
+    assert ps[9].name == "South Pole"
+    assert near(ps[9].lat_deg, -89.9816, 1.0e-12)
+    assert near(ps[9].lon_deg, -0.0, 1.0e-12)
+    assert ps[9].zone == "Antarctica/South_Pole"
+
+    let p0 = sky.model.preset(0)
+    if p0 is .Some(o0) {
+        assert o0.name == "Chicago"
+    } else {
+        assert false
+    }
+    let p9 = sky.model.preset(9)
+    if p9 is .Some(o9) {
+        assert o9.name == "South Pole"
+    } else {
+        assert false
+    }
+    let p10 = sky.model.preset(10)
+    assert p10 is .None
+
+    let ll = c.lat_lon()
+    assert near(ll.lat_deg, 41.8781, 1.0e-12)
+    assert near(ll.lon_deg, -87.6298, 1.0e-12)
+}
+
+test "look: defaults, pitch clamp, yaw wrap, pan and heading snaps" {
+    let d = sky.model.Look.default()
+    assert near(d.yaw_deg, 0.0, 1.0e-12)
+    assert near(d.pitch_deg, 26.35605857601787, 1.0e-9)
+
+    let wrapped = sky.model.normalize_look(sky.model.Look { yaw_deg: -10.0, pitch_deg: 20.0 })
+    assert near(wrapped.yaw_deg, 350.0, 1.0e-12)
+    let wrapped2 = sky.model.normalize_look(sky.model.Look { yaw_deg: 720.0, pitch_deg: 20.0 })
+    assert near(wrapped2.yaw_deg, 0.0, 1.0e-12)
+    let wrapped3 = sky.model.Look.new(370.0, 20.0)
+    assert near(wrapped3.yaw_deg, 10.0, 1.0e-12)
+
+    // Pitch clamps from the reference viewer: [-0.30, 1.5533] rad in degrees.
+    let hi = sky.model.normalize_look(sky.model.Look { yaw_deg: 0.0, pitch_deg: 120.0 })
+    assert near(hi.pitch_deg, 88.99753431767077, 1.0e-9)
+    let lo = sky.model.normalize_look(sky.model.Look { yaw_deg: 0.0, pitch_deg: -60.0 })
+    assert near(lo.pitch_deg, -17.188733853924695, 1.0e-9)
+    let inside = sky.model.Look.new(45.0, 12.5)
+    assert near(inside.pitch_deg, 12.5, 1.0e-12)
+
+    let panned = sky.model.pan_look(sky.model.Look { yaw_deg: 350.0, pitch_deg: 10.0 }, 25.0, 5.0)
+    assert near(panned.yaw_deg, 15.0, 1.0e-12)
+    assert near(panned.pitch_deg, 15.0, 1.0e-12)
+    let panned_down = sky.model.pan_look(inside, 0.0, -100.0)
+    assert near(panned_down.pitch_deg, sky.model.PITCH_MIN_DEG, 1.0e-9)
+
+    let snapped = sky.model.snap_heading(sky.model.Look { yaw_deg: 33.0, pitch_deg: 20.0 }, 270.0)
+    assert near(snapped.yaw_deg, 270.0, 1.0e-12)
+    assert near(snapped.pitch_deg, 20.0, 1.0e-12)
+    assert sky.model.CARDINALS[0] == 0.0 && sky.model.CARDINALS[1] == 90.0
+    assert sky.model.CARDINALS[2] == 180.0 && sky.model.CARDINALS[3] == 270.0
+}
+
+test "time: advance math, speeds, pause and jd/ms conversions" {
+    let jd0 = 2461120.0
+    let t = sky.model.SkyTime.default(jd0)
+    assert t.playing
+    assert t.speed == 1.0
+    assert near(sky.model.SkyTime.default(jd0).speed, 1.0, 0.0)
+
+    let a1 = sky.model.advance(t, 3600.0)
+    assert near(a1.jd, jd0 + 3600.0 / 86400.0, 1.0e-12)
+    assert a1.playing
+
+    let fast = sky.model.set_speed(t, 60.0)
+    assert fast.speed == 60.0
+    let a60 = sky.model.advance(fast, 3600.0)
+    assert near(a60.jd, jd0 + 3600.0 * 60.0 / 86400.0, 1.0e-12)
+
+    let faster = sky.model.set_speed(t, 600.0)
+    assert faster.speed == 600.0
+    let a600 = sky.model.advance(faster, 86400.0)
+    assert near(a600.jd, jd0 + 600.0, 1.0e-9)
+
+    // Speeds outside 1/60/600 are ignored.
+    let bad = sky.model.set_speed(t, 2.0)
+    assert bad.speed == 1.0
+    let bad0 = sky.model.set_speed(t, 0.0)
+    assert bad0.speed == 1.0
+
+    // Paused clock does not advance.
+    let paused = sky.model.SkyTime { jd: jd0, playing: false, speed: 60.0 }
+    let ap = sky.model.advance(paused, 3600.0)
+    assert ap.jd == jd0
+
+    let moved = sky.model.set_jd(t, 2461213.25)
+    assert moved.jd == 2461213.25
+    assert moved.playing
+    assert moved.speed == 1.0
+
+    // Unix ms ↔ JD (fixture instants from the reference grid).
+    assert near(sky.model.now_jd(1774008000000.0), 2461120.0, 1.0e-12)
+    assert near(sky.model.now_jd(1782064800000.0), 2461213.25, 1.0e-12)
+    assert near(sky.model.now_jd(1797832800000.0), 2461395.75, 1.0e-12)
+    assert near(sky.model.now_jd(1768447800000.0), 2461055.6458333335, 1.0e-9)
+    assert near(sky.model.jd_from_unix_ms(0.0), 2440587.5, 0.0)
+    assert near(sky.model.unix_ms_from_jd(2440587.5), 0.0, 0.0)
+    assert near(sky.model.unix_ms_from_jd(2461120.0), 1774008000000.0, 1.0e-3)
+}
+
+test "formatting: UTC wall clock and JD label" {
+    assert sky.model.when_utc(2461120.0) == "2026-03-20 12:00 UTC"
+    assert sky.model.when_utc(2461213.25) == "2026-06-21 18:00 UTC"
+    assert sky.model.when_utc(2461395.75) == "2026-12-21 06:00 UTC"
+    assert sky.model.when_utc(2461055.6458333335) == "2026-01-15 03:30 UTC"
+    assert sky.model.utc_hhmm(2461120.0) == "12:00"
+    assert sky.model.jd_label(2461120.0) == "JD 2461120.0000 · 12:00 UTC"
+    assert sky.model.jd_label(2461213.25) == "JD 2461213.2500 · 18:00 UTC"
+}
+
+test "layers: reference defaults and toggles" {
+    let l = sky.model.Layers.default()
+    assert l.lines && l.names && l.planets && l.comets
+    assert l.daylight && l.terrain
+    assert !l.osm && !l.horizon
+
+    assert sky.model.Layers.is_on(l, sky.model.Layer.Lines)
+    assert sky.model.Layers.is_on(l, sky.model.Layer.Names)
+    assert sky.model.Layers.is_on(l, sky.model.Layer.Planets)
+    assert sky.model.Layers.is_on(l, sky.model.Layer.Comets)
+    assert sky.model.Layers.is_on(l, sky.model.Layer.Daylight)
+    assert sky.model.Layers.is_on(l, sky.model.Layer.Terrain)
+    assert !sky.model.Layers.is_on(l, sky.model.Layer.Osm)
+    assert !sky.model.Layers.is_on(l, sky.model.Layer.Horizon)
+
+    let t1 = l.toggled(sky.model.Layer.Osm)
+    assert t1.osm && !sky.model.Layers.is_on(l, sky.model.Layer.Osm)
+    let t2 = t1.toggled(sky.model.Layer.Planets)
+    assert !t2.planets && t1.planets
+    let t3 = t2.with(sky.model.Layer.Horizon, true)
+    assert t3.horizon
+    let t4 = t3.toggled(sky.model.Layer.Lines)
+    assert !t4.lines
+    let t5 = t4.toggled(sky.model.Layer.Names)
+    assert !t5.names
+    let t6 = t5.toggled(sky.model.Layer.Comets)
+    assert !t6.comets
+    let t7 = t6.toggled(sky.model.Layer.Daylight)
+    assert !t7.daylight
+    let t8 = t7.toggled(sky.model.Layer.Terrain)
+    assert !t8.terrain
+    assert t8.horizon && t8.osm
+}
+
+test "reduce: every action updates the intended slice" {
+    let jd0 = 2461120.0
+    let s0 = sky.model.State.default(jd0)
+    assert s0.observer.name == "Chicago"
+    assert near(s0.time.jd, jd0, 0.0)
+    assert s0.layers.osm == false
+
+    let s1 = sky.model.reduce(move s0, sky.model.Action.SetJd(2461213.25))
+    assert s1.time.jd == 2461213.25
+    assert s1.observer.name == "Chicago"
+
+    let s2 = sky.model.reduce(move s1, sky.model.Action.PanLook(90.0, 5.0))
+    assert near(s2.look.yaw_deg, 90.0, 1.0e-12)
+    assert near(s2.look.pitch_deg, 31.35605857601787, 1.0e-9)
+
+    let s3 = sky.model.reduce(move s2, sky.model.Action.SnapHeading(270.0))
+    assert near(s3.look.yaw_deg, 270.0, 1.0e-12)
+    assert near(s3.look.pitch_deg, 31.35605857601787, 1.0e-9)
+
+    let s4 = sky.model.reduce(move s3, sky.model.Action.ToggleLayer(sky.model.Layer.Osm))
+    assert s4.layers.osm
+    assert s4.layers.planets
+
+    let s5 = sky.model.reduce(move s4, sky.model.Action.TogglePlaying)
+    assert !s5.time.playing
+
+    let s6 = sky.model.reduce(move s5, sky.model.Action.TogglePlaying)
+    assert s6.time.playing
+    let s7 = sky.model.reduce(move s6, sky.model.Action.SetSpeed(60.0))
+    assert s7.time.speed == 60.0
+    let s8 = sky.model.reduce(move s7, sky.model.Action.Tick(60.0))
+    assert near(s8.time.jd, 2461213.25 + 60.0 * 60.0 / 86400.0, 1.0e-12)
+
+    let s9 = sky.model.reduce(move s8, sky.model.Action.SetNow(1797832800000.0))
+    assert near(s9.time.jd, 2461395.75, 1.0e-12)
+
+    let syd = sky.model.preset(4)
+    let s10 = if syd is .Some(sydney) {
+        sky.model.reduce(move s9, sky.model.Action.SetObserver(sydney))
+    } else {
+        assert false
+        sky.model.State.default(2461120.0)
+    }
+    assert s10.observer.name == "Sydney"
+    assert near(s10.observer.lat_deg, -33.8688, 1.0e-12)
+
+    let s11 = sky.model.reduce(move s10, sky.model.Action.SetLook(390.0, 50.0))
+    assert near(s11.look.yaw_deg, 30.0, 1.0e-12)
+    assert near(s11.look.pitch_deg, 50.0, 1.0e-12)
+}
+
+test "layer flags never change astronomy output" {
+    let jd = 2461120.0
+    let obs = sky.model.presets()[0]
+    let base = sky.model.State.default(jd)
+
+    // Flip every draw layer off using pure layer helpers; astronomy inputs
+    // (observer, time, look) stay identical to the default state.
+    let l = sky.model.Layers.default()
+    let off = l.toggled(sky.model.Layer.Lines)
+        .toggled(sky.model.Layer.Names)
+        .toggled(sky.model.Layer.Planets)
+        .toggled(sky.model.Layer.Comets)
+        .toggled(sky.model.Layer.Daylight)
+        .toggled(sky.model.Layer.Terrain)
+        .toggled(sky.model.Layer.Osm)
+        .toggled(sky.model.Layer.Horizon)
+    assert !off.lines && !off.names && !off.planets && !off.comets
+    assert !off.daylight && !off.terrain && off.osm && off.horizon
+
+    let s_on = sky.model.State.new(obs.clone(), base.look, base.time, base.layers)
+    let s_off = sky.model.State.new(obs.clone(), base.look, base.time, off)
+    assert s_on.look == s_off.look
+    assert s_on.time == s_off.time
+    assert s_on.observer.name == s_off.observer.name
+
+    let a_obs = astro.Observer { lat_deg: s_on.observer.lat_deg, lon_deg: s_on.observer.lon_deg }
+    let astro_obs = astro.Observer { lat_deg: s_off.observer.lat_deg, lon_deg: s_off.observer.lon_deg }
+    let sky_on = astro.sky_state(a_obs, s_on.time.jd)
+    let sky_off = astro.sky_state(astro_obs, s_off.time.jd)
+    assert sky_on.sun.alt_rad == sky_off.sun.alt_rad
+    assert sky_on.sun.az_rad == sky_off.sun.az_rad
+    assert sky_on.moon.alt_rad == sky_off.moon.alt_rad
+    assert sky_on.moon.az_rad == sky_off.moon.az_rad
+    assert sky_on.lst_deg == sky_off.lst_deg
+    assert sky_on.planets.len() == sky_off.planets.len()
+    for i in 0..sky_on.planets.len() {
+        assert sky_on.planets[i].alt_rad == sky_off.planets[i].alt_rad
+        assert sky_on.planets[i].az_rad == sky_off.planets[i].az_rad
+    }
+
+    // Reducer ToggleLayer touches only layers.
+    let s_t = sky.model.reduce(move s_on, sky.model.Action.ToggleLayer(sky.model.Layer.Planets))
+    assert !s_t.layers.planets
+    assert s_t.time == s_off.time
+    assert s_t.look == s_off.look
+    assert s_t.observer.lat_deg == s_off.observer.lat_deg
+}
+
+test "saved places JSON round-trip" {
+    let p = sky.model.SavedPlace.new("Chicago", 41.8781, -87.6298, "America/Chicago")
+    let js = std.json.encode(p)
+    let back = std.json.decode<sky.model.SavedPlace>(js)?
+    assert back == p
+    assert back.name == "Chicago"
+    assert back.zone == "America/Chicago"
+
+    let maybe_rk = sky.model.preset(6)
+    let rk_place = if maybe_rk is .Some(rk) {
+        sky.model.SavedPlace.from_observer(rk)
+    } else {
+        sky.model.SavedPlace.new("x", 0.0, 0.0, "UTC")
+    }
+    let rk_back = std.json.decode<sky.model.SavedPlace>(std.json.encode(rk_place))?
+    assert rk_back == rk_place
+    assert rk_back.name == "Reykjavík"
+    assert rk_back.zone == "Atlantic/Reykjavik"
+    let rk_obs = rk_back.to_observer()
+    assert rk_obs.name == "Reykjavík"
+    assert near(rk_obs.lat_deg, 64.1466, 1.0e-12)
+
+    let list: Vec<sky.model.SavedPlace> = [p.clone(), rk_place.clone()]
+    let js_list = std.json.encode(list)
+    let list_back = std.json.decode<Vec<sky.model.SavedPlace>>(js_list)?
+    assert list_back.len() == 2
+    assert list_back[0] == p
+    assert list_back[1] == rk_place
+}

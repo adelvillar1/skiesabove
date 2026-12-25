@@ -1,0 +1,90 @@
+/// Illustrative horizon ridge: deterministic value-noise profile ported from
+/// `ridgeAt` in the reference `src/scene/textures.ts` and the `buildRange`
+/// ring settings in `src/scene/earth.ts` (far and near rings).
+namespace sky.scene
+
+/// Far illustrative ring: radius, base/amplitude height and seed (reference
+/// `buildRange(1180, 22, 62, 3.1, 720)`).
+pub const ILLUSTRATIVE_RADIUS_M: f64 = 1180.0
+pub const ILLUSTRATIVE_BASE_M: f64 = 22.0
+pub const ILLUSTRATIVE_AMP_M: f64 = 62.0
+pub const ILLUSTRATIVE_SEED: f64 = 3.1
+/// Near illustrative ring (reference `buildRange(540, 6, 34, 7.7, 600)`).
+pub const NEAR_RADIUS_M: f64 = 540.0
+pub const NEAR_BASE_M: f64 = 6.0
+pub const NEAR_AMP_M: f64 = 34.0
+pub const NEAR_SEED: f64 = 7.7
+/// Noise frequency scale (both rings pass `1.9`).
+pub const RIDGE_SCALE: f64 = 1.9
+
+/// One ridge point: azimuth from north clockwise (degrees) and the elevation
+/// angle of the ridge top seen from the eye (degrees above the horizon).
+@derive(Copy, Eq)
+pub struct RidgePoint {
+    pub az_deg: f64
+    pub elev_deg: f64
+}
+
+priv fn hash2(x: f64, y: f64) -> f64 {
+    let s = std.f64.sin(x * 127.1 + y * 311.7) * 43758.5453
+    s - std.f64.floor(s)
+}
+
+priv fn vnoise2(x: f64, y: f64) -> f64 {
+    let xi = std.f64.floor(x)
+    let yi = std.f64.floor(y)
+    let xf = x - xi
+    let yf = y - yi
+    let u = xf * xf * (3.0 - 2.0 * xf)
+    let v = yf * yf * (3.0 - 2.0 * yf)
+    let a = hash2(xi, yi)
+    let b = hash2(xi + 1.0, yi)
+    let c = hash2(xi, yi + 1.0)
+    let d = hash2(xi + 1.0, yi + 1.0)
+    let top = a + (b - a) * u
+    let bot = c + (d - c) * u
+    top + (bot - top) * v
+}
+
+/// Reference `ridgeAt(a, scale, seed)`: three octaves of value noise sampled
+/// on a circle (`cx = cos(a) * scale + seed`, `cy = sin(a) * scale + 0.7 seed`),
+/// weights 0.58 / 0.26 / 0.16 at 1× / 2.3× / 5.1×. Deterministic (the web
+/// ridge is not random; the Milky Way/structures are).
+pub fn ridge_at(a: f64, scale: f64, seed: f64) -> f64 {
+    let cx = std.f64.cos(a) * scale + seed
+    let cy = std.f64.sin(a) * scale + seed * 0.7
+    vnoise2(cx, cy) * 0.58
+        + vnoise2(cx * 2.3, cy * 2.3) * 0.26
+        + vnoise2(cx * 5.1, cy * 5.1) * 0.16
+}
+
+priv fn ridge_ring(az_count: u64, radius_m: f64, base_m: f64, amp_m: f64, seed: f64) -> Vec<RidgePoint> {
+    let out = Vec.with_capacity<RidgePoint>(az_count)
+    let i = 0u64
+    while i < az_count {
+        let az_deg = i.to_f64() / az_count.to_f64() * 360.0
+        // buildRange's ring angle `a` maps to horizon azimuth as az = a + pi/2.
+        let a = az_deg * DEG - std.f64.PI * 0.5
+        let h = base_m + amp_m * ridge_at(a, RIDGE_SCALE, seed)
+        let elev_deg = std.f64.atan2(h, radius_m) / DEG
+        out.push(RidgePoint { az_deg: az_deg, elev_deg: elev_deg })
+        i += 1
+    }
+    out
+}
+
+/// Far illustrative ridge profile with `az_count` evenly spaced azimuths and
+/// explicit noise seed (reference seed `ILLUSTRATIVE_SEED = 3.1`, radius
+/// 1180 m, heights 22 + 62 · ridge_at). Pass `seed = ILLUSTRATIVE_SEED` for
+/// reference parity. Documented reading of `RidgePoint.elev_deg`: the ring
+/// top height `h` above the eye origin at horizontal distance `radius_m`, i.e.
+/// `atan2(h, radius_m)` in degrees — the same elevation the curtain subtends.
+pub fn illustrative_ridge(az_count: u64, seed: f64) -> Vec<RidgePoint> {
+    ridge_ring(az_count, ILLUSTRATIVE_RADIUS_M, ILLUSTRATIVE_BASE_M, ILLUSTRATIVE_AMP_M, seed)
+}
+
+/// Near illustrative ridge profile (radius 540 m, heights 6 + 34 · ridge_at,
+/// reference seed `NEAR_SEED = 7.7`).
+pub fn illustrative_ridge_near(az_count: u64, seed: f64) -> Vec<RidgePoint> {
+    ridge_ring(az_count, NEAR_RADIUS_M, NEAR_BASE_M, NEAR_AMP_M, seed)
+}

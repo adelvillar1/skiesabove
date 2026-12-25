@@ -1,0 +1,113 @@
+/// Star sprites on the celestial sphere (port of the web/native buildStars +
+/// per-frame precession in `src/scene/sky.ts` / `src/viewer.ts`).
+namespace sky.scene
+
+/// Star sphere radius in world units (reference draws stars at `SKY_R`).
+pub const STAR_SPHERE_RADIUS: f64 = 1300.0
+
+/// Point diameter in pixels from magnitude — port of `buildStars`:
+/// `t = clamp((mag + 1.5) / 7, 0, 1); clamp(5.4 - 4.4 t, 1.0, 5.4)`.
+/// (`gl_PointSize` is a diameter; the appended `Math.max(1, size)` is a no-op
+/// after the clamp.)
+pub fn star_size_px(mag: f64) -> f64 {
+    let t = geom.clamp((mag + 1.5) / 7.0, 0.0, 1.0)
+    geom.clamp(5.4 - t * 4.4, 1.0, 5.4)
+}
+
+/// Star brightness attribute — port of `buildStars`:
+/// `clamp(1.35 - (mag + 1.5) * 0.118, 0.24, 1.3)`.
+pub fn star_brightness(mag: f64) -> f64 {
+    geom.clamp(1.35 - (mag + 1.5) * 0.118, 0.24, 1.3)
+}
+
+/// One projected star sprite on screen.
+pub struct StarSpec {
+    pub index: u64
+    pub x: f64
+    pub y: f64
+    pub depth: f64
+    /// Sprite radius in pixels (`star_size_px / 2`, stored as f32).
+    pub radius_px: f32
+    /// Brightness multiplier (reference `aBright` attribute).
+    pub bright: f32
+    pub rgb: Rgb
+    pub mag: f64
+    pub bv: f64
+    pub alt_deg: f64
+    pub az_deg: f64
+}
+
+/// All stars above the horizon cull (`alt >= CULL_ALT_RAD`) that project in
+/// front of the camera. Screen coordinates may fall outside the viewport; the
+/// renderer clips. Framing is J2000 catalog → precession to date →
+/// alt/az → micro3d camera.
+pub fn star_sprites(observer: geodesy.LatLon, jd: f64, view: View, catalog: starcat.Catalog) -> Vec<StarSpec> {
+    let out = Vec.with_capacity<StarSpec>(catalog.len())
+    let cam = view.camera()
+    let pre = astro.make_precessor(jd_to_t(jd))
+    let lat_rad = observer.lat_deg * DEG
+    let lst_rad = lst_deg(observer.lon_deg, jd) * DEG
+    let n = catalog.len()
+    let i = 0u64
+    while i < n {
+        match catalog.get(i) {
+            .Some(star) => {
+                let v = radec_to_vec3(star.ra_deg, star.dec_deg)
+                let pv = geom.Mat3.mul_vec(pre, v)
+                let h = astro.alt_az_from_vec(pv, lat_rad, lst_rad)
+                if h.alt_rad >= CULL_ALT_RAD {
+                    let alt_deg = h.alt_rad / DEG
+                    let az_deg = h.az_rad / DEG
+                    match project_sky_dir(cam, alt_deg, az_deg, STAR_SPHERE_RADIUS, view.width, view.height) {
+                        .Some(p) => {
+                            let size = star_size_px(star.mag)
+                            out.push(StarSpec {
+                                index: i,
+                                x: p.x,
+                                y: p.y,
+                                depth: p.depth,
+                                radius_px: (size * 0.5).to_f32(),
+                                bright: star_brightness(star.mag).to_f32(),
+                                rgb: Rgb.from_astro(astro.bv_color(star.bv)),
+                                mag: star.mag,
+                                bv: star.bv,
+                                alt_deg: alt_deg,
+                                az_deg: az_deg
+                            })
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            .None => ()
+        }
+        i += 1
+    }
+    out
+}
+
+/// Number of catalog stars above the horizon cut `CULL_ALT_RAD` at `jd`
+/// (camera-independent; the count `star_sprites` can draw for some camera).
+pub fn star_count_visible(observer: geodesy.LatLon, jd: f64, catalog: starcat.Catalog) -> u64 {
+    let pre = astro.make_precessor(jd_to_t(jd))
+    let lat_rad = observer.lat_deg * DEG
+    let lst_rad = lst_deg(observer.lon_deg, jd) * DEG
+    let n = catalog.len()
+    let i = 0u64
+    let count = 0u64
+    while i < n {
+        match catalog.get(i) {
+            .Some(star) => {
+                let v = radec_to_vec3(star.ra_deg, star.dec_deg)
+                let pv = geom.Mat3.mul_vec(pre, v)
+                let h = astro.alt_az_from_vec(pv, lat_rad, lst_rad)
+                if h.alt_rad >= CULL_ALT_RAD {
+                    count += 1
+                }
+            }
+            .None => ()
+        }
+        i += 1
+    }
+    count
+}

@@ -1,0 +1,174 @@
+/// Constellation polylines and labels, plus parsers for the committed
+/// `data/assets/constellations.json` shape.
+namespace sky.scene
+
+/// Constellation lines are drawn on a sphere slightly smaller than the stars
+/// (reference `SKY_R * 0.998`).
+pub const LINE_SPHERE_RADIUS: f64 = 1297.4
+
+/// One J2000 RA/Dec vertex in degrees.
+@derive(Copy, Eq)
+pub struct SkyPoint {
+    pub ra_deg: f64
+    pub dec_deg: f64
+}
+
+/// A constellation polyline in J2000 RA/Dec.
+pub struct Polyline {
+    pub points: Vec<SkyPoint>
+}
+
+/// Neutral constellation record: display name, label centre (J2000), and
+/// polylines (J2000 RA/Dec degrees). Decoded from `constellations.json` by
+/// `parse_constellations_json` or built by callers/tests.
+pub struct Constellation {
+    pub name: str
+    pub center_ra_deg: f64
+    pub center_dec_deg: f64
+    pub lines: Vec<Polyline>
+}
+
+/// Projected constellation line segment (viewport-local pixels, +y down).
+pub struct LineSeg {
+    pub ax: f64
+    pub ay: f64
+    pub bx: f64
+    pub by: f64
+    pub a_depth: f64
+    pub b_depth: f64
+    pub constellation_index: u32
+}
+
+/// Projected constellation name label at the constellation centre.
+pub struct LabelSpec {
+    pub name: str
+    pub x: f64
+    pub y: f64
+    pub depth: f64
+    /// Input order; lower is higher priority for the declutter pass.
+    pub priority: u32
+    pub alt_deg: f64
+    pub az_deg: f64
+}
+
+/// Parse the committed `constellations.json`: root object with
+/// `constellations: [{ name, center: [ra, dec], lines: [[[ra, dec], ...], ...] }]`.
+/// Extra fields (`info`, counts) are ignored. Fails only on malformed JSON or
+/// a missing/mistyped field (`std.json.Bad`).
+pub fn parse_constellations_json(text: str) -> Vec<Constellation> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let arr = root.field("constellations")?
+    let out = Vec.with_capacity<Constellation>(89)
+    while true {
+        let nxt = arr.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(entry) {
+            let name = entry.field("name")?.as_str()?
+            let center = entry.field("center")?
+            let c0 = center.index(0)?.as_f64()?
+            let c1 = center.index(1)?.as_f64()?
+            let lines_cur = entry.field("lines")?
+            let lines = Vec.with_capacity<Polyline>(4)
+            while true {
+                let ln = lines_cur.next_elem()?
+                if ln is .None { break }
+                if ln is .Some(poly_cur) {
+                    let pts = Vec.with_capacity<SkyPoint>(8)
+                    while true {
+                        let pt = poly_cur.next_elem()?
+                        if pt is .None { break }
+                        if pt is .Some(p) {
+                            let ra = p.index(0)?.as_f64()?
+                            let dec = p.index(1)?.as_f64()?
+                            pts.push(SkyPoint { ra_deg: ra, dec_deg: dec })
+                        }
+                    }
+                    lines.push(Polyline { points: pts })
+                }
+            }
+            out.push(Constellation { name: name, center_ra_deg: c0, center_dec_deg: c1, lines: lines })
+        }
+    }
+    out
+}
+
+/// Projected segments of every constellation polyline. Segments where either
+/// endpoint is below the horizon cut (`CULL_ALT_RAD`) or fails the camera
+/// near plane are dropped (documented conservative horizon clipping: a
+/// segment crossing the cut is omitted rather than split).
+pub fn constellation_lines(observer: geodesy.LatLon, jd: f64, view: View, constellations: [Constellation]) -> Vec<LineSeg> {
+    let out = Vec.with_capacity<LineSeg>(64)
+    let cam = view.camera()
+    let pre = astro.make_precessor(jd_to_t(jd))
+    let lat_rad = observer.lat_deg * DEG
+    let lst_rad = lst_deg(observer.lon_deg, jd) * DEG
+    let ci = 0u64
+    for c in constellations {
+        for poly in c.lines {
+            let n = poly.points.len()
+            if n >= 2 {
+                let i = 0u64
+                while i + 1 < n {
+                    let a = poly.points[i]
+                    let b = poly.points[i + 1]
+                    let va = geom.Mat3.mul_vec(pre, radec_to_vec3(a.ra_deg, a.dec_deg))
+                    let vb = geom.Mat3.mul_vec(pre, radec_to_vec3(b.ra_deg, b.dec_deg))
+                    let ha = astro.alt_az_from_vec(va, lat_rad, lst_rad)
+                    let hb = astro.alt_az_from_vec(vb, lat_rad, lst_rad)
+                    if ha.alt_rad >= CULL_ALT_RAD && hb.alt_rad >= CULL_ALT_RAD {
+                        let pa = project_sky_dir(cam, ha.alt_rad / DEG, ha.az_rad / DEG, LINE_SPHERE_RADIUS, view.width, view.height)
+                        let pb = project_sky_dir(cam, hb.alt_rad / DEG, hb.az_rad / DEG, LINE_SPHERE_RADIUS, view.width, view.height)
+                        if pa is .Some(sa) && pb is .Some(sb) {
+                            out.push(LineSeg {
+                                ax: sa.x,
+                                ay: sa.y,
+                                bx: sb.x,
+                                by: sb.y,
+                                a_depth: sa.depth,
+                                b_depth: sb.depth,
+                                constellation_index: ci.to_u32()
+                            })
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+        ci += 1
+    }
+    out
+}
+
+/// Projected constellation name labels at each constellation centre, culled
+/// below the horizon cut and behind the camera.
+pub fn constellation_labels(observer: geodesy.LatLon, jd: f64, view: View, constellations: [Constellation]) -> Vec<LabelSpec> {
+    let out = Vec.with_capacity<LabelSpec>(constellations.len())
+    let cam = view.camera()
+    let pre = astro.make_precessor(jd_to_t(jd))
+    let lat_rad = observer.lat_deg * DEG
+    let lst_rad = lst_deg(observer.lon_deg, jd) * DEG
+    let ci = 0u64
+    for c in constellations {
+        let v = geom.Mat3.mul_vec(pre, radec_to_vec3(c.center_ra_deg, c.center_dec_deg))
+        let h = astro.alt_az_from_vec(v, lat_rad, lst_rad)
+        if h.alt_rad >= CULL_ALT_RAD {
+            let alt_deg = h.alt_rad / DEG
+            let az_deg = h.az_rad / DEG
+            match project_sky_dir(cam, alt_deg, az_deg, LINE_SPHERE_RADIUS, view.width, view.height) {
+                .Some(p) => out.push(LabelSpec {
+                    name: c.name.clone(),
+                    x: p.x,
+                    y: p.y,
+                    depth: p.depth,
+                    priority: ci.to_u32(),
+                    alt_deg: alt_deg,
+                    az_deg: az_deg
+                }),
+                .None => ()
+            }
+        }
+        ci += 1
+    }
+    out
+}

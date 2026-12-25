@@ -1,0 +1,179 @@
+# sky.scene
+
+Use when you need the pure sky-scene math of the Skies Above app on `micro3d`
+— horizon-frame transforms, star sprites, constellation lines and labels, Sun
+/ Moon / planet / comet bodies, dome gradient stops, ground/ridge data, and
+mesh adapters from `osmgeo` and `dem` — with no renderer, GPU, I/O or UI.
+
+Status: Phase 1 (v0.1.0), Blood 0.0.19. Pure package: no `needs { ... }`, no
+I/O, no panics/traps; fallible helpers return typed `std.json.Bad` /
+`dem.Error` where documented. Dependencies: `geom`, `geodesy`, `astro`,
+`starcat`, `micro3d`, `osmgeo`, `dem`.
+
+## Coordinate contract
+
+- **Horizon frame (API):** azimuth 0 = north, increasing clockwise (90 = east),
+  altitude up; both in **degrees** at this API (`HorizonPos`, `alt_deg`,
+  `az_deg`). Internally radians match `astro.alt_az_from_vec`.
+- **micro3d world:** right-handed, f32, origin at the observer's eye; `+X`
+  right, `+Y` up, `+Z` toward the viewer at yaw 0. Mapping is
+  **+X = east, +Y = zenith, −Z = north** (+Z = south) — exactly
+  `astro.sky_vec`. So `dir_from_alt_az(alt, az)` is the unit world direction.
+- **Camera:** `camera_for(yaw_deg, pitch_deg, fov_y_deg, near)` builds
+  `micro3d.Camera.new(yaw, pitch, fov, near)`; its forward is
+  `(sin yaw cos pitch, sin pitch, −cos yaw cos pitch)`, i.e. it looks at
+  horizon direction `(yaw, pitch)`. A point at `alt = pitch_deg, az = yaw_deg`
+  on any radius projects to the viewport centre (tested).
+- **Sky sphere:** stars at radius `SKY_RADIUS = 1300`; constellation
+  lines/labels at `LINE_SPHERE_RADIUS = 1297.4` (`0.998 R`); planets/comets at
+  `0.99 R`; Sun at `0.97 R`; Moon at `0.96 R` — the reference viewer factors.
+- **View:** `View { yaw_deg, pitch_deg, fov_y_deg, width, height }` (plain f64
+  values; `View.new`, `View.default(width, height)` = opening look, 78° FOV,
+  `DEFAULT_NEAR = 0.5`). Screen coordinates are viewport-local pixels (`+x`
+  right, `+y` down) and are **not** clipped to the viewport; projection returns
+  `.None` behind the near plane.
+
+## Contract
+
+All items live in `namespace sky.scene`, split across `src/` files:
+`scene.blood` (contract/types), `stars.blood`, `constellations.blood`,
+`bodies.blood`, `dome.blood`, `ridge.blood`, `adapters.blood`.
+
+### Core transforms (`scene.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `dir_from_alt_az(alt_deg, az_deg) -> micro3d.V3` | Unit world direction. |
+| `camera_for(yaw_deg, pitch_deg, fov_y_deg, near: f32) -> micro3d.Camera` | Camera facing the horizon direction. |
+| `View.new(yaw_deg, pitch_deg, fov_y_deg, width, height) -> View` / `View.default(w, h)` / `View.camera(v)` | View helpers. |
+| `project_world(cam, world: micro3d.V3, width, height) -> Option<ScreenPoint>` | `x, y, depth` in f64 pixels / world units. |
+| `project_sky_dir(cam, alt_deg, az_deg, radius, width, height) -> Option<ScreenPoint>` | Direction → world point at radius → pixels. |
+| `radec_to_vec3(ra_deg, dec_deg) -> geom.Vec3` | J2000 unit vector. |
+| `jd_to_t(jd) -> f64`, `lst_deg(lon_deg, jd) -> f64` | Julian centuries; local sidereal time `[0, 360)`. |
+| `j2000_alt_az(observer, jd, ra_deg, dec_deg) -> HorizonPos { alt_deg, az_deg }` | IAU 1976 precession J2000 → date then horizon transform (`astro.make_precessor` + `alt_az_from_vec`). |
+| `cull_alt_deg() -> f64` | `CULL_ALT_RAD = -0.02` rad in degrees. |
+| `Rgb { r, g, b }` (`Rgb.new`, `Rgb.from_astro`, `Rgb.ink(alpha)`) | Linear RGB f64 / micro3d ink conversion. |
+
+Constants: `TAU`, `DEG`, `SKY_RADIUS = 1300`, `DEFAULT_FOV_Y_DEG = 78`,
+`DEFAULT_NEAR = 0.5`, `DEFAULT_PITCH_DEG = 26.35605857601787`,
+`CULL_ALT_RAD = -0.02`, `BODY_VIS_ALT_RAD = -0.03`, `EYE_HEIGHT_M = 1.6`.
+
+### Stars (`stars.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `star_size_px(mag) -> f64` | Point **diameter** in px, port of `buildStars` (`t = clamp((mag + 1.5)/7, 0, 1); clamp(5.4 - 4.4t, 1.0, 5.4)`). |
+| `star_brightness(mag) -> f64` | `clamp(1.35 - (mag + 1.5)·0.118, 0.24, 1.3)`. |
+| `star_sprites(observer: geodesy.LatLon, jd, view: View, catalog: starcat.Catalog) -> Vec<StarSpec>` | Every catalog star above `CULL_ALT_RAD` (alt ≥ -0.02 rad ≈ -1.146°) that projects in front of the camera. Framing: J2000 RA/Dec → precession to date → topocentric alt/az → `project_sky_dir`. |
+| `star_count_visible(observer, jd, catalog) -> u64` | Count of catalog stars above the horizon cut (camera-independent). |
+
+`StarSpec { index, x, y, depth, radius_px: f32, bright: f32, rgb, mag, bv, alt_deg, az_deg }`.
+`radius_px` is **radius** = `star_size_px / 2` (the reference `gl_PointSize` is
+a diameter), stored f32; `bright` is the reference `aBright`; `rgb` is
+`astro.bv_color(star.bv)` (f64). Output order is catalog order.
+
+### Constellations (`constellations.blood`)
+
+| Item | Meaning |
+| --- | --- |
+| `SkyPoint { ra_deg, dec_deg }`, `Polyline { points: Vec<SkyPoint> }`, `Constellation { name, center_ra_deg, center_dec_deg, lines: Vec<Polyline> }` | Neutral data (J2000 degrees). |
+| `parse_constellations_json(text) -> Vec<Constellation> fails { std.json.Bad }` | Decodes `data/assets/constellations.json` (`constellations[].{name, center:[ra,dec], lines:[[[ra,dec],...]]}`; `info`/counts ignored). |
+| `constellation_lines(observer, jd, view, constellations: [Constellation]) -> Vec<LineSeg>` | Every polyline segment whose **both** endpoints are above `CULL_ALT_RAD` and project in front of the camera. `LineSeg { ax, ay, bx, by, a_depth, b_depth, constellation_index }`. |
+| `constellation_labels(observer, jd, view, constellations) -> Vec<LabelSpec>` | Centre RA/Dec → alt/az (cull below `CULL_ALT_RAD`) → pixels. `LabelSpec { name, x, y, depth, priority, alt_deg, az_deg }`; `priority` = input order (lower higher priority) for declutter. |
+
+**Horizon clipping:** conservative — a segment with either endpoint below the
+cull altitude (or behind the camera) is dropped rather than split/clipped (the
+reference moves below-horizon vertices to a hidden point under the ground).
+Lines/labels cover **every point** of each polyline (not only deduplicated
+edges); the reference flattens polyline edges the same way.
+
+### Bodies (`bodies.blood`)
+
+| Item | Meaning |
+| --- | --- |
+| `BodyKind { Sun, Moon, Planet(str), Comet(str) }` | `Planet` carries the planet name, `Comet` the designation (`des`). |
+| `BodySpec { kind, name, alt_deg, az_deg, x, y, depth, visible, radius_px: f32, bright: f32, rgb, mag: Option<f64> }` | One body. `name` is the display name ("Sun", "Moon", planet, comet full name). |
+| `bodies(observer, jd, comets: [astro.CometElements], view) -> Vec<BodySpec>` | Fixed order: Sun, Moon, Mercury → Neptune (7), then propagated comets in input order. Alt/az from `astro.sky_state_with_comets` (topocentric Sun/Moon). |
+| `parse_comets_json(text) -> Vec<astro.CometElements> fails { std.json.Bad }` | Decodes `data/assets/comets.json` (`des, fullname, e, q, i, om, w, tp, M1, k1`; nullable `M1`/`k1`). |
+
+Sizing/colour rules (ported constants):
+
+- **Sun:** disc diameter `SUN_DISC_DIAMETER_WORLD = 12.2` world units at
+  `0.97 R` → `radius_px = focal_px · 6.1 / 1261`; colour `(255,252,240)/255`;
+  visible when `alt > -0.03` rad and in front of the camera; `mag = .None`.
+- **Moon:** `radius_px = focal_px · tan(asin(clamp(R_MOON / dist_km, ±1)))`
+  (matches the reference `moonR = moonDist · tan(R_MOON/distKm)` sphere);
+  colour `(201,195,182)/255`; visible when `alt > -0.03` rad; `mag = .None`.
+- **Planets:** colour Mars `(1, .62, .45)`, Venus `(1, .96, .84)`, Jupiter
+  `(1, .90, .74)`, Saturn `(0.96, .90, .74)`, others `(0.86, .88, .94)`;
+  diameter `clamp(6.2 - (mag_ref + 4.5)·0.55, 1.6, 6.2)` px; brightness
+  `clamp(1.0 - (mag_ref + 4.5)·0.09, 0.22, 1.0)`; `mag` reported is the
+  reference `PLANET_MAG` value carried by `SkyPlanet.mag`; visible when
+  `alt ≥ -0.02` rad.
+- **Comets:** colour `(0.78, 0.95, 0.86)`; missing magnitude → 18; diameter
+  `clamp(5.4 - (mag + 2)·0.30, 0.9, 5.4)` px; brightness
+  `clamp(1.0 - (mag + 2)·0.045, 0.05, 1.0)`; visible when `alt ≥ -0.02` rad.
+- `visible` = above the body's cut **and** projected in front of the camera;
+  bodies below the cut are still returned (with `visible == false`, `x=y=depth=0`)
+  so the HUD can list them.
+
+### Dome, ground and ridge
+
+| Signature | Meaning |
+| --- | --- |
+| `dome_color_at(sun_alt_deg, h) -> Rgb` | `day = smoothstep(-0.10, 0.20, sunAltRad)` (in radians in the shader), mix night/day zenith and horizon pairs, `mix(hor, zen, h^0.55)`. |
+| `dome_stops(sun_alt_deg) -> Vec<GradientStop { t, rgb }>` | Five stops at `t = 0, 0.25, 0.5, 0.75, 1`. |
+| `dusk_glow(sun_alt_deg, sun_az_deg, dir_az_deg, h) -> Rgb` | Additive azimuth-dependent sunset term: `(0.62, 0.26, 0.07)·dusk·facing·exp(-7h)·1.9`. |
+| `ground_spec(sun_alt_deg, coverage) -> GroundSpec` | `day_amt = clamp((sunAltDeg+8)/20, 0, 1)`, `dim = 1 - 0.9·coverage`; horizon RGB, ground RGB, far ridge `ridge_low/high`, near ridge `near_low/high`, real-horizon `horizon_low/high`, `ground_y = -1.6`, `eye_height_m = 1.6`. |
+| `ridge_at(a, scale, seed) -> f64` | Reference `ridgeAt`: 3-octave value noise (weights 0.58/0.26/0.16 at 1×/2.3×/5.1×), deterministic. |
+| `illustrative_ridge(az_count, seed) -> Vec<RidgePoint { az_deg, elev_deg }>` | Far ring: `R=1180`, `h = 22 + 62·ridge_at(a, 1.9, seed)`, `a = az − π/2`, `elev = atan2(h, R)` in degrees. Pass `ILLUSTRATIVE_SEED = 3.1` for reference parity; `az_count == 0` → empty. |
+| `illustrative_ridge_near(az_count, seed)` | Near ring: `R=540`, `h = 6 + 34·ridge_at(a, 1.9, seed)`, reference seed `NEAR_SEED = 7.7`. |
+
+### Mesh adapters (`adapters.blood`)
+
+| Signature | Meaning |
+| --- | --- |
+| `osm_to_mesh(g: osmgeo.Geometry, palette: [micro3d.Ink]) -> micro3d.Mesh` | f64 → f32 world vertices (same frame: x east, y up, z south), one `Face` per `Tri` in order; ink = `palette[tint % len]` (opaque white when the palette is empty). |
+| `horizon_to_mesh(m: dem.Mesh) -> micro3d.Mesh` | Verts converted; `tris` triples → faces with no ink (`.None`, frame default ink). Trailing non-triples and out-of-range triples are skipped, never trapped. |
+| `horizon_to_mesh_with_ink(m: dem.Mesh, ink: micro3d.Ink) -> micro3d.Mesh` | Same with one explicit ink per face. |
+
+## Limits and documented deviations
+
+- **No viewport clipping / horizon splitting:** stats/lines return all
+  projected points in front of the near plane; screen coords may be outside the
+  viewport. Constellation segments crossing the horizon are dropped, not split.
+- **`star_sprites` uses f32 vertex precision** via `micro3d` projection, like
+  the reference `Float32Array` pipeline; fixture star alt/az values were built
+  from the reference f32 vertex array (tolerance 2e-6 rad ≈ 1.1e-4°).
+- **Comet propagation:** the sky uses `astro`'s safeguarded Kepler solver;
+  the reference's bare Newton diverges for 1P/Halley near `M ≈ -π`
+  (2026-12-21T06:00Z in the fixture grid). That single comet/instant cell is
+  excluded from parity (inherited, documented `astro` divergence), and the
+  fixture provenance notes it.
+- **Ridge elevation** is the ring-top elevation from the eye origin at
+  `radius_m` (the curtain height the reference `buildRange` subtends); the
+  reference ring parameterisation maps to azimuth by `az = a + π/2`.
+- **Dome stops** exclude the azimuth-dependent dusk glow (separate
+  `dusk_glow`), and the reference eclipse dim `uDim = 1 − 0.95·coverage` is a
+  renderer multiplier (not baked into `dome_stops`; `ground_spec` does take
+  `coverage`).
+- **Bodies are sprites:** the Sun/Moon/planets/comets are neutral `BodySpec`
+  records; no textures, shadows, lighting, haze or geometry meshes for the
+  dome/ground (Phase 2 renderer turns these neutral specs into `micro3d`
+  sprites/meshes).
+
+## Provenance and tests
+
+Parity numbers come from executed `~/Projects/skiesabove` TypeScript at commit
+`3250819` via `scripts/gen_phase1_fixtures.mjs` →
+`tests/fixtures/phase1_parity.json` (details and tolerances in
+`tests/fixtures/NOTES.md`). Run from the app repo root:
+
+```sh
+cd tests && blood test .
+```
+
+`tests/p1_scene_tests.blood` covers the camera contract, star sizing/culling
+and 4×200-star parity, 16 observer×instant body rows, constellation lines and
+labels, dome/ground/ridge parity, body rules, mesh adapters and the
+layer-flag-independence invariant.
