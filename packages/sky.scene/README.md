@@ -36,8 +36,9 @@ I/O, no panics/traps; fallible helpers return typed `std.json.Bad` /
 ## Contract
 
 All items live in `namespace sky.scene`, split across `src/` files:
-`scene.blood` (contract/types), `stars.blood`, `constellations.blood`,
-`bodies.blood`, `dome.blood`, `ridge.blood`, `fades.blood`, `adapters.blood`.
+`scene.blood` (contract/types), `stars.blood`, `milky.blood`,
+`constellations.blood`, `bodies.blood`, `dome.blood`, `ridge.blood`,
+`fades.blood`, `adapters.blood`.
 
 ### Core transforms (`scene.blood`)
 
@@ -72,6 +73,25 @@ Constants: `TAU`, `DEG`, `SKY_RADIUS = 1300`, `DEFAULT_FOV_Y_DEG = 78`,
 `radius_px` is **radius** = `star_size_px / 2` (the reference `gl_PointSize` is
 a diameter), stored f32; `bright` is the reference `aBright`; `rgb` is
 `astro.bv_color(star.bv)` (f64). Output order is catalog order.
+
+### Milky Way (`milky.blood`, Phase 6a)
+
+Port of the reference `buildMilkyWay` (`src/scene/sky.ts`) and `galToEq`
+(`src/astro.ts`), with a fixed-seed deterministic PRNG instead of
+`Math.random()`:
+
+| Signature | Meaning |
+| --- | --- |
+| `GAL_POLE_RA = 192.85948`, `GAL_POLE_DEC = 27.12825`, `GAL_L_NCP = 122.93192` | J2000 galactic pole / ascending node constants (verbatim). |
+| `gal_to_eq(l_deg, b_deg) -> EqCoord { ra_deg, dec_deg }` | Exact `galToEq` formula. `(0, 0)` → `(266.4049948°, −28.9361740°)`; `(0, 90)` → `(192.85948°, 27.12825°)`. |
+| `milky_way(observer, jd, view, day_fade) -> Vec<MilkySpec>` | Generated points above `CULL_ALT_RAD` in front of the camera: uniform galactic longitude `0..360`, latitude `(u1+u2+u3−1.5)·3.4`, bulge `1+1.6·exp(−(((l+180)%360−180)/40)²)`, brightness `clamp(bulge·(0.25+0.6u), 0, 1)`, colour `(0.78, 0.80, 0.86)`, radius `(1.6+u·1.6)/2` px, alpha `bright·0.30·day_fade·0.9` (web `mwMat.uFade = dayFade * 0.9`); skipped below `MILKY_FADE_SKIP = 0.01` (dayFade 0 hides the band). Same J2000→precession→topocentric→camera path as stars at `0.995·STAR_SPHERE_RADIUS`. |
+| `MILKY_POINT_COUNT = 3600`, `MILKY_SEED = 0x5C1E5A8B0E5F7201`, `MILKY_RADIUS_FACTOR = 0.995`, `MILKY_MAX_ALPHA = 0.30`, `MILKY_FADE_SCALE = 0.9`, `MILKY_FADE_SKIP = 0.01`, `milky_rgb()` | Tuning constants. |
+
+`MilkySpec { index, x, y, depth, radius_px: f32, bright: f32, rgb, alt_deg, az_deg }`.
+The band is generated from a documented splitmix64 stream (5 uniforms per
+point for l/b/brightness in the web's first-loop order, then one size uniform
+per point in the web's second-loop order) so frames are byte-deterministic.
+It is **statistically equivalent** to the web band, not point-identical.
 
 ### Constellations (`constellations.blood`)
 
@@ -173,6 +193,15 @@ These functions take degrees and convert with `DEG`:
   `dusk_glow`), and the reference eclipse dim `uDim = 1 − 0.95·coverage` is a
   renderer multiplier (not baked into `dome_stops`; `ground_spec` does take
   `coverage`).
+- **Milky Way approximation (documented deviations):** web `N = 8000` GL
+  points with `Math.random()` → 3,600 seeded points (fixed seed; deterministic)
+  and the minimum 3-segment sprite fan in the app pipeline. N was cut because
+  the triangle renderer pays 3 `TriInst`s per point and the 1280×880 full
+  dusk frame (worst case, 1,405 visible band points) must stay under
+  `sky.app.TRI_BUDGET = 12_000` (measured 11,729; night 10,870; day 3,037).
+  Point positions are statistically equivalent (same distributions/weights),
+  not point-identical; the web's additive Gaussian point shader becomes flat
+  alpha-blended triangular dots.
 - **Bodies are sprites:** the Sun/Moon/planets/comets are neutral `BodySpec`
   records; no textures, shadows, lighting, haze or geometry meshes for the
   dome/ground (Phase 2 renderer turns these neutral specs into `micro3d`
@@ -192,4 +221,6 @@ cd tests && blood test .
 `tests/p1_scene_tests.blood` covers the camera contract, star sizing/culling
 and 4×200-star parity, 16 observer×instant body rows, constellation lines and
 labels, dome/ground/ridge parity, body rules, mesh adapters and the
-layer-flag-independence invariant.
+layer-flag-independence invariant. `tests/p6_scene_tests.blood` adds
+`gal_to_eq` values, Milky Way counts/determinism/cull/projection/fade, layer
+gating, and dome 48×32 facet counts.

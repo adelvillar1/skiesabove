@@ -299,6 +299,42 @@ priv fn st_layers(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataC
     add_check(mut out, "layer horizon fixture toggle", h_ok && h_hidden,
         "status=\"${h_status}\" horizon_faces=${h_stats.horizon_faces} tris ${base}→${h_stats.total_tris} (off hides + clears status)")
 
+    // Milky Way layer: non-empty at night, removed when off, restored when on.
+    let mw = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
+    let mw_base = st_total(mw)
+    let mw_sp0 = st_frame(mw).stats.milky_sprites
+    st_send(mut mw, sky.hud.Msg.ToggleLayer(.Milky))
+    let mw_off_t = st_frame(mw).stats.total_tris
+    let mw_off = !mw.state.layers.milky && st_frame(mw).stats.milky_sprites == 0u64
+        && mw_off_t < mw_base
+    st_send(mut mw, sky.hud.Msg.ToggleLayer(.Milky))
+    let mw_on = mw.state.layers.milky && st_frame(mw).stats.milky_sprites == mw_sp0
+        && st_total(mw) == mw_base
+    add_check(mut out, "layer milky way toggle", mw_off && mw_on && mw_sp0 > 0u64,
+        "sprites ${mw_sp0} → 0 → ${st_frame(mw).stats.milky_sprites}; tris ${mw_base} → off ${mw_off_t} (restored ${st_total(mw)})")
+
+    // Milky Way band: deterministic, visible at night, day-faded out, alpha
+    // scales linearly with the web `dayFade * 0.9` factor.
+    let mw_obs = geodesy.LatLon.new(41.8781, -87.6298)
+    let nview = view_for(sky.model.State.default(NIGHT_JD), 1280.0, 880.0)
+    let dview = view_for(sky.model.State.default(DEFAULT_JD), 1280.0, 880.0)
+    let b1 = sky.scene.milky_way(mw_obs, NIGHT_JD, nview, 1.0)
+    let b2 = sky.scene.milky_way(mw_obs, NIGHT_JD, nview, 1.0)
+    let det = b1.len() == b2.len() && b1.len() > 500u64
+    let i = 0u64
+    while i < b1.len() && det {
+        if b1[i].x != b2[i].x || b1[i].y != b2[i].y || b1[i].bright != b2[i].bright {
+            det = false
+        }
+        i += 1u64
+    }
+    let day_empty = sky.scene.milky_way(mw_obs, DEFAULT_JD, dview, 0.0).len() == 0u64
+    let half = sky.scene.milky_way(mw_obs, NIGHT_JD, nview, 0.5)
+    let scale_ok = half.len() == b1.len() && b1.len() > 0u64
+        && near(half[0u64].bright.to_f64(), b1[0u64].bright.to_f64() * 0.5, 1.0e-5)
+    add_check(mut out, "milky band night/fade/determinism", det && day_empty && scale_ok,
+        "night=${b1.len()} day=0 half_scale=${scale_ok} deterministic=${det} points=${sky.scene.MILKY_POINT_COUNT}")
+
     // Offline failure: empty store + network denied -> typed failures + web
     // unavailable copy, no crash, frame unchanged.
     let cfg_off = DataConfig { store_dir: "${store_dir}/selftest-offline-empty", fixtures_dir: .None, allow_network: false }
@@ -1026,11 +1062,11 @@ priv fn st_invariants(mut out: Vec<CheckResult>, assets: sky.data.Assets) {
     let f1 = build_frame(st, view, assets.clone(), st.layers)
     let f2 = build_frame(st, view, assets.clone(), st.layers)
     add_check(mut out, "render determinism",
-        f1.stats == f2.stats && tri_checksum(f1.tris) == tri_checksum(f2.tris) && f1.stats.total_tris == 1625u64,
+        f1.stats == f2.stats && tri_checksum(f1.tris) == tri_checksum(f2.tris) && f1.stats.total_tris == 3037u64,
         "two builds: total_tris=${f1.stats.total_tris} checksum=${tri_checksum(f1.tris)}")
 
     let a = build_scene(st, view, assets.clone(), st.layers)
-    let off = sky.model.Layers { lines: false, names: false, planets: false, comets: false, daylight: false, terrain: false, osm: false, horizon: false }
+    let off = sky.model.Layers { lines: false, names: false, milky: false, planets: false, comets: false, daylight: false, terrain: false, osm: false, horizon: false }
     let b = build_scene(st, view, assets, off)
     let inv_ok = a.sun_alt_deg == b.sun_alt_deg && a.sun_az_deg == b.sun_az_deg && a.coverage == b.coverage
         && a.bodies.len() == b.bodies.len()
@@ -1042,7 +1078,7 @@ priv fn st_invariants(mut out: Vec<CheckResult>, assets: sky.data.Assets) {
         i += 1u64
     }
     add_check(mut out, "layers never change astronomy", inv_ok,
-        "all 8 toggles off: Sun ${f4v(b.sun_alt_deg)}/${f4v(b.sun_az_deg)}, coverage ${f4v(b.coverage)}, ${b.bodies.len()} bodies identical")
+        "all 9 toggles off: Sun ${f4v(b.sun_alt_deg)}/${f4v(b.sun_az_deg)}, coverage ${f4v(b.coverage)}, ${b.bodies.len()} bodies identical")
 }
 
 // ---------------------------------------------------------------- map picker (Phase 5)

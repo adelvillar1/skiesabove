@@ -1,0 +1,174 @@
+/// Procedural Milky Way band on the celestial sphere — port of the reference
+/// `buildMilkyWay` + `galToEq` (`src/scene/sky.ts`, `src/astro.ts`).
+///
+/// The reference draws N = 8000 GL points with `Math.random()`. Here the same
+/// band is generated from a documented fixed-seed splitmix64 stream so frames
+/// stay byte-deterministic: the band is statistically equivalent (same
+/// longitude/latitude distribution, bulge weighting, size and brightness
+/// ranges), not point-identical to any web run.
+///
+/// Deviation from the web: our triangle pipeline pays 3 fan triangles per
+/// sprite, and the frame triangle budget is `sky.app.TRI_BUDGET = 12_000`;
+/// `MILKY_POINT_COUNT` is therefore reduced from 8000 to keep a full night
+/// frame under budget (documented in the app NOTES/BENCH).
+namespace sky.scene
+
+/// Galactic pole RA/Dec and ascending node longitude (J2000, degrees) —
+/// verbatim from `src/astro.ts` (`GAL_POLE_RA`, `GAL_POLE_DEC`, `GAL_L_NCP`).
+pub const GAL_POLE_RA: f64 = 192.85948
+pub const GAL_POLE_DEC: f64 = 27.12825
+pub const GAL_L_NCP: f64 = 122.93192
+
+/// Deterministic Milky Way point count (web `N = 8000`; reduced to 3600 to
+/// keep the 1280×880 day/dusk/night frames inside `TRI_BUDGET = 12,000` with
+/// 3-segment sprites — the band is statistically equivalent, not point-identical).
+pub const MILKY_POINT_COUNT: u64 = 3600u64
+/// Fixed PRNG seed for the Milky Way band (splitmix64 stream).
+pub const MILKY_SEED: u64 = 0x5C1E5A8B0E5F7201u64
+/// Sphere radius factor for the band (web `SKY_R * 0.995`, behind stars).
+pub const MILKY_RADIUS_FACTOR: f64 = 0.995
+/// Peak per-point alpha (`aBright = br * 0.30` in `buildMilkyWay`).
+pub const MILKY_MAX_ALPHA: f64 = 0.30
+/// Web `mwMat.uniforms.uFade.value = dayFade * 0.9`.
+pub const MILKY_FADE_SCALE: f64 = 0.9
+/// Below this scaled fade the band is not built at all (dayFade 0 hides it).
+pub const MILKY_FADE_SKIP: f64 = 0.01
+/// Reference band colour `(0.78, 0.80, 0.86)` (display-referred sRGB).
+pub fn milky_rgb() -> Rgb {
+    Rgb.new(0.78, 0.80, 0.86)
+}
+
+/// Equatorial J2000 coordinates (degrees) from galactic longitude/latitude.
+@derive(Copy)
+pub struct EqCoord {
+    pub ra_deg: f64
+    pub dec_deg: f64
+}
+
+/// Port of `galToEq` in `src/astro.ts`.
+pub fn gal_to_eq(l_deg: f64, b_deg: f64) -> EqCoord {
+    let l = l_deg * DEG
+    let b = b_deg * DEG
+    let d_g = GAL_POLE_DEC * DEG
+    let a_g = GAL_POLE_RA * DEG
+    let l_n = GAL_L_NCP * DEG
+    let dec = std.f64.asin(std.f64.sin(d_g) * std.f64.sin(b) + std.f64.cos(d_g) * std.f64.cos(b) * std.f64.cos(l_n - l))
+    let y = std.f64.cos(b) * std.f64.sin(l_n - l)
+    let x = std.f64.cos(d_g) * std.f64.sin(b) - std.f64.sin(d_g) * std.f64.cos(b) * std.f64.cos(l_n - l)
+    EqCoord {
+        ra_deg: ((std.f64.atan2(y, x) + a_g) / DEG + 360.0) % 360.0,
+        dec_deg: dec / DEG
+    }
+}
+
+/// Splitmix64 word: advances `state` by the golden gamma and mixes.
+@overflow(wrap)
+priv fn milky_next(mut state: u64) -> u64 {
+    state = state + 0x9E3779B97F4A7C15u64
+    let z = state
+    let z = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z = (z ^ (z >> 27u64)) * 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+/// Uniform draw in `[0, 1)` from one 53-bit splitmix64 output.
+priv fn milky_unit(mut state: u64) -> (u64, f64) {
+    let next = milky_next(mut state)
+    let u = (next >> 11u64).to_f64() / 9007199254740992.0
+    (state, u)
+}
+
+/// One projected Milky Way point sprite on screen.
+pub struct MilkySpec {
+    pub index: u64
+    pub x: f64
+    pub y: f64
+    pub depth: f64
+    /// Sprite radius in pixels (`size_px / 2`, size `1.6 + u * 1.6`).
+    pub radius_px: f32
+    /// Final alpha: `clamp(br * 0.30, 0, 1) * day_fade * 0.9`.
+    pub bright: f32
+    pub rgb: Rgb
+    pub alt_deg: f64
+    pub az_deg: f64
+}
+
+/// All Milky Way points above the horizon cut (`CULL_ALT_RAD`) that project
+/// in front of the camera. Framing is the same as stars: J2000 galactic →
+/// equatorial → precession to date → topocentric alt/az → micro3d camera at
+/// `STAR_SPHERE_RADIUS * MILKY_RADIUS_FACTOR`. Every point's alpha is scaled
+/// by `day_fade * 0.9` (web `mwMat.uFade`); a scaled fade below
+/// `MILKY_FADE_SKIP` returns no points (web dayFade 0 hides the band).
+/// Deterministic: same inputs → identical output.
+pub fn milky_way(
+    observer: geodesy.LatLon, jd: f64, view: View, day_fade: f64
+) -> Vec<MilkySpec> {
+    let out = Vec.with_capacity<MilkySpec>(MILKY_POINT_COUNT)
+    let fade = geom.clamp(day_fade, 0.0, 1.0) * MILKY_FADE_SCALE
+    if fade < MILKY_FADE_SKIP { return out }
+    let cam = view.camera()
+    let pre = astro.make_precessor(jd_to_t(jd))
+    let lat_rad = observer.lat_deg * DEG
+    let lst_rad = lst_deg(observer.lon_deg, jd) * DEG
+    let radius = STAR_SPHERE_RADIUS * MILKY_RADIUS_FACTOR
+    let rgb = milky_rgb()
+    let n = MILKY_POINT_COUNT
+    // Pass 1 mirrors the web's first loop: 5 uniforms per point (l, 3 for b,
+    // 1 for brightness); size uniforms are drawn afterwards.
+    let state = MILKY_SEED
+    let mut_ra = Vec.with_capacity<f64>(n)
+    let mut_dec = Vec.with_capacity<f64>(n)
+    let mut_br = Vec.with_capacity<f64>(n)
+    let i = 0u64
+    while i < n {
+        let (s1, u1) = milky_unit(mut state)
+        let l = u1 * 360.0
+        let (s2, u2) = milky_unit(mut s1)
+        let (s3, u3) = milky_unit(mut s2)
+        let (s4, u4) = milky_unit(mut s3)
+        let b = (u2 + u3 + u4 - 1.5) * 3.4
+        let bulge = 1.0 + 1.6 * std.f64.exp(-std.f64.pow((((l + 180.0) % 360.0) - 180.0) / 40.0, 2.0))
+        let eq = gal_to_eq(l, b)
+        let (s5, u5) = milky_unit(mut s4)
+        let br = geom.clamp(bulge * (0.25 + u5 * 0.6), 0.0, 1.0)
+        mut_ra.push(eq.ra_deg)
+        mut_dec.push(eq.dec_deg)
+        mut_br.push(br)
+        state = s5
+        i += 1u64
+    }
+    // Pass 2: the web draws all `s[i] = 1.6 + random()*1.6` after the first
+    // loop, then precesses and places each point.
+    let j = 0u64
+    while j < n {
+        let (s6, u6) = milky_unit(mut state)
+        state = s6
+        let v = radec_to_vec3(mut_ra[j], mut_dec[j])
+        let pv = geom.Mat3.mul_vec(pre, v)
+        let h = astro.alt_az_from_vec(pv, lat_rad, lst_rad)
+        if h.alt_rad >= CULL_ALT_RAD {
+            let alt_deg = h.alt_rad / DEG
+            let az_deg = h.az_rad / DEG
+            match project_sky_dir(cam, alt_deg, az_deg, radius, view.width, view.height) {
+                .Some(p) => {
+                    let size_px = 1.6 + u6 * 1.6
+                    let alpha = mut_br[j] * MILKY_MAX_ALPHA * fade
+                    out.push(MilkySpec {
+                        index: j,
+                        x: p.x,
+                        y: p.y,
+                        depth: p.depth,
+                        radius_px: (size_px * 0.5).to_f32(),
+                        bright: alpha.to_f32(),
+                        rgb: rgb,
+                        alt_deg: alt_deg,
+                        az_deg: az_deg
+                    })
+                }
+                .None => ()
+            }
+        }
+        j += 1u64
+    }
+    out
+}

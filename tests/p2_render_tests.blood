@@ -172,18 +172,20 @@ test "render pipeline is deterministic and all coordinates finite" {
         assert tris_finite(a.tris)
         // counts are internally consistent and inside the documented budget.
         let st = a.stats
-        // 24 az × 24 alt bands × 2 tris = 1,152 dome faces (was 576 at 12).
-        assert st.dome_faces == 1152u64
+        // 48 az × 32 alt bands × 2 tris = 3,072 dome faces (Phase 6a).
+        assert st.dome_faces == 3072u64
         assert st.ground_faces == 32u64
         assert st.ridge_faces == 384u64
-        // Daytime: dayFade = 0 (Sun +71.49°), so the star field is skipped.
+        // Daytime: dayFade = 0 (Sun +71.49°), so the star field and Milky Way
+        // are skipped.
         assert st.star_sprites == 0u64 && st.star_tris == 0u64
+        assert st.milky_sprites == 0u64 && st.milky_tris == 0u64
         assert st.body_tris == st.body_sprites * sky.app.BODY_SPRITE_SEGMENTS
         assert st.line_tris <= st.line_segments * 2u64
         assert st.mesh_screen_tris == st.dome_screen_tris + st.ground_screen_tris + st.ridge_screen_tris
         assert st.total_tris == a.tris.len()
-        assert st.total_tris == st.mesh_screen_tris + st.star_tris + st.line_tris + st.body_tris
-        assert st.total_tris == 1625u64
+        assert st.total_tris == st.mesh_screen_tris + st.star_tris + st.milky_tris + st.line_tris + st.body_tris
+        assert st.total_tris == 3037u64
         assert st.total_tris > 0u64 && st.total_tris <= sky.app.TRI_BUDGET
         assert sky.app.TRI_BUDGET == 12_000u64
 
@@ -191,11 +193,13 @@ test "render pipeline is deterministic and all coordinates finite" {
         let nview = sky.app.view_for(ns, 1280.0, 880.0)
         let nf = sky.app.build_frame(ns, nview, assets, ns.layers)
         assert tris_finite(nf.tris)
-        assert nf.stats.dome_faces == 1152u64
+        assert nf.stats.dome_faces == 3072u64
         assert nf.stats.star_sprites > 500u64
         assert nf.stats.star_tris == nf.stats.star_sprites * sky.app.STAR_SPRITE_SEGMENTS
         assert nf.stats.star_tris == 4380u64
-        assert nf.stats.total_tris == 5957u64
+        assert nf.stats.milky_sprites > 500u64
+        assert nf.stats.milky_tris == nf.stats.milky_sprites * sky.app.MILKY_SPRITE_SEGMENTS
+        assert nf.stats.total_tris == 10870u64
         assert nf.stats.total_tris <= sky.app.TRI_BUDGET
     }
 }
@@ -320,7 +324,7 @@ test "layer toggles change draw content only, never astronomy" {
 
         // Astronomy inputs are identical for every layer configuration: the
         // fades only scale/omit draw records (stars under DAYLIGHT off).
-        let off_all = sky.model.Layers { lines: false, names: false, planets: false, comets: false, daylight: false, terrain: false, osm: false, horizon: false }
+        let off_all = sky.model.Layers { lines: false, names: false, milky: false, planets: false, comets: false, daylight: false, terrain: false, osm: false, horizon: false }
         let all_off_inputs = sky.app.build_scene(state, view, assets, off_all)
         assert all_off_inputs.sun_alt_deg == base_inputs.sun_alt_deg
         assert all_off_inputs.sun_az_deg == base_inputs.sun_az_deg
@@ -459,6 +463,7 @@ test "ui3d sharp mesh conversion and paint order cover ground and ridge last" {
         let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
         assert ui3d.MESH_SHARP_FLAGS == sharp
         let dome_conv = ui3d.convert_mesh_tris(screen.dome_tris)
+        let milky_conv = ui3d.convert_sprites(screen.milky, sky.app.MILKY_SPRITE_SEGMENTS)
         let star_conv = ui3d.convert_sprites(screen.stars, sky.app.STAR_SPRITE_SEGMENTS)
         let line_conv = ui3d.convert_lines(screen.lines, sky.app.LINE_WIDTH_PX)
         let body_conv = ui3d.convert_sprites(screen.bodies, sky.app.BODY_SPRITE_SEGMENTS)
@@ -467,6 +472,8 @@ test "ui3d sharp mesh conversion and paint order cover ground and ridge last" {
         assert dome_conv.len() == screen.dome_tris.len() && dome_conv.len() > 500u64
         assert ground_conv.len() == screen.ground_tris.len() && ground_conv.len() > 0u64
         assert ridge_conv.len() == screen.ridge_tris.len() && ridge_conv.len() > 0u64
+        assert milky_conv.len() == screen.milky.len() * sky.app.MILKY_SPRITE_SEGMENTS
+        assert milky_conv.len() > 0u64
         assert star_conv.len() == screen.stars.len() * sky.app.STAR_SPRITE_SEGMENTS
         assert body_conv.len() == screen.bodies.len() * sky.app.BODY_SPRITE_SEGMENTS
         assert line_conv.len() <= screen.lines.len() * 2u64 && line_conv.len() > 0u64
@@ -479,7 +486,8 @@ test "ui3d sharp mesh conversion and paint order cover ground and ridge last" {
         assert (p0[1u64] & sharp) == 0u32
 
         let fb = sky.app.convert_frame(screen)
-        let o_star = dome_conv.len()
+        let o_milky = dome_conv.len()
+        let o_star = o_milky + milky_conv.len()
         let o_line = o_star + star_conv.len()
         let o_body = o_line + line_conv.len()
         let o_ground = o_body + body_conv.len()
@@ -487,11 +495,13 @@ test "ui3d sharp mesh conversion and paint order cover ground and ridge last" {
         assert fb.stats.dome_screen_tris == dome_conv.len()
         assert fb.stats.ground_screen_tris == ground_conv.len()
         assert fb.stats.ridge_screen_tris == ridge_conv.len()
+        assert fb.stats.milky_sprites == screen.milky.len()
+        assert fb.stats.milky_tris == milky_conv.len()
         assert fb.stats.mesh_screen_tris == dome_conv.len() + ground_conv.len() + ridge_conv.len()
         assert fb.tris.len() == o_ridge + ridge_conv.len()
         assert fb.tris.len() == fb.stats.total_tris
-        assert fb.stats.mesh_tris_in == 1568u64
-        // Paint order: dome → stars → lines → bodies → ground → ridge.
+        assert fb.stats.mesh_tris_in == 3488u64
+        // Paint order: dome → Milky Way → stars → lines → bodies → ground → ridge.
         // The first dome triangle and the first ground / ridge triangle carry
         // their screen records; ground and ridge occupy the tail of the stream.
         assert tri_first_matches(fb.tris[0u64], screen.dome_tris[0u64])
@@ -516,16 +526,19 @@ test "ui3d sharp mesh conversion and paint order cover ground and ridge last" {
             assert (m[1u64] & sharp) == sharp
             ri += 1u64
         }
-        // Star fan triangles (sprite conversion) share radial edges only.
+        // Sprite fan triangles (milky way / stars) share radial edges only.
+        let mm = std.simd.u32x4.to_array(fb.tris[o_milky].meta)
+        assert (mm[1u64] & sharp) != sharp
         if star_conv.len() > 0u64 {
             let sm = std.simd.u32x4.to_array(fb.tris[o_star].meta)
             assert (sm[1u64] & sharp) != sharp
         }
-        // Day frame: no star section; ground/ridge still close the stream.
+        // Day frame: no star or milky way section; ground/ridge still close.
         let ds = day_state()
         let dview = sky.app.view_for(ds, 1280.0, 880.0)
         let dfb = sky.app.build_frame(ds, dview, assets, ds.layers)
         assert dfb.stats.star_tris == 0u64
+        assert dfb.stats.milky_tris == 0u64
         assert dfb.stats.ridge_screen_tris == ridge_conv.len()
     }
 }

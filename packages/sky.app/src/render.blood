@@ -18,8 +18,8 @@
 ///   `build_frame`    runs all four stages
 ///
 /// Paint order (bottom to top, submission order == pkg/ui paint order):
-///   dome → stars → constellation lines → bodies → ground → ridge →
-///   real horizon curtain → OSM buildings/roads
+///   dome → Milky Way → stars → constellation lines → bodies → ground →
+///   ridge → real horizon curtain → OSM buildings/roads
 /// The web relies on a depth test; this painter order reproduces it for the
 /// opaque foreground: ground and ridge are submitted late (topmost), then the
 /// real horizon (when the HORIZON layer is on+ready) and finally OSM
@@ -44,11 +44,12 @@
 /// (0.86, 0.92, 0.78) → RGB (219, 235, 199), night ×0.10 → (22, 23, 20).
 namespace sky.app
 
-/// Azimuth segments around the sky dome.
-pub const DOME_AZ_SEGMENTS: u64 = 24u64
-/// Altitude bands from the lower rim to the zenith (24 az × 24 alt = 1,152
-/// dome faces; finer gradient steps than 12 bands, still far under budget).
-pub const DOME_ALT_BANDS: u64 = 24u64
+/// Azimuth segments around the sky dome (Phase 6a refinement: was 24).
+pub const DOME_AZ_SEGMENTS: u64 = 48u64
+/// Altitude bands from the lower rim to the zenith (48 az × 32 alt = 3,072
+/// dome faces; finer gradient steps than the 24-band Phase-2.1 dome, still
+/// flat-shaded and far under budget).
+pub const DOME_ALT_BANDS: u64 = 32u64
 /// Lower rim altitude of the sky dome in degrees (covers the horizon skirt).
 pub const DOME_ALT_MIN_DEG: f64 = -5.0
 /// Dome sphere radius in world units (behind the 1300-unit star sphere).
@@ -61,6 +62,9 @@ pub const GROUND_SEGMENTS: u64 = 32u64
 pub const RIDGE_AZ_COUNT: u64 = 96u64
 /// Fan segments per star sprite (small: stars are 1–5 px discs).
 pub const STAR_SPRITE_SEGMENTS: u64 = 5u64
+/// Fan segments per Milky Way point sprite: 1.6–3.2 px translucent dots, the
+/// minimum 3-segment fan keeps the night frame inside `TRI_BUDGET`.
+pub const MILKY_SPRITE_SEGMENTS: u64 = 3u64
 /// Fan segments per Sun/Moon/planet/comet sprite.
 pub const BODY_SPRITE_SEGMENTS: u64 = 12u64
 /// Constellation line stroke width in pixels.
@@ -122,6 +126,8 @@ pub struct SceneInputs {
     pub line_alpha: f64
     pub ground: sky.scene.GroundSpec
     pub stars: Vec<sky.scene.StarSpec>
+    /// Milky Way point sprites (empty when the layer is off or day-faded).
+    pub milky: Vec<sky.scene.MilkySpec>
     pub bodies: Vec<sky.scene.BodySpec>
     pub lines: Vec<sky.scene.LineSeg>
     pub ridge_far: Vec<sky.scene.RidgePoint>
@@ -210,8 +216,10 @@ pub struct ScreenFrame {
     pub ridge_tris: Vec<micro3d.ScreenTri>,
     pub horizon_tris: Vec<micro3d.ScreenTri>,
     pub osm_tris: Vec<micro3d.ScreenTri>,
-    pub stars_in: u64,
+    pub stars_in: u64
     pub stars: Vec<micro3d.ScreenSprite>
+    pub milky_in: u64
+    pub milky: Vec<micro3d.ScreenSprite>
     pub bodies_in: u64
     pub bodies: Vec<micro3d.ScreenSprite>
     pub lines: Vec<micro3d.ScreenLine>
@@ -237,6 +245,8 @@ pub struct RenderStats {
     pub mesh_screen_tris: u64,
     pub star_sprites: u64,
     pub star_tris: u64,
+    pub milky_sprites: u64,
+    pub milky_tris: u64,
     pub body_sprites: u64,
     pub body_tris: u64,
     pub line_segments: u64,
@@ -287,6 +297,11 @@ pub fn build_scene(state: sky.model.State, view: sky.scene.View, assets: sky.dat
     let bodies = field.bodies
     let ground = sky.scene.ground_spec(render_sun_alt_deg, coverage)
     let stars = sky.scene.star_sprites_faded(observer, jd, view, assets.catalog, day_fade)
+    let milky: Vec<sky.scene.MilkySpec> = if layers.milky {
+        sky.scene.milky_way(observer, jd, view, day_fade)
+    } else {
+        []
+    }
     let lines: Vec<sky.scene.LineSeg> = if layers.lines {
         sky.scene.constellation_lines(observer, jd, view, assets.constellations)
     } else {
@@ -314,6 +329,7 @@ pub fn build_scene(state: sky.model.State, view: sky.scene.View, assets: sky.dat
         line_alpha,
         ground,
         stars,
+        milky,
         bodies,
         lines,
         ridge_far,
@@ -620,6 +636,21 @@ pub fn project_frame(view: sky.scene.View, inputs: SceneInputs, geometry: Geomet
     let osm_tris = osm_pair.0
     let mesh_stats = add_stats(add_stats(add_stats(add_stats(dome_st, ground_st), ridge_st), horizon_st), osm_st)
 
+    // Milky Way sprites: the scene layer already returns no points in
+    // daylight (MILKY_FADE_SKIP on day_fade * 0.9) and when the layer is off.
+    let milky_in = Vec.with_capacity<micro3d.Sprite>(inputs.milky.len())
+    for m in inputs.milky {
+        let dir = sky.scene.dir_from_alt_az(m.alt_deg, m.az_deg)
+        let r = (sky.scene.STAR_SPHERE_RADIUS * sky.scene.MILKY_RADIUS_FACTOR).to_f32()
+        milky_in.push(micro3d.Sprite {
+            pos: micro3d.V3.new(dir.x * r, dir.y * r, dir.z * r),
+            radius_px: m.radius_px,
+            ink: ink_from_rgb(m.rgb, m.bright)
+        })
+    }
+    let milky_count = milky_in.len()
+    let milky = project_sprites(cam, rect, milky_in)
+
     let star_in = Vec.with_capacity<micro3d.Sprite>(inputs.stars.len())
     if inputs.day_fade >= sky.scene.STAR_FADE_SKIP {
         for s in inputs.stars {
@@ -686,6 +717,8 @@ pub fn project_frame(view: sky.scene.View, inputs: SceneInputs, geometry: Geomet
         osm_tris,
         stars_in: star_count,
         stars,
+        milky_in: milky_count,
+        milky,
         bodies_in: body_count,
         bodies,
         lines
@@ -693,13 +726,14 @@ pub fn project_frame(view: sky.scene.View, inputs: SceneInputs, geometry: Geomet
 }
 
 /// Stage 4: convert screen records with `ui3d` and concatenate them in paint
-/// order: dome → stars → constellation lines → bodies → ground → ridge →
-/// real horizon curtain → OSM structures. Mesh triangles use
+/// order: dome → Milky Way → stars → constellation lines → bodies → ground →
+/// ridge → real horizon curtain → OSM structures. Mesh triangles use
 /// `ui3d.convert_mesh_tris` (all three edges carry `MESH_SHARP_FLAGS`, so
 /// shared mesh edges cover exactly once: no seams, no double-blend); sprites
 /// use `convert_sprites`; lines use `convert_lines`.
 pub fn convert_frame(screen: ScreenFrame) -> FrameBuild {
     let dome_conv = ui3d.convert_mesh_tris(screen.dome_tris)
+    let milky_conv = ui3d.convert_sprites(screen.milky, MILKY_SPRITE_SEGMENTS)
     let star_conv = ui3d.convert_sprites(screen.stars, STAR_SPRITE_SEGMENTS)
     let line_conv = ui3d.convert_lines(screen.lines, LINE_WIDTH_PX)
     let body_conv = ui3d.convert_sprites(screen.bodies, BODY_SPRITE_SEGMENTS)
@@ -707,9 +741,10 @@ pub fn convert_frame(screen: ScreenFrame) -> FrameBuild {
     let ridge_conv = ui3d.convert_mesh_tris(screen.ridge_tris)
     let horizon_conv = ui3d.convert_mesh_tris(screen.horizon_tris)
     let osm_conv = ui3d.convert_mesh_tris(screen.osm_tris)
-    let total = dome_conv.len() + star_conv.len() + line_conv.len() + body_conv.len() + ground_conv.len() + ridge_conv.len() + horizon_conv.len() + osm_conv.len()
+    let total = dome_conv.len() + milky_conv.len() + star_conv.len() + line_conv.len() + body_conv.len() + ground_conv.len() + ridge_conv.len() + horizon_conv.len() + osm_conv.len()
     let out = Vec.with_capacity<ui.engine.TriInst>(total)
     for t in dome_conv { out.push(t) }
+    for t in milky_conv { out.push(t) }
     for t in star_conv { out.push(t) }
     for t in line_conv { out.push(t) }
     for t in body_conv { out.push(t) }
@@ -735,6 +770,8 @@ pub fn convert_frame(screen: ScreenFrame) -> FrameBuild {
         mesh_screen_tris: screen.mesh_stats.tris_out,
         star_sprites: screen.stars_in,
         star_tris: star_conv.len(),
+        milky_sprites: screen.milky_in,
+        milky_tris: milky_conv.len(),
         body_sprites: screen.bodies_in,
         body_tris: body_conv.len(),
         line_segments: screen.lines.len(),

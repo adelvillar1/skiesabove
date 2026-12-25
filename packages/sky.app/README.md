@@ -39,9 +39,9 @@ workspace Plasma members (`geom`, `geodesy`, `astro`, `starcat`, `micro3d`,
   documented at the top of the file (includes the Phase-5 `picker_*` verbs and
   expectations).
 - `src/selftest.blood` — `run_selftest(assets, store_dir, fixtures_dir)` →
-  `SelftestReport` with 67 named `CheckResult`s (pure state/effects, callable
+  `SelftestReport` with 69 named `CheckResult`s (pure state/effects, callable
   from tests with `provide { std.sys.Host }`; includes 10 Phase-5 picker
-  checks).
+  checks and 2 Phase-6a Milky Way checks).
 
 ## Render pipeline contract (`src/render.blood`, namespace `sky.app`)
 
@@ -69,9 +69,10 @@ pub fn tri_checksum(tris: [ui.engine.TriInst]) -> u64
 `RenderStats` records face/sprite/segment/triangle counts (`@derive(Eq)` so two
 frames compare directly): `dome/ground/ridge_faces`, `mesh_verts`,
 `mesh_tris_in/clipped_out/culled`, `dome/ground/ridge_screen_tris`,
-`mesh_screen_tris`, `star_sprites/tris`, `body_sprites/tris`,
-`line_segments/tris`, `total_tris`. `tri_checksum` is an order-sensitive
-FNV-1a over screen coordinates, flags and inks for determinism tests.
+`mesh_screen_tris`, `star_sprites/tris`, `milky_sprites/tris`,
+`body_sprites/tris`, `line_segments/tris`, `total_tris`. `tri_checksum` is an
+order-sensitive FNV-1a over screen coordinates, flags and inks for
+determinism tests.
 
 Stages (also individually timed by the bench):
 
@@ -80,15 +81,17 @@ Stages (also individually timed by the bench):
    the same `astro.sky_state_with_comets` call), `day_fade(render_sun_alt,
    coverage)`, `planet_fade(render_sun_alt)`, `line_alpha(render_sun_alt)` —
    the web `src/viewer.ts` formulas; `ground_spec(render_sun_alt,
-   coverage)`; `star_sprites_faded(..., day_fade)`; `constellation_lines`
+   coverage)`; `star_sprites_faded(..., day_fade)`; `milky_way(observer, jd,
+   view, day_fade)` (Phase 6a, when `layers.milky`, scene returns [] when
+   `day_fade * 0.9 < 0.01`); `constellation_lines`
    (when `layers.lines`); `illustrative_ridge` / `illustrative_ridge_near`
    (when `layers.terrain`); planets' `bright` is scaled by `planet_fade`
    (`BodyField.with_planet_fade`, comets unfaded). Layer switches gate only
    draw records; observer/JD/look are never changed. `layers.daylight ==
    false` feeds `-18°` into the palette and fades while keeping the true
    `sun_alt_deg`.
-2. **`build_geometry`** — tessellates unlit `micro3d.Mesh`es: dome 24 az ×
-   **24 alt bands** (−5°..90°, radius 1400, **1,152 faces**), ground
+2. **`build_geometry`** — tessellates unlit `micro3d.Mesh`es: dome **48 az ×
+   32 alt bands** (−5°..90°, radius 1400, **3,072 faces**, Phase 6a), ground
    32-segment disc at y = −1.6 (radius 1400), illustrative ridge curtains far
    at radius 1180 and near at radius 540 (96 az samples each, 384 faces; bases
    sit on the ground plane y = −1.6 so the ridge meets the ground with no
@@ -102,18 +105,21 @@ Stages (also individually timed by the bench):
    fresh frame (or `Frame.reset`) restores lit mode, so later lit meshes (OSM
    buildings) keep Lambert shading. Star sprites (skipped when `day_fade <
    STAR_FADE_SKIP = 0.01`) and body sprites are projected as `ScreenSprite`s
-   with alpha = `bright` (already faded); constellation segments become
-   `ScreenLine`s with ink alpha = `line_alpha`. `ScreenFrame` keeps the three
-   mesh triangle vectors, sprites, lines and counts.
+   with alpha = `bright` (already faded); Milky Way specs become sprites at
+   `0.995 * STAR_SPHERE_RADIUS` with `radius_px`/`bright` from `MilkySpec`;
+   constellation segments become `ScreenLine`s with ink alpha = `line_alpha`.
+   `ScreenFrame` keeps the three mesh triangle vectors, sprites, lines and
+   counts.
 4. **`convert_frame`** — `ui3d.convert_mesh_tris` for dome/ground/ridge,
-   `ui3d.convert_sprites` for stars/bodies, `ui3d.convert_lines` for
-   constellation lines, concatenated in explicit **paint order**:
-   `dome → stars → constellation lines → bodies → ground → ridge`.
-   Ground and ridge are last (topmost), so the ridge silhouette occludes
-   stars/lines/bodies behind it (the web's depth test); pkg/ui paints in
-   submission order. `convert_mesh_tris` sets `MESH_SHARP_FLAGS` (all three
-   edges sharp) so shared mesh edges cover exactly once (no seams/double
-   blend); no app-side `meta` mutation is needed.
+   `ui3d.convert_sprites` for Milky Way (3 segments), stars (5) and bodies
+   (12), `ui3d.convert_lines` for constellation lines, concatenated in
+   explicit **paint order**: `dome → Milky Way → stars → constellation lines
+   → bodies → ground → ridge`. Ground and ridge are last (topmost), so the
+   ridge silhouette occludes stars/lines/bodies behind it (the web's depth
+   test); pkg/ui paints in submission order. `convert_mesh_tris` sets
+   `MESH_SHARP_FLAGS` (all three edges sharp) so shared mesh edges cover
+   exactly once (no seams/double blend); no app-side `meta` mutation is
+   needed.
 
 Ink and colour space: `sky.scene` palette values are display-referred sRGB
 floats in `[0, 1]`; pkg/ui's `ui.Color` / `TriInst.ink_*` are linear sRGB
@@ -158,8 +164,8 @@ exactly: day ground `(0.86, 0.92, 0.78)` → PNG `(219, 235, 199)`; night
   osm_palette(ground_spec), osm_road_ink(ground_spec))` (unlit). The new
   adapter is surface-aware because `osmgeo` stamps road triangles with `tint 0`
   like some buildings; `sky.scene.osm_to_mesh` is unchanged. Paint order
-  becomes `dome → stars → lines → bodies → ground → ridge(illustrative) →
-  horizon(real) → osm` (OSM topmost). The real-horizon mesh comes from
+  becomes `dome → Milky Way → stars → lines → bodies → ground → ridge
+  (illustrative) → horizon(real) → osm` (OSM topmost). The real-horizon mesh comes from
   `dem.horizon_mesh` with opposite winding to the ridge rings (camera inside
   the strip), so it is projected with `micro3d.CullMode.None`; other meshes
   keep back-face culling. `RenderStats` adds `horizon_faces`, `osm_faces`,
@@ -177,15 +183,18 @@ exactly: day ground `(0.86, 0.92, 0.78)` → PNG `(219, 235, 199)`; night
   the loading copy before the call. Phase 4's scheduler must move loads off the
   UI thread with a visible loading/busy state; no network happens at boot.
 
-Triangle budget: `TRI_BUDGET = 12_000`. Budget arithmetic: 1,152 dome + 32
-ground + 384 ridge = 1,568 mesh faces → 1,125 screen tris (891 dome / 30
-ground / 204 ridge) after near-clip/cull/split; stars 0 day (`dayFade = 0`)
-and 876 night × `STAR_SPRITE_SEGMENTS = 5` = 4,380 tris; 8/4 body sprites ×
-`BODY_SPRITE_SEGMENTS = 12` = 96/48 tris; 202 constellation segments × 2 =
-404 tris → **1,625 (day) / 5,957 (night)** `TriInst`s. `NAMES` labels are
-deferred to the Phase-4 text overlay (toggling `names` leaves the triangle
-stream unchanged); eclipse dimming and OSM/real horizon meshes are later
-phases.
+Triangle budget: `TRI_BUDGET = 12_000`. Phase-6a budget arithmetic (1280×880
+Chicago default look/layers): 3,072 dome + 32 ground + 384 ridge = 3,488 mesh
+faces → 2,537 screen tris (2,303 dome / 30 ground / 204 ridge) after
+near-clip/cull/split; Milky Way `MILKY_SPRITE_SEGMENTS = 3` → day 0 (dayFade
+0), dusk 1,405 sprites/4,215 tris, night 1,167/3,501; stars 0 day and
+899 dusk / 876 night × `STAR_SPRITE_SEGMENTS = 5` = 4,495 / 4,380 tris;
+8/5/4 body sprites × `BODY_SPRITE_SEGMENTS = 12` = 96/60/48 tris; 202/211
+constellation segments × 2 = 404/422 tris → **3,037 (day) / 11,729 (dusk) /
+10,870 (night)** `TriInst`s, all ≤ 12,000 (dusk is the worst case because the
+Milky Way and stars overlap at civil twilight). `NAMES` labels are deferred to
+the Phase-4 text overlay (toggling `names` leaves the triangle stream
+unchanged); eclipse dimming and OSM/real horizon meshes are later phases.
 
 ## App entry and modes (`src/main.blood`)
 
@@ -222,8 +231,8 @@ JD 2461213.25, Chicago Sun +71.49°) and `chicago_night.png`
 (yaw 0 north, pitch 26.356°, FOV 78°) and default layers. Reproduction and
 sha256 table are in `tests/fixtures/phase2/NOTES.md`. Phase 3 adds
 `tests/fixtures/phase3/chicago_osm_horizon.png` (same day instant, `SKY_LAYERS=
-osm,horizon`, fixture-seeded cache, 78,565 B, sha256
-`3f7d80719fade2e77aa740de8f0307012ab3bdcc0f90b0bc796c702e0b94841e`) with its
+osm,horizon`, fixture-seeded cache, Phase 6a recapture 83,203 B, sha256
+`67072f32c2cb54da48a1b2869d0c44dc4554f246c94e9412cd30ff6ffd4ae533`) with its
 provenance, exact reproduction command, and network-denied QA run in
 `tests/fixtures/phase3/NOTES.md`. There is no randomness or clock in the render
 path: fixed assets, fixed JD, `ui.Scene.prefer(Instant)`, spectral-independent
@@ -239,10 +248,13 @@ altitude, fades and palette, layer toggles change only draw content
 (astronomy invariant), `sky.scene` fade formulas + star/planet scaling + skip
 threshold, eclipse coverage flow from `astro` into fades/ground dim,
 `ui3d.convert_mesh_tris`/`MESH_SHARP_FLAGS` + paint order
-`dome→stars→lines→bodies→ground→ridge` (ground/ridge last), committed PNG
+`dome→MilkyWay→stars→lines→bodies→ground→ridge` (ground/ridge last), committed PNG
 decoding (`png.decode`) checking 1280×880, luma variance, palette-exact ground
 and dome-top pixels, flat ridge rows (no star/line overlay), and sha256 table
-vs actual files.
+vs actual files. `tests/p6_scene_tests.blood` (Phase 6a): `gal_to_eq` reference
+values, Milky Way counts/determinism/cull/projection/fade/layer gating, exact
+day/dusk/night frame counts under budget, and dome 48×32 facets (3,072 faces /
+2,303 in view).
 
 `tests/p3_data_tests.blood` (Phase 3): OSM client pure builders + fixture
 parse/extrude/cache-first + typed failure mapping; terrain fixture-seeded
@@ -257,8 +269,9 @@ Phase-2 pixel diff, hashes and NOTES check.
 plan/label rules, interaction reducers, click-to-face, HUD panel wiring, and
 committed HUD capture checks.
 
-`tests/p4b_qa_tests.blood` (Phase 4b): `run_selftest` returns 67 distinct
-checks all ok (57 Phase-4 + 10 Phase-5 picker); QA script parser (verbs/fields/
+`tests/p4b_qa_tests.blood` (Phase 4b): `run_selftest` returns 69 distinct
+checks all ok (57 Phase-4 + 10 Phase-5 picker + 2 Phase-6a Milky Way); QA
+script parser (verbs/fields/
 text/errors) and executor (pass/fail/capture records); matrix `report.json`
 decodes as `golden.report.v1` with all 6 rows PASS and zero diff metrics; the
 six baselines decode with day > dusk > night mean-luma ordering; NOTES hashes
@@ -280,11 +293,12 @@ existing-capture hashes.
 ### `SKY_QA=selftest`
 
 `src/selftest.blood` implements `run_selftest(assets, store_dir, fixtures_dir)
--> SelftestReport { checks: Vec<CheckResult { name, ok, detail }> }` — 67 named
+-> SelftestReport { checks: Vec<CheckResult { name, ok, detail }> }` — 69 named
 checks driving the real `AppState`/`on_msg`/render-frame paths (groups:
-presets & observer/APPLY/coords; all 8 layer toggles incl. fixture-backed OSM
-68 faces / horizon 1440 faces and offline failures; time slider/ticks 1×/60×/
-600× with clamp/NOW/±1d/UTC round-trip; look drag/arrows/wheel/FOV bounds/
+presets & observer/APPLY/coords; all 9 layer toggles incl. fixture-backed OSM
+68 faces / horizon 1440 faces, offline failures, and the Milky Way night
+band/fade/determinism; time slider/ticks 1×/60×/600× with clamp/NOW/±1d/UTC
+round-trip; look drag/arrows/wheel/FOV bounds/
 snaps/dial/strip/facing copy; click-to-face Sun/Moon/Mars/label/star +
 priority table; readout vs `astro` day/night/DAYLIGHT OFF; eclipse none/Dallas
 total/Chicago partial/SHOW NEXT ECLIPSE/bounded none; labels fade/cull/
@@ -303,9 +317,10 @@ SKY_STORE_DIR=$(mktemp -d) SKY_DATA_FIXTURES=tests/fixtures/phase3 \
   SKY_QA=selftest /tmp/skyapp
 ```
 
-Native `selftest.ts` parity: every in-scope control is covered; GRID and MILKY
-WAY toggles are dropped with those layers; DOM class/visibility checks are
-replaced by model state + render triangle checks.
+Native `selftest.ts` parity: every in-scope control is covered; the web-only
+GRID toggle is dropped with that dead layer (MILKY WAY is ported in Phase 6a);
+DOM class/visibility checks are replaced by model state + render triangle
+checks.
 
 ### `SKY_QA_SCRIPT=<file>`
 

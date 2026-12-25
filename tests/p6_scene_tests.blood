@@ -1,0 +1,144 @@
+/// Phase 6a tests: Milky Way band port (seeded splitmix64, gal_to_eq parity,
+/// alt/az + projection sanity, counts, fade) and sky-dome tessellation
+/// refinement (48 az × 32 alt bands), layer gating and frame budget.
+namespace sky.tests
+
+priv fn p6_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+test "p6 gal_to_eq matches reference galactic-to-equatorial values" {
+    // Reference values computed with the exact JS formula (GAL_POLE_RA
+    // 192.85948, GAL_POLE_DEC 27.12825, GAL_L_NCP 122.93192).
+    let c00 = sky.scene.gal_to_eq(0.0, 0.0)
+    assert p6_close(c00.ra_deg, 266.4049948010461, 1.0e-9)
+    assert p6_close(c00.dec_deg, -28.936173960138678, 1.0e-9)
+    let pole = sky.scene.gal_to_eq(0.0, 90.0)
+    assert p6_close(pole.ra_deg, sky.scene.GAL_POLE_RA, 1.0e-9)
+    assert p6_close(pole.dec_deg, sky.scene.GAL_POLE_DEC, 1.0e-9)
+    let south = sky.scene.gal_to_eq(0.0, -90.0)
+    assert p6_close(south.dec_deg, -sky.scene.GAL_POLE_DEC, 1.0e-9)
+    let l90 = sky.scene.gal_to_eq(90.0, 0.0)
+    assert p6_close(l90.ra_deg, 318.00438681502806, 1.0e-9)
+    assert p6_close(l90.dec_deg, 48.329642421596695, 1.0e-9)
+    let l270 = sky.scene.gal_to_eq(270.0, 0.0)
+    assert p6_close(l270.ra_deg, 138.00438681502817, 1.0e-9)
+    assert p6_close(l270.dec_deg, -48.329642421596695, 1.0e-9)
+    let l180 = sky.scene.gal_to_eq(180.0, 0.0)
+    assert p6_close(l180.ra_deg, 86.40499480104609, 1.0e-9)
+    assert p6_close(l180.dec_deg, 28.936173960138685, 1.0e-9)
+    assert sky.scene.MILKY_POINT_COUNT == 3600u64
+    assert sky.scene.MILKY_FADE_SCALE == 0.9
+    assert sky.scene.MILKY_MAX_ALPHA == 0.30
+}
+
+test "p6 milky way band: counts, determinism, cull, projection, fade" {
+    provide { std.sys.Host } {
+        let st = sky.model.State.default(sky.app.NIGHT_JD)
+        let obs = st.observer.lat_lon()
+        let jd = st.time.jd
+        let view = sky.app.view_for(st, 1280.0, 880.0)
+        let base = sky.scene.milky_way(obs, jd, view, 1.0)
+        assert base.len() > 500u64 && base.len() < sky.scene.MILKY_POINT_COUNT
+        let again = sky.scene.milky_way(obs, jd, view, 1.0)
+        assert again.len() == base.len()
+        let cull_deg = sky.scene.cull_alt_deg()
+        let max_alpha = sky.scene.MILKY_MAX_ALPHA * sky.scene.MILKY_FADE_SCALE
+        let max_seen = 0.0
+        let i = 0u64
+        while i < base.len() {
+            let a = base[i]
+            assert a.index < sky.scene.MILKY_POINT_COUNT
+            assert a.x == again[i].x && a.y == again[i].y && a.depth == again[i].depth
+            assert a.bright == again[i].bright && a.radius_px == again[i].radius_px
+            assert a.alt_deg >= cull_deg && a.az_deg >= 0.0 && a.az_deg < 360.0
+            assert std.f64.is_finite(a.x) && std.f64.is_finite(a.y) && std.f64.is_finite(a.depth)
+            assert a.radius_px >= 0.8 && a.radius_px <= 1.6
+            assert a.bright.to_f64() > 0.0 && a.bright.to_f64() <= max_alpha + 1.0e-5
+            assert a.rgb.r == 0.78 && a.rgb.g == 0.80 && a.rgb.b == 0.86
+            if a.bright.to_f64() > max_seen { max_seen = a.bright.to_f64() }
+            i += 1u64
+        }
+        // Galactic bulge points reach the upper brightness range.
+        assert max_seen > 0.20
+        // Same alt/az on the 0.995 * STAR_SPHERE_RADIUS sphere projects to the
+        // recorded screen coordinates (projection sanity).
+        let a0 = base[0u64]
+        let cam = view.camera()
+        match sky.scene.project_sky_dir(cam, a0.alt_deg, a0.az_deg, sky.scene.STAR_SPHERE_RADIUS * sky.scene.MILKY_RADIUS_FACTOR, 1280.0, 880.0) {
+            .Some(p) => {
+                assert p6_close(p.x, a0.x, 1.0e-6)
+                assert p6_close(p.y, a0.y, 1.0e-6)
+                assert p6_close(p.depth, a0.depth, 1.0e-4)
+            }
+            .None => assert false
+        }
+        // Fade: 0 hides the band (web dayFade 0), tiny fade skips, and alpha
+        // scales linearly with dayFade * 0.9.
+        assert sky.scene.milky_way(obs, jd, view, 0.0).len() == 0u64
+        assert sky.scene.milky_way(obs, jd, view, 0.005).len() == 0u64
+        let half = sky.scene.milky_way(obs, jd, view, 0.5)
+        assert half.len() == base.len()
+        assert p6_close(half[0u64].bright.to_f64(), base[0u64].bright.to_f64() * 0.5, 1.0e-5)
+        assert half[0u64].x == base[0u64].x && half[0u64].y == base[0u64].y
+        // Day Chicago: day_fade 0 → empty band.
+        let ds = sky.model.State.default(sky.app.DEFAULT_JD)
+        let dv = sky.app.view_for(ds, 1280.0, 880.0)
+        assert sky.scene.milky_way(ds.observer.lat_lon(), ds.time.jd, dv, 0.0).len() == 0u64
+
+        // Layer gating through the app pipeline (night frame).
+        let assets = sky.data.load_assets("../data/assets")?
+        let night = sky.app.build_frame(st, view, assets, st.layers)
+        assert night.stats.milky_sprites == 1167u64
+        assert night.stats.milky_tris == 1167u64 * sky.app.MILKY_SPRITE_SEGMENTS
+        assert night.stats.total_tris == 10870u64
+        assert night.stats.total_tris <= sky.app.TRI_BUDGET
+        let no_milky = st.layers.with(.Milky, false)
+        let nm = sky.app.build_frame(st, view, assets, no_milky)
+        assert nm.stats.milky_sprites == 0u64 && nm.stats.milky_tris == 0u64
+        assert nm.stats.total_tris == night.stats.total_tris - night.stats.milky_tris
+        assert nm.sun_alt_deg == night.sun_alt_deg && nm.coverage == night.coverage
+        assert nm.day_fade == night.day_fade && nm.line_alpha == night.line_alpha
+        // Day frame: daylight day_fade = 0 hides the band even with layer ON.
+        let day = sky.app.build_frame(ds, dv, assets, ds.layers)
+        assert day.stats.milky_sprites == 0u64 && day.stats.milky_tris == 0u64
+        // Dusk (day_fade ~0.249) shows a faded band and stays under budget.
+        let dusk = sky.model.State.default(sky.app.DUSK_JD)
+        let dview = sky.app.view_for(dusk, 1280.0, 880.0)
+        let df = sky.app.build_frame(dusk, dview, assets, dusk.layers)
+        assert p6_close(df.day_fade, 0.2487204442468769, 1.0e-9)
+        assert df.stats.milky_sprites == 1405u64
+        assert df.stats.milky_tris == 1405u64 * sky.app.MILKY_SPRITE_SEGMENTS
+        assert df.stats.total_tris == 11729u64
+        assert df.stats.total_tris <= sky.app.TRI_BUDGET
+    }
+}
+
+test "p6 dome refinement: 48 az x 32 alt facets and finer band height" {
+    provide { std.sys.Host } {
+        assert sky.app.DOME_AZ_SEGMENTS == 48u64
+        assert sky.app.DOME_ALT_BANDS == 32u64
+        let assets = sky.data.load_assets("../data/assets")?
+        let st = sky.model.State.default(sky.app.DEFAULT_JD)
+        let view = sky.app.view_for(st, 1280.0, 880.0)
+        let inputs = sky.app.build_scene(st, view, assets, st.layers)
+        let geom = sky.app.build_geometry(view, inputs)
+        assert geom.dome.faces.len() == 48u64 * 32u64 * 2u64
+        assert geom.dome.faces.len() == 3072u64
+        assert geom.dome.verts.len() == 33u64 * 49u64
+        let frame = sky.app.build_frame(st, view, assets, st.layers)
+        assert frame.stats.dome_faces == 3072u64
+        assert frame.stats.dome_screen_tris == 2303u64
+        assert frame.stats.mesh_tris_in == 3488u64
+        assert frame.stats.mesh_verts == 2038u64
+        // 32 altitude bands are finer than the previous 24 (band height).
+        let old_band = (90.0 - sky.app.DOME_ALT_MIN_DEG) / 24.0
+        let new_band = (90.0 - sky.app.DOME_ALT_MIN_DEG) / sky.app.DOME_ALT_BANDS.to_f64()
+        assert new_band < old_band
+        // The layer toggle still leaves dome faces/tri counts identical.
+        let off = st.layers.with(.Milky, false).with(.Terrain, false)
+        let f2 = sky.app.build_frame(st, view, assets, off)
+        assert f2.stats.dome_faces == 3072u64
+        assert f2.stats.dome_screen_tris == 2303u64
+    }
+}
