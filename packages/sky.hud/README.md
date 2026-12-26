@@ -151,9 +151,9 @@ lives in `sky.app`.
   dash/middle dot preserved); the copy states the studies are original
   AI-generated Renaissance-style work, not Leonardo manuscripts or historical
   reproductions. A missing/failed decode shows the reference figure-error
-  copy (`CARD_IMAGE_ERROR_NOTE`) instead of the image. Documented deviation:
-  the note's last sentence mentions the reference `ART` toggle, a web-only
-  layer this app does not ship.
+  copy (`CARD_IMAGE_ERROR_NOTE`) instead of the image. The note's last
+  sentence ("toggle ART to see it on the sky") is truthful since Wave 5c
+  ships the ART layer; no deviation remains.
 - **Modal gate**: `sky.app.on_msg` ignores `SkyDown/Move/Up/Cancel`, `Wheel`
   and `PanKey` while `card.open` (same gate as the picker), and the overlay
   declares `blocks_input`.
@@ -230,3 +230,15 @@ button and regenerated every HUD-on capture and the 6/6 matrix baselines
   `picker_open.png`, `NOTES.md`.
 - `tests/fixtures/phase6/` — `qa_card.script`, `constellation_card.png`,
   `qa_locate.script`, `located.png`, `local_stamp_cases.json`, `NOTES.md`.
+
+## Wave 5c — layers drawer `ART` row
+
+- `Layer.Art` (from `sky.model`) is the 10th toggle and the 5th drawer row:
+  `DAYLIGHT | ART` (nodes `layer_daylight`, `layer_art`; label `ART` via
+  `layer_label(.Art)`). Five rows of two buttons; the drawer height grows, and
+  the HUD obstacle/declutter height `right_h` for an open layers drawer is
+  `331.0` (was `308.0`, +23 px). The drawer background is translucent, so the
+  brighter sky/ART shows through behind it by design, while buttons/text paint
+  above.
+- ART off is the default and leaves all previous HUD captures byte-identical;
+  the row change shifts rows/capture hashes (Phase 4/5/6/7/8/9 NOTES).

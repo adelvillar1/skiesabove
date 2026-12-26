@@ -256,8 +256,15 @@ pub struct RenderStats {
 }
 
 /// The renderer's output for one frame: `tris` in paint order plus counts.
+/// `sky_tris` is the upper sky stack (dome, Milky Way, stars, constellation
+/// lines, bodies) and `ground_tris` the foreground stack (ground, ridge, real
+/// horizon curtain, OSM) so the app can draw the on-sky ART overlay image
+/// between the two (`sky_tris` → art image → `ground_tris` → labels/HUD).
+/// `tris` is the concatenation of both (same paint order as before Wave 5c).
 pub struct FrameBuild {
     pub tris: Vec<ui.engine.TriInst>,
+    pub sky_tris: Vec<ui.engine.TriInst>,
+    pub ground_tris: Vec<ui.engine.TriInst>,
     pub stats: RenderStats,
     pub sun_alt_deg: f64,
     pub render_sun_alt_deg: f64,
@@ -752,17 +759,35 @@ pub fn convert_frame(screen: ScreenFrame) -> FrameBuild {
     let ridge_conv = ui3d.convert_mesh_tris(screen.ridge_tris)
     let horizon_conv = ui3d.convert_mesh_tris(screen.horizon_tris)
     let osm_conv = ui3d.convert_mesh_tris(screen.osm_tris)
-    let total = dome_conv.len() + milky_conv.len() + star_conv.len() + line_conv.len() + body_conv.len() + ground_conv.len() + ridge_conv.len() + horizon_conv.len() + osm_conv.len()
+    let dome_n = dome_conv.len()
+    let milky_n = milky_conv.len()
+    let star_n = star_conv.len()
+    let line_n = line_conv.len()
+    let body_n = body_conv.len()
+    let ground_n = ground_conv.len()
+    let ridge_n = ridge_conv.len()
+    let horizon_n = horizon_conv.len()
+    let osm_n = osm_conv.len()
+    let sky_n = dome_n + milky_n + star_n + line_n + body_n
+    let ground_total = ground_n + ridge_n + horizon_n + osm_n
+    let total = sky_n + ground_total
+    // Upper sky stack: dome → Milky Way → stars → constellation lines → bodies.
+    let sky_tris = Vec.with_capacity<ui.engine.TriInst>(sky_n)
+    for t in dome_conv { sky_tris.push(t) }
+    for t in milky_conv { sky_tris.push(t) }
+    for t in star_conv { sky_tris.push(t) }
+    for t in line_conv { sky_tris.push(t) }
+    for t in body_conv { sky_tris.push(t) }
+    // Foreground stack: ground → ridge → real horizon curtain → OSM.
+    let ground_tris = Vec.with_capacity<ui.engine.TriInst>(ground_total)
+    for t in ground_conv { ground_tris.push(t) }
+    for t in ridge_conv { ground_tris.push(t) }
+    for t in horizon_conv { ground_tris.push(t) }
+    for t in osm_conv { ground_tris.push(t) }
+    // Combined paint order (unchanged from Wave 5b; existing tests/checksums).
     let out = Vec.with_capacity<ui.engine.TriInst>(total)
-    for t in dome_conv { out.push(t) }
-    for t in milky_conv { out.push(t) }
-    for t in star_conv { out.push(t) }
-    for t in line_conv { out.push(t) }
-    for t in body_conv { out.push(t) }
-    for t in ground_conv { out.push(t) }
-    for t in ridge_conv { out.push(t) }
-    for t in horizon_conv { out.push(t) }
-    for t in osm_conv { out.push(t) }
+    for t in sky_tris.view_of() { out.push(t.clone()) }
+    for t in ground_tris.view_of() { out.push(t.clone()) }
     let stats = RenderStats {
         dome_faces: screen.dome_faces,
         ground_faces: screen.ground_faces,
@@ -771,26 +796,28 @@ pub fn convert_frame(screen: ScreenFrame) -> FrameBuild {
         mesh_tris_in: screen.mesh_stats.tris_in,
         mesh_tris_clipped_out: screen.mesh_stats.tris_clipped_out,
         mesh_tris_culled: screen.mesh_stats.tris_culled,
-        dome_screen_tris: dome_conv.len(),
-        ground_screen_tris: ground_conv.len(),
-        ridge_screen_tris: ridge_conv.len(),
+        dome_screen_tris: dome_n,
+        ground_screen_tris: ground_n,
+        ridge_screen_tris: ridge_n,
         horizon_faces: screen.horizon_faces,
         osm_faces: screen.osm_faces,
-        horizon_screen_tris: horizon_conv.len(),
-        osm_screen_tris: osm_conv.len(),
+        horizon_screen_tris: horizon_n,
+        osm_screen_tris: osm_n,
         mesh_screen_tris: screen.mesh_stats.tris_out,
         star_sprites: screen.stars_in,
-        star_tris: star_conv.len(),
+        star_tris: star_n,
         milky_sprites: screen.milky_in,
-        milky_tris: milky_conv.len(),
+        milky_tris: milky_n,
         body_sprites: screen.bodies_in,
-        body_tris: body_conv.len(),
+        body_tris: body_n,
         line_segments: screen.lines.len(),
-        line_tris: line_conv.len(),
+        line_tris: line_n,
         total_tris: total
     }
     FrameBuild {
         tris: out,
+        sky_tris: sky_tris,
+        ground_tris: ground_tris,
         stats,
         sun_alt_deg: screen.sun_alt_deg,
         render_sun_alt_deg: screen.render_sun_alt_deg,

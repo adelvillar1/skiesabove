@@ -1,4 +1,4 @@
-# Skies Above — Blood app (Wave 5b)
+# Skies Above — Blood app (Wave 5c, final)
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, with OSM
 buildings, the real horizon, and live `gpu3d` modal view cards for the Galaxy
@@ -469,13 +469,79 @@ label pill/anchor, open conics sparser dashes; `pump` solar scene cache fixed
 Counts: tests **140**, selftest **90**, QA 50/50+16/16+18/18+18/18+60/60+54/54,
 matrix 6/6.
 
+**Wave 5c — on-sky constellation ART layer DONE (2026-12-25):** the last
+WebGL-era surface is restored so the card note "toggle ART to see it on the
+sky" is true. Pure geometry in `sky.scene/art.blood` ports the web
+`constellation-art.ts`/`-art-layer.ts` rules: gnomonic plate `view` corners →
+precessed alt/az → camera pixels, bounding-cap cull (`alt + radius < -0.021`),
+horizon/behind-camera cull (`alt < -0.02`, `z <= 0.001`), labelFade alpha
+(`0.90 × clamp(clamp((-labelAlt − 0.01)/0.14 + coverage×1.5, 0.05, 1), 0.04, 1)`;
+daylight on: night 0.90, day 0.045), whole-plate fast path (4 outer corners,
+3 px affine error, 80 px margin) and 8×8 cell grid (visible-star gate, 40 px
+cell margin). `sky.gpu/art_gpu.blood` lazily parses `data/art/art.json` and
+decodes/uploads only visible plates (`imaging.decode_any`) into an LRU cache
+(cap 24; never all 89 at boot), draws each cell as a **gpu3d v0.3.0 free-corner
+textured quad** (`UvRect` sub-rect + `draw_textured_quad_corners`) with
+`QuadBlend.Screen` at layer alpha into a transparent-cleared RGBA8 sRGB target,
+and presents it on `ui.ExternalSlot` raw 2 with `premultiplied = true`. Main
+sky is split `sky_upper` (dome→milky→stars→lines→bodies) → ART overlay image →
+`sky_lower` (ground/ridge/horizon/OSM) → labels/HUD so art sits above the sky
+and below ground/ridge/HUD. `Layers.art` (`ART`) defaults **off** (web
+`src/viewer.ts:136-139` `art: false`); the layers drawer is now 10 toggles in
+5 rows (`DAYLIGHT | ART`) and the HUD declutter height grows 23 px; card copy
+stays verbatim, the "web-only ART toggle" deviation is removed.
+**gpu3d v0.3.0** (submodule pin, tag `v0.3.0`, commit `1765d01`) adds
+`UvRect`/`QuadOpts.uv`, `draw_textured_quad_corners` (exact 4-corner quads —
+removes the web canvas affine cell-seam gaps; documented visual improvement)
+and fixes premultiplied `QuadBlend.Screen` (alpha-keyed textures screen like
+canvas; also corrects the solar card's planet/Sun halo quads), 27/27 tests.
+- Evidence: `tests/fixtures/phase9/NOTES.md` — `art_night.png` (b9d5e294…,
+  1,183,388 B; 15 plates / 590 quads, alpha 0.90), `art_off.png` (ffd3e007…),
+  `art_orion.png` (3a3ebcb9…; Orion view 19 plates / 727 quads),
+  `art_day.png` (a9b0f2ec…, alpha 0.045) + `art_day_off.png` (7371adab…),
+  `qa_art.script` 34/34; probes: night sky-only mean 21.32 / 25.08% changed /
+  max 249, below-horizon band 0 changed px (ground occludes art), day sky-only
+  mean 0.679 / max 40; bench `BENCH-VIEWS.md` (first frame 88.9–114.5 ms incl.
+  54.9–65.9 ms decode + 3.2–3.6 ms upload; cached frame 1.8 ms wall / 0.5 ms
+  GPU, 552 fps; 8-azimuth sweep max 20 plates / 623 quads, cache ≤ 24, 53
+  decoded / 29 evicted).
+- Regenerated captures (honest, documented): phase4 `hud_day.png` `779856b3…`,
+  `hud_night.png` `4c9d79c4…`, `qa_script_capture.png` `2b3fc47f…`, six matrix
+  baselines + `report.json` unchanged `fa9081d8…` (6/6 byte-identical);
+  phase5 `picker_open.png` `7a415639…`; phase6 `located.png` `fb5a4b69…`
+  (`constellation_card.png` unchanged); phase7 six views (HUD strip only);
+  phase8 five solar captures (HUD strip + gpu3d v0.3.0 halo Screen fix).
+  Phase2/3 sky-only captures re-captured byte-identical (`d61d6262…`,
+  `4297fb05…`, `3a58b070…`).
+- Counts: tests **147** (140 + 7 in `art_tests.blood`), selftest
+  **92/92** (twice, without `SKY_STORE_DIR`), QA 50/50 + 16/16 + 18/18 + 18/18
+  + 60/60 + 54/54 + **34/34** (phase9), matrix 6/6 byte-identical, gpu3d 27/27.
+- Limits: overlay image not hit-tested (not in `tris`/`tri_checksum`); screen
+  blend in linear light vs the web's sRGB canvas (small brightness delta);
+  web never hard-hides ART in daylight (fades to 0.045; DAYLIGHT off → 0.90);
+  first-use 15-plate decode 55–66 ms once; translucent HUD panels let the art
+  show through behind them (as stars/Milky Way do), HUD content never covered.
+
+**Wave 5 final state (2026-12-25):** with Wave 5c the planned gpu3d wave is
+complete — **gpu3d v0.3.0** (sRGB offscreen targets, points/sprites, lit/
+textured meshes, UV sub-rect + free-corner textured quads, premultiplied
+Screen), **Galaxy Atlas** + **Milky Way** + **Solar System** live modal view
+cards, and the **on-sky constellation ART** overlay all run on the Metal
+library in the native Blood app, with the Phase 2→9 captures, golden matrix,
+selftest (92/92), QA scripts (all 7) and benches green. **Decision recorded:**
+the main sky dome, Milky Way band, constellation lines, bodies, ground/ridge
+and HUD stay the existing stylized micro3d/ui3d renderer; textured bodies,
+HDR haze/bloom in the main sky were *not* replaced (gpu3d owns the offscreen
+view cards + ART overlay instead).
+
 ## QA / env hooks (all in `sky.app.main`)
 
 | Env | Purpose |
 | --- | --- |
-| `SKY_QA=selftest` | headless HUD render + 90 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
+| `SKY_QA=selftest` | headless HUD render + 92 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
 | `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, and Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*` verbs); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
 | `SKY_QA_MATRIX=1` | capture/compare the 6-frame golden matrix (`golden` thresholds + `report.json`); optional `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>` |
+| `SKY_ART_BENCH=1` | Wave 5c ART bench: first-frame lazy decode/upload, 30 cached frames, same-key no-op and 8-azimuth sweep (`BENCH-VIEWS.md`) |
 | `SKY_VIEW_BENCH=1` | Wave 5a/5b per-view bench (galaxy m31/m51/ngc1300, Milky Way 4 presets, Solar overview/Earth/comets + bake breakdown): build, median wall/GPU ms and fps at 1098×828 (`BENCH-VIEWS.md`) |
 | `SKY_GPU_DIR=<dir>` | root of `data/gpu` (default `data/gpu` or `../data/gpu`) |
 | `SKY_HUD=1` | enable the HUD overlay on captures (interactive runs default on; captures default off) |
@@ -489,7 +555,7 @@ matrix 6/6.
 | `SKY_IPLOC_FIXTURE=<file>` | Phase-6c `USE MY LOCATION` fixture: parse the recorded ipwho.is JSON body instead of networking (no network; deterministic QA/tests) |
 | `SKY_CAPTURE_PNG=<path>` | headless `golden.capture_png` capture; optional `SKY_CAPTURE_JD=<jd>`, `SKY_CAPTURE_SIZE=WxH` |
 | `SKY_BENCH=1` | CPU bench for day/dusk/night frames (`SKY_BENCH_ITERS=<n>`) |
-| `SKY_LAYERS=osm,horizon,…` | initial layers ON at startup (loads on demand) |
+| `SKY_LAYERS=osm,horizon,art,…` | initial layers ON at startup (loads on demand; `art` lazily parses sharp `data/art/art.json` + decodes visible plates) |
 | `SKY_DATA_FIXTURES=<dir>` | seed fixture cache from committed Overpass/terrarium files (forces offline) |
 | `SKY_OFFLINE=1` | deny network transport (cache-only) |
 | `SKY_STORE_DIR=<dir>` | store/cache/app-support override |

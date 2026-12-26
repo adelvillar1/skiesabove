@@ -43,7 +43,8 @@ Status: **v0.2.0** (Wave 5b), Blood 0.0.19, macOS arm64. Depends on
     `readout_epoch_label`.
 - `src/view_gpu.blood` — `ViewGpu` and the frame pump:
   - `ViewGpu.new()`, `ViewGpu.slot() -> ui.ExternalSlot{raw:1}` (slot constant
-    shared with `gpu3d.image_id` in the card draw).
+    shared with `gpu3d.image_id` in the card draw; Wave 5c's on-sky ART
+    overlay uses its own `sky.gpu.art_slot()` raw 2 so both can be bound).
   - `pump(mut gpu, mut vs, mut window) -> bool` (`needs { gpu3d.GpuMetal,
     ui.WindowHost, ui.MacUnsafeHost }`):
     - closed: unbinds window texture, frees scene/target/context, clears

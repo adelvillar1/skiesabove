@@ -1,0 +1,509 @@
+/// GPU runtime for the on-sky constellation ART layer (Wave 5c): owns the
+/// `gpu3d` context/target, lazily decodes and uploads only the sky plates that
+/// pass the pure cull/fade rules (`sky.scene.art_layer`), keeps an LRU texture
+/// cache (`ART_CACHE_MAX`), draws every quad with `QuadBlend.Screen` into a
+/// transparent-cleared RGBA8 sRGB target (premultiplied alpha, matching the
+/// web canvas overlay) and presents it through `ui.ExternalSlot` raw 2 with
+/// `premultiplied = true`. Releases every texture/target/context on toggle-off.
+namespace sky.gpu
+
+/// External-slot raw id for the art overlay image (`sky.views` uses raw 1).
+pub const ART_SLOT_RAW: u32 = 2u32
+/// Decoded/uploaded sky-plate texture cache capacity (LRU by last use). A frame
+/// that draws more plates than this keeps the in-use textures for that frame
+/// and trims back on the next frame.
+pub const ART_CACHE_MAX: u64 = 24u64
+
+/// One cached sky-plate texture: catalogue slug, file name, GPU handle,
+/// dimensions and LRU stamp (the `ArtGpu.tick` of the last frame that used it).
+pub struct ArtTextureEntry {
+    pub slug: str
+    pub sky_file: str
+    pub tex: gpu3d.Texture
+    pub w: u64
+    pub h: u64
+    pub stamp: u64
+}
+
+/// Art-layer GPU state: catalog + texture cache + target/binding + last
+/// frame's counts and timings. Created empty at app boot (no GPU, no decode;
+/// the ART layer defaults off). `catalog_loaded`/`catalog_error` track the
+/// lazy `art.json` parse; `r_*` fields are the dirty key of the last rendered
+/// frame.
+pub struct ArtGpu {
+    pub ctx: Option<gpu3d.GpuContext>,
+    pub target: Option<gpu3d.RenderTarget>,
+    pub bound: bool,
+    pub textures: Vec<ArtTextureEntry>,
+    pub tick: u64,
+    pub image_ready: bool,
+    pub failed: bool,
+    pub catalog_loaded: bool,
+    pub catalog_error: bool,
+    pub catalog: Vec<sky.scene.ArtPlate>,
+    pub alpha: f64,
+    pub plate_count: u64,
+    pub quad_count: u64,
+    pub fast_count: u64,
+    pub grid_count: u64,
+    pub cell_count: u64,
+    pub decoded_total: u64,
+    pub evicted_total: u64,
+    pub last_decoded: u64,
+    pub last_evicted: u64,
+    pub cache_hits: u64,
+    pub decode_ms: f64,
+    pub upload_ms: f64,
+    pub geo_ms: f64,
+    pub wall_ms: f64,
+    pub gpu_ms: f64,
+    pub tex_count_last: u64,
+    pub target_w: u64,
+    pub target_h: u64,
+    pub r_valid: bool,
+    pub r_lat: f64,
+    pub r_lon: f64,
+    pub r_jd: f64,
+    pub r_yaw: f64,
+    pub r_pitch: f64,
+    pub r_fov: f64,
+    pub r_w: f64,
+    pub r_h: f64,
+    pub r_sun: f64,
+    pub r_cov: f64,
+    pub r_daylight: bool,
+    pub r_catalog_len: u64
+}
+
+/// Empty art runtime: no context, no textures, catalog not loaded.
+pub fn art_gpu_new() -> ArtGpu {
+    ArtGpu {
+        ctx: .None,
+        target: .None,
+        bound: false,
+        textures: Vec.new<ArtTextureEntry>(),
+        tick: 0u64,
+        image_ready: false,
+        failed: false,
+        catalog_loaded: false,
+        catalog_error: false,
+        catalog: Vec.new<sky.scene.ArtPlate>(),
+        alpha: 0.0,
+        plate_count: 0u64,
+        quad_count: 0u64,
+        fast_count: 0u64,
+        grid_count: 0u64,
+        cell_count: 0u64,
+        decoded_total: 0u64,
+        evicted_total: 0u64,
+        last_decoded: 0u64,
+        last_evicted: 0u64,
+        cache_hits: 0u64,
+        decode_ms: 0.0,
+        upload_ms: 0.0,
+        geo_ms: 0.0,
+        wall_ms: 0.0,
+        gpu_ms: 0.0,
+        tex_count_last: 0u64,
+        target_w: 0u64,
+        target_h: 0u64,
+        r_valid: false,
+        r_lat: 0.0,
+        r_lon: 0.0,
+        r_jd: 0.0,
+        r_yaw: 0.0,
+        r_pitch: 0.0,
+        r_fov: 0.0,
+        r_w: 0.0,
+        r_h: 0.0,
+        r_sun: 0.0,
+        r_cov: 0.0,
+        r_daylight: true,
+        r_catalog_len: 0u64
+    }
+}
+
+/// External slot the art target is bound to (`gpu3d.image_id(art_slot())`).
+pub fn art_slot() -> ui.ExternalSlot {
+    ui.ExternalSlot { raw: ART_SLOT_RAW }
+}
+
+/// Number of cached plate textures right now.
+pub fn cache_len(g: ArtGpu) -> u64 {
+    g.textures.len()
+}
+
+/// Parse `data/art/art.json` text into the runtime's catalog (lazy: called
+/// once when ART is first enabled). On a parse failure `catalog_error` is set
+/// and the layer stays empty (never panics).
+pub fn art_load_catalog(mut g: ArtGpu, text: str) -> bool {
+    g.catalog_loaded = true
+    let cat_opt: Option<sky.scene.ArtCatalog> = try {
+        .Some(sky.scene.parse_art_json(text)?)
+    } catch {
+        _ => .None
+    }
+    match cat_opt {
+        .Some(cat) => {
+            g.catalog = cat.plates
+            g.catalog_error = false
+            true
+        }
+        .None => {
+            g.catalog = Vec.new<sky.scene.ArtPlate>()
+            g.catalog_error = true
+            false
+        }
+    }
+}
+
+/// Release the art layer's GPU state (unbind slot, free textures, release
+/// target, drop context, clear counts). Returns true when anything was live.
+pub fn art_release(mut g: ArtGpu, mut window: ui.Window) -> bool needs { gpu3d.GpuMetal, ui.WindowHost } {
+    let changed = g.image_ready || g.bound || g.target is .Some(_) || g.ctx is .Some(_) || g.textures.len() > 0u64
+    if g.bound {
+        gpu3d.unbind_window(mut window, art_slot())
+        g.bound = false
+    }
+    match g.ctx {
+        .Some(c) => {
+            let old_tex = std.mem.replace(mut g.textures, Vec.new<ArtTextureEntry>())
+            for e in move old_tex {
+                let _ = try {
+                    e.tex.release(c)?
+                    true
+                } catch { _ => false }
+            }
+            match g.target {
+                .Some(rt) => {
+                    let _ = try {
+                        rt.release()?
+                        true
+                    } catch { _ => false }
+                    g.target = .None
+                }
+                .None => ()
+            }
+            let c0 = c
+            c0.drop()
+            g.ctx = .None
+        }
+        .None => {
+            g.textures = Vec.new<ArtTextureEntry>()
+            g.target = .None
+        }
+    }
+    g.image_ready = false
+    g.failed = false
+    g.r_valid = false
+    g.alpha = 0.0
+    g.plate_count = 0u64
+    g.quad_count = 0u64
+    g.fast_count = 0u64
+    g.grid_count = 0u64
+    g.cell_count = 0u64
+    g.last_decoded = 0u64
+    g.last_evicted = 0u64
+    g.tex_count_last = 0u64
+    g.target_w = 0u64
+    g.target_h = 0u64
+    changed
+}
+
+/// Pump the art layer for the current frame. When `on` is false the layer is
+/// released (no GPU work). When on, the dirty key (look, observer, time, sun,
+/// coverage, daylight, viewport, catalog) must differ from the last rendered
+/// frame, otherwise this is a cheap no-op returning false. Otherwise:
+/// project `sky.scene.art_layer`, decode+upload any visible plate not cached
+/// (LRU), trim the cache toward `ART_CACHE_MAX`, draw every plate's quads with
+/// `QuadBlend.Screen` at the layer alpha into a transparent-cleared RGBA8
+/// sRGB target, present it via the external slot with `premultiplied = true`,
+/// and record counts/timings. Returns true when the image was rendered (the
+/// caller must invalidate the pkg/ui scene).
+pub fn art_pump(
+    mut g: ArtGpu,
+    art_dir: str,
+    on: bool,
+    view: sky.scene.View,
+    lat_deg: f64,
+    lon_deg: f64,
+    jd: f64,
+    sun_alt_deg: f64,
+    coverage: f64,
+    daylight: bool,
+    mut window: ui.Window
+) -> bool needs { gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO } {
+    if !on {
+        return art_release(mut g, mut window)
+    }
+    if !g.catalog_loaded || g.catalog_error || g.catalog.len() == 0u64 {
+        return art_release(mut g, mut window)
+    }
+    let tw = view.width.to_u64()
+    let th = view.height.to_u64()
+    let dirty = !g.image_ready || !g.bound || !g.r_valid
+        || g.r_lat != lat_deg || g.r_lon != lon_deg || g.r_jd != jd
+        || g.r_yaw != view.yaw_deg || g.r_pitch != view.pitch_deg || g.r_fov != view.fov_y_deg
+        || g.r_w != view.width || g.r_h != view.height
+        || g.r_sun != sun_alt_deg || g.r_cov != coverage || g.r_daylight != daylight
+        || g.r_catalog_len != g.catalog.len()
+    if !dirty { return false }
+
+    // Context (created on first on-frame; shader compile is lazy in gpu3d).
+    match g.ctx {
+        .Some(_) => (),
+        .None => {
+            let created_ctx: Option<gpu3d.GpuContext> = try {
+                .Some(gpu3d.GpuContext.new()?)
+            } catch { _ => .None }
+            match created_ctx {
+                .Some(c0) => g.ctx = .Some(c0),
+                .None => {
+                    g.failed = true
+                    g.image_ready = false
+                    return false
+                }
+            }
+        }
+    }
+    let ctx = match g.ctx {
+        .Some(c) => c,
+        .None => return false
+    }
+
+    // Target sized to the viewport; rebuild + rebind when the size changes.
+    let need_target = g.target is .None || g.target_w != tw || g.target_h != th
+    if need_target {
+        if g.bound {
+            gpu3d.unbind_window(mut window, art_slot())
+            g.bound = false
+        }
+        match g.target {
+            .Some(old) => {
+                let _ = try {
+                    old.release()?
+                    true
+                } catch { _ => false }
+                g.target = .None
+            }
+            .None => ()
+        }
+        let made: Option<gpu3d.RenderTarget> = try {
+            .Some(ctx.target(tw, th)?)
+        } catch { _ => .None }
+        match made {
+            .Some(rt) => {
+                g.target = .Some(rt)
+                g.target_w = tw
+                g.target_h = th
+            }
+            .None => {
+                g.failed = true
+                g.image_ready = false
+                return false
+            }
+        }
+    }
+    let rt = match g.target {
+        .Some(r) => r,
+        .None => return false
+    }
+
+    // Pure projection (gnomonic plate corners → screen quads).
+    let tg0 = std.perf.now_ns()
+    let draw = sky.scene.art_layer(view, lat_deg, lon_deg, jd, sun_alt_deg, coverage, daylight, g.catalog.view_of())
+    let tg1 = std.perf.now_ns()
+    g.geo_ms = (tg1 - tg0).to_f64() / 1_000_000.0
+    let layer_alpha = draw.alpha
+    let plates_n = draw.plate_count
+    let quads_n = draw.quad_count
+    let fast_n = draw.fast_count
+    let grid_n = draw.grid_count
+    let cells_n = draw.cell_count
+
+    g.tick += 1u64
+    let stamp = g.tick
+
+    // Ensure a decoded/uploaded texture for every visible plate (lazy decode).
+    let draw_tex = Vec.with_capacity<Option<gpu3d.Texture>>(draw.plates.len())
+    let mut_decoded = 0u64
+    let dec_ns = 0u64
+    let up_ns = 0u64
+    let pi = 0u64
+    while pi < draw.plates.len() {
+        let slug = draw.plates[pi].slug.clone()
+        let sky_file = draw.plates[pi].sky_file.clone()
+        let found = false
+        let hit = 0u64
+        let si = 0u64
+        while si < g.textures.len() {
+            if g.textures[si].slug == slug {
+                g.textures[si].stamp = stamp
+                g.cache_hits += 1u64
+                found = true
+                hit = si
+            }
+            si += 1u64
+        }
+        if found {
+            draw_tex.push(.Some(g.textures[hit].tex))
+        } else if sky_file.len() > 0u64 {
+            let path = std.path.join(art_dir.clone(), std.path.join("sky".clone(), sky_file))
+            let bytes_opt: Option<Vec<u8>> = try {
+                .Some(std.sys.Fs.read(path)?)
+            } catch { _ => .None }
+            let mut_tex: Option<gpu3d.Texture> = .None
+            match bytes_opt {
+                .Some(bytes) => {
+                    let td0 = std.perf.now_ns()
+                    let dec_opt: Option<imaging.Decoded> = try {
+                        .Some(imaging.decode_any(bytes.view_of())?)
+                    } catch { _ => .None }
+                    let td1 = std.perf.now_ns()
+                    dec_ns += td1 - td0
+                    match dec_opt {
+                        .Some(img) => {
+                            let tu0 = std.perf.now_ns()
+                            let tex_opt: Option<gpu3d.Texture> = try {
+                                .Some(ctx.texture(img.rgba.view_of(), img.w, img.h, true)?)
+                            } catch { _ => .None }
+                            let tu1 = std.perf.now_ns()
+                            up_ns += tu1 - tu0
+                            match tex_opt {
+                                .Some(tex) => {
+                                    g.textures.push(ArtTextureEntry {
+                                        slug: slug.clone(),
+                                        sky_file: sky_file.clone(),
+                                        tex: tex,
+                                        w: img.w,
+                                        h: img.h,
+                                        stamp: stamp
+                                    })
+                                    mut_decoded += 1u64
+                                    g.decoded_total += 1u64
+                                    mut_tex = .Some(tex)
+                                }
+                                .None => ()
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+            draw_tex.push(mut_tex)
+        } else {
+            draw_tex.push(.None)
+        }
+        pi += 1u64
+    }
+    g.decode_ms = dec_ns.to_f64() / 1_000_000.0
+    g.upload_ms = up_ns.to_f64() / 1_000_000.0
+
+    // LRU trim: drop least-recently-used textures not used this frame while
+    // the cache is over ART_CACHE_MAX. Textures in use this frame stay valid.
+    let mut_evicted = 0u64
+    if g.textures.len() > ART_CACHE_MAX {
+        let fresh = Vec.with_capacity<ArtTextureEntry>(g.textures.len())
+        let stale = Vec.with_capacity<ArtTextureEntry>(g.textures.len())
+        let old = std.mem.replace(mut g.textures, Vec.new<ArtTextureEntry>())
+        for e in move old {
+            if e.stamp >= stamp {
+                fresh.push(move e)
+            } else {
+                stale.push(move e)
+            }
+        }
+        let keep_stale = if fresh.len() >= ART_CACHE_MAX { 0u64 } else { ART_CACHE_MAX - fresh.len() }
+        while stale.len() > keep_stale {
+            let mi = 0u64
+            let mstamp = stale[0u64].stamp
+            let i = 1u64
+            while i < stale.len() {
+                if stale[i].stamp < mstamp { mi = i; mstamp = stale[i].stamp }
+                i += 1u64
+            }
+            let items = std.mem.replace(mut stale, Vec.new<ArtTextureEntry>())
+            let ni = 0u64
+            for e in move items {
+                if ni == mi {
+                    let _ = try {
+                        e.tex.release(ctx)?
+                        true
+                    } catch { _ => false }
+                    mut_evicted += 1u64
+                } else {
+                    stale.push(move e)
+                }
+                ni += 1u64
+            }
+        }
+        for e in move fresh { g.textures.push(move e) }
+        for e in move stale { g.textures.push(move e) }
+        g.evicted_total += mut_evicted
+    }
+
+    // Draw plates in projection order into the transparent-cleared target.
+    let tw0 = std.perf.now_ns()
+    let ok = try {
+        rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        let alpha_f = layer_alpha.to_f32()
+        let di = 0u64
+        for pd in draw.plates {
+            match draw_tex[di] {
+                .Some(tex) => {
+                    for q in pd.quads {
+                        let opts = gpu3d.QuadOpts.default()
+                        opts.alpha = alpha_f
+                        opts.blend = gpu3d.QuadBlend.Screen
+                        opts.uv = gpu3d.UvRect { u0: q.u0, v0: q.v0, u1: q.u1, v1: q.v1 }
+                        rt.draw_textured_quad_corners(tex, [q.p0x, q.p0y, q.p1x, q.p1y, q.p2x, q.p2y, q.p3x, q.p3y], opts)?
+                    }
+                }
+                .None => ()
+            }
+            di += 1u64
+        }
+        rt.end_frame()?
+        true
+    } catch { _ => false }
+    if !ok {
+        g.failed = true
+        g.image_ready = false
+        return false
+    }
+    let tw1 = std.perf.now_ns()
+    g.wall_ms = (tw1 - tw0).to_f64() / 1_000_000.0
+    g.gpu_ms = rt.gpu_ms_last()
+    if !g.bound {
+        let bound_ok = try {
+            gpu3d.present_to_window(ctx, mut window, rt, art_slot(), true)?
+        } catch { _ => false }
+        g.bound = bound_ok
+    }
+    g.alpha = layer_alpha
+    g.plate_count = plates_n
+    g.quad_count = quads_n
+    g.fast_count = fast_n
+    g.grid_count = grid_n
+    g.cell_count = cells_n
+    g.last_decoded = mut_decoded
+    g.last_evicted = mut_evicted
+    g.tex_count_last = g.textures.len()
+    g.r_valid = true
+    g.r_lat = lat_deg
+    g.r_lon = lon_deg
+    g.r_jd = jd
+    g.r_yaw = view.yaw_deg
+    g.r_pitch = view.pitch_deg
+    g.r_fov = view.fov_y_deg
+    g.r_w = view.width
+    g.r_h = view.height
+    g.r_sun = sun_alt_deg
+    g.r_cov = coverage
+    g.r_daylight = daylight
+    g.r_catalog_len = g.catalog.len()
+    g.image_ready = true
+    g.failed = false
+    true
+}

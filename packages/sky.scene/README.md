@@ -212,6 +212,38 @@ These functions take degrees and convert with `DEG`:
   dome/ground (Phase 2 renderer turns these neutral specs into `micro3d`
   sprites/meshes).
 
+## Wave 5c — on-sky constellation ART geometry (`src/art.blood`)
+
+Pure port of the reference `src/constellation-art.ts` + `src/constellation-art-layer.ts`
+(main-sky overlay; see `tests/fixtures/phase9/NOTES.md`):
+
+- `ArtView { ra, dec, x0, y0, bw, bh, w, h }`, `ArtPlate { name, slug, sky_file,
+  view, grid (9×9 unit vectors), stars, center, radius_rad }`,
+  `ArtCatalog { plates, star_colours }`, `ArtQuad` (four exact screen corner
+  pixels TL/TR/BL/BR + UV sub-rect), `ArtPlateDraw { name, slug, sky_file,
+  fast, quads }`, `ArtLayerDraw { alpha, plates, plate_count, quad_count,
+  fast_count, grid_count, cell_count }`.
+- `parse_art_json(text)` — `data/art/art.json` (`constellations`,
+  `star_colours`, `sky_files` slug→file) into 89 plates; fails `std.json.Bad`.
+- `art_unit(ra_deg, dec_deg)`, `art_tangent_to_radec(ra0, dec0, x, y)` (web
+  `tangentToRaDec`), `art_build_grid(view)` (row 0 north/top, col 0 left),
+  `art_plate_center(view)`, `art_plate_radius(center, grid)` (cap radius).
+- `art_frame(view, lat_deg, lon_deg, jd)` (precession + LST + camera basis +
+  focal), `art_project(f, v)` (cull `alt < -0.02` and forward depth ≤ 0.001;
+  returns screen px), `art_alpha(sun_alt_deg, coverage, daylight)` = web
+  `0.90 × clamp(labelFade, 0.04, 1)` with `labelFade = clamp((-labelAlt -
+  0.01)/0.14 + cov×1.5, 0.05, 1)` (night 0.90, day 0.045, DAYLIGHT off 0.90).
+- `art_layer(view, lat, lon, jd, sun_alt, coverage, daylight, plates)`: per
+  plate bounding-cap cull (`alt + radius < -0.021`, camera-cap), fast path
+  (`ART_GRID=8`, `ART_AFFINE_ERR_PX=3`, `ART_FAST_MARGIN_PX=80`) → one
+  whole-texture quad; else visible-star gate + 8×8 cells whose four corners
+  project and whose bbox is inside `ART_CELL_MARGIN_PX=40`; emits free-corner
+  quads with UV cell rects (`cell/8`, sharing exact corner pixels).
+- Tests: `tests/art_tests.blood` (geometry fixtures derived from an
+  independent Python port: default night 15 plates / 590 cells, Cassiopeia /
+  Ursa Major / Draco / Orion reference pixels, fast path at smaller viewports,
+  cull, fade, cell continuity, plate decode dims).
+
 ## Provenance and tests
 
 Parity numbers come from executed `~/Projects/skiesabove` TypeScript at commit

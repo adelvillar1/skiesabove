@@ -5,7 +5,9 @@ committed star/constellation/comet assets once (through `sky.data.load_assets`),
 renders one 1280×880 sky frame into `ui.engine.TriInst` triangles with `micro3d`
 v0.2.0 + `ui3d` v0.2.0, submits it to the window through `ui.View.tris`
 (`ui3d.submit_tris`), renders optional Phase-3 OSM building/road geometry and
-the real-horizon curtain when those layers are on and ready, and owns the
+the real-horizon curtain when those layers are on and ready, composites the
+Wave-5c on-sky constellation ART overlay image between the upper sky and the
+ground/ridge (`pump_art` → `sky.gpu.ArtGpu`, external slot raw 2), and owns the
 Phase-4 HUD overlay (title, facing dial/strip, observer panel, time dock,
 sky-state panel, layers drawer, constellation labels, status/credits strip),
 pointer/keyboard interactions, eclipse jump, and the Phase-4b QA hooks
@@ -30,7 +32,10 @@ workspace Plasma members (`geom`, `geodesy`, `astro`, `starcat`, `micro3d`,
   status strings, picker I/O (`open_picker`/`close_picker`,
   `reload_picker_tiles`, `picker_search`, `picker_map_click`,
   `picker_save_place`, `picker_apply`, `flush_picker_uploads`,
-  `seed_phase5_fixtures`).
+  `seed_phase5_fixtures`); Wave 5c adds `AppState.art_gpu:
+  sky.gpu.ArtGpu` and `pump_art(mut app, mut window)` (lazy `art.json` parse
+  from `app.art_dir`, `sky.gpu.art_pump`; release when ART off; no-op when the
+  dirty key is unchanged).
 - `src/render.blood` — pure scene/geometry/projection/conversion pipeline,
   `build_frame_data`, `tri_checksum`, `constellation_up_count`, `pick_target`
   (+ `pick_priority` table).
@@ -68,7 +73,11 @@ pub fn build_frame(state: sky.model.State, view: sky.scene.View, assets: Assets,
 pub fn tri_checksum(tris: [ui.engine.TriInst]) -> u64
 ```
 
-`FrameBuild { tris: Vec<ui.engine.TriInst>, stats: RenderStats, sun_alt_deg, render_sun_alt_deg, coverage, day_fade, planet_fade, line_alpha }`.
+`FrameBuild { tris, sky_tris, ground_tris, stats: RenderStats, sun_alt_deg, render_sun_alt_deg, coverage, day_fade, planet_fade, line_alpha }`.
+`sky_tris` is the upper sky stack (dome → Milky Way → stars → lines →
+bodies), `ground_tris` the foreground stack (ground → ridge → horizon → OSM),
+and `tris` their concatenation in the original paint order (Wave 5c split; the
+draw path emits `sky_upper` → ART overlay image → `sky_lower` → labels/HUD).
 `RenderStats` records face/sprite/segment/triangle counts (`@derive(Eq)` so two
 frames compare directly): `dome/ground/ridge_faces`, `mesh_verts`,
 `mesh_tris_in/clipped_out/culled`, `dome/ground/ridge_screen_tris`,
@@ -520,8 +529,8 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   decoded illustration fitted by aspect into the 440×440 clipped figure frame,
   caption, facts (`Name means` / `Figure` / `IAU abbreviation`), note and
   provenance paragraph — copy verbatim from reference
-  `src/constellation-card.ts` (documented deviation: the note mentions the
-  web-only `ART` toggle). Esc (`v.key(.Escape, …, Msg.CloseCard)`), scrim click
+  `src/constellation-card.ts` (the note's "toggle ART to see it on the sky"
+  became true in Wave 5c; no deviation remains). Esc (`v.key(.Escape, …, Msg.CloseCard)`), scrim click
   and `✕` all send `CloseCard`; overlay is `blocks_input`.
 - **QA.** `qa.blood` adds `msg card_open <name>` / `msg card_close` and
   expectations `card_open on|off`, `card_image_w|h`, text `card_name`,
@@ -769,3 +778,50 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   (label counts 10/0/1/10/10). Non-solar captures unchanged (verified by
   hash). Counts: tests **140** (new prefilter test + ring occlusion asserts),
   selftest **90**, QA 50/50+16/16+18/18+18/18+60/60+54/54, matrix 6/6.
+
+## Wave 5c — on-sky constellation ART overlay
+
+- **Model/HUD**: `sky.model` adds `Layer.Art` / `Layers.art` (default
+  `false`, matching web `src/viewer.ts:136-139` `art: false`); `sky.hud` adds
+  the layers drawer 5th row `DAYLIGHT | ART` (10 toggles in 5 rows) and grows
+  the HUD declutter height by 23 px (`330` for the open drawer). `sky.app`
+  handles `ToggleLayer(.Art)` with no astronomy/allocation side-effects until
+  the next pump; the drawer button reflects the layer state.
+- **Pure geometry**: `sky.scene.art` (see `packages/sky.scene/README.md`,
+  `tests/art_tests.blood`) ports the web gnomonic plate corners, cull, cap,
+  fast path and 8×8 grid, returning free-corner `ArtQuad`s.
+- **GPU runtime**: `AppState.art_gpu: sky.gpu.ArtGpu`; `pump_art(mut app, mut
+  window)` in `state.blood` is called from `capture_once`, `flush_runner`,
+  `qa_script` captures and `draw_art_layer` never decodes at boot. On the
+  first on-frame it lazily reads `art.json` (via `app.art_dir`), computes the
+  same Sun-altitude/coverage inputs as `frame_data` (`astro.sky_state`), and
+  calls `sky.gpu.art_pump(...)` — which decodes/uploads only visible plates
+  (LRU cap 24), draws them with `QuadBlend.Screen` and presents external slot
+  raw 2 with `premultiplied = true`. `flush_runner`/`capture_once`/`qa_script`
+  invalidate the scene when `pump_art` reports a change; the QA capture step
+  always invalidates so direct QA state mutations render fresh.
+- **Draw split**: `render.blood` `FrameBuild` now carries `sky_tris` (dome →
+  milky → stars → lines → bodies), `ground_tris` (ground → ridge → horizon →
+  OSM) and `tris` (concat, unchanged order/checksum). `draw_app_plain` and
+  `draw_app_hud` emit `sky_upper` → `draw_art_layer` (`art_layer` col holding
+  `v.image("art_img", (vw,vh), gpu3d.image_id(art_slot()))` when ART on and
+  `image_ready`) → `sky_lower` → status/labels/HUD, so ART sits above the sky
+  and below ground/ridge/HUD. ART off renders the exact previous layout
+  (`phase2/3` captures byte-identical).
+- **QA**: `sky.app` expectations `art_ready on|off`, `art_catalog on|off`,
+  `art_plates`, `art_quads`, `art_alpha v [tol]`, `art_cache` (plus `msg
+  toggle art`, `msg set_jd`, `msg look`); `tests/fixtures/phase9/qa_art.script`
+  (34/34) captures `art_night.png`, `art_orion.png`, `art_day.png`,
+  `art_day_off.png`, `art_off.png`. `SKY_ART_BENCH=1` prints the ART bench
+  (`BENCH-VIEWS.md`). Selftest **92/92** (+2: `layer art toggle`,
+  `art layer night/day projection`; 15 plates / 590 quads at night, alpha
+  0.90 vs 0.045 by day).
+- **Counts**: tests **147** (`tests/art_tests.blood`, 7 tests), selftest
+  **92/92** twice without `SKY_STORE_DIR`, QA 50/50 + 16/16 + 18/18 + 18/18 +
+  60/60 + 54/54 + 34/34, matrix 6/6 byte-identical; evidence
+  `tests/fixtures/phase9/NOTES.md`; gpu3d v0.3.0 tag `v0.3.0`.
+- **Regenerated captures**: phase4 hud/matrix/QA capture (drawer row),
+  phase5 picker, phase6 located, phase7 six card captures (HUD strip only),
+  phase8 five solar captures (HUD strip + gpu3d v0.3.0 Screen fix on halo
+  quads); phase6 constellation_card and phase2/3 sky-only byte-identical.
+

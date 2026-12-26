@@ -106,6 +106,9 @@ pub struct AppState {
     /// Wave 5a GPU handles/timings for the view card (owned by app state so the
     /// runner flush and QA paths pump into the same target).
     pub view_gpu: sky.views.ViewGpu,
+    /// Wave 5c on-sky ART layer GPU runtime (context/target/plate LRU cache +
+    /// lazy `art.json` catalog; created empty, no GPU work while ART is off).
+    pub art_gpu: sky.gpu.ArtGpu,
     /// Root directory of `data/gpu` (set once in `prepare_app`).
     pub gpu_dir: str,
     /// Root directory of `data/assets` (set once in `prepare_app`).
@@ -167,6 +170,7 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         clock_valid: false,
         views: sky.views.ViewState.closed(),
         view_gpu: sky.views.ViewGpu.new(),
+        art_gpu: sky.gpu.art_gpu_new(),
         gpu_dir: "data/gpu".clone(),
         assets_dir: "data/assets".clone()
     }
@@ -209,6 +213,8 @@ pub fn layers_from_env() -> Option<sky.model.Layers> needs { std.sys.Env } {
                     l = l.with(.Planets, true)
                 } else if name == "comets" {
                     l = l.with(.Comets, true)
+                } else if name == "art" {
+                    l = l.with(.Art, true)
                 } else if name == "daylight" {
                     l = l.with(.Daylight, true)
                 } else if name == "terrain" {
@@ -1319,6 +1325,62 @@ pub fn pump_view(mut app: AppState, mut window: ui.Window) -> bool needs {
     gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO
 } {
     sky.views.pump(mut app.view_gpu, mut app.views, mut window, app.gpu_dir.clone())
+}
+
+/// Pump the Wave 5c on-sky ART layer into `window`: while the ART layer is
+/// off this only releases any live GPU state (no GPU work, no `art.json`
+/// read, no plate decode — the layer defaults off and never decodes at boot).
+/// When on, lazily reads/parses `data/art/art.json` once, computes the shared
+/// sun-altitude/coverage fade inputs, and lets `sky.gpu.art_pump` render the
+/// plates into the transparent RGBA target and present it (external slot raw 2,
+/// premultiplied). Returns true when the image was (re)rendered or released so
+/// the caller can invalidate the scene.
+pub fn pump_art(mut app: AppState, mut window: ui.Window) -> bool needs {
+    gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO
+} {
+    if !app.state.layers.art {
+        return sky.gpu.art_release(mut app.art_gpu, mut window)
+    }
+    if !app.art_gpu.catalog_loaded {
+        let path = std.path.join(app.art_dir.clone(), "art.json".clone())
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch { _ => .None }
+        match text_opt {
+            .Some(text) => {
+                let _ = sky.gpu.art_load_catalog(mut app.art_gpu, text)
+            }
+            .None => {
+                app.art_gpu.catalog_loaded = true
+                app.art_gpu.catalog_error = true
+            }
+        }
+    }
+    if app.art_gpu.catalog_error || app.art_gpu.catalog.len() == 0u64 {
+        return sky.gpu.art_release(mut app.art_gpu, mut window)
+    }
+    let view = view_for(app.state, app.width.to_f64(), app.height.to_f64())
+    let obs = app.state.observer
+    let jd = app.state.time.jd
+    let sky_st = astro.sky_state(astro.Observer { lat_deg: obs.lat_deg, lon_deg: obs.lon_deg }, jd)
+    let sun_alt_deg = sky_st.sun.alt_rad / astro.DEG
+    let coverage = match sky_st.solar {
+        .Some(e) => if e.visible { geom.clamp(e.coverage, 0.0, 1.0) } else { 0.0 },
+        .None => 0.0
+    }
+    sky.gpu.art_pump(
+        mut app.art_gpu,
+        app.art_dir.clone(),
+        true,
+        view,
+        obs.lat_deg,
+        obs.lon_deg,
+        jd,
+        sun_alt_deg,
+        coverage,
+        app.state.layers.daylight,
+        mut window
+    )
 }
 
 /// HUD / interaction message update. Pure state transitions plus the Phase-3

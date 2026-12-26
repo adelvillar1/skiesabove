@@ -21,9 +21,9 @@ All items live in `namespace sky.model`.
 | `Observer.lat_lon` | `o: Observer -> geodesy.LatLon` | Geographic point for `sky.scene` / `astro`. |
 | `presets` | `() -> Vec<Observer>` | The ten locations verbatim from the reference `index.html` `#lPreset` options: Chicago (41.8781, -87.6298, America/Chicago), London (51.5074, -0.1278, Europe/London), New York (40.7128, -74.006, America/New_York), Tokyo (35.6762, 139.6503, Asia/Tokyo), Sydney (-33.8688, 151.2093, Australia/Sydney), São Paulo (-23.5505, -46.6333, America/Sao_Paulo), Reykjavík (64.1466, -21.9426, Atlantic/Reykjavik), Nairobi (-1.2921, 36.8219, Africa/Nairobi), Tromsø (69.6492, 18.9553, Europe/Oslo), South Pole (-89.9816, -0.0, Antarctica/South_Pole). |
 | `preset` | `i: u64 -> Option<Observer>` | `presets()[i]` or `.None`. |
-| `Layer` | `enum { Lines, Names, Milky, Planets, Comets, Daylight, Terrain, Osm, Horizon }` | The nine draw-layer switches in scope (`Copy, Eq`). |
-| `Layers` | `{ pub lines, names, milky, planets, comets, daylight, terrain, osm, horizon: bool }` | Draw switches; `Copy, Eq`. |
-| `Layers.default` | `() -> Layers` | Reference defaults: all true except `osm` and `horizon` (false). Includes `milky` (Milky Way band, Phase 6a). |
+| `Layer` | `enum { Lines, Names, Milky, Planets, Comets, Art, Daylight, Terrain, Osm, Horizon }` | The ten draw-layer switches in scope (`Copy, Eq`). |
+| `Layers` | `{ pub lines, names, milky, planets, comets, art, daylight, terrain, osm, horizon: bool }` | Draw switches; `Copy, Eq`. |
+| `Layers.default` | `() -> Layers` | Reference defaults: all true except `osm`, `horizon` and `art` (false; web `flags.art = false`, Wave 5c). Includes `milky` (Milky Way band, Phase 6a). |
 | `Layers.is_on` / `Layers.with` / `Layers.toggled` | `(l, layer)` / `(l, layer, on: bool)` / `(l, layer)` | Read, set, flip one switch. |
 | `Look` | `{ pub yaw_deg: f64, pub pitch_deg: f64 }` | Facing azimuth (0 = north, clockwise) and altitude look angle, degrees; `Copy, Eq`. |
 | `Look.default` | `() -> Look` | Reference opening view: yaw 0°, pitch 0.46 rad = 26.35605857601787°. |
@@ -64,6 +64,7 @@ Local wall-clock time with IANA rules is not pure model data: `when_utc` and
 ### Provenance
 
 Presets, look defaults/clamps, speeds, layer defaults and label shapes come
-from `~/Projects/skiesabove` at commit `3250819` (`index.html`, `src/viewer.ts`,
+from `~/Projects/skiesabove` at commit `3250819` (`index.html`, `src/viewer.ts`
+— including `flags: { …, art: false }` at lines 136-139 for Wave 5c —,
 `native/src/viewer.ts`, `src/url.ts`). Tests: `tests/p1_model_tests.blood`
 (run `cd tests && blood test .` from the app repo root).

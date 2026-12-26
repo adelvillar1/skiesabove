@@ -118,3 +118,27 @@ Fresh rsync-copy re-run (final verification, same release build):
 `1.1 / 0.5 / 0.6 ms`, GPU `0.6 / 0.2 / 0.3 ms`, `947.1 / 1856.6 / 1627.3 fps`
 (run-to-run spread: Sun bake 39–64 ms, total lazy build 281–322 ms — same
 order).
+
+## Wave 5c — on-sky constellation ART layer (measured 2026-12-25, release build)
+
+Command: `SKY_ART_BENCH=1 /tmp/skyapp` (from the repo root, headless 1280×880,
+no network/store needed). Two runs on the same release binary:
+
+| Measurement | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| First frame total (15 plates lazy decode + upload + draw) | 88.9 ms | 114.5 ms |
+| — WebP decode (15 plates, ImageIO) | 54.9 ms | 65.9 ms |
+| — GPU upload (15 RGBA textures) | 3.2 ms | 3.6 ms |
+| — draw wall (`begin_frame`→`end_frame`) | 8.4 ms | 14.3 ms |
+| — GPU time (`rt.gpu_ms_last`) | 1.0 ms | 3.2 ms |
+| Cached re-render frame (590 quads, 15 plates) | **1.8 ms** wall / 0.3 ms geo / 0.5 ms GPU | 552.3 fps |
+| Same-key no-op pump (100 calls) | 0.0 ms total (<0.01 ms/call) | — |
+| 8-azimuth sweep (pitch 15°, FOV 78°, one frame per 45°) | median 19.7–22.7 ms incl. new-plate decodes; GPU 0.4–0.8 ms | max 20 plates / 623 quads |
+| Sweep cache | decoded 53 total, evicted 29, cache capped at 24 | never decodes all 89 |
+
+Gate: ≥30 fps (≤33.3 ms). A dirty cached ART frame costs 1.8 ms wall
+(0.5 ms GPU, ~552 fps) for the default night view's 15 plates / 590
+free-corner quads (8×8 cells each); the worst sweep view is 20 plates / 623
+quads. First-use decode of 15 sky.webp plates is 55–66 ms once per session
+(cached, LRU cap 24, never at boot because ART defaults off like the web
+`gArt`). Full per-line output is in `tests/fixtures/phase9/NOTES.md`.

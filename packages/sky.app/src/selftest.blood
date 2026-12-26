@@ -342,6 +342,47 @@ priv fn st_layers(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataC
     add_check(mut out, "milky band night/fade/determinism", det && day_empty && scale_ok,
         "night=${b1.len()} day=0 half_scale=${scale_ok} deterministic=${det} points=${sky.scene.MILKY_POINT_COUNT}")
 
+    // ART (Wave 5c): layers.art defaults OFF (web gArt false); toggling it
+    // changes no triangles (it is the external overlay image) and restores.
+    let art_default = !sky.model.Layers.default().art
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Art))
+    let art_on = lay.state.layers.art
+    let art_tris_same = st_total(lay) == base
+    st_send(mut lay, sky.hud.Msg.ToggleLayer(.Art))
+    let art_off = !lay.state.layers.art && st_total(lay) == base
+    add_check(mut out, "layer art toggle", art_default && art_on && art_tris_same && art_off,
+        "default off=${art_default}; on → tris ${base} unchanged (overlay image); off restored")
+
+    // ART projection from the committed art.json: Chicago night default view
+    // draws 15 plates / 590 cells at alpha 0.90; daytime keeps the geometry
+    // but fades the layer to the web floor 0.045 (never crashes without data).
+    let art_text: Option<str> = match resolve_first(["../data/art/art.json", "data/art/art.json"]) {
+        .Some(p) => try { .Some(std.sys.Fs.read_text(p)?) } catch { _ => .None },
+        .None => .None
+    }
+    let mut_art_ok = false
+    let mut_art_detail = "art.json missing".clone()
+    match art_text {
+        .Some(txt) => {
+            let cat_opt: Option<sky.scene.ArtCatalog> = try { .Some(sky.scene.parse_art_json(txt)?) } catch { _ => .None }
+            match cat_opt {
+                .Some(cat) => {
+                    let nv = view_for(sky.model.State.default(NIGHT_JD), 1280.0, 880.0)
+                    let dv = view_for(sky.model.State.default(DEFAULT_JD), 1280.0, 880.0)
+                    let n_art = sky.scene.art_layer(nv, 41.8781, -87.6298, NIGHT_JD, -71.4, 0.0, true, cat.plates.view_of())
+                    let d_art = sky.scene.art_layer(dv, 41.8781, -87.6298, DEFAULT_JD, 71.49, 0.0, true, cat.plates.view_of())
+                    mut_art_ok = cat.plates.len() == 89u64 && n_art.plate_count == 15u64
+                        && n_art.quad_count == 590u64 && near(n_art.alpha, 0.9, 1.0e-9)
+                        && d_art.plate_count > 0u64 && near(d_art.alpha, 0.045, 1.0e-9)
+                    mut_art_detail = "plates=${cat.plates.len()} night=${n_art.plate_count}/${n_art.quad_count} alpha=${f4v(n_art.alpha)} day_alpha=${f4v(d_art.alpha)}"
+                }
+                .None => mut_art_detail = "art.json parse failed".clone()
+            }
+        }
+        .None => ()
+    }
+    add_check(mut out, "art layer night/day projection", mut_art_ok, mut_art_detail)
+
     // Offline failure: empty store + network denied -> typed failures + web
     // unavailable copy, no crash, frame unchanged.
     let cfg_off = DataConfig { store_dir: "${store_dir}/selftest-offline-empty", fixtures_dir: .None, allow_network: false }
@@ -1080,7 +1121,7 @@ priv fn st_invariants(mut out: Vec<CheckResult>, assets: sky.data.Assets) {
         "two builds: total_tris=${f1.stats.total_tris} checksum=${tri_checksum(f1.tris)}")
 
     let a = build_scene(st, view, assets.clone(), st.layers)
-    let off = sky.model.Layers { lines: false, names: false, milky: false, planets: false, comets: false, daylight: false, terrain: false, osm: false, horizon: false }
+    let off = sky.model.Layers { lines: false, names: false, milky: false, planets: false, comets: false, art: false, daylight: false, terrain: false, osm: false, horizon: false }
     let b = build_scene(st, view, assets, off)
     let inv_ok = a.sun_alt_deg == b.sun_alt_deg && a.sun_az_deg == b.sun_az_deg && a.coverage == b.coverage
         && a.bodies.len() == b.bodies.len()
@@ -1092,7 +1133,7 @@ priv fn st_invariants(mut out: Vec<CheckResult>, assets: sky.data.Assets) {
         i += 1u64
     }
     add_check(mut out, "layers never change astronomy", inv_ok,
-        "all 9 toggles off: Sun ${f4v(b.sun_alt_deg)}/${f4v(b.sun_az_deg)}, coverage ${f4v(b.coverage)}, ${b.bodies.len()} bodies identical")
+        "all 10 toggles off: Sun ${f4v(b.sun_alt_deg)}/${f4v(b.sun_az_deg)}, coverage ${f4v(b.coverage)}, ${b.bodies.len()} bodies identical")
 }
 
 // ---------------------------------------------------------------- map picker (Phase 5)

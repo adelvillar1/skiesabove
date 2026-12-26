@@ -1,14 +1,17 @@
-# sky.gpu — Galaxy Atlas, Milky Way and Solar System GPU scenes
+# sky.gpu — Galaxy Atlas, Milky Way, Solar System and on-sky ART GPU scenes
 
-Use when a Blood app wants the Wave 5a `gpu3d` scene builders and pure
-sampling/camera/pose math for the Galaxy Atlas (ten galaxies) and Milky Way
-view cards.
+Use when a Blood app wants the Wave 5 `gpu3d` scene builders, runtime pump
+and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
+Way and Solar System view cards, or the Wave 5c on-sky constellation ART
+overlay.
 
-Status: **v0.2.0** (Wave 5b), Blood 0.0.19, macOS arm64. Depends on Plasma
-`geom` v0.2.0, `gpu3d` v0.2.0 (`allow_ffi: true`), `imaging` (`allow_ffi: true`,
-ImageIO decode; `ffi.symbols: ["gpu3d_*", "plasma_decode_*"]`; headless usage
-also provides `gpu3d.GpuMetal` + `imaging.ImageIO`). No window, no app state,
-no `pkg/ui` drawing.
+Status: **v0.3.0** (Wave 5c), Blood 0.0.19, macOS arm64. Depends on Plasma
+`geom` v0.2.0, `gpu3d` **v0.3.0** (`allow_ffi: true`), `imaging` (`allow_ffi:
+true`, ImageIO decode) and `sky.scene` (path dep `../sky.scene`, ART geometry)
+(`ffi.symbols: ["gpu3d_*", "plasma_decode_*"]`; headless usage also provides
+`gpu3d.GpuMetal` + `imaging.ImageIO`, and `ui.WindowHost`/`ui.MacUnsafeHost`
+for `art_pump` presentation). No window creation, no app state, no `pkg/ui`
+drawing.
 
 ## Source map / API
 
@@ -175,3 +178,43 @@ with `ffi.symbols: ["gpu3d_*"]`.
   uploaded but unused; orbits use 4 distance-LOD ribbons instead of 1 px
   lines; T=0 snapshot.
 - Tests: `tests/solar_tests.blood`; evidence: `tests/fixtures/phase8/NOTES.md`.
+
+## Wave 5c — on-sky constellation ART runtime (`v0.3.0`, `src/art_gpu.blood`)
+
+- `ART_SLOT_RAW = 2` (`art_slot() -> ui.ExternalSlot { raw: 2 }`; the view
+  cards use raw 1), `ART_CACHE_MAX = 24` decoded/uploaded plate textures.
+- `ArtGpu` (created empty by `art_gpu_new()`; `catalog: Vec<ArtPlate>`,
+  `catalog_loaded`/`catalog_error`, `ctx`/`target`/`bound`, `textures` LRU,
+  `image_ready`, counts `plate_count`/`quad_count`/`fast_count`/`grid_count`/
+  `cell_count`, timing `decode_ms`/`upload_ms`/`geo_ms`/`wall_ms`/`gpu_ms`,
+  `decoded_total`/`evicted_total`/`last_decoded`/`last_evicted`/`cache_hits`,
+  and the last-frame dirty key `r_*`). `cache_len(g)` exposes cache size.
+- `art_load_catalog(g, text)` parses `art.json` via `sky.scene.parse_art_json`
+  (once, lazily; failure sets `catalog_error` without crashing).
+- `art_pump(g, art_dir, on, view, lat_deg, lon_deg, jd, sun_alt_deg, coverage,
+  daylight, window) -> bool`:
+  - `on == false` → `art_release` (unbind slot, free every texture, release
+    target, drop context; returns true only if anything was live; no GPU, no
+    decode, no art.json read — default off never allocates).
+  - `on == true` → dirty-key check (view/look/JD/sun/coverage/daylight/size/
+    catalog length + ready/bound); unchanged → cheap false no-op. Otherwise
+    `sky.scene.art_layer` → decode (`imaging.decode_any`) + upload each
+    visible plate not cached (cache hit bumps LRU stamp) → LRU trim toward
+    `ART_CACHE_MAX` (never evicting textures in use by the current frame) →
+    clear the RGBA8 sRGB target transparent, draw each `ArtQuad` with
+    `RenderTarget.draw_textured_quad_corners(tex, corners, opts)` where
+    `opts.blend = .Screen`, `opts.alpha = layer alpha`, `opts.uv = cell UV
+    rect` → present once via `gpu3d.present_to_window(ctx, window, rt,
+    art_slot(), true)` (premultiplied = true) → record counts/timings → true.
+- The target preserves RGBA (gpu3d RGBA8Unorm_sRGB target); Screen in gpu3d
+  v0.3.0 premultiplies source RGB by texture alpha × opacity and accumulates
+  alpha `a + dst.a*(1-a)`, so transparent-cleared accumulation composites over
+  the sky exactly like the web canvas overlay when pkg/ui blits the external
+  slot with `premultiplied = true`.
+- Tests: `tests/art_tests.blood` (pump night/Orion/day, lazy decode counts,
+  LRU cap + eviction, no-op, release-on-off, plus pure geometry/capture
+  tests); bench `SKY_ART_BENCH=1` (`BENCH-VIEWS.md`, phase9 NOTES); evidence
+  `tests/fixtures/phase9/NOTES.md`.
+- Wave 5c uses gpu3d v0.3.0: `QuadBlend.Screen` premultiplied fix also
+  improves this package's solar halo quads (`draw_halo_quad` in
+  `solar_scene.blood`); Phase-8 captures were regenerated accordingly.

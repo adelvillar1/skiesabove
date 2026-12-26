@@ -193,6 +193,13 @@ pub enum QaExpect {
     SolarTab(str),
     SolarBody(str),
     SolarComet(str),
+    // Wave 5c on-sky ART layer expectations
+    ArtReady(bool),
+    ArtPlates(u64),
+    ArtQuads(u64),
+    ArtAlpha(f64, f64),
+    ArtCache(u64),
+    ArtCatalog(bool),
     Text(QaTextField, str)
 }
 
@@ -275,6 +282,7 @@ pub fn parse_layer_name(tok: str) -> Option<sky.model.Layer> {
     if tok == "milky" { return .Some(.Milky) }
     if tok == "planets" { return .Some(.Planets) }
     if tok == "comets" { return .Some(.Comets) }
+    if tok == "art" { return .Some(.Art) }
     if tok == "daylight" { return .Some(.Daylight) }
     if tok == "terrain" { return .Some(.Terrain) }
     if tok == "osm" { return .Some(.Osm) }
@@ -729,6 +737,34 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         let b = parse_bool(ws[3u64]) ?? return .None
         return .Some(QaExpect.Layer(l, b))
     }
+    if f == "art_ready" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ArtReady(b))
+    }
+    if f == "art_catalog" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ArtCatalog(b))
+    }
+    if f == "art_plates" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ArtPlates(v))
+    }
+    if f == "art_quads" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ArtQuads(v))
+    }
+    if f == "art_cache" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ArtCache(v))
+    }
+    if f == "art_alpha" {
+        match expect_num(ws, 1.0e-6) { .Some((v, t)) => return .Some(QaExpect.ArtAlpha(v, t)), .None => return .None }
+    }
     if f == "picker_open" {
         if ws.len() != 3u64 { return .None }
         let b = parse_bool(ws[2u64]) ?? return .None
@@ -1046,6 +1082,12 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .LayersOpen(b) => bool_result(line, "layers_open", r.app.hud.layers_open, b),
         .PresetOpen(b) => bool_result(line, "preset_open", r.app.hud.preset_open, b),
         .Layer(layer, b) => bool_result(line, "layer", sky.model.Layers.is_on(r.app.state.layers, layer), b),
+        .ArtReady(b) => bool_result(line, "art_ready", r.app.art_gpu.image_ready, b),
+        .ArtCatalog(b) => bool_result(line, "art_catalog", r.app.art_gpu.catalog_loaded && !r.app.art_gpu.catalog_error, b),
+        .ArtPlates(v) => count_result(line, "art_plates", r.app.art_gpu.plate_count, v),
+        .ArtQuads(v) => count_result(line, "art_quads", r.app.art_gpu.quad_count, v),
+        .ArtCache(v) => count_result(line, "art_cache", sky.gpu.cache_len(r.app.art_gpu), v),
+        .ArtAlpha(v, t) => num_result(line, "art_alpha", r.app.art_gpu.alpha, v, t),
         .PickerOpen(b) => bool_result(line, "picker_open", r.app.picker.open, b),
         .PickerLat(v, t) => num_result(line, "picker_lat", qa_picker_lat(r.app), v, t),
         .PickerLon(v, t) => num_result(line, "picker_lon", qa_picker_lon(r.app), v, t),

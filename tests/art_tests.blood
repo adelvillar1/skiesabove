@@ -1,0 +1,577 @@
+/// Phase 9 tests: on-sky constellation ART geometry (pure `sky.scene.art*`) —
+/// parsing `data/art/art.json`, gnomonic plate grids, reference projection
+/// fixtures (night default view, Orion view), cull/fade/fast-path rules, and
+/// cell-grid corner continuity. Independent expectations come from the Python
+/// reference port of the web `constellation-art*.ts` geometry.
+namespace sky.tests
+
+priv fn art_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn art_hex(d: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for x in d {
+        let hi = (x >> 4u8).to_u64()
+        let lo = (x & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    out.to_str() ?? "".clone()
+}
+
+priv fn art_sha(bytes: [u8]) -> str {
+    art_hex(std.crypto.sha256(bytes))
+}
+
+priv fn art_pt_close(x: f64, y: f64, ex: f64, ey: f64, tol: f64) -> bool {
+    std.f64.abs(x - ex) <= tol && std.f64.abs(y - ey) <= tol
+}
+
+priv fn art_q(p: Option<(f64, f64)>) -> (f64, f64) {
+    match p {
+        .Some(v) => v,
+        .None => (0.0, 0.0)
+    }
+}
+
+priv fn art_px(img: imaging.Decoded, x: u64, y: u64) -> (u64, u64, u64) {
+    let o = (y * 1280u64 + x) * 4u64
+    (img.rgba[o].to_u64(), img.rgba[o + 1u64].to_u64(), img.rgba[o + 2u64].to_u64())
+}
+
+priv fn art_find(plates: [sky.scene.ArtPlate], slug: str) -> u64 {
+    let i = 0u64
+    while i < plates.len() {
+        if plates[i].slug == slug { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn art_find_drawn(plates: [sky.scene.ArtPlateDraw], slug: str) -> u64 {
+    let i = 0u64
+    while i < plates.len() {
+        if plates[i].slug == slug { return i }
+        i += 1u64
+    }
+    0u64
+}
+
+test "art geometry: art.json parses to 89 plates with 9x9 grids, caps and sky plates" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../data/art/art.json")?
+        let cat = sky.scene.parse_art_json(raw)?
+        assert cat.plates.len() == 89u64
+        assert cat.star_colours.len() == 7u64
+        assert cat.star_colours[0u64] == "#b8d4ff"
+        assert cat.star_colours[6u64] == "#ffb27d"
+        let i = 0u64
+        let saw_orion = false
+        let saw_uma = false
+        let saw_cas = false
+        while i < cat.plates.len() {
+            let p = cat.plates[i].clone()
+            assert p.grid.len() == 81u64
+            assert !p.name.is_empty()
+            assert !p.slug.is_empty()
+            assert p.sky_file.ends_with(".sky.webp")
+            assert p.stars.len() > 0u64
+            assert p.radius_rad > 0.02 && p.radius_rad < 2.0
+            assert p.view.bw > 0.0 && p.view.bh > 0.0
+            assert p.view.w > 0.0 && p.view.h > 0.0
+            if p.slug == "orion" {
+                saw_orion = true
+                assert p.name == "Orion"
+                assert p.view.w == 450.0 && p.view.h == 680.0
+                assert art_close(p.view.ra, 81.65388, 1.0e-9)
+                assert art_close(p.view.dec, 6.51003, 1.0e-9)
+                assert art_close(p.view.x0, -0.23523, 1.0e-9)
+                assert art_close(p.view.y0, -0.35015, 1.0e-9)
+                assert art_close(p.view.bw, 0.4351, 1.0e-9)
+                assert art_close(p.view.bh, 0.65701, 1.0e-9)
+                assert p.sky_file == "orion.sky.webp"
+                assert p.stars.len() > 10u64
+            }
+            if p.slug == "ursa-major" {
+                saw_uma = true
+                assert p.view.w == 680.0 && p.view.h == 503.0
+                assert p.sky_file == "ursa-major.sky.webp"
+            }
+            if p.slug == "cassiopeia" {
+                saw_cas = true
+            }
+            i += 1u64
+        }
+        assert saw_orion && saw_uma && saw_cas
+        // sky_files mapping resolves for a sample plate on disk.
+        let bytes = std.sys.Fs.read("../data/art/sky/ursa-major.sky.webp")?
+        assert bytes.len() > 1000u64
+    }
+}
+
+test "art geometry: night default view — 15 plates / 590 cells and reference pixel fixtures" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../data/art/art.json")?
+        let cat = sky.scene.parse_art_json(raw)?
+        let view = sky.scene.View.new(0.0, sky.scene.DEFAULT_PITCH_DEG, 78.0, 1280.0, 880.0)
+        let jd = 2461395.75
+        let drew = sky.scene.art_layer(view, 41.8781, -87.6298, jd, -58.0, 0.0, true, cat.plates.view_of())
+        assert art_close(drew.alpha, 0.9, 1.0e-12)
+        assert drew.plate_count == 15u64
+        assert drew.fast_count == 0u64
+        assert drew.grid_count == 15u64
+        assert drew.cell_count == 590u64
+        assert drew.quad_count == 590u64
+        assert drew.plates.len() == 15u64
+        let expect_slugs = ["andromeda", "bootes", "camelopardalis", "canes-venatici", "cassiopeia", "cepheus", "cygnus", "draco", "hercules", "lacerta", "lynx", "pegasus", "perseus", "ursa-major", "ursa-minor"]
+        let i = 0u64
+        while i < 15u64 {
+            assert drew.plates[i].slug == expect_slugs[i]
+            assert drew.plates[i].fast == false
+            i += 1u64
+        }
+
+        // Frame used by the Python reference: default camera basis.
+        let f = sky.scene.art_frame(view, 41.8781, -87.6298, jd)
+        // Cassiopeia: centre, outer corners and its first grid cell.
+        let ci = art_find_drawn(drew.plates.view_of(), "cassiopeia")
+        assert drew.plates[ci].slug == "cassiopeia"
+        let cp = cat.plates[art_find(cat.plates.view_of(), "cassiopeia")].clone()
+        let cpx = art_q(sky.scene.art_project(f, cp.center))
+        assert art_pt_close(cpx.0, cpx.1, 319.2985, 213.9586, 0.01)
+        let c0 = art_q(sky.scene.art_project(f, cp.grid[0u64]))
+        assert art_pt_close(c0.0, c0.1, 388.6422, 136.3662, 0.01)
+        let c1 = art_q(sky.scene.art_project(f, cp.grid[8u64]))
+        assert art_pt_close(c1.0, c1.1, 371.7027, 313.1284, 0.01)
+        let c2 = art_q(sky.scene.art_project(f, cp.grid[72u64]))
+        assert art_pt_close(c2.0, c2.1, 255.7275, 93.6571, 0.01)
+        let c3 = art_q(sky.scene.art_project(f, cp.grid[80u64]))
+        assert art_pt_close(c3.0, c3.1, 248.5057, 293.1724, 0.01)
+        // First drawn cell of Cassiopeia corresponds to grid cell (r=0, cc=0).
+        let q0 = drew.plates[ci].quads[0u64]
+        assert q0.u0 == 0.0 && q0.v0 == 0.0
+        assert art_close(q0.p0x.to_f64(), 388.6422, 0.01)
+        assert art_close(q0.p0y.to_f64(), 136.3662, 0.01)
+        assert art_close(q0.p1x.to_f64(), 386.3688, 0.01)
+        assert art_close(q0.p1y.to_f64(), 160.0888, 0.01)
+        assert art_close(q0.p2x.to_f64(), 373.5826, 0.01)
+        assert art_close(q0.p2y.to_f64(), 131.5271, 0.01)
+        assert art_close(q0.p3x.to_f64(), 371.4397, 0.01)
+        assert art_close(q0.p3y.to_f64(), 155.6150, 0.01)
+        // Draco: south-west corner below the horizon → grid mode still draws
+        // its visible cells (48).
+        let di = art_find_drawn(drew.plates.view_of(), "draco")
+        assert drew.plates[di].slug == "draco"
+        let dp = cat.plates[art_find(cat.plates.view_of(), "draco")].clone()
+        let d0 = art_q(sky.scene.art_project(f, dp.grid[0u64]))
+        assert art_pt_close(d0.0, d0.1, 494.2841, 320.9540, 0.01)
+        let d1 = art_q(sky.scene.art_project(f, dp.grid[8u64]))
+        assert art_pt_close(d1.0, d1.1, 880.6421, 209.4070, 0.01)
+        // outer corner (N,0) is below the cull altitude → None.
+        assert sky.scene.art_project(f, dp.grid[72u64]) is .None
+        assert drew.plates[di].quads.len() == 63u64
+
+        // Ursa Major (upper right, large plate): centre and all four corners.
+        let ui = art_find_drawn(drew.plates.view_of(), "ursa-major")
+        assert drew.plates[ui].slug == "ursa-major"
+        let up = cat.plates[art_find(cat.plates.view_of(), "ursa-major")].clone()
+        let upx = art_q(sky.scene.art_project(f, up.center))
+        assert art_pt_close(upx.0, upx.1, 1161.6522, 180.4145, 0.01)
+        let u0 = art_q(sky.scene.art_project(f, up.grid[0u64]))
+        assert art_pt_close(u0.0, u0.1, 905.2546, 527.0286, 0.01)
+        let u1 = art_q(sky.scene.art_project(f, up.grid[8u64]))
+        assert art_pt_close(u1.0, u1.1, 789.0179, -88.9284, 0.01)
+        let u2 = art_q(sky.scene.art_project(f, up.grid[72u64]))
+        assert art_pt_close(u2.0, u2.1, 1680.8930, 555.7255, 0.01)
+        let u3 = art_q(sky.scene.art_project(f, up.grid[80u64]))
+        assert art_pt_close(u3.0, u3.1, 2037.1452, -1003.1309, 0.01)
+    }
+}
+
+test "art geometry: fast path, Orion view, below-horizon cull and alpha fade rules" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../data/art/art.json")?
+        let cat = sky.scene.parse_art_json(raw)?
+        let jd = 2461395.75
+
+        // Smaller viewports shrink the plate further → affine fast path hits.
+        let small = sky.scene.View.new(0.0, sky.scene.DEFAULT_PITCH_DEG, 78.0, 320.0, 220.0)
+        let ds = sky.scene.art_layer(small, 41.8781, -87.6298, jd, -58.0, 0.0, true, cat.plates.view_of())
+        assert ds.plate_count == 18u64
+        assert ds.fast_count == 2u64
+        assert ds.grid_count == 16u64
+        assert ds.cell_count == 540u64
+        assert ds.quad_count == 542u64
+        let mid = sky.scene.View.new(0.0, sky.scene.DEFAULT_PITCH_DEG, 78.0, 640.0, 440.0)
+        let dm = sky.scene.art_layer(mid, 41.8781, -87.6298, jd, -58.0, 0.0, true, cat.plates.view_of())
+        assert dm.plate_count == 15u64
+        assert dm.fast_count == 1u64
+        assert dm.grid_count == 14u64
+        assert dm.cell_count == 553u64
+        assert dm.quad_count == 554u64
+        // A fast-path plate is exactly one whole-texture quad whose four
+        // corners are the projected plate corners.
+        let fi = 0u64
+        while fi < dm.plates.len() {
+            if dm.plates[fi].fast {
+                assert dm.plates[fi].quads.len() == 1u64
+                let fq = dm.plates[fi].quads[0u64]
+                assert fq.u0 == 0.0 && fq.v0 == 0.0 && fq.u1 == 1.0 && fq.v1 == 1.0
+                let slug = dm.plates[fi].slug.clone()
+                let pi = 0u64
+                while pi < cat.plates.len() {
+                    if cat.plates[pi].slug == slug {
+                        let fm = sky.scene.art_frame(mid, 41.8781, -87.6298, jd)
+                        let a = art_q(sky.scene.art_project(fm, cat.plates[pi].grid[0u64]))
+                        let b = art_q(sky.scene.art_project(fm, cat.plates[pi].grid[8u64]))
+                        let c = art_q(sky.scene.art_project(fm, cat.plates[pi].grid[72u64]))
+                        let d = art_q(sky.scene.art_project(fm, cat.plates[pi].grid[80u64]))
+                        assert art_pt_close(fq.p0x.to_f64(), fq.p0y.to_f64(), a.0, a.1, 0.001)
+                        assert art_pt_close(fq.p1x.to_f64(), fq.p1y.to_f64(), b.0, b.1, 0.001)
+                        assert art_pt_close(fq.p2x.to_f64(), fq.p2y.to_f64(), c.0, c.1, 0.001)
+                        assert art_pt_close(fq.p3x.to_f64(), fq.p3y.to_f64(), d.0, d.1, 0.001)
+                    }
+                    pi += 1u64
+                }
+            }
+            fi += 1u64
+        }
+
+        // Orion view (south, yaw 180 pitch 20): Orion's plate centre and
+        // corners match the reference; 19 plates / 727 quads.
+        let ov = sky.scene.View.new(180.0, 20.0, 78.0, 1280.0, 880.0)
+        let do_v = sky.scene.art_layer(ov, 41.8781, -87.6298, jd, -58.0, 0.0, true, cat.plates.view_of())
+        assert do_v.plate_count == 19u64
+        assert do_v.quad_count == 727u64
+        let of = sky.scene.art_frame(ov, 41.8781, -87.6298, jd)
+        let oi = 0u64
+        let found_orion = false
+        while oi < do_v.plates.len() {
+            if do_v.plates[oi].slug == "orion" {
+                found_orion = true
+                assert do_v.plates[oi].fast == false
+                assert do_v.plates[oi].quads.len() == 48u64
+            }
+            oi += 1u64
+        }
+        assert found_orion
+        let opi = 0u64
+        while opi < cat.plates.len() {
+            if cat.plates[opi].slug == "orion" {
+                let o = cat.plates[opi].clone()
+                let oc = art_q(sky.scene.art_project(of, o.center))
+                assert art_pt_close(oc.0, oc.1, 744.6581, 80.6637, 0.01)
+                let a = art_q(sky.scene.art_project(of, o.grid[0u64]))
+                assert art_pt_close(a.0, a.1, 589.1592, -233.6401, 0.01)
+                let b = art_q(sky.scene.art_project(of, o.grid[8u64]))
+                assert art_pt_close(b.0, b.1, 968.9467, -278.2726, 0.01)
+                let c = art_q(sky.scene.art_project(of, o.grid[72u64]))
+                assert art_pt_close(c.0, c.1, 615.0357, 288.1025, 0.01)
+                let d = art_q(sky.scene.art_project(of, o.grid[80u64]))
+                assert art_pt_close(d.0, d.1, 851.7418, 297.1077, 0.01)
+            }
+            opi += 1u64
+        }
+
+        // Looking straight down: every plate culled (alt < -0.02 / behind).
+        let down = sky.scene.View.new(0.0, -80.0, 78.0, 1280.0, 880.0)
+        let dd = sky.scene.art_layer(down, 41.8781, -87.6298, jd, -58.0, 0.0, true, cat.plates.view_of())
+        assert dd.plate_count == 0u64
+        assert dd.quad_count == 0u64
+        assert dd.plates.len() == 0u64
+        // A far-southern J2000 point never rises at Chicago: project → None.
+        let f = sky.scene.art_frame(sky.scene.View.new(0.0, 0.0, 78.0, 1280.0, 880.0), 41.8781, -87.6298, jd)
+        assert sky.scene.art_project(f, sky.scene.art_unit(0.0, -80.0)) is .None
+        assert sky.scene.art_project(f, sky.scene.art_unit(10.0, 56.0)) is .Some(_)
+
+        // Alpha fade = 0.90 * clamp(clamp((-labelAlt-0.01)/0.14 + cov*1.5, 0.05, 1), 0.04, 1);
+        // labelAlt is sun_alt while DAYLIGHT is on, -6 otherwise.
+        assert art_close(sky.scene.art_alpha(71.5, 0.0, true), 0.045, 1.0e-12)
+        assert art_close(sky.scene.art_alpha(71.5, 0.0, false), 0.9, 1.0e-12)
+        assert art_close(sky.scene.art_alpha(-58.0, 0.0, true), 0.9, 1.0e-12)
+        assert art_close(sky.scene.art_alpha(0.0, 0.0, true), 0.045, 1.0e-12)
+        assert art_close(sky.scene.art_alpha(-0.08, 0.0, true), 0.45, 1.0e-12)
+        assert art_close(sky.scene.art_alpha(-0.15, 0.0, true), 0.9, 1.0e-12)
+        assert art_close(sky.scene.art_alpha(0.0, 1.0, true), 0.9, 1.0e-12)
+        assert art_close(sky.scene.art_alpha(-2.0, 0.5, true), 0.9, 1.0e-12)
+        // Dusk monotonicity inside the 0.14 deg labelFade window.
+        let a1 = sky.scene.art_alpha(-0.02, 0.0, true)
+        let a2 = sky.scene.art_alpha(-0.08, 0.0, true)
+        let a3 = sky.scene.art_alpha(-0.20, 0.0, true)
+        let a4 = sky.scene.art_alpha(-0.30, 0.0, true)
+        assert a1 > 0.045 && a1 < a2 && a2 < a3 && a3 == a4
+    }
+}
+
+test "art geometry: cell-grid UV rects and shared corners are continuous" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../data/art/art.json")?
+        let cat = sky.scene.parse_art_json(raw)?
+        let view = sky.scene.View.new(0.0, sky.scene.DEFAULT_PITCH_DEG, 78.0, 1280.0, 880.0)
+        let jd = 2461395.75
+        let drew = sky.scene.art_layer(view, 41.8781, -87.6298, jd, -58.0, 0.0, false, cat.plates.view_of())
+        assert drew.plate_count == 15u64
+        let checked_pairs = 0u64
+        let pi = 0u64
+        while pi < drew.plates.len() {
+            let pd = drew.plates[pi].clone()
+            let n = pd.quads.len()
+            let max_n = if pd.fast { 1u64 } else { 64u64 }
+            assert n > 0u64 && n <= max_n
+            let qi = 0u64
+            while qi < n {
+                let q = pd.quads[qi]
+                assert q.u0 >= 0.0 && q.v0 >= 0.0 && q.u1 <= 1.0 && q.v1 <= 1.0
+                if pd.fast {
+                    assert q.u0 == 0.0 && q.v0 == 0.0 && q.u1 == 1.0 && q.v1 == 1.0
+                } else {
+                    // One 8x8 cell: UV rect width/height 1/8 and aligned to the grid.
+                    assert art_close((q.u1 - q.u0).to_f64(), 0.125, 1.0e-6)
+                    assert art_close((q.v1 - q.v0).to_f64(), 0.125, 1.0e-6)
+                    assert art_close((q.u0 * 8.0).to_f64(), std.f64.round((q.u0 * 8.0).to_f64()), 1.0e-6)
+                    assert art_close((q.v0 * 8.0).to_f64(), std.f64.round((q.v0 * 8.0).to_f64()), 1.0e-6)
+                    // Offscreen rejection margin: each cell touches the frame + 40 px margin.
+                    let cx0 = std.f64.min(std.f64.min(q.p0x.to_f64(), q.p1x.to_f64()), std.f64.min(q.p2x.to_f64(), q.p3x.to_f64()))
+                    let cx1 = std.f64.max(std.f64.max(q.p0x.to_f64(), q.p1x.to_f64()), std.f64.max(q.p2x.to_f64(), q.p3x.to_f64()))
+                    let cy0 = std.f64.min(std.f64.min(q.p0y.to_f64(), q.p1y.to_f64()), std.f64.min(q.p2y.to_f64(), q.p3y.to_f64()))
+                    let cy1 = std.f64.max(std.f64.max(q.p0y.to_f64(), q.p1y.to_f64()), std.f64.max(q.p2y.to_f64(), q.p3y.to_f64()))
+                    assert !(cx1 < -40.0 || cx0 > 1320.0 || cy1 < -40.0 || cy0 > 920.0)
+                }
+                qi += 1u64
+            }
+            // Adjacent drawn cells share exact corner pixels (free-corner quads
+            // tile with no affine parallelogram seams).
+            if !pd.fast {
+                let ai = 0u64
+                while ai < n {
+                    let a = pd.quads[ai]
+                    let bi = 0u64
+                    while bi < n {
+                        if ai != bi {
+                            let b = pd.quads[bi]
+                            if a.u0 == b.u0 && a.u1 == b.u1 && a.v1 == b.v0 {
+                                assert a.p2x == b.p0x && a.p2y == b.p0y
+                                assert a.p3x == b.p1x && a.p3y == b.p1y
+                                checked_pairs += 1u64
+                            }
+                            if a.v0 == b.v0 && a.v1 == b.v1 && a.u1 == b.u0 {
+                                assert a.p1x == b.p0x && a.p1y == b.p0y
+                                assert a.p3x == b.p2x && a.p3y == b.p2y
+                                checked_pairs += 1u64
+                            }
+                        }
+                        bi += 1u64
+                    }
+                    ai += 1u64
+                }
+            }
+            pi += 1u64
+        }
+        assert checked_pairs > 500u64
+        // Daytime: same geometry, faded only (alpha applied at draw), plates
+        // are still projected — the layer is never removed in daylight, just
+        // clamped to 0.045 (web rule).
+        let day = sky.scene.art_layer(view, 41.8781, -87.6298, 2461213.25, 71.5, 0.0, true, cat.plates.view_of())
+        assert art_close(day.alpha, 0.045, 1.0e-12)
+        assert day.quad_count > 0u64
+    }
+}
+
+test "phase9 captures: hashes, qa_art script and art on/off pixel probes (night/day)" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase9/NOTES.md")?
+        assert notes.contains("Wave 5c")
+        let files: [str; 5] = [
+            "../tests/fixtures/phase9/art_night.png",
+            "../tests/fixtures/phase9/art_off.png",
+            "../tests/fixtures/phase9/art_orion.png",
+            "../tests/fixtures/phase9/art_day.png",
+            "../tests/fixtures/phase9/art_day_off.png"
+        ]
+        let shas: [str; 5] = [
+            "b9d5e294dc248bccdf0ddd1dd409c954ced68f0de271a569d5637f30c53f6268",
+            "ffd3e0077b0f7f07ab45eeb517bdcd7f30e311653e5e6167396fb24dc1609ddb",
+            "3a3ebcb9e9713279292dd5cc1e6ed73be7f820c61f582a197af8bc073dc9aa41",
+            "a9b0f2ecb157e845026bfd40f5ad54380e41ec3574bc830d43e6ab0980d3485e",
+            "7371adab9ebcb8517aa63a0d966d04e20e7b0226bdf95d547b7dfd2fb3d921fb"
+        ]
+        let i = 0u64
+        while i < 5u64 {
+            let b = std.sys.Fs.read(files[i].clone())?
+            let s = art_sha(b.view_of())
+            assert s == shas[i]
+            assert notes.contains(shas[i])
+            i += 1u64
+        }
+        let script = std.sys.Fs.read_text("../tests/fixtures/phase9/qa_art.script")?
+        assert script.contains("expect art_plates 15") && script.contains("expect art_quads 590")
+        assert script.contains("expect art_quads 727") && script.contains("expect art_cache 24")
+        assert script.contains("expect art_alpha 0.045 0.000001")
+        let parsed = sky.app.parse_script(script)
+        assert parsed.errors.len() == 0u64
+        assert parsed.steps.len() > 30u64
+
+        let ni = imaging.decode_any(std.sys.Fs.read(files[0u64].clone())?.view_of())?
+        let no = imaging.decode_any(std.sys.Fs.read(files[1u64].clone())?.view_of())?
+        let di = imaging.decode_any(std.sys.Fs.read(files[3u64].clone())?.view_of())?
+        let dof = imaging.decode_any(std.sys.Fs.read(files[4u64].clone())?.view_of())?
+        assert ni.w == 1280u64 && ni.h == 880u64 && no.w == 1280u64 && no.h == 880u64
+        // Night sky: art visibly lifts the sky at (300,200) from near-black.
+        let on = art_px(ni, 300u64, 200u64)
+        let off = art_px(no, 300u64, 200u64)
+        assert off.0 < 10u64 && on.0 > 150u64 && on.1 > 130u64
+        assert on.2 > off.2 + 80u64
+        // Ground occludes art: rows below the horizon (y >= 715) are identical
+        // outside the tiny JD-label antialias box (x 160..335, y 757..765).
+        let gy = 715u64
+        while gy < 880u64 {
+            let gx = 0u64
+            while gx < 1280u64 {
+                let in_jd = gy >= 750u64 && gy <= 770u64 && gx >= 160u64 && gx <= 335u64
+                if !in_jd {
+                    let a = art_px(ni, gx, gy)
+                    let b = art_px(no, gx, gy)
+                    assert a.0 == b.0 && a.1 == b.1 && a.2 == b.2
+                }
+                gx += 11u64
+            }
+            gy += 5u64
+        }
+        // Day: ART is still drawn but faded to 0.045 — small per-pixel delta,
+        // mean sky delta well under 1, and never more than 40 on sampled sky.
+        let ssum = 0u64
+        let sn = 0u64
+        let smax = 0u64
+        let sy = 0u64
+        while sy < 700u64 {
+            let sx = 300u64
+            while sx < 990u64 {
+                let a = art_px(di, sx, sy)
+                let b = art_px(dof, sx, sy)
+                let d0 = if a.0 > b.0 { a.0 - b.0 } else { b.0 - a.0 }
+                let d1 = if a.1 > b.1 { a.1 - b.1 } else { b.1 - a.1 }
+                let d2 = if a.2 > b.2 { a.2 - b.2 } else { b.2 - a.2 }
+                ssum += d0 + d1 + d2
+                sn += 3u64
+                let m = d0
+                if d1 > m { m = d1 }
+                if d2 > m { m = d2 }
+                if m > smax { smax = m }
+                sx += 13u64
+            }
+            sy += 13u64
+        }
+        assert sn > 7000u64
+        // sampled mean < 2.0 (full-res measured 0.679) and max <= 42.
+        assert ssum < sn * 2u64 && smax <= 42u64 && smax > 0u64
+        // Day below-horizon rows also equal (outside JD label box).
+        let dy = 760u64
+        while dy < 870u64 {
+            let dx = 0u64
+            while dx < 1280u64 {
+                let in_jd = dy <= 770u64 && dx >= 160u64 && dx <= 335u64
+                if !in_jd {
+                    let a = art_px(di, dx, dy)
+                    let b = art_px(dof, dx, dy)
+                    assert a.0 == b.0 && a.1 == b.1 && a.2 == b.2
+                }
+                dx += 17u64
+            }
+            dy += 9u64
+        }
+    }
+}
+
+test "art GPU: pump renders, lazily decodes visible plates, LRU cap, releases on off and day fade" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
+        let raw = std.sys.Fs.read_text("../data/art/art.json")?
+        let mut_g = sky.gpu.art_gpu_new()
+        assert sky.gpu.cache_len(mut_g) == 0u64 && !mut_g.image_ready && mut_g.ctx is .None
+        assert sky.gpu.art_load_catalog(mut mut_g, raw)
+        assert mut_g.catalog.len() == 89u64 && mut_g.catalog_loaded && !mut_g.catalog_error
+        let sh = ui.Window.open(1280.0, 880.0, "w5c art pump", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        let mut_sh = sh
+        let view = sky.scene.View.default(1280.0, 880.0)
+        // OC off → pure no-op: no context, no decode, nothing bound.
+        let c0 = sky.gpu.art_pump(mut mut_g, "../data/art".clone(), false, view, 41.8781, -87.6298, 2461395.75, -71.4, 0.0, true, mut mut_sh)
+        assert !c0 && mut_g.ctx is .None && sky.gpu.cache_len(mut_g) == 0u64
+        // Night on: lazy decode exactly the 15 visible plates, screen blend into
+        // the transparent target, present on external slot raw 2.
+        let c1 = sky.gpu.art_pump(mut mut_g, "../data/art".clone(), true, view, 41.8781, -87.6298, 2461395.75, -71.4, 0.0, true, mut mut_sh)
+        assert c1 && mut_g.image_ready && !mut_g.failed && mut_g.bound
+        assert sky.gpu.art_slot().raw == 2u32
+        assert mut_g.plate_count == 15u64 && mut_g.quad_count == 590u64
+        assert mut_g.grid_count == 15u64 && mut_g.fast_count == 0u64 && mut_g.cell_count == 590u64
+        assert mut_g.last_decoded == 15u64 && mut_g.decoded_total == 15u64
+        assert sky.gpu.cache_len(mut_g) == 15u64 && mut_g.tex_count_last == 15u64
+        assert art_close(mut_g.alpha, 0.9, 1.0e-9)
+        assert mut_g.geo_ms > 0.0 && mut_g.wall_ms > 0.0 && mut_g.gpu_ms >= 0.0
+        // Same inputs (same look/JD/sun/size) → cheap no-op, no decode/render.
+        let c1b = sky.gpu.art_pump(mut mut_g, "../data/art".clone(), true, view, 41.8781, -87.6298, 2461395.75, -71.4, 0.0, true, mut mut_sh)
+        assert !c1b && mut_g.decoded_total == 15u64 && sky.gpu.cache_len(mut_g) == 15u64
+        // Orion view (south): 19 plates / 727 quads, cache trimmed to ≤ 24
+        // (LRU eviction releases the least-recently-used textures).
+        let ov = sky.scene.View.new(180.0, 20.0, 78.0, 1280.0, 880.0)
+        let c2 = sky.gpu.art_pump(mut mut_g, "../data/art".clone(), true, ov, 41.8781, -87.6298, 2461395.75, -71.4, 0.0, true, mut mut_sh)
+        assert c2 && mut_g.plate_count == 19u64 && mut_g.quad_count == 727u64
+        assert sky.gpu.cache_len(mut_g) <= 24u64 && mut_g.evicted_total >= 10u64 && mut_g.last_evicted >= 10u64
+        // Sweep the azimuth: cache never exceeds the cap, never decodes all 89.
+        let yaw_i = 1u64
+        while yaw_i < 8u64 {
+            let sv = sky.scene.View.new(yaw_i.to_f64() * 45.0, 15.0, 78.0, 1280.0, 880.0)
+            let _ = sky.gpu.art_pump(mut mut_g, "../data/art".clone(), true, sv, 41.8781, -87.6298, 2461395.75, -71.4, 0.0, true, mut mut_sh)
+            assert sky.gpu.cache_len(mut_g) <= 24u64
+            yaw_i += 1u64
+        }
+        assert mut_g.decoded_total <= 89u64 && mut_g.decoded_total > 15u64
+        // Toggle off → unbind slot, release all textures/target/context.
+        let c3 = sky.gpu.art_pump(mut mut_g, "../data/art".clone(), false, ov, 41.8781, -87.6298, 2461395.75, -71.4, 0.0, true, mut mut_sh)
+        assert c3 && !mut_g.image_ready && mut_g.ctx is .None && mut_g.target is .None && !mut_g.bound
+        assert sky.gpu.cache_len(mut_g) == 0u64 && mut_g.plate_count == 0u64 && mut_g.quad_count == 0u64
+        // Already released → no-op false.
+        let c4 = sky.gpu.art_pump(mut mut_g, "../data/art".clone(), false, ov, 41.8781, -87.6298, 2461395.75, -71.4, 0.0, true, mut mut_sh)
+        assert !c4
+        // Day on: geometry still projects; alpha fades to the web floor 0.045.
+        let c5 = sky.gpu.art_pump(mut mut_g, "../data/art".clone(), true, view, 41.8781, -87.6298, 2461213.25, 71.49, 0.0, true, mut mut_sh)
+        assert c5 && mut_g.image_ready && art_close(mut_g.alpha, 0.045, 1.0e-9) && mut_g.plate_count > 0u64
+        let _ = sky.gpu.art_pump(mut mut_g, "../data/art".clone(), false, view, 41.8781, -87.6298, 2461213.25, 71.49, 0.0, true, mut mut_sh)
+        assert sky.gpu.cache_len(mut_g) == 0u64
+    }
+}
+
+test "art plates: Orion and Ursa Major sky.webp decode to the art.json dimensions with alpha" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let raw = std.sys.Fs.read_text("../data/art/art.json")?
+        let cat = sky.scene.parse_art_json(raw)?
+        let i = 0u64
+        while i < cat.plates.len() {
+            let p = cat.plates[i].clone()
+            if p.slug == "orion" || p.slug == "ursa-major" {
+                let bytes = std.sys.Fs.read("../data/art/sky/${p.sky_file}")?
+                let img = imaging.decode_any(bytes.view_of())?
+                let ew = if p.slug == "orion" { 480u64 } else { 720u64 }
+                let eh = if p.slug == "orion" { 720u64 } else { 533u64 }
+                assert img.w == ew && img.h == eh
+                assert img.rgba.len() == ew * eh * 4u64
+                // Alpha-keyed plate: has transparent pixels and opaque ink.
+                let mut_saw_zero = false
+                let mut_saw_opaque = false
+                let mut_saw_partial = false
+                let npx = img.rgba.len() / 4u64
+                let k = 0u64
+                while k < npx {
+                    let a = img.rgba[k * 4u64 + 3u64]
+                    if a == 0u8 { mut_saw_zero = true }
+                    if a == 255u8 { mut_saw_opaque = true }
+                    if a > 0u8 && a < 255u8 { mut_saw_partial = true }
+                    k += 17u64
+                }
+                assert mut_saw_zero && mut_saw_opaque
+                let _ = mut_saw_partial
+            }
+            i += 1u64
+        }
+    }
+}

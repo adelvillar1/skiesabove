@@ -56,6 +56,18 @@ pub fn draw_app(s: AppState, mut v: ui.View<sky.hud.Msg>) {
     draw_app_hud(s, mut v)
 }
 
+/// Draw the on-sky ART overlay image node (full viewport, external Metal
+/// slot raw 2) when the ART layer is on and the GPU target is ready. Callers
+/// place it between the upper sky triangles and the ground triangles.
+priv fn draw_art_layer(mut v: ui.View<sky.hud.Msg>, s: AppState, vw: f32, vh: f32) {
+    if s.state.layers.art && s.art_gpu.image_ready {
+        let art_st = v.style(ui.Style { pad: ui.Insets.zero() })
+        v.col("art_layer", ui.Box { style: art_st, w: .Fill, h: .Fill, gap: 0.0, justify: .Start, align: .Start }) { mut v =>
+            v.image("art_img", ui.Size { w: vw, h: vh }, gpu3d.image_id(sky.gpu.art_slot()))
+        }
+    }
+}
+
 priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
     let vp = v.vp()
     let view = view_for(s.state, vp.w.to_f64(), vp.h.to_f64())
@@ -65,8 +77,14 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
     let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.zero() })
     let has_status = s.status_osm.len() > 0u64 || s.status_horizon.len() > 0u64
     if !has_status && !s.views.open {
-        v.col("sky", ui.Box { style: st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-            ui3d.submit_tris(mut v, fb.tris.view_of())
+        v.zstack() { mut v =>
+            v.col("sky_upper", ui.Box { style: st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                ui3d.submit_tris(mut v, fb.sky_tris.view_of())
+            }
+            draw_art_layer(mut v, s, vp.w, vp.h)
+            v.col("sky_lower", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                ui3d.submit_tris(mut v, fb.ground_tris.view_of())
+            }
         }
         return
     }
@@ -76,8 +94,12 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
         pad: ui.Insets.all(12.0)
     })
     v.zstack() { mut v =>
-        v.col("sky", ui.Box { style: st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-            ui3d.submit_tris(mut v, fb.tris.view_of())
+        v.col("sky_upper", ui.Box { style: st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            ui3d.submit_tris(mut v, fb.sky_tris.view_of())
+        }
+        draw_art_layer(mut v, s, vp.w, vp.h)
+        v.col("sky_lower", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            ui3d.submit_tris(mut v, fb.ground_tris.view_of())
         }
         v.col("status_layer", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.End, align: ui.Align.Start }) { mut v =>
             v.text("status_osm", s.status_osm, status_st)
@@ -156,8 +178,12 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
     let hud_ui = s.hud.clone()
     v.col("root", ui.Box { style: st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
         v.zstack() { mut v =>
-            v.col("sky", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-                ui3d.submit_tris(mut v, fb.tris.view_of())
+            v.col("sky_upper", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                ui3d.submit_tris(mut v, fb.sky_tris.view_of())
+            }
+            draw_art_layer(mut v, s, vw.to_f32(), vh.to_f32())
+            v.col("sky_lower", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                ui3d.submit_tris(mut v, fb.ground_tris.view_of())
             }
             v.on_input(|move ev: ui.InputEvent| -> ui.Reply<sky.hud.Msg> {
                 let ex = ev.x
@@ -334,9 +360,10 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
     let _ = flush_picker_uploads(mut app, mut sh)
     let _ = flush_card_uploads(mut app, mut sh)
     let _ = pump_view(mut app, mut sh)
+    let art_changed = pump_art(mut app, mut sh)
     let scene = ui.Scene.open<sky.hud.Msg>(64u64, app.width, app.height)
     scene.prefer(ui.MotionPref.Instant)
-    if app.views.open {
+    if app.views.open || art_changed || (app.state.layers.art && app.art_gpu.image_ready) {
         scene.invalidate()
     }
     // HUD captures step through the host text metrics (`step_host_with`) so
@@ -372,8 +399,9 @@ priv fn flush_runner(mut state: AppState, mut runner: ui.app.Runner<ui.app.Main,
                     let picker_changed = flush_picker_uploads(mut state, mut lw.sh)
                     let card_changed = flush_card_uploads(mut state, mut lw.sh)
                     let view_changed = pump_view(mut state, mut lw.sh)
+                    let art_changed = pump_art(mut state, mut lw.sh)
                     runner.restore_slot(ix, move lw)
-                    picker_changed || card_changed || view_changed
+                    picker_changed || card_changed || view_changed || art_changed
                 }
                 .None => false
             }
@@ -497,6 +525,97 @@ priv fn median_f64_ms(xs: Vec<u64>) -> f64 {
     let v = xs.clone()
     if v.len() == 0u64 { return 0.0 }
     median_ns(mut v) / 1_000_000.0
+}
+
+/// `SKY_ART_BENCH=1`: measure the Wave 5c on-sky ART layer frame cost —
+/// first-frame lazy decode/upload + 30 cached re-render frames at the night
+/// default view, plus an 8-azimuth sweep (plates/quads/cache/decode spread).
+/// Prints one line per measurement (ms) and never touches the network.
+priv fn run_art_bench() -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO
+} {
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text("data/art/art.json")?) } catch { _ => .None }
+    let raw = match raw_opt { .Some(t) => t, .None => { print_out("art bench: cannot read data/art/art.json\n"); return 1u8 } }
+    let g = sky.gpu.art_gpu_new()
+    if !sky.gpu.art_load_catalog(mut g, raw) {
+        print_out("art bench: art.json parse failed\n")
+        return 1u8
+    }
+    let sh = ui.Window.open(1280.0, 880.0, "art bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        print_out("art bench: headless window failed\n")
+        return 1u8
+    }
+    let mut_sh = sh
+    let view = sky.scene.View.default(1280.0, 880.0)
+    let jd = 2461395.75
+    // First frame: lazy catalog decode of visible plates + upload + draw.
+    let t0 = std.perf.now_ns()
+    let first = sky.gpu.art_pump(mut g, "data/art".clone(), true, view, 41.8781, -87.6298, jd, -71.4, 0.0, true, mut mut_sh)
+    let t1 = std.perf.now_ns()
+    if !first {
+        print_out("art bench: first pump failed\n")
+        return 1u8
+    }
+    print_out("art bench first_frame: total_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} decode_ms=${sky.gpu.fixed1(g.decode_ms)} upload_ms=${sky.gpu.fixed1(g.upload_ms)} geo_ms=${sky.gpu.fixed1(g.geo_ms)} draw_wall_ms=${sky.gpu.fixed1(g.wall_ms)} gpu_ms=${sky.gpu.fixed1(g.gpu_ms)} plates=${g.plate_count} quads=${g.quad_count} grid=${g.grid_count} fast=${g.fast_count} decoded=${g.last_decoded} cache=${sky.gpu.cache_len(g)}\n")
+    // Cached steady-state frames: vary JD by 1e-7 day each frame so the dirty
+    // key changes; textures stay cached (no decode/upload), 590 quads drawn.
+    let n = 30u64
+    let walls = Vec.with_capacity<u64>(n)
+    let gpus = Vec.with_capacity<u64>(n)
+    let geos = Vec.with_capacity<u64>(n)
+    let f = 0u64
+    while f < n {
+        let fjd = jd + (f + 1u64).to_f64() * 1.0e-7
+        let w0 = std.perf.now_ns()
+        let did = sky.gpu.art_pump(mut g, "data/art".clone(), true, view, 41.8781, -87.6298, fjd, -71.4, 0.0, true, mut mut_sh)
+        let w1 = std.perf.now_ns()
+        if !did { break }
+        walls.push(w1 - w0)
+        gpus.push((g.gpu_ms * 1_000_000.0).to_u64())
+        geos.push((g.geo_ms * 1_000_000.0).to_u64())
+        f += 1u64
+    }
+    let wall_ms = median_f64_ms(walls)
+    let gpu_ms = median_f64_ms(gpus)
+    let geo_ms = median_f64_ms(geos)
+    let fps = if wall_ms > 0.0 { 1000.0 / wall_ms } else { 0.0 }
+    print_out("art bench cached_frame: frames=${walls.len()} median_total_ms=${sky.gpu.fixed1(wall_ms)} median_geo_ms=${sky.gpu.fixed1(geo_ms)} median_gpu_ms=${sky.gpu.fixed1(gpu_ms)} fps=${sky.gpu.fixed1(fps)} plates=${g.plate_count} quads=${g.quad_count} cache=${sky.gpu.cache_len(g)}\n")
+    // Same-key no-op: 100 calls with identical inputs (the app's steady state
+    // when nothing changed) — should cost only the dirty-key comparison.
+    let ni = 0u64
+    let no_ns = 0u64
+    let w0 = std.perf.now_ns()
+    while ni < 100u64 {
+        let same = sky.gpu.art_pump(mut g, "data/art".clone(), true, view, 41.8781, -87.6298, jd + n.to_f64() * 1.0e-7, -71.4, 0.0, true, mut mut_sh)
+        if same { no_ns += 1u64 }
+        ni += 1u64
+    }
+    let nw1 = std.perf.now_ns()
+    print_out("art bench noop: calls=100 re_rendered=${no_ns} total_ms=${sky.gpu.fixed1((nw1 - w0).to_f64() / 1_000_000.0)} per_call_us=${sky.gpu.fixed1((nw1 - w0).to_f64() / 1000.0 / 100.0)}\n")
+    // Azimuth sweep at night (8 directions, pitch 15°, fov 78°): per-view
+    // plates/quads and frame cost; cache stays capped at 24 with LRU eviction.
+    let si = 0u64
+    let max_plates = 0u64
+    let max_quads = 0u64
+    let sw_walls = Vec.with_capacity<u64>(8)
+    let sw_gpus = Vec.with_capacity<u64>(8)
+    while si < 8u64 {
+        let sv = sky.scene.View.new(si.to_f64() * 45.0, 15.0, 78.0, 1280.0, 880.0)
+        let w0 = std.perf.now_ns()
+        let did = sky.gpu.art_pump(mut g, "data/art".clone(), true, sv, 41.8781, -87.6298, jd, -71.4, 0.0, true, mut mut_sh)
+        let w1 = std.perf.now_ns()
+        if did {
+            sw_walls.push(w1 - w0)
+            sw_gpus.push((g.gpu_ms * 1_000_000.0).to_u64())
+            if g.plate_count > max_plates { max_plates = g.plate_count }
+            if g.quad_count > max_quads { max_quads = g.quad_count }
+            print_out("art bench sweep yaw=${si * 45u64}: plates=${g.plate_count} quads=${g.quad_count} decoded_now=${g.last_decoded} evicted_now=${g.last_evicted} cache=${sky.gpu.cache_len(g)} total_ms=${sky.gpu.fixed1((w1 - w0).to_f64() / 1_000_000.0)} gpu_ms=${sky.gpu.fixed1(g.gpu_ms)}\n")
+        }
+        si += 1u64
+    }
+    print_out("art bench sweep_summary: views=${sw_walls.len()} max_plates=${max_plates} max_quads=${max_quads} median_total_ms=${sky.gpu.fixed1(median_f64_ms(sw_walls))} median_gpu_ms=${sky.gpu.fixed1(median_f64_ms(sw_gpus))} decoded_total=${g.decoded_total} evicted_total=${g.evicted_total} cache_end=${sky.gpu.cache_len(g)}\n")
+    0u8
 }
 
 /// `SKY_VIEW_BENCH=1`: measure the Wave 5a GPU view frames (1098×828) for
@@ -803,9 +922,11 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
                 let _ = flush_picker_uploads(mut qs.app, mut sh)
                 let _ = flush_card_uploads(mut qs.app, mut sh)
                 let _ = pump_view(mut qs.app, mut sh)
-                if qs.app.views.open {
-                    scene.invalidate()
-                }
+                let _ = pump_art(mut qs.app, mut sh)
+                // Captures are full headless renders of the current app state:
+                // direct QA state mutations (set_jd/look/toggles) bypass the
+                // normal msg-driven invalidation, so always invalidate here.
+                scene.invalidate()
                 let kind = scene.step_host_with(qs.app.clone(), mut sh, draw_app)
                 let _ = ui.Window.present(mut sh, mut scene, kind, true)
                 let ok = golden.capture_png(sh, cap_path.clone())
@@ -964,6 +1085,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     }
     if std.sys.Env.var_non_empty("SKY_QA_MATRIX") is .Some(_) {
         let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } { qa_matrix(assets.clone()) }
+        return rc
+    }
+    if std.sys.Env.var_non_empty("SKY_ART_BENCH") is .Some(_) {
+        let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } { run_art_bench() }
         return rc
     }
     if std.sys.Env.var_non_empty("SKY_VIEW_BENCH") is .Some(_) {

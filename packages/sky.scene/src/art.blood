@@ -1,0 +1,500 @@
+/// On-sky constellation art geometry: the exact gnomonic `view` projection
+/// from the reference `src/constellation-art.ts` and the layer rules from
+/// `src/constellation-art-layer.ts` — an 8x8 tangent-plane cell grid per
+/// illustration, a whole-plate affine fast path when the four projected
+/// corners fit within `ART_AFFINE_ERR_PX`, horizon/behind-camera culling,
+/// the bounding-cap skip, the visible-star gate and the labelFade-driven
+/// alpha (`0.90 x clamp(labelFade, 0.04, 1)`).
+///
+/// Pure: no services, no I/O, no GPU. `sky.gpu` turns the returned quads into
+/// `gpu3d` textured quads into an RGBA overlay target.
+namespace sky.scene
+
+/// Tangent-plane grid resolution per plate (`ART_GRID = 8`, web constant).
+pub const ART_GRID: u64 = 8u64
+/// Whole-plate fast path tolerance in pixels (web `AFFINE_ERR_PX = 3`): the
+/// fourth projected corner must land this close to the 3-point affine.
+pub const ART_AFFINE_ERR_PX: f64 = 3.0
+/// Layer opacity multiplier (web `globalAlpha = 0.90 * alpha`).
+pub const ART_LAYER_ALPHA: f64 = 0.90
+/// Fast-path offscreen rejection margin in pixels (web 80).
+pub const ART_FAST_MARGIN_PX: f64 = 80.0
+/// Grid-cell offscreen rejection margin in pixels (web 40).
+pub const ART_CELL_MARGIN_PX: f64 = 40.0
+/// Bounding-cap horizon margin in radians (web `-0.021`).
+pub const ART_CAP_MARGIN_RAD: f64 = 0.021
+/// Plate world radius on the sky sphere (web `SKY_R = 1300`).
+pub const ART_SCREEN_RADIUS: f64 = SKY_RADIUS
+
+/// Gnomonic tangent-plane plate bounds (J2000): centre `(ra, dec)` degrees,
+/// tangent bounds `x0/y0/bw/bh` radians (x east-left, y north-up) and SVG box
+/// `w/h` pixels (= texture dimensions of the sky plate).
+@derive(Copy, Eq)
+pub struct ArtView {
+    pub ra: f64
+    pub dec: f64
+    pub x0: f64
+    pub y0: f64
+    pub bw: f64
+    pub bh: f64
+    pub w: f64
+    pub h: f64
+}
+
+/// One constellation art plate: catalogue identity + its sky plate file, the
+/// 9x9 unit-vector grid (row 0 = top/north, column 0 = left), its star unit
+/// vectors (visible-star gate) and bounding cap (`center`, `radius_rad`).
+pub struct ArtPlate {
+    pub name: str
+    pub slug: str
+    pub sky_file: str
+    pub view: ArtView
+    pub grid: Vec<geom.Vec3>
+    pub stars: Vec<geom.Vec3>
+    pub center: geom.Vec3
+    pub radius_rad: f64
+}
+
+/// Parsed `data/art/art.json` art layer: catalogue-order plates + the seven
+/// star colour strings (kept for parity; the sky plates are pre-coloured).
+pub struct ArtCatalog {
+    pub plates: Vec<ArtPlate>
+    pub star_colours: Vec<str>
+}
+
+/// One textured quad in screen pixels (v0.3 free-corner form): the four
+/// projected corners TL `(p0)`, TR `(p1)`, BL `(p2)`, BR `(p3)` map to texture
+/// UV corners `(u0,v0)`, `(u1,v0)`, `(u0,v1)`, `(u1,v1)` (`(u0,v0)-(u1,v1)` is
+/// the texture sub-rectangle sampled: the whole plate or one grid cell).
+/// Adjacent grid cells share their exact corner pixels, so the cell grid tiles
+/// without affine-parallelogram seams.
+@derive(Copy)
+pub struct ArtQuad {
+    pub p0x: f32
+    pub p0y: f32
+    pub p1x: f32
+    pub p1y: f32
+    pub p2x: f32
+    pub p2y: f32
+    pub p3x: f32
+    pub p3y: f32
+    pub u0: f32
+    pub v0: f32
+    pub u1: f32
+    pub v1: f32
+}
+
+/// Draw record for one visible plate: its slug/sky file, which path drew it
+/// (`fast` = one whole-plate quad; else grid cells) and the quads in paint
+/// order.
+pub struct ArtPlateDraw {
+    pub name: str
+    pub slug: str
+    pub sky_file: str
+    pub fast: bool
+    pub quads: Vec<ArtQuad>
+}
+
+/// Result of one frame's art layer projection: the layer alpha plus plates
+/// and quad counts (plates in catalogue order, cells row-major).
+pub struct ArtLayerDraw {
+    pub alpha: f64
+    pub plates: Vec<ArtPlateDraw>
+    pub plate_count: u64
+    pub quad_count: u64
+    pub fast_count: u64
+    pub grid_count: u64
+    pub cell_count: u64
+}
+
+/// J2000 RA/Dec (degrees) → unit vector (web `unit`).
+pub fn art_unit(ra_deg: f64, dec_deg: f64) -> geom.Vec3 {
+    let a = ra_deg * DEG
+    let d = dec_deg * DEG
+    let cd = std.f64.cos(d)
+    geom.Vec3.new(cd * std.f64.cos(a), cd * std.f64.sin(a), std.f64.sin(d))
+}
+
+/// Inverse of the generator's gnomonic projection: tangent `(x, y)` →
+/// J2000 `(ra_deg, dec_deg)` (web `tangentToRaDec`).
+pub fn art_tangent_to_radec(ra0_deg: f64, dec0_deg: f64, x: f64, y: f64) -> (f64, f64) {
+    let a = ra0_deg * DEG
+    let d = dec0_deg * DEG
+    let cd = std.f64.cos(d)
+    let sd = std.f64.sin(d)
+    let ca = std.f64.cos(a)
+    let sa = std.f64.sin(a)
+    let vx = cd * ca - x * (-sa) + y * (-sd * ca)
+    let vy = cd * sa - x * ca + y * (-sd * sa)
+    let vz = sd - x * 0.0 + y * cd
+    let len = std.f64.sqrt(vx * vx + vy * vy + vz * vz)
+    let l = if len == 0.0 { 1.0 } else { len }
+    let z = geom.clamp(vz / l, -1.0, 1.0)
+    (std.f64.atan2(vy, vx) / DEG, std.f64.asin(z) / DEG)
+}
+
+/// 9x9 tangent-plane grid unit vectors, row-major `r*(ART_GRID+1)+c`, row 0
+/// the top (north) edge, column 0 the left edge (web grid build).
+pub fn art_build_grid(view: ArtView) -> Vec<geom.Vec3> {
+    let n = ART_GRID
+    let out = Vec.with_capacity<geom.Vec3>((n + 1u64) * (n + 1u64))
+    let r = 0u64
+    while r <= n {
+        let c = 0u64
+        while c <= n {
+            let qx = view.x0 + (c.to_f64() / n.to_f64()) * view.bw
+            let qy = view.y0 + (1.0 - r.to_f64() / n.to_f64()) * view.bh
+            let (ra, dec) = art_tangent_to_radec(view.ra, view.dec, qx, qy)
+            out.push(art_unit(ra, dec))
+            c += 1u64
+        }
+        r += 1u64
+    }
+    out
+}
+
+/// Plate centre unit vector: the tangent-plane bounds centre projected back
+/// to J2000 (web `center`).
+pub fn art_plate_center(view: ArtView) -> geom.Vec3 {
+    let (ra, dec) = art_tangent_to_radec(view.ra, view.dec, view.x0 + 0.5 * view.bw, view.y0 + 0.5 * view.bh)
+    art_unit(ra, dec)
+}
+
+/// Angular radius of the plate cap: maximum angle from the centre unit
+/// vector to any grid point (web `radius`).
+pub fn art_plate_radius(center: geom.Vec3, grid: [geom.Vec3]) -> f64 {
+    let min_dot = 1.0
+    for q in grid {
+        let d = center.x * q.x + center.y * q.y + center.z * q.z
+        if d < min_dot { min_dot = d }
+    }
+    std.f64.acos(geom.clamp(min_dot, -1.0, 1.0))
+}
+
+/// Layer alpha: `0.90 x clamp(labelFade, 0.04, 1)` where
+/// `labelFade = clamp((-labelAlt - 0.01) / 0.14 + coverage * 1.5, 0.05, 1)`
+/// and `labelAlt = sun_alt_deg` while DAYLIGHT is on, `-6` when off
+/// (reference viewer loop + constellation-art-layer `clamp(labelFade, 0.04, 1)`).
+pub fn art_alpha(sun_alt_deg: f64, coverage: f64, daylight: bool) -> f64 {
+    let label_alt = if daylight { sun_alt_deg } else { -6.0 }
+    let cov = geom.clamp(coverage, 0.0, 1.0)
+    let label_fade = geom.clamp((-label_alt - 0.01) / 0.14 + cov * 1.5, 0.05, 1.0)
+    geom.clamp(label_fade, 0.04, 1.0) * ART_LAYER_ALPHA
+}
+
+/// Per-frame projection frame for the art layer: the precession matrix,
+/// observer latitude/sidereal angle, camera basis (yaw/pitch), focal length
+/// and viewport size — the reference precess → altAz → skyVec → camera path.
+pub struct ArtFrame {
+    pub w: f64
+    pub h: f64
+    pub lat_rad: f64
+    pub lst_rad: f64
+    pub pre: geom.Mat3
+    pub right: geom.Vec3
+    pub up: geom.Vec3
+    pub fwd: geom.Vec3
+    pub focal: f64
+}
+
+/// Build the art projection frame for a look/view, observer and instant.
+pub fn art_frame(view: View, lat_deg: f64, lon_deg: f64, jd: f64) -> ArtFrame {
+    let pre = astro.make_precessor(jd_to_t(jd))
+    let lat_rad = lat_deg * DEG
+    let lst_rad = lst_deg(lon_deg, jd) * DEG
+    let yaw = view.yaw_deg * DEG
+    let pitch = view.pitch_deg * DEG
+    let (sy, cy) = std.f64.sin_cos(yaw)
+    let (sp, cp) = std.f64.sin_cos(pitch)
+    let right = geom.Vec3.new(cy, 0.0, sy)
+    let up = geom.Vec3.new(-sy * sp, cp, cy * sp)
+    let fwd = geom.Vec3.new(sy * cp, sp, -cy * cp)
+    let focal = (view.height * 0.5) / std.f64.tan(view.fov_y_deg * DEG * 0.5)
+    ArtFrame {
+        w: view.width,
+        h: view.height,
+        lat_rad: lat_rad,
+        lst_rad: lst_rad,
+        pre: pre,
+        right: right,
+        up: up,
+        fwd: fwd,
+        focal: focal
+    }
+}
+
+/// Project a J2000 unit vector to screen pixels; `.None` below the horizon
+/// cut (`alt < -0.02` rad) or at/behind the camera (`forward depth <= 0.001`),
+/// matching the web `project` routine.
+pub fn art_project(f: ArtFrame, v: geom.Vec3) -> Option<(f64, f64)> {
+    let pv = geom.Mat3.mul_vec(f.pre, v)
+    let h = astro.alt_az_from_vec(pv, f.lat_rad, f.lst_rad)
+    if h.alt_rad < CULL_ALT_RAD { return .None }
+    let s = astro.sky_vec(h.alt_rad, h.az_rad)
+    let world = geom.Vec3.new(s.x * ART_SCREEN_RADIUS, s.y * ART_SCREEN_RADIUS, s.z * ART_SCREEN_RADIUS)
+    let x = world.dot(f.right)
+    let y = world.dot(f.up)
+    let z = world.dot(f.fwd)
+    if z <= 0.001 { return .None }
+    .Some((f.w * 0.5 + x * f.focal / z, f.h * 0.5 - y * f.focal / z))
+}
+
+priv fn art_offscreen(min_x: f64, min_y: f64, max_x: f64, max_y: f64, w: f64, h: f64, margin: f64) -> bool {
+    max_x < -margin || min_x > w + margin || max_y < -margin || min_y > h + margin
+}
+
+/// Project the whole art layer for one frame: for every plate in catalogue
+/// order apply the bounding-cap cull, then either the whole-plate affine fast
+/// path (four outer corners above the horizon/in front, fourth-corner error
+/// `<= ART_AFFINE_ERR_PX`, bbox inside the 80 px margin) or the 8x8 cell grid
+/// (only when at least one star is visible; each cell needs all four corners
+/// projected and its bbox inside the 40 px margin). Returns the quads in
+/// paint order for `sky.gpu` to texture and screen-blend.
+pub fn art_layer(
+    view: View,
+    lat_deg: f64,
+    lon_deg: f64,
+    jd: f64,
+    sun_alt_deg: f64,
+    coverage: f64,
+    daylight: bool,
+    plates: [ArtPlate]
+) -> ArtLayerDraw {
+    let alpha = art_alpha(sun_alt_deg, coverage, daylight)
+    let f = art_frame(view, lat_deg, lon_deg, jd)
+    let out = Vec.with_capacity<ArtPlateDraw>(plates.len())
+    let plate_count = 0u64
+    let fast_count = 0u64
+    let grid_count = 0u64
+    let cell_count = 0u64
+    let n = ART_GRID
+    let stride = n + 1u64
+    let half_pi = 1.5707963267948966
+    for p in plates {
+        // Cheap bounding-cap visibility test (web): centre alt + radius.
+        let pv = geom.Mat3.mul_vec(f.pre, p.center)
+        let ca = astro.alt_az_from_vec(pv, f.lat_rad, f.lst_rad)
+        if ca.alt_rad + p.radius_rad < -ART_CAP_MARGIN_RAD { continue }
+        let cs0 = astro.sky_vec(ca.alt_rad, ca.az_rad)
+        let cw = geom.Vec3.new(cs0.x * ART_SCREEN_RADIUS, cs0.y * ART_SCREEN_RADIUS, cs0.z * ART_SCREEN_RADIUS)
+        let ccx = cw.dot(f.right)
+        let ccy = cw.dot(f.up)
+        let ccz = cw.dot(f.fwd)
+        let clen = std.f64.sqrt(ccx * ccx + ccy * ccy + ccz * ccz)
+        if clen > 0.0 && (ccz / clen) < -std.f64.sin(std.f64.min(half_pi, p.radius_rad + 0.02)) { continue }
+
+        let quads = Vec.with_capacity<ArtQuad>(64)
+        let fast_done = false
+
+        // Whole-plate fast path: four outer corners.
+        let c00 = art_project(f, p.grid[0u64])
+        let c01 = art_project(f, p.grid[n])
+        let c10 = art_project(f, p.grid[n * stride])
+        let c11 = art_project(f, p.grid[n * stride + n])
+        if c00 is .Some(a) && c01 is .Some(b) && c10 is .Some(c) && c11 is .Some(d) {
+            let ex = (b.0 + c.0 - a.0) - d.0
+            let ey = (b.1 + c.1 - a.1) - d.1
+            let err = std.f64.sqrt(ex * ex + ey * ey)
+            if err <= ART_AFFINE_ERR_PX {
+                let min_x = std.f64.min(std.f64.min(a.0, b.0), std.f64.min(c.0, d.0))
+                let max_x = std.f64.max(std.f64.max(a.0, b.0), std.f64.max(c.0, d.0))
+                let min_y = std.f64.min(std.f64.min(a.1, b.1), std.f64.min(c.1, d.1))
+                let max_y = std.f64.max(std.f64.max(a.1, b.1), std.f64.max(c.1, d.1))
+                if !art_offscreen(min_x, min_y, max_x, max_y, f.w, f.h, ART_FAST_MARGIN_PX) {
+                    quads.push(ArtQuad {
+                        p0x: a.0.to_f32(),
+                        p0y: a.1.to_f32(),
+                        p1x: b.0.to_f32(),
+                        p1y: b.1.to_f32(),
+                        p2x: c.0.to_f32(),
+                        p2y: c.1.to_f32(),
+                        p3x: d.0.to_f32(),
+                        p3y: d.1.to_f32(),
+                        u0: 0.0,
+                        v0: 0.0,
+                        u1: 1.0,
+                        v1: 1.0
+                    })
+                    fast_done = true
+                }
+            }
+        }
+
+        if fast_done {
+            out.push(ArtPlateDraw {
+                name: p.name.clone(),
+                slug: p.slug.clone(),
+                sky_file: p.sky_file.clone(),
+                fast: true,
+                quads: quads
+            })
+            plate_count += 1u64
+            fast_count += 1u64
+            continue
+        }
+
+        // Grid path: skip when every star is below the horizon/camera.
+        let has_visible_star = false
+        let si = 0u64
+        while si < p.stars.len() && !has_visible_star {
+            if art_project(f, p.stars[si]) is .Some(_) { has_visible_star = true }
+            si += 1u64
+        }
+        if !has_visible_star { continue }
+
+        let gp = Vec.with_capacity<Option<(f64, f64)>>(stride * stride)
+        let r = 0u64
+        while r <= n {
+            let c = 0u64
+            while c <= n {
+                gp.push(art_project(f, p.grid[r * stride + c]))
+                c += 1u64
+            }
+            r += 1u64
+        }
+        let any_cell = false
+        let r = 0u64
+        while r < n {
+            let c = 0u64
+            while c < n {
+                let p00 = gp[r * stride + c]
+                let p10 = gp[r * stride + c + 1u64]
+                let p01 = gp[(r + 1u64) * stride + c]
+                let p11 = gp[(r + 1u64) * stride + c + 1u64]
+                if p00 is .Some(q00) && p10 is .Some(q10) && p01 is .Some(q01) && p11 is .Some(q11) {
+                    let min_x = std.f64.min(std.f64.min(q00.0, q10.0), std.f64.min(q01.0, q11.0))
+                    let max_x = std.f64.max(std.f64.max(q00.0, q10.0), std.f64.max(q01.0, q11.0))
+                    let min_y = std.f64.min(std.f64.min(q00.1, q10.1), std.f64.min(q01.1, q11.1))
+                    let max_y = std.f64.max(std.f64.max(q00.1, q10.1), std.f64.max(q01.1, q11.1))
+                    if !art_offscreen(min_x, min_y, max_x, max_y, f.w, f.h, ART_CELL_MARGIN_PX) {
+                        let nf = n.to_f64()
+                        quads.push(ArtQuad {
+                            p0x: q00.0.to_f32(),
+                            p0y: q00.1.to_f32(),
+                            p1x: q10.0.to_f32(),
+                            p1y: q10.1.to_f32(),
+                            p2x: q01.0.to_f32(),
+                            p2y: q01.1.to_f32(),
+                            p3x: q11.0.to_f32(),
+                            p3y: q11.1.to_f32(),
+                            u0: (c.to_f64() / nf).to_f32(),
+                            v0: (r.to_f64() / nf).to_f32(),
+                            u1: ((c + 1u64).to_f64() / nf).to_f32(),
+                            v1: ((r + 1u64).to_f64() / nf).to_f32()
+                        })
+                        any_cell = true
+                    }
+                }
+                c += 1u64
+            }
+            r += 1u64
+        }
+        if any_cell {
+            let cells = quads.len()
+            out.push(ArtPlateDraw {
+                name: p.name.clone(),
+                slug: p.slug.clone(),
+                sky_file: p.sky_file.clone(),
+                fast: false,
+                quads: quads
+            })
+            plate_count += 1u64
+            grid_count += 1u64
+            cell_count += cells
+        }
+    }
+    let quad_count = fast_count + cell_count
+    ArtLayerDraw {
+        alpha: alpha,
+        plates: out,
+        plate_count: plate_count,
+        quad_count: quad_count,
+        fast_count: fast_count,
+        grid_count: grid_count,
+        cell_count: cell_count
+    }
+}
+
+/// Parse the committed `data/art/art.json` (`constellations` records +
+/// `star_colours` + `sky_files` slug→file map) into catalogue-order plates.
+/// Fails only on malformed/missing JSON fields (`std.json.Bad`); extra fields
+/// (source, counts, strokes, widths...) are ignored.
+pub fn parse_art_json(text: str) -> ArtCatalog fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+
+    let file_slugs = Vec.with_capacity<str>(96)
+    let file_names = Vec.with_capacity<str>(96)
+    let sf = root.field("sky_files")?
+    while true {
+        let nxt = sf.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(row) {
+            file_slugs.push(row.field("slug")?.as_str()?.clone())
+            file_names.push(row.field("file")?.as_str()?.clone())
+        }
+    }
+
+    let star_colours = Vec.with_capacity<str>(8)
+    let colours_j = root.field("star_colours")?
+    while true {
+        let nxt = colours_j.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(c) {
+            star_colours.push(c.as_str()?.clone())
+        }
+    }
+
+    let plates = Vec.with_capacity<ArtPlate>(96)
+    let recs = root.field("constellations")?
+    while true {
+        let nxt = recs.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(rec) {
+            let name = rec.field("name")?.as_str()?.clone()
+            let slug = rec.field("slug")?.as_str()?.clone()
+            let vj = rec.field("view")?
+            let view = ArtView {
+                ra: vj.field("ra")?.as_f64()?,
+                dec: vj.field("dec")?.as_f64()?,
+                x0: vj.field("x0")?.as_f64()?,
+                y0: vj.field("y0")?.as_f64()?,
+                bw: vj.field("bw")?.as_f64()?,
+                bh: vj.field("bh")?.as_f64()?,
+                w: vj.field("W")?.as_f64()?,
+                h: vj.field("H")?.as_f64()?
+            }
+            let sky_file = "".clone()
+            let fi = 0u64
+            while fi < file_slugs.len() {
+                if file_slugs[fi] == slug { sky_file = file_names[fi].clone() }
+                fi += 1u64
+            }
+            let stars = Vec.with_capacity<geom.Vec3>(96)
+            let stars_j = rec.field("stars")?
+            while true {
+                let sn = stars_j.next_elem()?
+                if sn is .None { break }
+                if sn is .Some(star) {
+                    let sra = star.index(0u64)?.as_f64()?
+                    let sdec = star.index(1u64)?.as_f64()?
+                    stars.push(art_unit(sra, sdec))
+                }
+            }
+            let grid = art_build_grid(view)
+            let center = art_plate_center(view)
+            let radius_rad = art_plate_radius(center, grid.view_of())
+            plates.push(ArtPlate {
+                name: name,
+                slug: slug,
+                sky_file: sky_file,
+                view: view,
+                grid: grid,
+                stars: stars,
+                center: center,
+                radius_rad: radius_rad
+            })
+        }
+    }
+    ArtCatalog { plates: plates, star_colours: star_colours }
+}
