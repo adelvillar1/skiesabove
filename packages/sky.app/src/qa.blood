@@ -190,6 +190,9 @@ pub enum QaExpect {
     ViewPoints(u64),
     ViewLabels(bool),
     ViewLabelCount(u64),
+    SolarTab(str),
+    SolarBody(str),
+    SolarComet(str),
     Text(QaTextField, str)
 }
 
@@ -602,6 +605,47 @@ priv fn parse_msg(ws: [str]) -> Option<QaAction> {
         if ws.len() != 2u64 { return .None }
         return .Some(QaAction.Msg(sky.hud.Msg.ViewPreset(3u8)))
     }
+    // Wave 5b Solar System verbs:
+    if verb == "solar_open" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.OpenSolarSystem))
+    }
+    if verb == "solar_close" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.CloseView))
+    }
+    if verb == "solar_tab" {
+        if ws.len() != 3u64 { return .None }
+        if ws[2u64] == "planets" { return .Some(QaAction.Msg(sky.hud.Msg.ViewSolarTab(0u8))) }
+        if ws[2u64] == "comets" { return .Some(QaAction.Msg(sky.hud.Msg.ViewSolarTab(1u8))) }
+        return .None
+    }
+    if verb == "solar_body" {
+        if ws.len() == 2u64 { return .Some(QaAction.Msg(sky.hud.Msg.ViewSolarBody("".clone()))) }
+        if ws.len() != 3u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewSolarBody(ws[2u64].clone())))
+    }
+    if verb == "solar_comet" {
+        if ws.len() == 2u64 { return .Some(QaAction.Msg(sky.hud.Msg.ViewSolarComet("".clone()))) }
+        if ws.len() != 3u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewSolarComet(ws[2u64].clone())))
+    }
+    if verb == "solar_orbit" {
+        if ws.len() != 4u64 { return .None }
+        let a = parse_f64(ws[2u64]) ?? return .None
+        let b = parse_f64(ws[3u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewOrbit(a, b)))
+    }
+    if verb == "solar_wheel" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewWheel(v.to_f32())))
+    }
+    if verb == "solar_labels" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewSetLabels(b)))
+    }
     .None
 }
 
@@ -780,6 +824,18 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         if ws.len() != 3u64 { return .None }
         let v = parse_u64(ws[2u64]) ?? return .None
         return .Some(QaExpect.ViewLabelCount(v))
+    }
+    if f == "solar_tab" {
+        if ws.len() != 3u64 { return .None }
+        return .Some(QaExpect.SolarTab(ws[2u64].clone()))
+    }
+    if f == "solar_body" {
+        if ws.len() > 3u64 { return .None }
+        return .Some(QaExpect.SolarBody(rest_from(ws, 2u64)))
+    }
+    if f == "solar_comet" {
+        if ws.len() > 3u64 { return .None }
+        return .Some(QaExpect.SolarComet(rest_from(ws, 2u64)))
     }
     // Text fields compare the rest of the line (may be empty).
     let expected = rest_from(ws, 2u64)
@@ -1004,7 +1060,13 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .LocOk(b) => bool_result(line, "loc_ok", r.app.hud.loc_status_ok, b),
         .ViewOpen(b) => bool_result(line, "view_open", r.app.views.open, b),
         .ViewKind(want) => {
-            let got = if r.app.views.kind == sky.views.VIEW_KIND_MILKY { "milky".clone() } else { "galaxy".clone() }
+            let got = if r.app.views.kind == sky.views.VIEW_KIND_SOLAR {
+                "solar".clone()
+            } else if r.app.views.kind == sky.views.VIEW_KIND_MILKY {
+                "milky".clone()
+            } else {
+                "galaxy".clone()
+            }
             text_result(line, "view_kind", got, want)
         }
         .ViewGalaxy(want) => text_result(line, "view_galaxy", r.app.views.galaxy_id.clone(), want),
@@ -1015,6 +1077,12 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .ViewPoints(v) => count_result(line, "view_points", r.app.views.total, v),
         .ViewLabels(b) => bool_result(line, "view_labels", r.app.views.labels_on, b),
         .ViewLabelCount(v) => count_result(line, "view_label_count", r.app.views.labels.len(), v),
+        .SolarTab(want) => {
+            let got = if r.app.views.tab == 1u8 { "comets".clone() } else { "planets".clone() }
+            text_result(line, "solar_tab", got, want)
+        }
+        .SolarBody(want) => text_result(line, "solar_body", r.app.views.body.clone(), want),
+        .SolarComet(want) => text_result(line, "solar_comet", r.app.views.comet_des.clone(), want),
         .Text(field, want) => {
             let rd = readout_of(r.app)
             match field {

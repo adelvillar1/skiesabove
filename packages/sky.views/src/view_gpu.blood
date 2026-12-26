@@ -8,6 +8,7 @@ pub struct ViewGpu {
     pub ctx: Option<gpu3d.GpuContext>
     pub target: Option<gpu3d.RenderTarget>
     pub scene: Option<sky.gpu.SceneHandles>
+    pub solar_scene: Option<sky.gpu.SolarHandles>
     pub bound: bool
     pub built_key: str
     pub rendered_rev: u64
@@ -25,6 +26,7 @@ pub fn ViewGpu.new() -> ViewGpu {
         ctx: .None,
         target: .None,
         scene: .None,
+        solar_scene: .None,
         bound: false,
         built_key: "".clone(),
         rendered_rev: 0u64,
@@ -102,10 +104,11 @@ pub fn layout_labels(projected: Vec<sky.gpu.ScreenLabel>, kind: u8) -> Vec<sky.g
 pub fn pump(
     mut gpu: ViewGpu,
     mut vs: ViewState,
-    mut window: ui.Window
-) -> bool needs { gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost } {
+    mut window: ui.Window,
+    gpu_dir: str
+) -> bool needs { gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO } {
     if !vs.open {
-        let changed = gpu.image_ready || gpu.bound || gpu.scene is .Some(_) || gpu.target is .Some(_) || gpu.ctx is .Some(_)
+        let changed = gpu.image_ready || gpu.bound || gpu.scene is .Some(_) || gpu.solar_scene is .Some(_) || gpu.target is .Some(_) || gpu.ctx is .Some(_)
         if gpu.bound {
             gpu3d.unbind_window(mut window, ViewGpu.slot())
             gpu.bound = false
@@ -117,6 +120,16 @@ pub fn pump(
                     .None => ()
                 }
                 gpu.scene = .None
+            }
+            .None => ()
+        }
+        match gpu.solar_scene {
+            .Some(ssc) => {
+                match gpu.ctx {
+                    .Some(c) => sky.gpu.free_solar(c, ssc),
+                    .None => ()
+                }
+                gpu.solar_scene = .None
             }
             .None => ()
         }
@@ -182,8 +195,45 @@ pub fn pump(
             }
             .None => ()
         }
+        match gpu.solar_scene {
+            .Some(old) => {
+                sky.gpu.free_solar(ctx, old)
+                gpu.solar_scene = .None
+            }
+            .None => ()
+        }
         gpu.built_key = key.clone()
         let t0 = std.perf.now_ns()
+        if vs.kind == VIEW_KIND_SOLAR {
+            let model = match vs.solar.clone() { .Some(m) => m, .None => return false }
+            let comets = match vs.solar_comets.clone() { .Some(c) => c, .None => return false }
+            let imgs = match sky.gpu.load_solar_images(gpu_dir.clone(), model.clone()) {
+                .Some(i) => i,
+                .None => {
+                    gpu.failed = true
+                    gpu.image_ready = false
+                    return false
+                }
+            }
+            let built_s: Option<sky.gpu.SolarHandles> = try {
+                .Some(sky.gpu.upload_solar(ctx, model.clone(), comets.clone(), imgs, vs.solar_jd)?)
+            } catch { _ => .None }
+            let t_built = std.perf.now_ns()
+            match built_s {
+                .Some(ssc) => {
+                    gpu.build_ms = (t_built - t0).to_f64() / 1_000_000.0
+                    gpu.built_points = ssc.total
+                    gpu.solar_scene = .Some(ssc)
+                    gpu.failed = false
+                    vs.world_labels = sky.gpu.solar_label_worlds(model, comets, vs.solar_jd, vs.tab)
+                }
+                .None => {
+                    gpu.failed = true
+                    gpu.image_ready = false
+                    return false
+                }
+            }
+        } else {
         let built: Option<sky.gpu.SceneHandles> = if vs.kind == VIEW_KIND_MILKY {
             match vs.active_milky.clone() {
                 .Some(m) => {
@@ -229,26 +279,45 @@ pub fn pump(
                 return false
             }
         }
+        }
         // a rebuilt scene needs the slot rebound to the target texture after presentation
     }
     if gpu.rendered_rev == vs.rev && gpu.image_ready && gpu.bound {
         return false
     }
     let rt = match gpu.target { .Some(r) => r, .None => return false }
-    let sc = match gpu.scene { .Some(s) => s, .None => return false }
     let ctx = match gpu.ctx { .Some(c) => c, .None => return false }
     let pose = vs.pose()
     let tw = std.perf.now_ns()
-    let drew = try {
-        sky.gpu.draw_scene(rt, sc, pose)?
-        true
-    } catch { _ => false }
-    let tw1 = std.perf.now_ns()
-    if !drew {
-        gpu.failed = true
-        gpu.image_ready = false
-        return false
+    let mut_cam_opt: Option<gpu3d.Camera> = .None
+    if vs.kind == VIEW_KIND_SOLAR {
+        let ssc = match gpu.solar_scene { .Some(s) => s, .None => return false }
+        let model = match vs.solar.clone() { .Some(m) => m, .None => return false }
+        let spose = vs.solar_pose()
+        let drew = try {
+            sky.gpu.draw_solar(rt, ssc, model.clone(), spose, vs.solar_jd, vs.tab, vs.comet_des.clone())?
+            true
+        } catch { _ => false }
+        if !drew {
+            gpu.failed = true
+            gpu.image_ready = false
+            return false
+        }
+        mut_cam_opt = .Some(sky.gpu.solar_camera(model, spose, VIEW_W.to_f32() / VIEW_H.to_f32()))
+    } else {
+        let sc = match gpu.scene { .Some(s) => s, .None => return false }
+        let drew = try {
+            sky.gpu.draw_scene(rt, sc, pose)?
+            true
+        } catch { _ => false }
+        if !drew {
+            gpu.failed = true
+            gpu.image_ready = false
+            return false
+        }
+        mut_cam_opt = .Some(sky.gpu.camera_for_pose(pose, VIEW_W.to_f32() / VIEW_H.to_f32()))
     }
+    let tw1 = std.perf.now_ns()
     gpu.wall_ms = (tw1 - tw).to_f64() / 1_000_000.0
     gpu.gpu_ms = rt.gpu_ms_last()
     if !gpu.bound {
@@ -258,9 +327,12 @@ pub fn pump(
     // labels (chrome-cull + pill layout in priority order)
     let labels = Vec.with_capacity<sky.gpu.ScreenLabel>(vs.world_labels.len())
     if vs.labels_on {
-        let cam = sky.gpu.camera_for_pose(pose, VIEW_W.to_f32() / VIEW_H.to_f32())
+        let cam = match mut_cam_opt { .Some(c) => c, .None => return false }
         let projected = sky.gpu.project_labels(vs.world_labels.clone(), cam, VIEW_W.to_f32(), VIEW_H.to_f32(), vs.kind == VIEW_KIND_MILKY)
         for l in layout_labels(projected, vs.kind) {
+            // A focused solar body's own pill is suppressed: it would sit on
+            // the globe it names; the info panel carries the selection.
+            if vs.kind == VIEW_KIND_SOLAR && vs.body.len() > 0u64 && l.name == vs.body { continue }
             labels.push(l.clone())
         }
     }

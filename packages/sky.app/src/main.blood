@@ -276,6 +276,7 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     app.cfg = cfg.clone()
     app.art_dir = art_dir()
     app.gpu_dir = gpu_dir()
+    app.assets_dir = assets_dir()
     app.ip_loc_fixture = std.sys.Env.var_non_empty("SKY_IPLOC_FIXTURE")
     if std.sys.Env.var_non_empty("SKY_HUD_PICKER") is .Some(_) {
         app.picker_ready = true
@@ -316,7 +317,7 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
 /// capture PNG pixels), renders one frame through the standard Scene/Window
 /// path, and saves it with `golden.capture_png`.
 priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
-    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Stdio
+    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Stdio, std.sys.Fs, imaging.ImageIO
 } {
     if app.status_osm.len() > 0u64 {
         print_out("sky.app: status_osm=${app.status_osm}\n")
@@ -362,7 +363,7 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
 /// window (called each interactive turn; returns true when anything changed
 /// so the caller can invalidate and redraw).
 priv fn flush_runner(mut state: AppState, mut runner: ui.app.Runner<ui.app.Main, sky.hud.Msg>) -> bool needs {
-    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal
+    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO
 } {
     match runner.find_slot(ui.app.MAIN) {
         .Some(ix) => {
@@ -502,7 +503,7 @@ priv fn median_f64_ms(xs: Vec<u64>) -> f64 {
 /// three Galaxy Atlas scenes and the four Milky Way presets; prints build ms,
 /// median wall ms, median GPU ms and fps per view (30 frames each).
 priv fn run_view_bench(assets: sky.data.Assets) -> u8 needs {
-    std.sys.Stdio, std.sys.Fs, std.sys.Env, gpu3d.GpuMetal
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, gpu3d.GpuMetal, imaging.ImageIO
 } {
     let _ = assets
     let dir = gpu_dir()
@@ -585,6 +586,80 @@ priv fn run_view_bench(assets: sky.data.Assets) -> u8 needs {
             sky.gpu.free_scene(ctx, msc)
         }
         .None => print_out("view bench milky: build failed\n")
+    }
+    // Wave 5b Solar System: overview, Earth close-up, outer comets view.
+    let text_s = try { std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(dir.clone(), "solar_system_model.json".clone()))?.view_of()) } catch { _ => return 1u8 }
+    let text_c = try { std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(assets_dir(), "comets.json".clone()))?.view_of()) } catch { _ => return 1u8 }
+    let sm_opt: Option<sky.gpu.SolarModel> = try { .Some(sky.gpu.parse_solar_json(text_s)?) } catch { _ => .None }
+    let sc_opt: Option<sky.gpu.SolarComets> = try { .Some(sky.gpu.parse_solar_comets_json(text_c)?) } catch { _ => .None }
+    match sm_opt {
+        .Some(smodel) => {
+            match sc_opt {
+                .Some(scomets) => {
+                    let sb0 = std.perf.now_ns()
+                    let _sbake = sky.gpu.make_sun_texture(smodel.bake_sun.seed, smodel.bake_sun.w, smodel.bake_sun.h)
+                    let sb1 = std.perf.now_ns()
+                    let _bbake = sky.gpu.bake_solar_in_use(smodel.clone())
+                    let sb2 = std.perf.now_ns()
+                    let _gbake = sky.gpu.sun_glow_texture()
+                    let _cbake = sky.gpu.sun_corona_texture()
+                    let _abake = sky.gpu.earth_atmo_texture()
+                    let sb3 = std.perf.now_ns()
+                    let sun_bake_ms = (sb1 - sb0).to_f64() / 1_000_000.0
+                    let surf_bake_ms = (sb2 - sb1).to_f64() / 1_000_000.0
+                    let halo_bake_ms = (sb3 - sb2).to_f64() / 1_000_000.0
+                    print_out("view bench solar bake sun_ms=${sky.gpu.fixed1(sun_bake_ms)} surfaces_ms=${sky.gpu.fixed1(surf_bake_ms)} halo_ms=${sky.gpu.fixed1(halo_bake_ms)}\n")
+                    let t0 = std.perf.now_ns()
+                    let imgs_opt = sky.gpu.load_solar_images(dir.clone(), smodel.clone())
+                    let tb = std.perf.now_ns()
+                    match imgs_opt {
+                        .Some(imgs) => {
+                            let succ_opt: Option<sky.gpu.SolarHandles> = try { .Some(sky.gpu.upload_solar(ctx, smodel.clone(), scomets.clone(), imgs, 2461213.25)?) } catch { _ => .None }
+                            let tu = std.perf.now_ns()
+                            match succ_opt {
+                                .Some(ssc) => {
+                                    let decode_bake_ms = (tb - t0).to_f64() / 1_000_000.0
+                                    let upload_ms = (tu - tb).to_f64() / 1_000_000.0
+                                    let build_total = (tu - t0).to_f64() / 1_000_000.0
+                                    let poses: [sky.gpu.SolarPose; 3] = [
+                                        sky.gpu.solar_overview_pose(smodel.clone()),
+                                        sky.gpu.solar_focus_pose(smodel.clone(), sky.gpu.solar_body_state(smodel.clone(), sky.gpu.solar_find_body(smodel.clone(), "Earth".clone()) ?? smodel.sun.clone(), 2461213.25)),
+                                        sky.gpu.solar_outer_pose(smodel.clone(), scomets.clone(), sky.views.VIEW_W.to_f64() / sky.views.VIEW_H.to_f64())
+                                    ]
+                                    let names = ["overview", "earth", "comets"]
+                                    let tabs: [u8; 3] = [0u8, 0u8, 1u8]
+                                    let pi = 0u64
+                                    while pi < 3u64 {
+                                        let walls = Vec.with_capacity<u64>(nframes)
+                                        let gpus = Vec.with_capacity<u64>(nframes)
+                                        let f = 0u64
+                                        while f < nframes {
+                                            let w0 = std.perf.now_ns()
+                                            let drew = try { sky.gpu.draw_solar(rt, ssc, smodel.clone(), poses[pi], 2461213.25, tabs[pi], "".clone())?; true } catch { _ => false }
+                                            let w1 = std.perf.now_ns()
+                                            if !drew { break }
+                                            walls.push(w1 - w0)
+                                            gpus.push((rt.gpu_ms_last() * 1_000_000.0).to_u64())
+                                            f += 1u64
+                                        }
+                                        let wall_ms = median_f64_ms(walls)
+                                        let gpu_ms = median_f64_ms(gpus)
+                                        let fps = if wall_ms > 0.0 { 1000.0 / wall_ms } else { 0.0 }
+                                        print_out("view bench solar view=${names[pi]} points=${ssc.total} decode_bake_ms=${sky.gpu.fixed1(decode_bake_ms)} upload_ms=${sky.gpu.fixed1(upload_ms)} build_ms=${sky.gpu.fixed1(build_total)} median_wall_ms=${sky.gpu.fixed1(wall_ms)} median_gpu_ms=${sky.gpu.fixed1(gpu_ms)} fps=${sky.gpu.fixed1(fps)}\n")
+                                        pi += 1u64
+                                    }
+                                    sky.gpu.free_solar(ctx, ssc)
+                                }
+                                .None => print_out("view bench solar: upload failed\n")
+                            }
+                        }
+                        .None => print_out("view bench solar: texture decode/bake failed\n")
+                    }
+                }
+                .None => print_out("view bench solar: comets.json parse failed\n")
+            }
+        }
+        .None => print_out("view bench solar: model parse failed\n")
     }
     rt.release() ?? ()
     ctx.drop()

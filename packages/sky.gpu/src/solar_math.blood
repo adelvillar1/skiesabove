@@ -1,0 +1,686 @@
+/// Pure Solar System math and deterministic sampling: JPL Standish orbital
+/// elements (`orbitPosition`/`solveKepler`), the radial log compression and
+/// body radius laws, moon local-frame orbits, comet propagation (elliptic /
+/// near-parabolic / hyperbolic branches, osculating conic paths) and the
+/// seeded star/belt point fields (`trng` LCG). Mirrors
+/// `public/views/solar-system.html`; no GPU, no services.
+namespace sky.gpu
+
+pub const RAD2DEG: f64 = 57.29577951308232
+pub const TRNG_SEED: u64 = 998244353u64
+
+pub fn hex_rgb(hex: str) -> [f64; 3] {
+    [hex_byte(hex, 1u64), hex_byte(hex, 3u64), hex_byte(hex, 5u64)]
+}
+
+priv fn nibble(b: u8) -> f64 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_f64()
+    } else if b >= 97u8 && b <= 102u8 {
+        (b - 97u8 + 10u8).to_f64()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 65u8 + 10u8).to_f64()
+    } else {
+        0.0
+    }
+}
+
+priv fn hex_byte(s: str, i: u64) -> f64 {
+    nibble(s.byte(i)) * 16.0 + nibble(s.byte(i + 1u64))
+}
+
+/// sRGB byte (0..255) → linear light.
+pub fn srgb_linear(byte_v: f64) -> f64 {
+    let c = byte_v / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+/// sRGB #rrggbb → linear RGB triple.
+pub fn hex_linear(hex: str) -> [f64; 3] {
+    let c = hex_rgb(hex)
+    [srgb_linear(c[0]), srgb_linear(c[1]), srgb_linear(c[2])]
+}
+
+/// JS `Math.log10(1 + max(au, 0) / 0.12) * 4.0` radial log compression.
+pub fn radial_u(au: f64) -> f64 {
+    4.0 * std.f64.log10(1.0 + fmax(au, 0.0) / 0.12)
+}
+
+/// `bodyRadius(Rkm) = 0.55 * (R / SUN_R)^0.38` (world units).
+pub fn body_radius(r_km: f64, sun_r: f64) -> f64 {
+    0.55 * std.f64.pow(r_km / sun_r, 0.38)
+}
+
+/// `moonOrbit(planetR, aKm, RpKm) = planetR * (1.9 + 0.55*log10(aKm/RpKm))`.
+pub fn moon_orbit_radius(planet_r: f64, a_km: f64, rp_km: f64) -> f64 {
+    planet_r * (1.9 + 0.55 * std.f64.log10(a_km / rp_km))
+}
+
+/// True ratio to the host: `moonRadius(hostRkm, moonRkm) = bodyRadius(hostRkm) * moonRkm/hostRkm`.
+pub fn moon_radius_of(host_size: f64, host_r_km: f64, moon_r_km: f64) -> f64 {
+    host_size * (moon_r_km / host_r_km)
+}
+
+priv fn mod_pos(x: f64, m: f64) -> f64 {
+    let r = x % m
+    if r < 0.0 { r + m } else { r }
+}
+priv fn wrap_pi(x: f64) -> f64 {
+    mod_pos(x + PI, TAU) - PI
+}
+fn asinh_f(x: f64) -> f64 { std.f64.ln(x + std.f64.sqrt(x * x + 1.0)) }
+fn acosh_f(x: f64) -> f64 { std.f64.ln(x + std.f64.sqrt(x * x - 1.0)) }
+
+/// `solveKepler(M, e)`: Newton iteration, up to 12 steps.
+pub fn solve_kepler(m: f64, e: f64) -> f64 {
+    let mut_x = m
+    let mut_e_val = mut_x + e * std.f64.sin(mut_x)
+    let i = 0u64
+    while i < 12u64 {
+        let d_m = m - (mut_e_val - e * std.f64.sin(mut_e_val))
+        let d_e = d_m / (1.0 - e * std.f64.cos(mut_e_val))
+        mut_e_val += d_e
+        if std.f64.abs(d_e) < 1.0e-11 { break }
+        i += 1u64
+    }
+    mut_e_val
+}
+
+/// Heliocentric ecliptic position (au) for a body at century `t_cent`
+/// (`(jd - JD_J2000)/36525`) with optional mean anomaly override.
+pub fn orbit_position(p: SolarBody, t_cent: f64, m_override: Option<f64>) -> OrbitPos {
+    let a = p.a.v + p.a.r * t_cent
+    let e = p.e.v + p.e.r * t_cent
+    let inc_deg = p.inc.v + p.inc.r * t_cent
+    let wbar_deg = p.w.v + p.w.r * t_cent
+    let om_deg = p.om.v + p.om.r * t_cent
+    let inc = inc_deg * DEG
+    let wbar = wbar_deg * DEG
+    let om = om_deg * DEG
+    let w = wbar - om
+    let mut_m = match m_override {
+        .Some(m) => m,
+        .None => match p.m0_deg {
+            .Some(m0) => {
+                let n = TAU / (p.orb_p * 365.25)
+                m0 * DEG + n * t_cent * 100.0 * 365.25
+            }
+            .None => (p.l.v + p.l.r * t_cent) * DEG - wbar
+        }
+    }
+    mut_m = wrap_pi(mut_m)
+    let ecc_anom = solve_kepler(mut_m, e)
+    let xp = a * (std.f64.cos(ecc_anom) - e)
+    let yp = a * std.f64.sqrt(1.0 - e * e) * std.f64.sin(ecc_anom)
+    let cw = std.f64.cos(w)
+    let sw = std.f64.sin(w)
+    let co = std.f64.cos(om)
+    let so = std.f64.sin(om)
+    let ci = std.f64.cos(inc)
+    let si = std.f64.sin(inc)
+    let x = (cw * co - sw * so * ci) * xp + (-sw * co - cw * so * ci) * yp
+    let y = (cw * so + sw * co * ci) * xp + (-sw * so + cw * co * ci) * yp
+    let z = (sw * si) * xp + (cw * si) * yp
+    OrbitPos {
+        x: x,
+        y: y,
+        z: z,
+        r: std.f64.sqrt(x * x + y * y + z * z),
+        a: a,
+        e: e,
+        inc_deg: inc_deg,
+        om_deg: om_deg
+    }
+}
+
+/// Ecliptic au → compressed world position (X ecliptic x, Y ecliptic z
+/// north, Z = -ecliptic y). Radial log compression by `radial_u(r)/r`.
+pub fn ecl_to_world(x: f64, y: f64, z: f64, r: f64) -> geom.Vec3 {
+    let s = if r > 1.0e-9 { radial_u(r) / r } else { 0.0 }
+    geom.Vec3.new(x * s, z * s, -y * s)
+}
+
+pub fn orbit_world(op: OrbitPos) -> geom.Vec3 {
+    ecl_to_world(op.x, op.y, op.z, op.r)
+}
+
+/// Resolve a Solar System body state at `jd`. For the Sun `kind == "sun"`.
+pub fn solar_body_state(model: SolarModel, body: SolarBody, jd: f64) -> BodyState {
+    let t_cent = (jd - model.jd_j2000) / 36525.0
+    let days = jd - model.jd_j2000
+    let is_sun = body.kind == "sun"
+    let orbit = if is_sun {
+        OrbitPos { x: 0.0, y: 0.0, z: 0.0, r: 0.0, a: 0.0, e: 0.0, inc_deg: 0.0, om_deg: 0.0 }
+    } else {
+        orbit_position(body, t_cent, .None)
+    }
+    let pos = if is_sun { geom.Vec3.new(0.0, 0.0, 0.0) } else { orbit_world(orbit) }
+    let spin = if is_sun { 0.0 } else { (days / body.rot_p) * TAU }
+    BodyState {
+        name: body.name.clone(),
+        kind: body.kind.clone(),
+        pos: pos,
+        size: body_radius(body.r_km, model.sun_r),
+        r_au: orbit.r,
+        orbit: orbit,
+        tilt_rad: if is_sun { 0.0 } else { body.tilt_deg * DEG },
+        spin_rad: spin,
+        clouds_rad: spin / 0.93,
+        high_rad: spin / 0.84,
+        host_r_km: 0.0,
+        is_sun: is_sun,
+        is_moon: false,
+        host_name: "".clone()
+    }
+}
+
+/// Resolve a moon state at `jd` (local frame orbit around its host).
+pub fn solar_moon_state(model: SolarModel, moon: SolarMoon, jd: f64) -> Option<BodyState> {
+    let host = match solar_find_body(model.clone(), moon.host.clone()) {
+        .Some(h) => h,
+        .None => return .None
+    }
+    let hs = solar_body_state(model.clone(), host, jd)
+    let days = jd - model.jd_j2000
+    let jitter = (moon.name.byte(0u64) % 7u8).to_f64()
+    let ang = (days / moon.p_days) * TAU + jitter
+    let radius = moon_orbit_radius(hs.size, moon.a_km, host.r_km)
+    let pos = geom.Vec3.new(
+        hs.pos.x + std.f64.cos(ang) * radius,
+        hs.pos.y + std.f64.sin(ang) * radius * 0.22,
+        hs.pos.z + std.f64.sin(ang) * radius
+    )
+    .Some(BodyState {
+        name: moon.name.clone(),
+        kind: "rock".clone(),
+        pos: pos,
+        size: moon_radius_of(hs.size, host.r_km, moon.r_km),
+        r_au: 0.0,
+        orbit: hs.orbit,
+        tilt_rad: 0.0,
+        spin_rad: -ang,
+        clouds_rad: 0.0,
+        high_rad: 0.0,
+        host_r_km: host.r_km,
+        is_sun: false,
+        is_moon: true,
+        host_name: moon.host.clone()
+    })
+}
+
+/// Find a body (Sun, planet, Pluto) by name.
+pub fn solar_find_body(model: SolarModel, name: str) -> Option<SolarBody> {
+    if model.sun.name == name { return .Some(model.sun.clone()) }
+    for p in model.planets {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    if model.pluto.name == name { return .Some(model.pluto.clone()) }
+    .None
+}
+
+pub fn solar_find_moon(model: SolarModel, name: str) -> Option<SolarMoon> {
+    for m in model.moons {
+        if m.name == name { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// Resolve any named body (Sun, planet, Pluto, moon) at `jd`.
+pub fn solar_state_for(model: SolarModel, name: str, jd: f64) -> Option<BodyState> {
+    match solar_find_body(model.clone(), name.clone()) {
+        .Some(b) => .Some(solar_body_state(model, b, jd)),
+        .None => match solar_find_moon(model.clone(), name) {
+            .Some(m) => solar_moon_state(model, m, jd),
+            .None => .None
+        }
+    }
+}
+
+/// All non-moon bodies (Sun then planets then Pluto) at `jd`.
+pub fn solar_system_states(model: SolarModel, jd: f64) -> Vec<BodyState> {
+    let out = Vec.with_capacity<BodyState>(10)
+    out.push(solar_body_state(model.clone(), model.sun.clone(), jd))
+    for p in model.planets { out.push(solar_body_state(model.clone(), p, jd)) }
+    out.push(solar_body_state(model.clone(), model.pluto.clone(), jd))
+    out
+}
+
+// ---------------------------------------------------------------- comet math
+
+pub fn comet_rotate(c: CometRecord, xp: f64, yp: f64) -> [f64; 3] {
+    let cw = std.f64.cos(c.w_deg * DEG)
+    let sw = std.f64.sin(c.w_deg * DEG)
+    let co = std.f64.cos(c.om_deg * DEG)
+    let so = std.f64.sin(c.om_deg * DEG)
+    let ci = std.f64.cos(c.i_deg * DEG)
+    let si = std.f64.sin(c.i_deg * DEG)
+    [
+        (cw * co - sw * so * ci) * xp + (-sw * co - cw * so * ci) * yp,
+        (cw * so + sw * co * ci) * xp + (-sw * so + cw * co * ci) * yp,
+        (sw * si) * xp + (cw * si) * yp
+    ]
+}
+
+/// Heliocentric comet position at `jd`: returns `(r_au, (x, y, z) au)`.
+pub fn comet_helio(c: CometRecord, jd: f64, k_gauss: f64) -> (f64, f64, f64, f64) {
+    let e = c.e
+    let q = c.q
+    let dt = jd - c.tp_jd
+    let mut_r = 0.0
+    let mut_nu = 0.0
+    if std.f64.abs(1.0 - e) < 1.0e-6 {
+        let w = (3.0 * k_gauss * dt) / (std.f64.sqrt(2.0) * std.f64.pow(q, 1.5))
+        let s = 2.0 * std.f64.sinh(asinh_f(1.5 * w) / 3.0)
+        mut_r = q * (1.0 + s * s)
+        mut_nu = 2.0 * std.f64.atan(s)
+    } else if e < 1.0 {
+        let a = q / (1.0 - e)
+        let n = k_gauss / std.f64.pow(a, 1.5)
+        let m = wrap_pi(n * dt)
+        let mut_e = if e < 0.8 { m } else { PI }
+        let k = 0u64
+        while k < 80u64 {
+            let d = (mut_e - e * std.f64.sin(mut_e) - m) / (1.0 - e * std.f64.cos(mut_e))
+            mut_e -= d
+            if std.f64.abs(d) < 1.0e-13 { break }
+            k += 1u64
+        }
+        mut_nu = 2.0 * std.f64.atan2(
+            std.f64.sqrt(1.0 + e) * std.f64.sin(mut_e / 2.0),
+            std.f64.sqrt(1.0 - e) * std.f64.cos(mut_e / 2.0)
+        )
+        mut_r = a * (1.0 - e * std.f64.cos(mut_e))
+    } else {
+        let a = q / (1.0 - e)
+        let n = k_gauss / std.f64.pow(-a, 1.5)
+        let m = n * dt
+        let mut_h = asinh_f(m / e)
+        if !std.f64.is_finite(mut_h) {
+            mut_h = if m > 0.0 { 1.0 } else if m < 0.0 { -1.0 } else { 0.0 }
+        }
+        let k = 0u64
+        while k < 120u64 {
+            let d = (e * std.f64.sinh(mut_h) - mut_h - m) / (e * std.f64.cosh(mut_h) - 1.0)
+            mut_h -= d
+            if std.f64.abs(d) < 1.0e-13 { break }
+            k += 1u64
+        }
+        mut_nu = 2.0 * std.f64.atan2(
+            std.f64.sqrt(e + 1.0) * std.f64.sinh(mut_h / 2.0),
+            std.f64.sqrt(e - 1.0) * std.f64.cosh(mut_h / 2.0)
+        )
+        mut_r = a * (1.0 - e * std.f64.cosh(mut_h))
+    }
+    let p = comet_rotate(c, mut_r * std.f64.cos(mut_nu), mut_r * std.f64.sin(mut_nu))
+    (mut_r, p[0], p[1], p[2])
+}
+
+/// Comet orbital period in years (elliptic only; `.None` for e >= 1).
+pub fn comet_period(c: CometRecord) -> Option<f64> {
+    if c.e >= 1.0 { return .None }
+    let a = c.q / (1.0 - c.e)
+    .Some(std.f64.pow(a, 1.5))
+}
+
+/// Osculating conic path in au: closed ellipse (e < 1) or open arc capped at
+/// `r_cap` au; `pts` are ecliptic au points.
+pub struct CometPathAu {
+    pub pts: Vec<[f64; 3]>,
+    pub closed: bool,
+    pub max_au: f64
+}
+
+pub fn comet_orbit_path(c: CometRecord, n: u64, r_cap: f64) -> CometPathAu {
+    let pts = Vec.with_capacity<[f64; 3]>(n + 1u64)
+    let mut_max = 0.0
+    if c.e < 1.0 {
+        let a = c.q / (1.0 - c.e)
+        let b = a * std.f64.sqrt(1.0 - c.e * c.e)
+        let i = 0u64
+        while i < n {
+            let ea = (i.to_f64() / n.to_f64()) * TAU
+            let p = comet_rotate(c, a * (std.f64.cos(ea) - c.e), b * std.f64.sin(ea))
+            let r = std.f64.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
+            mut_max = fmax(mut_max, r)
+            pts.push(p)
+            i += 1u64
+        }
+        return CometPathAu { pts: pts, closed: true, max_au: mut_max }
+    }
+    let p_semi = c.q * (1.0 + c.e)
+    let cos_max = clamp((p_semi / r_cap - 1.0) / c.e, -1.0, 1.0)
+    let nu_max = std.f64.acos(cos_max)
+    let i = 0u64
+    while i <= n {
+        let nu = -nu_max + (2.0 * nu_max * i.to_f64()) / n.to_f64()
+        let r = fmin(r_cap, p_semi / fmax(1.0e-12, 1.0 + c.e * std.f64.cos(nu)))
+        let p = comet_rotate(c, r * std.f64.cos(nu), r * std.f64.sin(nu))
+        mut_max = fmax(mut_max, r)
+        pts.push(p)
+        i += 1u64
+    }
+    CometPathAu { pts: pts, closed: false, max_au: mut_max }
+}
+
+/// Comet path converted to compressed world coordinates.
+pub struct CometPathWorld {
+    pub pts: Vec<geom.Vec3>,
+    pub closed: bool,
+    pub max_au: f64
+}
+
+pub fn comet_path_world(model: SolarModel, c: CometRecord) -> CometPathWorld {
+    let au = comet_orbit_path(c, model.comet_path_n, model.comet_rcap)
+    let pts = Vec.with_capacity<geom.Vec3>(au.pts.len())
+    for p in au.pts {
+        let r = std.f64.sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2])
+        pts.push(ecl_to_world(p[0], p[1], p[2], r))
+    }
+    CometPathWorld { pts: pts, closed: au.closed, max_au: au.max_au }
+}
+
+// ---------------------------------------------------------------- solar poses
+
+/// Overview camera: web default eye direction (9, 11, 22) and 45° fov; the
+/// distance is widened ×1.15 so the compressed outer orbits clear the 356 px
+/// bodies/sources panel (web overlays its panel on a full-width canvas).
+pub fn solar_overview_pose(model: SolarModel) -> SolarPose {
+    let e = model.view.default_eye
+    let dist = std.f64.sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2])
+    let yaw = std.f64.atan2(e[0], e[2]) * RAD2DEG
+    let pitch = std.f64.asin(clamp(e[1] / dist, -1.0, 1.0)) * RAD2DEG
+    SolarPose { yaw_deg: yaw, pitch_deg: pitch, dist: dist * 1.15, tx: 0.0, ty: 0.0, tz: 0.0 }
+}
+
+/// Outer comet framing: fits the largest path world radius inside both FOVs
+/// (`outerCameraPosition`).
+pub fn solar_outer_pose(model: SolarModel, comets: SolarComets, aspect: f64) -> SolarPose {
+    let mut_r = model.view.outer_min_r
+    for c in comets.records {
+        let path = comet_path_world(model.clone(), c)
+        for p in path.pts {
+            mut_r = fmax(mut_r, std.f64.sqrt(p.x * p.x + p.y * p.y + p.z * p.z))
+        }
+    }
+    let r = mut_r * model.view.outer_pad
+    let sha = fmax(0.2, aspect)
+    let half_v = std.f64.tan(model.view.outer_half_fov_deg * DEG)
+    let half_h = half_v * sha
+    let half_min = fmin(half_v, half_h)
+    let dist = r / std.f64.sin(std.f64.atan(half_min))
+    let d = model.view.outer_dir
+    let dl = std.f64.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+    let ex = d[0] / dl * dist
+    let ey = d[1] / dl * dist
+    let ez = d[2] / dl * dist
+    SolarPose {
+        yaw_deg: std.f64.atan2(ex, ez) * RAD2DEG,
+        pitch_deg: std.f64.asin(clamp(ey / dist, -1.0, 1.0)) * RAD2DEG,
+        dist: dist,
+        tx: 0.0,
+        ty: 0.0,
+        tz: 0.0
+    }
+}
+
+/// Focus pose for a selected body/moon (`selectNode` / `selectMoon`).
+pub fn solar_focus_pose(model: SolarModel, st: BodyState) -> SolarPose {
+    let v = model.view
+    let dir = v.body_dir
+    let dl = std.f64.sqrt(dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2])
+    let factor = if st.is_moon { v.moon_size_factor } else { v.body_size_factor }
+    let min_d = if st.is_moon { v.moon_min_dist } else { v.body_min_dist }
+    let dist = fmax(st.size * factor, min_d)
+    let yaw = std.f64.atan2(dir[0] / dl, dir[2] / dl) * RAD2DEG
+    let pitch = std.f64.asin(clamp(dir[1] / dl, -1.0, 1.0)) * RAD2DEG
+    SolarPose { yaw_deg: yaw, pitch_deg: pitch, dist: dist, tx: st.pos.x, ty: st.pos.y, tz: st.pos.z }
+}
+
+/// Orbit drag for the solar card: pitch clamp from max polar 0.98π (−86.4°).
+pub fn solar_orbit_apply(p: SolarPose, dyaw_deg: f64, dpitch_deg: f64, max_polar_deg: f64) -> SolarPose {
+    let min_pitch = 90.0 - max_polar_deg
+    SolarPose {
+        yaw_deg: wrap_deg(p.yaw_deg + dyaw_deg),
+        pitch_deg: clamp(p.pitch_deg + dpitch_deg, min_pitch, 90.0),
+        dist: p.dist,
+        tx: p.tx,
+        ty: p.ty,
+        tz: p.tz
+    }
+}
+
+/// Wheel zoom for the solar card: `exp(dy*0.0012)` clamped to [min,max] dist.
+pub fn solar_wheel_apply(p: SolarPose, dy: f64, min_dist: f64, max_dist: f64) -> SolarPose {
+    let factor = std.f64.exp(clamp(dy, -2400.0, 2400.0) * 0.0012)
+    SolarPose {
+        yaw_deg: p.yaw_deg,
+        pitch_deg: p.pitch_deg,
+        dist: clamp(p.dist * factor, min_dist, max_dist),
+        tx: p.tx,
+        ty: p.ty,
+        tz: p.tz
+    }
+}
+
+/// Camera for a solar pose (45° fov, near 0.015, far 3000, Y-up).
+pub fn solar_camera(model: SolarModel, p: SolarPose, aspect: f32) -> gpu3d.Camera {
+    let yaw = p.yaw_deg * DEG
+    let pitch = p.pitch_deg * DEG
+    let cp = std.f64.cos(pitch)
+    let eye = geom.Vec3.new(
+        p.tx + cp * std.f64.sin(yaw) * p.dist,
+        p.ty + std.f64.sin(pitch) * p.dist,
+        p.tz + cp * std.f64.cos(yaw) * p.dist
+    )
+    let target = geom.Vec3.new(p.tx, p.ty, p.tz)
+    // Composition offset: translate eye + look target together 215 px to the
+    // right (same forward vector, same view angles) so the scene composes
+    // left of the 264 px bodies/sources panel; web overlays its panel on a
+    // full-width canvas.
+    let fx = target.x - eye.x
+    let fy = target.y - eye.y
+    let fz = target.z - eye.z
+    let fl = std.f64.sqrt(fx * fx + fy * fy + fz * fz)
+    let shift = 0.195811 * 2.0 * std.f64.tan(0.5 * model.view.fov_deg * DEG) * aspect.to_f64() * p.dist
+    let mut_sx: f64 = 0.0
+    let mut_sz: f64 = 0.0
+    if fl > 1.0e-9 {
+        let nx = fx / fl
+        let nz = fz / fl
+        // right = normalize(cross(forward, up(0,1,0))) = (-fz, 0, fx)
+        let rx = -nz
+        let rz = nx
+        let rl = std.f64.sqrt(rx * rx + rz * rz)
+        if rl > 1.0e-9 {
+            mut_sx = rx / rl * shift
+            mut_sz = rz / rl * shift
+        }
+    }
+    let eye2 = geom.Vec3.new(eye.x + mut_sx, eye.y, eye.z + mut_sz)
+    let target2 = geom.Vec3.new(target.x + mut_sx, target.y, target.z + mut_sz)
+    gpu3d.Camera.new(eye2, target2, geom.Vec3.new(0.0, 1.0, 0.0), (model.view.fov_deg * DEG).to_f32(), model.view.near.to_f32(), model.view.far.to_f32())
+}
+
+pub fn solar_pose_eye(p: SolarPose) -> geom.Vec3 {
+    let yaw = p.yaw_deg * DEG
+    let pitch = p.pitch_deg * DEG
+    let cp = std.f64.cos(pitch)
+    geom.Vec3.new(
+        p.tx + cp * std.f64.sin(yaw) * p.dist,
+        p.ty + std.f64.sin(pitch) * p.dist,
+        p.tz + cp * std.f64.cos(yaw) * p.dist
+    )
+}
+
+// ---------------------------------------------------------------- points
+
+/// `trng` LCG from the reference page (seed 998244353). Bit-exact with the
+/// JS double arithmetic + `& 0x7fffffff`.
+pub struct Trng {
+    pub a: u64
+}
+
+pub fn Trng.new(seed: u64) -> Trng {
+    Trng { a: seed }
+}
+
+pub fn Trng.next(mut t: Trng) -> f64 {
+    let x = t.a.to_f64() * 1103515245.0 + 12345.0
+    let iv = x.to_i64()
+    t.a = (iv & 0x7fffffffi64).to_u64()
+    t.a.to_f64() / 2147483647.0
+}
+
+priv struct CloudSink {
+    positions: Vec<f32>,
+    colors: Vec<f32>,
+    sizes: Vec<f32>,
+    alphas: Vec<f32>,
+    n: u64
+}
+
+priv fn CloudSink.new() -> CloudSink {
+    CloudSink {
+        positions: Vec.new<f32>(),
+        colors: Vec.new<f32>(),
+        sizes: Vec.new<f32>(),
+        alphas: Vec.new<f32>(),
+        n: 0u64
+    }
+}
+
+priv fn cloud_push(mut s: CloudSink, x: f64, y: f64, z: f64, r: f64, g: f64, b: f64, a: f64, size: f64) {
+    s.positions.push(x.to_f32())
+    s.positions.push(y.to_f32())
+    s.positions.push(z.to_f32())
+    s.colors.push(r.to_f32())
+    s.colors.push(g.to_f32())
+    s.colors.push(b.to_f32())
+    s.colors.push(a.to_f32())
+    s.sizes.push(size.to_f32())
+    s.alphas.push(a.to_f32())
+    s.n += 1u64
+}
+
+priv fn mix_u64(h: u64, bits: u64) -> u64 {
+    std.u64.wrapping_mul(h ^ bits, 1099511628211u64)
+}
+priv fn mix_f(h: u64, v: f64) -> u64 {
+    mix_u64(h, std.f64.to_bits(v))
+}
+
+/// Build the 9,000-point additive background star field (radius 900) and the
+/// 14,000-point asteroid + 7,000-point Kuiper belt fields with the web's
+/// `trng` sequence (stars first, then asteroid, then Kuiper).
+pub fn build_solar_points(model: SolarModel) -> SolarPoints {
+    let v = model.view
+    let sc = v.stars
+    let mut_t = Trng.new(TRNG_SEED)
+    let stars = CloudSink.new()
+    let mut_ck = 1469598103934665603u64
+    let si = 0u64
+    while si < sc.count {
+        let z = mut_t.next() * 2.0 - 1.0
+        let ph = mut_t.next() * TAU
+        let bright = std.f64.pow(mut_t.next(), sc.bright_pow)
+        let temp = std.f64.pow(mut_t.next(), sc.temp_pow)
+        let s = std.f64.sqrt(1.0 - z * z)
+        let x = s * std.f64.cos(ph) * sc.radius
+        let y = z * sc.radius
+        let zz = s * std.f64.sin(ph) * sc.radius
+        let size = clamp((sc.size_base + bright * sc.size_span) * sc.size_unit, sc.size_min, sc.size_max)
+        let cr = sc.warm[0] + (sc.cool[0] - sc.warm[0]) * temp
+        let cg = sc.warm[1] + (sc.cool[1] - sc.warm[1]) * temp
+        let cb = sc.warm[2] + (sc.cool[2] - sc.warm[2]) * temp
+        // gpu3d additive round soft sprite: rgb * alpha * falloff; vC*1.15 on a
+        // full-intensity core reads like the web's (1-d)^2*1.15 kernel.
+        cloud_push(mut stars, x, y, zz, cr * sc.intensity, cg * sc.intensity, cb * sc.intensity, 1.0, size)
+        mut_ck = mix_f(mut_ck, x)
+        mut_ck = mix_f(mut_ck, y)
+        mut_ck = mix_f(mut_ck, zz)
+        si += 1u64
+    }
+    let bc = v.belts
+    let belts = CloudSink.new()
+    for belt in model.belts {
+        let base = hex_linear(belt.colour.clone())
+        let bi = 0u64
+        while bi < belt.count {
+            let r = belt.r_min + std.f64.pow(mut_t.next(), bc.r_pow) * (belt.r_max - belt.r_min)
+            let th = mut_t.next() * TAU
+            let inc = (mut_t.next() - 0.5) * 2.0 * belt.thick
+            let x = r * std.f64.cos(th)
+            let y = r * std.f64.sin(th)
+            let z = inc
+            let rr = std.f64.sqrt(x * x + y * y + z * z)
+            let s = radial_u(rr) / rr
+            let wx = x * s
+            let wy = z * s
+            let wz = -y * s
+            let raw_size = belt.size_min + mut_t.next() * (belt.size_max - belt.size_min)
+            let size = clamp(raw_size * bc.size_unit, bc.size_min, bc.size_max)
+            let vv = bc.value_base + mut_t.next() * bc.value_span
+            cloud_push(mut belts, wx, wy, wz, base[0] * vv, base[1] * vv, base[2] * vv, bc.brightness, size)
+            mut_ck = mix_f(mut_ck, wx)
+            mut_ck = mix_f(mut_ck, wy)
+            mut_ck = mix_f(mut_ck, wz)
+            bi += 1u64
+        }
+    }
+    let belt_count = belts.n
+    SolarPoints {
+        stars: CloudData { positions: stars.positions, colors: stars.colors, sizes: stars.sizes, alphas: stars.alphas, count: stars.n },
+        belts: CloudData { positions: belts.positions, colors: belts.colors, sizes: belts.sizes, alphas: belts.alphas, count: belts.n },
+        checksum: mut_ck,
+        belt_count: belt_count,
+        total: stars.n + belt_count
+    }
+}
+
+/// Comet marker (over) + halo (additive) point clouds at `jd`.
+pub fn build_comet_markers(model: SolarModel, comets: SolarComets, jd: f64) -> (CloudData, CloudData) {
+    let v = model.view
+    let mc = hex_linear(v.comet_marker_colour.clone())
+    let hc = hex_linear(v.comet_halo_colour.clone())
+    let markers = CloudSink.new()
+    let halos = CloudSink.new()
+    for c in comets.records {
+        let e = comet_helio(c, jd, model.k_gauss)
+        let p = ecl_to_world(e.1, e.2, e.3, e.0)
+        cloud_push(mut markers, p.x, p.y, p.z, mc[0], mc[1], mc[2], v.comet_marker_opacity, v.comet_marker_size)
+        cloud_push(mut halos, p.x, p.y, p.z, hc[0], hc[1], hc[2], v.comet_halo_opacity, v.comet_halo_size)
+    }
+    (
+        CloudData { positions: markers.positions, colors: markers.colors, sizes: markers.sizes, alphas: markers.alphas, count: markers.n },
+        CloudData { positions: halos.positions, colors: halos.colors, sizes: halos.sizes, alphas: halos.alphas, count: halos.n }
+    )
+}
+
+/// Labels for the solar scene: Sun + 8 planets + Pluto at their world
+/// positions; comet short names when the COMETS tab is active.
+pub fn solar_label_worlds(model: SolarModel, comets: SolarComets, jd: f64, tab: u8) -> Vec<LabelWorld> {
+    let out = Vec.with_capacity<LabelWorld>(20)
+    let states = solar_system_states(model.clone(), jd)
+    let mut_pri = 0u32
+    for st in states {
+        let cls = if st.is_sun { "sun".clone() } else if st.name == "Pluto" { "body".clone() } else { "planet".clone() }
+        out.push(LabelWorld { name: st.name.clone(), cls: cls, x: st.pos.x, y: st.pos.y, z: st.pos.z, pri: mut_pri })
+        mut_pri += 1u32
+    }
+    if tab == 1u8 {
+        for c in comets.records {
+            let e = comet_helio(c.clone(), jd, model.k_gauss)
+            let p = ecl_to_world(e.1, e.2, e.3, e.0)
+            out.push(LabelWorld {
+                name: comet_short_name(model.clone(), c.des.clone()),
+                cls: "comet".clone(),
+                x: p.x,
+                y: p.y,
+                z: p.z,
+                pri: mut_pri
+            })
+            mut_pri += 1u32
+        }
+    }
+    out
+}

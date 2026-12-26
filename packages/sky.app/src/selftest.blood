@@ -2091,6 +2091,127 @@ priv fn st_views(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataCo
     add_check(mut out, "view input gating", mut_gate_ok, mut_gate_detail)
 }
 
+// ---------------------------------------------------------------- Wave 5b solar / 5a.2
+
+/// Wave 5b Solar System checks (model parse, orbit/comet math, belt sampling,
+/// card state/open/tab/body/comet/close) + Wave 5a.2 copy/label/dust constants.
+/// GPU draws are covered by `tests/solar_tests.blood` (headless Metal).
+priv fn st_solar_views(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
+} {
+    let gdir = match resolve_first([
+        "data/gpu".clone(),
+        "../data/gpu".clone(),
+        "../../data/gpu".clone()
+    ]) {
+        .Some(d) => d,
+        .None => "data/gpu".clone()
+    }
+    let adir = match resolve_first([
+        "data/assets".clone(),
+        "../data/assets".clone(),
+        "../../data/assets".clone()
+    ]) {
+        .Some(d) => d,
+        .None => "data/assets".clone()
+    }
+    let st2 = try { std.sys.Fs.read_text(std.path.join(gdir.clone(), "solar_system_model.json".clone()))? } catch { _ => "".clone() }
+    let ct = try { std.sys.Fs.read_text(std.path.join(adir.clone(), "comets.json".clone()))? } catch { _ => "".clone() }
+    let model_opt: Option<sky.gpu.SolarModel> = try { .Some(sky.gpu.parse_solar_json(st2)?) } catch { _ => .None }
+    let comets_opt: Option<sky.gpu.SolarComets> = try { .Some(sky.gpu.parse_solar_comets_json(ct)?) } catch { _ => .None }
+    let mut_model_ok = false
+    let mut_model_detail = "solar model JSON parse failed".clone()
+    let mut_state_ok = false
+    let mut_state_detail = "solar model JSON parse failed".clone()
+    match model_opt {
+        .Some(model) => {
+            match comets_opt {
+                .Some(comets) => {
+                    // 1. Model + sampling determinism.
+                    let p1 = sky.gpu.build_solar_points(model.clone())
+                    let p2 = sky.gpu.build_solar_points(model.clone())
+                    let eq = sky.gpu.solar_state_for(model.clone(), "Earth".clone(), 2461213.25)
+                    let earth_r = match eq { .Some(s) => s.r_au, .None => 0.0 }
+                    let cm = sky.gpu.comet_helio(comets.records[0u64].clone(), 2461213.25, model.k_gauss)
+                    let planets_ok = model.planets.len() == 8u64 && model.moons.len() == 6u64
+                        && model.belts.len() == 2u64 && model.belts[0u64].count == 14000u64
+                        && model.belts[1u64].count == 7000u64
+                        && model.bake_bodies.len() == 9u64 && model.bake_moons.len() == 6u64
+                        && near(model.sun_r, 695700.0, 1.0e-9) && near(model.au_km, 149597870.7, 1.0e-6)
+                    let names_ok = sky.gpu.solar_label_worlds(model.clone(), comets.clone(), 2461213.25, 0u8).len() == 10u64
+                        && sky.gpu.solar_label_worlds(model.clone(), comets.clone(), 2461213.25, 1u8).len() == 20u64
+                    let bake = sky.gpu.make_surface("rock".clone(), "#c8c4bc".clone(), 86276u64, 64u64, 32u64, false, 0u64, 0u64)
+                    let bake_ok = bake.map[0u64] == 216u8 && bake.map[1u64] == 212u8 && bake.map[2u64] == 203u8
+                    mut_model_ok = planets_ok && names_ok && bake_ok
+                        && p1.total == 30000u64 && p1.belt_count == 21000u64
+                        && p2.checksum == p1.checksum && p1.belts.positions.view_of() == p2.belts.positions.view_of()
+                        && comets.records.len() == 10u64 && comets.records[0u64].des == "1P"
+                        && near(earth_r, 1.016260908, 1.0e-6) && near(cm.0, 35.193393854, 1.0e-6)
+                    mut_model_detail = "bodies=${model.planets.len()}p/${model.moons.len()}m belts=${model.belts[0u64].count}+${model.belts[1u64].count} points=${p1.total} ck=${p1.checksum}=${p2.checksum} earth_r=${f4v(earth_r)} 1P_r=${f4v(cm.0)} rock_px=${bake.map[0u64]},${bake.map[1u64]},${bake.map[2u64]} labels=${sky.gpu.solar_label_worlds(model.clone(), comets.clone(), 2461213.25, 1u8).len()}"
+
+                    // 2. Card state: open, orbit/wheel, tab, body, moon, comet, close/reopen.
+                    let app = st_app(assets.clone(), cfg.clone(), 2461213.25)
+                    app.gpu_dir = gdir.clone()
+                    app.assets_dir = adir.clone()
+                    st_send(mut app, sky.hud.Msg.OpenSolarSystem)
+                    let s1 = app.views.open && app.views.is_solar() && app.views.tab == 0u8
+                        && app.views.total == 30000u64 && app.views.body.len() == 0u64
+                        && near(app.views.dist, 30.12034, 0.01) && app.views.labels_on
+                    st_send(mut app, sky.hud.Msg.ViewOrbit(20.0, 5.0))
+                    let s2 = near(app.views.yaw_deg, 42.2499, 0.02) && near(app.views.pitch_deg, 29.8318, 0.02)
+                    st_send(mut app, sky.hud.Msg.ViewWheel(100.0f32))
+                    let s3 = near(app.views.dist, 33.9606, 0.01)
+                    st_send(mut app, sky.hud.Msg.ViewSolarBody("Earth".clone()))
+                    let s4 = app.views.body == "Earth" && near(app.views.dist, 0.73980, 0.0001)
+                    st_send(mut app, sky.hud.Msg.ViewSolarBody("Saturn".clone()))
+                    let s5 = app.views.body == "Saturn" && near(app.views.dist, 1.73686, 0.0001)
+                    st_send(mut app, sky.hud.Msg.ViewSolarBody("Luna".clone()))
+                    let s6 = app.views.body == "Luna" && near(app.views.dist, 0.22671, 0.0001)
+                    st_send(mut app, sky.hud.Msg.ViewSolarBody("nope".clone()))
+                    let s7 = app.views.body == "Luna"
+                    st_send(mut app, sky.hud.Msg.ViewSolarBody("".clone()))
+                    let s8 = app.views.body.len() == 0u64 && near(app.views.dist, 30.12034, 0.01)
+                    st_send(mut app, sky.hud.Msg.ViewSolarTab(1u8))
+                    let s9 = app.views.tab == 1u8 && near(app.views.dist, 43.7437, 0.01)
+                        && near(app.views.yaw_deg, 7.6961, 0.01) && near(app.views.pitch_deg, 41.4721, 0.01)
+                    st_send(mut app, sky.hud.Msg.ViewSolarComet("1P".clone()))
+                    let s10 = app.views.comet_des == "1P" && app.views.tab == 1u8
+                    st_send(mut app, sky.hud.Msg.ViewSolarComet("1P".clone()))
+                    let s11 = app.views.comet_des.len() == 0u64
+                    st_send(mut app, sky.hud.Msg.ViewSolarTab(0u8))
+                    let s12 = app.views.tab == 0u8 && near(app.views.dist, 30.12034, 0.01)
+                    st_send(mut app, sky.hud.Msg.CloseView)
+                    let s13 = !app.views.open && app.views.solar is .None && app.views.total == 0u64
+                    st_send(mut app, sky.hud.Msg.OpenSolarSystem)
+                    let s14 = app.views.open && app.views.is_solar() && app.views.tab == 0u8
+                    // Opening a card while the solar view is open closes the view.
+                    st_send(mut app, sky.hud.Msg.OpenCard("Orion".clone()))
+                    let s15 = !app.views.open && app.card.open
+                    st_send(mut app, sky.hud.Msg.CloseCard)
+                    mut_state_ok = s1 && s2 && s3 && s4 && s5 && s6 && s7 && s8 && s9 && s10 && s11 && s12 && s13 && s14 && s15
+                    mut_state_detail = "open=${s1} orbit=${s2} wheel=${s3} earth=${s4} saturn=${s5} luna=${s6} bad=${s7} overview=${s8} comets=${s9} comet1p=${s10} untoggle=${s11} planets=${s12} close=${s13} reopen=${s14} card=${s15}"
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    add_check(mut out, "solar model and sampling determinism", mut_model_ok, mut_model_detail)
+    add_check(mut out, "view solar card state and framing", mut_state_ok, mut_state_detail)
+
+    // 3. Wave 5a.2 copy / label anchor / dust constants.
+    let labels_ok = sky.views.readout_total_label(sky.views.VIEW_KIND_MILKY) == "POINTS (SAMPLED)"
+        && sky.views.readout_total_label(sky.views.VIEW_KIND_GALAXY) == "POINTS (SAMPLED)"
+        && sky.views.readout_total_label(sky.views.VIEW_KIND_SOLAR) == "POINTS (SAMPLED)"
+    let pb = sky.views.label_pill_box(500.0, 400.0, "Nucleus".clone(), false)
+    let pl = sky.views.label_pill_box(728.0, 400.0, "Label".clone(), true)
+    let pill_ok = pb.x == 514.0 && pb.y == 362.0 && pl.x + pl.w == 714.0
+    let dust_ok = near(sky.gpu.DUST_GAIN, 0.20, 1.0e-9) && near(sky.gpu.DUST_MAX_ALPHA, 0.25, 1.0e-9)
+    add_check(mut out, "view polish copy label offset dust gain",
+        labels_ok && pill_ok && dust_ok,
+        "labels=${labels_ok} pill=${pb.x},${pb.y}/${pl.x + pl.w} dust=${sky.gpu.DUST_GAIN}/${sky.gpu.DUST_MAX_ALPHA}")
+}
+
 // ---------------------------------------------------------------- entry point
 
 /// Run every selftest check. Pure with respect to the UI (no window); needs
@@ -2194,6 +2315,7 @@ pub fn run_selftest(
     st_clock_locate(mut out, assets.clone(), cfg.clone())
     st_dome_gradient(mut out, assets.clone())
     st_views(mut out, assets.clone(), cfg.clone())
+    st_solar_views(mut out, assets.clone(), cfg.clone())
 
     // Fixture-seeding summary as a check: proves the fixture cache was
     // populated (OSM body + 9 tiles) when run with fixtures.

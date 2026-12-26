@@ -24,14 +24,16 @@ pub const INFO_PANEL_LEFT: f32 = 1098.0 - 14.0 - 356.0
 pub const TITLE_CHROME_W: f32 = 486.0
 pub const TITLE_CHROME_H_GALAXY: f32 = 252.0
 pub const TITLE_CHROME_H_MILKY: f32 = 168.0
-/// Label pill/anchor layout (shared by draw and chrome-cull).
-pub const LABEL_DX: f32 = 9.0
-pub const LABEL_UP: f32 = 32.0
+/// Label pill/anchor layout (shared by draw and chrome-cull). Offset far
+/// enough from the anchor that the pill never sits on the bright core.
+pub const LABEL_DX: f32 = 14.0
+pub const LABEL_UP: f32 = 38.0
 pub const LABEL_H: f32 = 26.0
 pub const LABEL_CHAR_W: f32 = 6.8
 
 pub const VIEW_KIND_GALAXY: u8 = 0u8
 pub const VIEW_KIND_MILKY: u8 = 1u8
+pub const VIEW_KIND_SOLAR: u8 = 2u8
 
 pub const GALAXY_KICKER: str = "GALAXY ATLAS — TEN GALAXIES ON MEASURED STRUCTURE"
 pub const MILKY_KICKER: str = "THE MILKY WAY — A PHYSICAL RECONSTRUCTION"
@@ -44,6 +46,17 @@ pub const MILKY_UNITS: str = "1 unit = 1 kpc · galactic plane XZ, +Y north · e
 
 pub const GALAXY_PRESETS: str = "As observed,Face-on,Edge-on,Close-up"
 pub const MILKY_PRESETS: str = "Oblique,Face-on,Edge-on,From the Sun"
+
+pub const SOLAR_KICKER: str = "HELIOCENTRIC · J2000 ECLIPTIC"
+pub const SOLAR_TITLE: str = "The Solar System"
+pub const SOLAR_SUB: str = "Eight planets, six moons, both belts and ten comets (in the outer view) on JPL Keplerian elements, solved at this epoch. Positions are real; every scale is a stated compromise."
+pub const SOLAR_CREDIT: str = "Solar System Scope (CC BY 4.0) · KyleGough solar-system · JPL SBDB"
+pub const SOLAR_SCALE_HEAD: str = "SCALE — NOT TO SCALE"
+pub const SOLAR_SCALE_1: str = "radius  4·log₁₀(1 + au/0.12)"
+pub const SOLAR_SCALE_2: str = "body  0.55·(R/R☉)^0.38"
+pub const SOLAR_SCALE_3: str = "moons  true ratio to host"
+pub const SOLAR_SCALE_4: str = "moon orbits compressed · local"
+pub const SOLAR_SCALE_5: str = "comet paths same log radius · arc ≤ 260 au"
 
 /// Full view-card state held in `sky.app.AppState`.
 pub struct ViewState {
@@ -69,7 +82,19 @@ pub struct ViewState {
     pub world_labels: Vec<sky.gpu.LabelWorld>
     pub labels: Vec<sky.gpu.ScreenLabel>
     pub total: u64
-    pub error: str
+    pub error: str,
+    /// Wave 5b solar card: active tab (0 PLANETS / 1 COMETS), focused body
+    /// name ("" = overview), selected comet des ("" = none), snapshot JD and
+    /// the focus target point of the orbit camera.
+    pub tab: u8,
+    pub body: str,
+    pub comet_des: str,
+    pub solar_jd: f64,
+    pub tx: f64,
+    pub ty: f64,
+    pub tz: f64,
+    pub solar: Option<sky.gpu.SolarModel>,
+    pub solar_comets: Option<sky.gpu.SolarComets>
 }
 
 pub fn ViewState.closed() -> ViewState {
@@ -94,17 +119,48 @@ pub fn ViewState.closed() -> ViewState {
         world_labels: Vec.new<sky.gpu.LabelWorld>(),
         labels: Vec.new<sky.gpu.ScreenLabel>(),
         total: 0u64,
-        error: "".clone()
+        error: "".clone(),
+        tab: 0u8,
+        body: "".clone(),
+        comet_des: "".clone(),
+        solar_jd: 0.0,
+        tx: 0.0,
+        ty: 0.0,
+        tz: 0.0,
+        solar: .None,
+        solar_comets: .None
     }
 }
 
 /// Key identifying the GPU scene to build ("g:<id>" / "m").
 pub fn ViewState.scene_key(vs: ViewState) -> str {
-    if vs.kind == VIEW_KIND_MILKY { "m".clone() } else { "g:${vs.galaxy_id}" }
+    if vs.kind == VIEW_KIND_SOLAR { "s".clone() } else if vs.kind == VIEW_KIND_MILKY { "m".clone() } else { "g:${vs.galaxy_id}" }
 }
 
 pub fn ViewState.is_galaxy(vs: ViewState) -> bool { vs.kind == VIEW_KIND_GALAXY }
 pub fn ViewState.is_milky(vs: ViewState) -> bool { vs.kind == VIEW_KIND_MILKY }
+pub fn ViewState.is_solar(vs: ViewState) -> bool { vs.kind == VIEW_KIND_SOLAR }
+
+/// Solar orbit pose from the shared orbit state fields.
+pub fn ViewState.solar_pose(vs: ViewState) -> sky.gpu.SolarPose {
+    sky.gpu.SolarPose {
+        yaw_deg: vs.yaw_deg,
+        pitch_deg: vs.pitch_deg,
+        dist: vs.dist,
+        tx: vs.tx,
+        ty: vs.ty,
+        tz: vs.tz
+    }
+}
+
+priv fn set_solar_pose(mut vs: ViewState, p: sky.gpu.SolarPose) {
+    vs.yaw_deg = p.yaw_deg
+    vs.pitch_deg = p.pitch_deg
+    vs.dist = p.dist
+    vs.tx = p.tx
+    vs.ty = p.ty
+    vs.tz = p.tz
+}
 
 /// Current pose from the orbit state.
 pub fn ViewState.pose(vs: ViewState) -> sky.gpu.Pose {
@@ -124,8 +180,32 @@ priv fn set_pose(mut vs: ViewState, p: sky.gpu.Pose) {
     vs.roll_rad = p.roll_rad
 }
 
-/// Reset the orbit to the preset pose for the active galaxy/model.
+/// Reset the orbit to the preset pose for the active galaxy/model, or the
+/// overview / focus pose for the Solar System card.
 pub fn ViewState.reset_pose(mut vs: ViewState) {
+    if vs.kind == VIEW_KIND_SOLAR {
+        let model = match vs.solar.clone() { .Some(m) => m, .None => return }
+        if vs.body.len() > 0u64 {
+            match sky.gpu.solar_state_for(model.clone(), vs.body.clone(), vs.solar_jd) {
+                .Some(st) => {
+                    set_solar_pose(mut vs, sky.gpu.solar_focus_pose(model.clone(), st))
+                    return
+                }
+                .None => ()
+            }
+        }
+        if vs.tab == 1u8 {
+            match vs.solar_comets.clone() {
+                .Some(c) => {
+                    set_solar_pose(mut vs, sky.gpu.solar_outer_pose(model.clone(), c, VIEW_W.to_f64() / VIEW_H.to_f64()))
+                    return
+                }
+                .None => ()
+            }
+        }
+        set_solar_pose(mut vs, sky.gpu.solar_overview_pose(model))
+        return
+    }
     if vs.kind == VIEW_KIND_GALAXY {
         match vs.active_gal.clone() {
             .Some(rec) => set_pose(mut vs, sky.gpu.pose_for_galaxy(rec, vs.preset)),
@@ -230,6 +310,88 @@ pub fn ViewState.next_galaxy(mut vs: ViewState) {
     vs.select_galaxy(cat.order[nxt].clone())
 }
 
+/// Open the Solar System card with a parsed model + comet records at the
+/// snapshot `jd`. PLANETS tab, overview camera, labels on.
+pub fn open_solar_loaded(mut vs: ViewState, model: sky.gpu.SolarModel, comets: sky.gpu.SolarComets, jd: f64) {
+    vs.open = true
+    vs.kind = VIEW_KIND_SOLAR
+    vs.galaxy_id = "".clone()
+    vs.preset = 0u8
+    vs.cat = .None
+    vs.milky = .None
+    vs.active_gal = .None
+    vs.active_milky = .None
+    vs.tab = 0u8
+    vs.body = "".clone()
+    vs.comet_des = "".clone()
+    vs.solar_jd = jd
+    vs.solar = .Some(model.clone())
+    vs.solar_comets = .Some(comets.clone())
+    vs.total = 30000u64
+    vs.labels_on = true
+    vs.world_labels = Vec.new<sky.gpu.LabelWorld>()
+    vs.labels = Vec.new<sky.gpu.ScreenLabel>()
+    vs.error = "".clone()
+    vs.rev += 1u64
+    vs.reset_pose()
+}
+
+/// Switch the Solar System tab (0 planets / 1 comets); clears the selection
+/// and resets the camera to that tab's framing.
+pub fn ViewState.set_solar_tab(mut vs: ViewState, tab: u8) {
+    if !vs.is_solar() || tab > 1u8 { return }
+    if vs.tab == tab { return }
+    vs.tab = tab
+    vs.body = "".clone()
+    vs.comet_des = "".clone()
+    vs.labels = Vec.new<sky.gpu.ScreenLabel>()
+    vs.rev += 1u64
+    vs.reset_pose()
+}
+
+/// Select a body (Sun, planet, Pluto or moon) to focus; empty name returns to
+/// the overview framing. Unknown names are ignored.
+pub fn ViewState.select_body(mut vs: ViewState, name: str) {
+    if !vs.is_solar() { return }
+    let model = match vs.solar.clone() { .Some(m) => m, .None => return }
+    if name.len() == 0u64 || name == vs.body {
+        vs.body = "".clone()
+        vs.rev += 1u64
+        vs.reset_pose()
+        return
+    }
+    if sky.gpu.solar_state_for(model, name.clone(), vs.solar_jd) is .Some(_) {
+        vs.body = name.clone()
+        vs.comet_des = "".clone()
+        vs.rev += 1u64
+        vs.reset_pose()
+    }
+}
+
+/// Select a comet on the COMETS tab (shows its stats, highlights its path).
+pub fn ViewState.select_comet(mut vs: ViewState, des: str) {
+    if !vs.is_solar() { return }
+    let comets = match vs.solar_comets.clone() { .Some(c) => c, .None => return }
+    let mut_found = false
+    for c in comets.records {
+        if c.des == des { mut_found = true }
+    }
+    if !mut_found { return }
+    if vs.tab != 1u8 {
+        vs.tab = 1u8
+        vs.body = "".clone()
+        vs.reset_pose()
+    }
+    if vs.comet_des == des {
+        vs.comet_des = "".clone()
+    } else {
+        vs.comet_des = des.clone()
+        vs.body = "".clone()
+        vs.reset_pose()
+    }
+    vs.rev += 1u64
+}
+
 /// Select a preset 0..3 (observed/face/edge/close or oblique/face/edge/sun)
 /// and reset the orbit to it.
 pub fn ViewState.select_preset(mut vs: ViewState, preset: u8) {
@@ -241,6 +403,13 @@ pub fn ViewState.select_preset(mut vs: ViewState, preset: u8) {
 
 /// Apply an orbit drag delta in degrees.
 pub fn ViewState.orbit(mut vs: ViewState, dyaw_deg: f64, dpitch_deg: f64) {
+    if vs.is_solar() {
+        let model = match vs.solar.clone() { .Some(m) => m, .None => return }
+        let p = sky.gpu.solar_orbit_apply(vs.solar_pose(), dyaw_deg, dpitch_deg, model.view.max_polar_deg)
+        set_solar_pose(mut vs, p)
+        vs.rev += 1u64
+        return
+    }
     let p = sky.gpu.orbit_apply(vs.pose(), dyaw_deg, dpitch_deg)
     vs.yaw_deg = p.yaw_deg
     vs.pitch_deg = p.pitch_deg
@@ -249,6 +418,13 @@ pub fn ViewState.orbit(mut vs: ViewState, dyaw_deg: f64, dpitch_deg: f64) {
 
 /// Apply a wheel delta (positive = zoom out), clamped per view.
 pub fn ViewState.wheel(mut vs: ViewState, dy: f32) {
+    if vs.is_solar() {
+        let model = match vs.solar.clone() { .Some(m) => m, .None => return }
+        let p = sky.gpu.solar_wheel_apply(vs.solar_pose(), dy.to_f64(), model.view.min_dist, model.view.max_dist)
+        set_solar_pose(mut vs, p)
+        vs.rev += 1u64
+        return
+    }
     let p = sky.gpu.wheel_apply(vs.pose(), dy.to_f64(), vs.is_milky())
     vs.dist = p.dist
     vs.rev += 1u64
@@ -293,6 +469,15 @@ pub fn ViewState.close(mut vs: ViewState) {
     vs.milky = .None
     vs.active_gal = .None
     vs.active_milky = .None
+    vs.solar = .None
+    vs.solar_comets = .None
+    vs.tab = 0u8
+    vs.body = "".clone()
+    vs.comet_des = "".clone()
+    vs.solar_jd = 0.0
+    vs.tx = 0.0
+    vs.ty = 0.0
+    vs.tz = 0.0
     vs.world_labels = Vec.new<sky.gpu.LabelWorld>()
     vs.labels = Vec.new<sky.gpu.ScreenLabel>()
     vs.total = 0u64
@@ -309,7 +494,8 @@ pub fn presets_for(kind: u8) -> Vec<str> {
 
 /// Track or field label for the active view kind.
 pub fn readout_total_label(kind: u8) -> str {
-    if kind == VIEW_KIND_MILKY { "STARS".clone() } else { "POINTS (SAMPLED)".clone() }
+    let _ = kind
+    "POINTS (SAMPLED)".clone()
 }
 pub fn readout_epoch_label(kind: u8) -> str {
     if kind == VIEW_KIND_MILKY { "EPOCH".clone() } else { "MODEL EPOCH".clone() }
@@ -359,6 +545,21 @@ pub fn label_point_in(x: f32, y: f32, b: LabelBox, pad: f32) -> bool {
 /// True when `b` intersects the modal chrome inside the 1098×828 canvas
 /// (title block, close button, info panel, readout, controls).
 pub fn label_chrome_blocked(b: LabelBox, kind: u8) -> bool {
+    if kind == VIEW_KIND_SOLAR {
+        // title block (top-left)
+        if label_box_hit(b, LabelBox.of(14.0, 10.0, 470.0, 168.0), 2.0) { return true }
+        // close button (top-right)
+        if label_box_hit(b, LabelBox.of(1034.0, 8.0, 54.0, 48.0), 2.0) { return true }
+        // bodies & sources panel (right)
+        if label_box_hit(b, LabelBox.of(INFO_PANEL_LEFT, 44.0, 1098.0 - INFO_PANEL_RIGHT - INFO_PANEL_LEFT, 672.0), 2.0) { return true }
+        // scale / readout panel (bottom-left)
+        if label_box_hit(b, LabelBox.of(14.0, 638.0, 312.0, 184.0), 2.0) { return true }
+        // Tabs (bottom centre)
+        if label_box_hit(b, LabelBox.of(420.0, 760.0, 258.0, 62.0), 2.0) { return true }
+        // controls (bottom-right)
+        if label_box_hit(b, LabelBox.of(760.0, 690.0, 334.0, 132.0), 2.0) { return true }
+        return false
+    }
     let title_h = if kind == VIEW_KIND_MILKY { TITLE_CHROME_H_MILKY } else { TITLE_CHROME_H_GALAXY }
     // title block (top-left)
     if label_box_hit(b, LabelBox.of(14.0, 10.0, TITLE_CHROME_W, title_h), 2.0) { return true }

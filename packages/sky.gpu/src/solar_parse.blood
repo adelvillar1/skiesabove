@@ -1,0 +1,311 @@
+/// JSON parsers for `data/gpu/solar_system_model.json` and
+/// `data/assets/comets.json`. Pure: takes file text, uses `std.json.Cursor`.
+namespace sky.gpu
+
+priv fn sp_f64(c: std.json.Cursor, key: str) -> f64 fails { std.json.Bad } {
+    c.field(key)?.as_f64()?
+}
+priv fn sp_u64(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    c.field(key)?.as_u64()?
+}
+priv fn sp_str(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    c.field(key)?.as_str()?
+}
+priv fn sp_bool(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    c.field(key)?.as_bool()?
+}
+priv fn sp_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(x) => .Some(x.as_f64()?),
+        .None => .None
+    }
+}
+priv fn sp_arr2(cur: std.json.Cursor) -> [f64; 2] fails { std.json.Bad } {
+    [cur.index(0u64)?.as_f64()?, cur.index(1u64)?.as_f64()?]
+}
+priv fn sp_arr3(cur: std.json.Cursor) -> [f64; 3] fails { std.json.Bad } {
+    [cur.index(0u64)?.as_f64()?, cur.index(1u64)?.as_f64()?, cur.index(2u64)?.as_f64()?]
+}
+priv fn sp_pair(c: std.json.Cursor, key: str) -> ElemPair fails { std.json.Bad } {
+    let p = sp_arr2(c.field(key)?)?
+    ElemPair { v: p[0], r: p[1] }
+}
+
+priv fn parse_body(c: std.json.Cursor, with_orbit: bool) -> SolarBody fails { std.json.Bad } {
+    let zero = ElemPair { v: 0.0, r: 0.0 }
+    SolarBody {
+        name: sp_str(c, "name")?,
+        kind: sp_str(c, "kind")?,
+        colour: sp_str(c, "colour")?,
+        r_km: sp_f64(c, "R")?,
+        rot_p: sp_f64(c, "rotP")?,
+        orb_p: if with_orbit { sp_f64(c, "orbP")? } else { 0.0 },
+        tilt_deg: sp_f64(c, "tilt")?,
+        a: if with_orbit { sp_pair(c, "a")? } else { zero },
+        e: if with_orbit { sp_pair(c, "e")? } else { zero },
+        inc: if with_orbit { sp_pair(c, "I")? } else { zero },
+        l: if with_orbit { sp_pair(c, "L")? } else { zero },
+        w: if with_orbit { sp_pair(c, "w")? } else { zero },
+        om: if with_orbit { sp_pair(c, "om")? } else { zero },
+        m0_deg: sp_opt_f64(c, "M0deg")?
+    }
+}
+
+priv fn parse_bake_spec(c: std.json.Cursor, default_kind: str) -> SolarBakeSpec fails { std.json.Bad } {
+    let kind = match c.opt_field("kind")? {
+        .Some(x) => x.as_str()?,
+        .None => default_kind
+    }
+    let colour = match c.opt_field("colour")? {
+        .Some(x) => x.as_str()?,
+        .None => "#ffffff".clone()
+    }
+    let with_bump = match c.opt_field("with_bump")? {
+        .Some(x) => x.as_bool()?,
+        .None => false
+    }
+    let craters_map = match c.opt_field("craters_map")? {
+        .Some(x) => x.as_u64()?,
+        .None => 0u64
+    }
+    let craters_bump = match c.opt_field("craters_bump")? {
+        .Some(x) => x.as_u64()?,
+        .None => 0u64
+    }
+    SolarBakeSpec {
+        name: sp_str(c, "name")?,
+        kind: kind,
+        colour: colour,
+        seed: sp_u64(c, "seed")?,
+        w: sp_u64(c, "w")?,
+        h: sp_u64(c, "h")?,
+        with_bump: with_bump,
+        craters_map: craters_map,
+        craters_bump: craters_bump
+    }
+}
+
+priv fn parse_view(root: std.json.Cursor) -> SolarView fails { std.json.Bad } {
+    let v = root.field("view")?
+    let cam = v.field("camera")?
+    let sel = v.field("selection")?
+    let outer = v.field("outer_view")?
+    let st = v.field("stars")?
+    let bl = v.field("belts")?
+    let ring = v.field("saturn_ring")?
+    let sun = v.field("sun")?
+    let earth = v.field("earth")?
+    let co = v.field("comets")?
+    let colours_cur = co.field("colours")?
+    let colours = Vec.with_capacity<str>(10)
+    while true {
+        let nxt = colours_cur.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(x) { colours.push(x.as_str()?) }
+    }
+    let short = co.field("short")?
+    let keys: [str; 10] = ["1P", "2P", "12P", "13P", "46P", "67P", "109P", "C/2023 A3", "C/2024 G3", "C/2025 A6"]
+    let sk = Vec.with_capacity<str>(10)
+    let sn = Vec.with_capacity<str>(10)
+    for k in keys {
+        sk.push(k.clone())
+        sn.push(short.field(k)?.as_str()?)
+    }
+    SolarView {
+        default_eye: sp_arr3(cam.field("default_eye")?)?,
+        fov_deg: sp_f64(cam, "fov_deg")?,
+        near: sp_f64(cam, "near")?,
+        far: sp_f64(cam, "far")?,
+        min_dist: sp_f64(cam, "min_distance")?,
+        max_dist: sp_f64(cam, "max_distance")?,
+        max_polar_deg: sp_f64(cam, "max_polar_deg")?,
+        body_dir: sp_arr3(sel.field("body_dir")?)?,
+        body_size_factor: sp_f64(sel, "body_size_factor")?,
+        body_min_dist: sp_f64(sel, "body_min_dist")?,
+        moon_size_factor: sp_f64(sel, "moon_size_factor")?,
+        moon_min_dist: sp_f64(sel, "moon_min_dist")?,
+        outer_dir: sp_arr3(outer.field("dir")?)?,
+        outer_min_r: sp_f64(outer, "min_R")?,
+        outer_pad: sp_f64(outer, "pad")?,
+        outer_half_fov_deg: sp_f64(outer, "half_fov_deg")?,
+        stars: SolarStarCfg {
+            count: sp_u64(st, "count")?,
+            radius: sp_f64(st, "radius")?,
+            bright_pow: sp_f64(st, "bright_pow")?,
+            size_base: sp_f64(st, "size_base")?,
+            size_span: sp_f64(st, "size_span")?,
+            temp_pow: sp_f64(st, "temp_pow")?,
+            warm: sp_arr3(st.field("warm")?)?,
+            cool: sp_arr3(st.field("cool")?)?,
+            size_unit: sp_f64(st, "size_unit")?,
+            size_min: sp_f64(st, "size_min")?,
+            size_max: sp_f64(st, "size_max")?,
+            intensity: sp_f64(st, "intensity")?
+        },
+        belts: SolarBeltCfg {
+            r_pow: sp_f64(bl, "r_pow")?,
+            size_unit: sp_f64(bl, "size_unit")?,
+            size_min: sp_f64(bl, "size_min")?,
+            size_max: sp_f64(bl, "size_max")?,
+            brightness: sp_f64(bl, "brightness")?,
+            value_base: sp_f64(bl, "value_base")?,
+            value_span: sp_f64(bl, "value_span")?
+        },
+        ring_inner: sp_f64(ring, "inner")?,
+        ring_outer: sp_f64(ring, "outer")?,
+        ring_segments: sp_u64(ring, "segments")?,
+        ring_scale: sp_f64(ring, "scale")?,
+        ring_opacity: sp_f64(ring, "opacity")?,
+        ring_tint: sp_arr3(ring.field("tint")?)?,
+        sun_glow_scale: sp_f64(sun, "glow_scale")?,
+        sun_glow_opacity: sp_f64(sun, "glow_opacity")?,
+        sun_corona_scale: sp_f64(sun, "corona_scale")?,
+        sun_corona_opacity: sp_f64(sun, "corona_opacity")?,
+        clouds_scale: sp_f64(earth, "clouds_scale")?,
+        shadow_scale: sp_f64(earth, "shadow_scale")?,
+        high_scale: sp_f64(earth, "high_scale")?,
+        clouds_opacity: sp_f64(earth, "clouds_opacity")?,
+        shadow_opacity: sp_f64(earth, "shadow_opacity")?,
+        high_opacity: sp_f64(earth, "high_opacity")?,
+        atmo_scale: sp_f64(earth, "atmo_scale")?,
+        comet_marker_colour: sp_str(co, "marker_colour")?,
+        comet_marker_size: sp_f64(co, "marker_size")?,
+        comet_marker_opacity: sp_f64(co, "marker_opacity")?,
+        comet_halo_colour: sp_str(co, "halo_colour")?,
+        comet_halo_size: sp_f64(co, "halo_size")?,
+        comet_halo_opacity: sp_f64(co, "halo_opacity")?,
+        comet_path_opacity: sp_f64(co, "path_opacity")?,
+        comet_path_highlight_opacity: sp_f64(co, "path_highlight_opacity")?,
+        comet_dash: sp_f64(co, "path_dash")?,
+        comet_gap: sp_f64(co, "path_gap")?,
+        comet_colours: colours,
+        comet_short_keys: sk,
+        comet_short_names: sn
+    }
+}
+
+/// Parse `data/gpu/solar_system_model.json`.
+pub fn parse_solar_json(text: str) -> SolarModel fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let constants = root.field("constants")?
+    let sun_c = root.field("sun")?
+    let pre = root.field("prebake")?
+    let sun = parse_body(sun_c, false)?
+    let planets_c = root.field("planets")?
+    let planets = Vec.with_capacity<SolarBody>(8)
+    while true {
+        let nxt = planets_c.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(p) { planets.push(parse_body(p, true)?) }
+    }
+    let pluto = parse_body(root.field("pluto")?, true)?
+    let moons_c = root.field("moons")?
+    let moons = Vec.with_capacity<SolarMoon>(6)
+    while true {
+        let nxt = moons_c.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(m) {
+            moons.push(SolarMoon {
+                name: sp_str(m, "name")?,
+                host: sp_str(m, "host")?,
+                a_km: sp_f64(m, "aKm")?,
+                p_days: sp_f64(m, "P")?,
+                r_km: sp_f64(m, "R")?,
+                colour: sp_str(m, "colour")?
+            })
+        }
+    }
+    let belts_c = root.field("belts")?
+    let belts = Vec.with_capacity<SolarBelt>(2)
+    while true {
+        let nxt = belts_c.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(b) {
+            belts.push(SolarBelt {
+                name: sp_str(b, "name")?,
+                count: sp_u64(b, "count")?,
+                r_min: sp_f64(b, "rMin")?,
+                r_max: sp_f64(b, "rMax")?,
+                thick: sp_f64(b, "thick")?,
+                size_min: sp_f64(b, "sizeMin")?,
+                size_max: sp_f64(b, "sizeMax")?,
+                colour: sp_str(b, "colour")?
+            })
+        }
+    }
+    let bodies_c = pre.field("surfaces")?
+    let bodies = Vec.with_capacity<SolarBakeSpec>(9)
+    while true {
+        let nxt = bodies_c.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(s) { bodies.push(parse_bake_spec(s, "rock")?) }
+    }
+    let moons_b_c = pre.field("moons")?
+    let moons_b = Vec.with_capacity<SolarBakeSpec>(6)
+    while true {
+        let nxt = moons_b_c.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(s) { moons_b.push(parse_bake_spec(s, "rock")?) }
+    }
+    let sun_b = parse_bake_spec(pre.field("sun")?, "sun")?
+    let clouds_b = parse_bake_spec(pre.field("clouds")?, "clouds")?
+    SolarModel {
+        sun_r: sp_f64(constants, "SUN_R")?,
+        au_km: sp_f64(constants, "AU_KM")?,
+        jd_1950: sp_f64(constants, "JD_1950")?,
+        jd_2050: sp_f64(constants, "JD_2050")?,
+        jd_j2000: sp_f64(constants, "JD_J2000")?,
+        k_gauss: sp_f64(constants, "K_GAUSS")?,
+        comet_path_n: sp_u64(constants, "COMET_PATH_N")?,
+        orbit_n: sp_u64(constants, "ORBIT_N")?,
+        base_days_per_sec: sp_f64(constants, "BASE_DAYS_PER_SEC")?,
+        comet_rcap: sp_f64(constants, "COMET_RCAP")?,
+        sun: sun,
+        planets: planets,
+        pluto: pluto,
+        moons: moons,
+        belts: belts,
+        bake_sun: sun_b,
+        bake_bodies: bodies,
+        bake_moons: moons_b,
+        bake_clouds: clouds_b,
+        view: parse_view(root)?
+    }
+}
+
+/// Parse `data/assets/comets.json` (the ten JPL SBDB comet records).
+pub fn parse_solar_comets_json(text: str) -> SolarComets fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(bytes)
+    let records = Vec.with_capacity<CometRecord>(10)
+    while true {
+        let nxt = cur.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(c) {
+            records.push(CometRecord {
+                des: sp_str(c, "des")?,
+                fullname: sp_str(c, "fullname")?,
+                e: sp_f64(c, "e")?,
+                q: sp_f64(c, "q")?,
+                i_deg: sp_f64(c, "i")?,
+                om_deg: sp_f64(c, "om")?,
+                w_deg: sp_f64(c, "w")?,
+                tp_jd: sp_f64(c, "tp")?,
+                epoch_jd: sp_opt_f64(c, "epoch")?
+            })
+        }
+    }
+    SolarComets { records: records }
+}
+
+/// Short display name for a comet (`COMET_SHORT`).
+pub fn comet_short_name(model: SolarModel, des: str) -> str {
+    let n = model.view.comet_short_keys.len()
+    let i = 0u64
+    while i < n {
+        if model.view.comet_short_keys[i] == des { return model.view.comet_short_names[i].clone() }
+        i += 1u64
+    }
+    des.clone()
+}

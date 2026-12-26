@@ -109,7 +109,7 @@ the source. Re-running it produces byte-identical output.
 | --- | ---: | --- |
 | `data/gpu/galaxies.json` | 59391 | `1405d19de592b6fb698870fab5767bb3e655c3b02981b6005856c05c4b1b73ae` |
 | `data/gpu/milkyway_model.json` | 7980 | `7b6e213679ad13fba4a3b7e188a1ccd4ba80d30d75321b65add976a67bbd3311` |
-| `data/gpu/solar_system_model.json` | 15441 | `a4915fcdfee4c42dcb26e61f501b7561246cdebc0212a35f23a26ee828fb3e43` |
+| `data/gpu/solar_system_model.json` | 19135 | `905793d73730d024dd5ac4da2c51d79dd1e5b10d3e41ca4df5b7e0223a1f655b` |
 
 ## Galaxy Atlas (`data/gpu/galaxies.json`)
 
@@ -440,6 +440,23 @@ guidance for W5a:
   `planetR·(1.9 + 0.55·log10(aKm/RpKm))`; moon radius at true ratio to host.
 - Moon angle jitter `(days/P)·TAU + name.charCodeAt(0) % 7`; Earth cloud
   shells spin at rotP×0.93 (shadow) and rotP×0.84 (high deck).
+- View/scene constants (`view` block, verified snippets from
+  `initRenderer`/`setView`/`selectNode`/`outerCameraPosition`/`buildStars`/
+  `buildBelts`/`buildBodies`/`buildSun`): default camera eye (9, 11, 22) at
+  fov 45°, near 0.015, far 3000, OrbitControls distance 0.05–120 and max
+  polar 0.98π; body focus `size·8` (min 0.45) and moon focus `size·9` (min
+  0.03) along normalized (0.55, 0.42, 0.72); outer comet view fits
+  max(13.5, max path world radius)·1.24 into min half-FOV 22.5° along
+  (0.10, 0.66, 0.74); 9,000 star points at R=900; belts 14,000/7,000 with
+  `trng` LCG seed 998244353 (`r = rMin + trng^0.85·(rMax−rMin)`, size
+  clamp(aSize·0.85, 1, 2.3), brightness 0.20); Saturn ring `RingGeometry(
+  1.28, 2.32, 256, 1)` scaled `size·1.02`, opacity 0.9, alpha strip ×
+  `2.6·(1.06, 1.02, 0.95)`; Sun glow `S·3.1` @0.7, corona `S·6.4` @0.44;
+  Earth shells ×1.012 clouds / ×1.006 shadow / ×1.035 high deck / ×1.048
+  atmosphere; comet markers 6.5 px, halo 15 px, ten `COMET_COLOURS` +
+  `COMET_SHORT` preserved verbatim in `view.comets`. Photo maps override
+  the procedural surfaces for Sun + 9 bodies + Moon; procedural bakes stay
+  in use for Pluto, Io, Europa, Ganymede, Callisto, Titan.
 
 ### Prebake inventory — procedural textures baked at boot in-page
 

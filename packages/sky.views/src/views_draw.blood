@@ -38,6 +38,10 @@ pub fn draw_card(mut v: ui.View<sky.hud.Msg>, vs: ViewState, gpu_ready: bool) {
     if !vs.open {
         return
     }
+    if vs.kind == VIEW_KIND_SOLAR {
+        draw_solar_card(mut v, vs, gpu_ready)
+        return
+    }
     let scrim = ui.Color.srgb(0u8, 0u8, 0u8, VIEW_SCRIM_A)
     let stack_st = v.style(ui.Style {
         overlay: true,
@@ -89,7 +93,7 @@ pub fn draw_card(mut v: ui.View<sky.hud.Msg>, vs: ViewState, gpu_ready: bool) {
 
 // ---------------------------------------------------------------- canvas
 
-priv fn draw_canvas(mut v: ui.View<sky.hud.Msg>, vs: ViewState, gpu_ready: bool) {
+pub fn draw_canvas(mut v: ui.View<sky.hud.Msg>, vs: ViewState, gpu_ready: bool) {
     let pressed = vs.dragging
     let canvas_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(4u8, 6u8, 12u8, 1.0)) })
     let loading_st = style_text(mut v, 11.5, ui.FACE_MONO, c_dim())
@@ -104,7 +108,7 @@ priv fn draw_canvas(mut v: ui.View<sky.hud.Msg>, vs: ViewState, gpu_ready: bool)
             let id = gpu3d.image_id(ui.ExternalSlot { raw: VIEW_SLOT_RAW })
             v.image("view_gpu", ui.Size { w: VIEW_W.to_f32(), h: VIEW_H.to_f32() }, id)
         } else {
-            let msg = if vs.error.len() > 0u64 { vs.error.clone() } else if vs.kind == VIEW_KIND_MILKY { "building Milky Way…".clone() } else { "building galaxy scene…".clone() }
+            let msg = if vs.error.len() > 0u64 { vs.error.clone() } else if vs.kind == VIEW_KIND_MILKY { "building Milky Way…".clone() } else if vs.kind == VIEW_KIND_SOLAR { "building Solar System…".clone() } else { "building galaxy scene…".clone() }
             v.text("view_loading", msg, loading_st)
         }
     }
@@ -138,9 +142,11 @@ priv fn place_dot(mut v: ui.View<sky.hud.Msg>, key: str, x: f32, y: f32, w: f32,
     }
 }
 
-priv fn draw_labels(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
-    let dot_dark_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(4u8, 6u8, 11u8, 0.90)), radius: 4.0 })
-    let dot_ink_st = v.style(ui.Style { bg: .Some(c_label_text()), radius: 2.4 })
+pub fn draw_labels(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
+    let dot_dark_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(3u8, 5u8, 9u8, 0.96)), radius: 5.4 })
+    let dot_key_st = v.style(ui.Style { bg: .Some(c_label_text()), radius: 4.2 })
+    let dot_gap_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(5u8, 7u8, 12u8, 1.0)), radius: 3.2 })
+    let dot_ink_st = v.style(ui.Style { bg: .Some(c_label_text()), radius: 2.2 })
     let sun_ring_st = v.style(ui.Style { bg: .Some(c_warm()), radius: 5.0 })
     let sun_inner_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(5u8, 7u8, 12u8, 1.0)), radius: 2.2 })
     let lead_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(238u8, 234u8, 224u8, 0.62)), radius: 0.6 })
@@ -159,8 +165,16 @@ priv fn draw_labels(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
         radius: 5.0,
         pad: ui.Insets.xy(6.0, 4.0)
     })
+    let pill_comet_st = v.style(ui.Style {
+        bg: .Some(c_pill_bg()),
+        border_w: 1.0,
+        border: .Some(c_accent_a(0.62)),
+        radius: 5.0,
+        pad: ui.Insets.xy(6.0, 4.0)
+    })
     let ink_st = style_text(mut v, 11.2, ui.FACE_MEDIUM, c_label_text())
     let sun_st = style_text(mut v, 11.2, ui.FACE_SEMIBOLD, c_warm())
+    let comet_st = style_text(mut v, 11.2, ui.FACE_MEDIUM, c_accent())
     let n = vs.labels.len()
     let i = 0u64
     while i < n {
@@ -174,24 +188,32 @@ priv fn draw_labels(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
         let ty = box.y + box.h - 1.5
         let lst = if is_sun { lead_sun_st } else { lead_st }
         let k = 0u64
-        while k < 4u64 {
-            let t = (k.to_f32() + 0.5) / 4.0
+        while k < 6u64 {
+            let t = (k.to_f32() + 0.5) / 6.0
             let px = sx + (tx - sx) * t
             let py = sy + (ty - sy) * t
             place_dot(mut v, "view_lbl_${i}_ld_${k}", px - 0.75, py - 0.75, 1.5, 1.5, lst)
             k += 1u64
         }
-        // anchor dot (Sun gets a ring marker)
-        place_dot(mut v, "view_lbl_${i}_dot_bg", l.x - 4.2, l.y - 4.2, 8.4, 8.4, dot_dark_st)
+        // anchor marker: dark halo + light keyline ring + dark gap + ink dot
+        // (keeps the anchor legible over bright cores/limbs).
+        place_dot(mut v, "view_lbl_${i}_dot_bg", l.x - 5.4, l.y - 5.4, 10.8, 10.8, dot_dark_st)
         if is_sun {
             place_dot(mut v, "view_lbl_${i}_dot_ring", l.x - 4.8, l.y - 4.8, 9.6, 9.6, sun_ring_st)
             place_dot(mut v, "view_lbl_${i}_dot_in", l.x - 2.2, l.y - 2.2, 4.4, 4.4, sun_inner_st)
         } else {
-            place_dot(mut v, "view_lbl_${i}_dot", l.x - 2.4, l.y - 2.4, 4.8, 4.8, dot_ink_st)
+            place_dot(mut v, "view_lbl_${i}_dot_key", l.x - 4.2, l.y - 4.2, 8.4, 8.4, dot_key_st)
+            place_dot(mut v, "view_lbl_${i}_dot_gap", l.x - 3.2, l.y - 3.2, 6.4, 6.4, dot_gap_st)
+            place_dot(mut v, "view_lbl_${i}_dot", l.x - 2.1, l.y - 2.1, 4.2, 4.2, dot_ink_st)
         }
         // pill offset from the anchor (up-right or up-left near chrome)
-        let pst = if is_sun { pill_sun_st } else { pill_st }
-        let tst = if is_sun { sun_st } else { ink_st }
+        let is_comet = l.cls == "comet"
+        let mut_pst = pill_st
+        let mut_tst = ink_st
+        if is_sun { mut_pst = pill_sun_st; mut_tst = sun_st }
+        if is_comet { mut_pst = pill_comet_st; mut_tst = comet_st }
+        let pst = mut_pst
+        let tst = mut_tst
         v.col("view_lbl_${i}", ui.Box {
             w: .Fill,
             h: .Fill,
@@ -319,9 +341,9 @@ priv fn info_row(
     kst: ui.StyleId, vst: ui.StyleId, sst: ui.StyleId
 ) {
     v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Start }) { mut v =>
-        v.text_box("k", k, .Fixed { pt: 100.0 }, .Hug, kst)
+        v.text_box("k", k, .Fixed { pt: 86.0 }, .Hug, kst)
         v.text_box("v", val, .Fill, .Hug, vst)
-        v.text_box("s", src, .Fixed { pt: 80.0 }, .Hug, sst)
+        v.text_box("s", src, .Fixed { pt: 70.0 }, .Hug, sst)
     }
 }
 
@@ -329,10 +351,10 @@ priv fn draw_info_panel(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
     let panel_st = style_panel(mut v)
     let hdr_st = style_text(mut v, 10.4, ui.FACE_MONO, c_accent())
     let sec_st = style_text(mut v, 9.4, ui.FACE_MONO, c_warm())
-    let kst = style_text(mut v, 10.8, ui.FACE_REGULAR, c_ink())
-    let vst = style_text(mut v, 10.0, ui.FACE_MONO, c_ink())
-    let sst = style_text(mut v, 9.0, ui.FACE_MONO, c_dim())
-    let adopted_st = style_text(mut v, 9.0, ui.FACE_MONO, c_warm())
+    let kst = style_text(mut v, 10.6, ui.FACE_REGULAR, c_ink())
+    let vst = style_text(mut v, 9.8, ui.FACE_MONO, c_ink())
+    let sst = style_text(mut v, 8.8, ui.FACE_MONO, c_dim())
+    let adopted_st = style_text(mut v, 8.8, ui.FACE_MONO, c_warm())
     let note_st = style_text(mut v, 11.4, ui.FACE_REGULAR, c_text_dim())
     let src_st = style_text(mut v, 10.2, ui.FACE_REGULAR, c_dim())
     let unit_st = style_text(mut v, 9.6, ui.FACE_MONO, c_dim())

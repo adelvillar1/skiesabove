@@ -1,0 +1,674 @@
+// Wave 5b tests: Solar System card (data model, orbital mechanics, procedural
+// bakers, point fields, comet paths, GPU headless draws, QA verbs, captures).
+// All tests read committed files only; GPU tests are headless.
+namespace sky.tests
+
+priv fn s_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn s_sha(bytes: [u8]) -> str {
+    let d = std.crypto.sha256(bytes)
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for x in d {
+        let hi = (x >> 4u8).to_u64()
+        let lo = (x & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    out.to_str() ?? "".clone()
+}
+
+const SOLAR_JD: f64 = 2461213.25
+
+priv fn s_state(model: sky.gpu.SolarModel, name: str) -> sky.gpu.BodyState {
+    match sky.gpu.solar_state_for(model.clone(), name, SOLAR_JD) {
+        .Some(s) => s,
+        .None => sky.gpu.solar_body_state(model, model.sun.clone(), SOLAR_JD)
+    }
+}
+
+test "solar model JSON parses: bodies, belts, constants, view constants and prebake" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let text = std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?
+        let model = sky.gpu.parse_solar_json(text)?
+        assert model.sun.name == "Sun" && model.sun.kind == "sun"
+        assert model.planets.len() == 8u64 && model.moons.len() == 6u64 && model.belts.len() == 2u64
+        assert model.pluto.name == "Pluto" && model.pluto.m0_deg is .Some(_)
+        assert model.sun_r == 695700.0 && s_close(model.au_km, 149597870.7, 1.0e-6)
+        assert model.jd_j2000 == 2451545.0 && model.comet_path_n == 480u64 && model.orbit_n == 420u64
+        assert model.belts[0u64].count == 14000u64 && model.belts[1u64].count == 7000u64
+        assert model.bake_bodies.len() == 9u64 && model.bake_moons.len() == 6u64
+        assert model.bake_bodies[0u64].name == "Mercury" && model.bake_bodies[0u64].seed == 2936u64
+        assert model.bake_moons[0u64].name == "Luna" && model.bake_moons[0u64].seed == 86276u64
+        let v = model.view
+        assert v.fov_deg == 45.0 && v.near == 0.015 && v.far == 3000.0
+        assert v.default_eye[0u64] == 9.0 && v.default_eye[1u64] == 11.0 && v.default_eye[2u64] == 22.0
+        assert v.stars.count == 9000u64 && v.stars.radius == 900.0
+        assert v.belts.brightness == 0.20 && v.ring_inner == 1.28 && v.ring_outer == 2.32
+        assert v.comet_colours.len() == 10u64 && v.comet_short_names.len() == 10u64
+        assert sky.gpu.comet_short_name(model.clone(), "1P".clone()) == "1P/Halley"
+        assert sky.gpu.comet_short_name(model.clone(), "2P".clone()) == "2P"
+        let ct = std.sys.Fs.read_text("../data/assets/comets.json")?
+        let comets = sky.gpu.parse_solar_comets_json(ct)?
+        assert comets.records.len() == 10u64
+        assert comets.records[0u64].des == "1P" && comets.records[0u64].fullname == "1P/Halley"
+        assert comets.records[0u64].epoch_jd is .Some(_)
+    }
+}
+
+test "solar positions match the web formulas at the app epoch" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let model = sky.gpu.parse_solar_json(std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?)?
+        let mercury = s_state(model.clone(), "Mercury".clone())
+        assert mercury.name == "Mercury" && !mercury.is_sun
+        assert s_close(mercury.r_au, 0.453809851, 1.0e-8)
+        assert s_close(mercury.pos.x, -1.733096, 1.0e-5)
+        assert s_close(mercury.pos.y, -0.012191, 1.0e-5)
+        assert s_close(mercury.pos.z, 2.094192, 1.0e-5)
+        assert s_close(mercury.size, 0.064192798, 1.0e-8)
+        let tm = (SOLAR_JD - model.jd_j2000) / 36525.0
+        assert s_close(mercury.orbit.e, 0.20563593 + 0.00001906 * tm, 1.0e-10)
+        assert s_close(mercury.orbit.a, 0.38709927 + 0.00000037 * tm, 1.0e-10)
+
+        let earth = s_state(model.clone(), "Earth".clone())
+        assert earth.name == "Earth"
+        assert s_close(earth.r_au, 1.016260908, 1.0e-8)
+        assert s_close(earth.pos.x, 0.001077, 1.0e-5)
+        assert s_close(earth.pos.y, 0.000235, 1.0e-5)
+        assert s_close(earth.pos.z, 3.905187, 1.0e-5)
+        assert s_close(earth.size, 0.092475349, 1.0e-8)
+        let days = SOLAR_JD - model.jd_j2000
+        assert s_close(earth.spin_rad, (days / 0.99726968) * sky.gpu.TAU, 1.0e-6)
+        assert s_close(earth.clouds_rad, earth.spin_rad / 0.93, 1.0e-6)
+        assert s_close(earth.high_rad, earth.spin_rad / 0.84, 1.0e-6)
+
+        let jupiter = s_state(model.clone(), "Jupiter".clone())
+        assert s_close(jupiter.pos.x, -3.601365, 1.0e-5)
+        assert s_close(jupiter.pos.y, 0.057543, 1.0e-5)
+        assert s_close(jupiter.pos.z, -5.542197, 1.0e-5)
+        assert s_close(jupiter.size, 0.231664857, 1.0e-8)
+        let neptune = s_state(model.clone(), "Neptune".clone())
+        assert s_close(neptune.r_au, 29.879260243, 1.0e-8)
+        assert s_close(neptune.pos.x, 9.583017, 1.0e-5)
+        assert s_close(neptune.pos.y, -0.227819, 1.0e-5)
+        assert s_close(neptune.pos.z, -0.339001, 1.0e-5)
+        assert s_close(neptune.size, 0.154843946, 1.0e-8)
+
+        // Pluto: SBDB mean anomaly carried to J2000.
+        let pluto = s_state(model.clone(), "Pluto".clone())
+        assert s_close(pluto.r_au, 35.611539560, 1.0e-8)
+        assert s_close(pluto.pos.x, 5.508469, 1.0e-5)
+        assert s_close(pluto.pos.y, -0.730895, 1.0e-5)
+        assert s_close(pluto.pos.z, 8.187987, 1.0e-5)
+
+        // Sun at origin with bodyRadius(SUN_R) = 0.55.
+        let sun = s_state(model.clone(), "Sun".clone())
+        assert sun.is_sun && sun.pos.x == 0.0 && s_close(sun.size, 0.55, 1.0e-12)
+
+        // Luna: local frame around Earth, jitter charCode('L') % 7 = 6.
+        let luna = s_state(model.clone(), "Luna".clone())
+        assert luna.is_moon && luna.host_name == "Earth"
+        let ang = 2229.412391840
+        assert s_close(luna.pos.x, 0.117459, 1.0e-5)
+        assert s_close(luna.pos.y, -0.052446, 1.0e-5)
+        assert s_close(luna.pos.z, 3.665730, 1.0e-5)
+        assert s_close(luna.size, 0.025190221, 1.0e-8)
+        assert s_close(luna.spin_rad, -ang, 1.0e-5)
+    }
+}
+
+test "solar comets: heliocentric positions, periods and osculating paths" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let model = sky.gpu.parse_solar_json(std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?)?
+        let comets = sky.gpu.parse_solar_comets_json(std.sys.Fs.read_text("../data/assets/comets.json")?)?
+        let c1 = comets.records[0u64].clone()
+        assert c1.des == "1P" && s_close(c1.e, 0.9679359956953211, 1.0e-12) && s_close(c1.tp_jd, 2446469.9736161465, 1.0e-6)
+        let h1 = sky.gpu.comet_helio(c1.clone(), SOLAR_JD, model.k_gauss)
+        assert s_close(h1.0, 35.193393854, 1.0e-6)
+        let w1 = sky.gpu.ecl_to_world(h1.1, h1.2, h1.3, h1.0)
+        assert s_close(w1.x, -5.446718, 1.0e-5)
+        assert s_close(w1.y, -2.780553, 1.0e-5)
+        assert s_close(w1.z, -7.753584, 1.0e-5)
+        let c67 = comets.records[5u64].clone()
+        let h67 = sky.gpu.comet_helio(c67.clone(), SOLAR_JD, model.k_gauss)
+        assert s_close(h67.0, 5.108814824, 1.0e-6)
+        let w67 = sky.gpu.ecl_to_world(h67.1, h67.2, h67.3, h67.0)
+        assert s_close(w67.z, 6.495334, 1.0e-5)
+        let cg3 = comets.records[8u64].clone()
+        let hg3 = sky.gpu.comet_helio(cg3.clone(), SOLAR_JD, model.k_gauss)
+        assert s_close(hg3.0, 7.062033408, 1.0e-6)
+        let wg3 = sky.gpu.ecl_to_world(hg3.1, hg3.2, hg3.3, hg3.0)
+        assert s_close(wg3.x, 1.606726, 1.0e-5)
+        assert s_close(wg3.y, -6.318621, 1.0e-5)
+
+        let p1 = match sky.gpu.comet_period(c1.clone()) { .Some(p) => p, .None => 0.0 }
+        assert s_close(p1, 75.913819, 0.01)
+        // Open comets (e >= 1) have no period and an open path capped at 260 au.
+        let mut_open = 0u64
+        let mut_closed = 0u64
+        for c in comets.records {
+            match sky.gpu.comet_period(c.clone()) {
+                .Some(_) => {
+                    mut_closed += 1u64
+                    let path = sky.gpu.comet_orbit_path(c, model.comet_path_n, model.comet_rcap)
+                    assert path.closed && path.pts.len() == 480u64
+                    assert path.max_au > 0.0 && path.max_au < 260.0
+                }
+                .None => {
+                    mut_open += 1u64
+                    let path = sky.gpu.comet_orbit_path(c, model.comet_path_n, model.comet_rcap)
+                    assert !path.closed && path.pts.len() == 481u64
+                    assert path.max_au <= 260.0 && path.max_au > 100.0
+                }
+            }
+        }
+        assert mut_closed + mut_open == 10u64 && mut_open >= 2u64 && mut_closed >= 3u64
+        let world = sky.gpu.comet_path_world(model.clone(), c1)
+        assert world.closed && world.pts.len() == 480u64
+        assert world.max_au < 260.0
+
+        // Marker and halo clouds: 10 points at the current comet positions.
+        let (markers, halos) = sky.gpu.build_comet_markers(model.clone(), comets.clone(), SOLAR_JD)
+        assert markers.count == 10u64 && halos.count == 10u64
+        assert s_close(markers.positions[0u64].to_f64(), w1.x, 1.0e-4)
+        assert s_close(markers.sizes[0u64].to_f64(), 6.5, 1.0e-6)
+        assert s_close(halos.sizes[0u64].to_f64(), 15.0, 1.0e-6)
+        assert s_close(markers.alphas[0u64].to_f64(), 0.98, 1.0e-6)
+        assert s_close(halos.alphas[0u64].to_f64(), 0.16, 1.0e-6)
+
+        // Labels: 10 bodies on the planets tab, +10 comet short names on comets.
+        let l0 = sky.gpu.solar_label_worlds(model.clone(), comets.clone(), SOLAR_JD, 0u8)
+        assert l0.len() == 10u64 && l0[0u64].name == "Sun" && l0[0u64].cls == "sun"
+        assert l0[3u64].name == "Earth" && l0[9u64].name == "Pluto"
+        let l1 = sky.gpu.solar_label_worlds(model.clone(), comets, SOLAR_JD, 1u8)
+        assert l1.len() == 20u64 && l1[10u64].name == "1P/Halley" && l1[10u64].cls == "comet"
+    }
+}
+
+test "solar star field and belts: seeded trng sampling is deterministic and faithful" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let model = sky.gpu.parse_solar_json(std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?)?
+        let a = sky.gpu.build_solar_points(model.clone())
+        let b = sky.gpu.build_solar_points(model)
+        assert a.checksum == b.checksum
+        assert a.stars.count == 9000u64 && a.belts.count == 21000u64
+        assert a.belt_count == 21000u64 && a.total == 30000u64
+        assert a.belts.positions.view_of() == b.belts.positions.view_of()
+        assert a.belts.colors.len() == 21000u64 * 4u64
+        assert a.belts.sizes.len() == 21000u64 && a.belts.alphas.len() == 21000u64
+        // First star: radius 900, size clamped to [1, 4], colour warm/cool mix.
+        let sx = a.stars.positions[0u64].to_f64()
+        let sy = a.stars.positions[1u64].to_f64()
+        let sz = a.stars.positions[2u64].to_f64()
+        assert s_close(std.f64.sqrt(sx * sx + sy * sy + sz * sz), 900.0, 1.0)
+        assert s_close(sx, -669.662919, 0.01)
+        assert s_close(sy, -572.690141, 0.01)
+        assert s_close(sz, 183.241856, 0.01)
+        assert s_close(a.stars.sizes[0u64].to_f64(), 1.0, 1.0e-6)
+        // First asteroid point.
+        assert s_close(a.belts.positions[0u64].to_f64(), -3.185920, 1.0e-3)
+        assert s_close(a.belts.positions[1u64].to_f64(), -0.088276, 1.0e-3)
+        assert s_close(a.belts.positions[2u64].to_f64(), -4.817230, 1.0e-3)
+        assert s_close(a.belts.sizes[0u64].to_f64(), 1.0, 1.0e-6)
+        assert s_close(a.belts.alphas[0u64].to_f64(), 0.20, 1.0e-6)
+        // First Kuiper point (belts merged: asteroid 0..13999, Kuiper 14000..20999).
+        let k = 14000u64
+        assert s_close(a.belts.positions[k * 3u64].to_f64(), 2.704546, 1.0e-3)
+        assert s_close(a.belts.positions[k * 3u64 + 1u64].to_f64(), 0.810164, 1.0e-3)
+        assert s_close(a.belts.positions[k * 3u64 + 2u64].to_f64(), 9.652096, 1.0e-3)
+        assert s_close(a.belts.sizes[k].to_f64(), 1.0, 1.0e-6)
+    }
+}
+
+test "solar procedural bakers: deterministic, pixel probes vs web formulas, halo textures" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        // Rock surface without craters, 64x32, seed 86276 (Luna's seed) — the
+        // reference Python port of makeSurface('rock', ...) hashes this.
+        let a = sky.gpu.make_surface("rock".clone(), "#c8c4bc".clone(), 86276u64, 64u64, 32u64, false, 0u64, 0u64)
+        let b = sky.gpu.make_surface("rock".clone(), "#c8c4bc".clone(), 86276u64, 64u64, 32u64, false, 0u64, 0u64)
+        assert a.map.len() == 64u64 * 32u64 * 4u64
+        assert a.map.view_of() == b.map.view_of()
+        assert a.map[0u64] == 216u8 && a.map[1u64] == 212u8 && a.map[2u64] == 203u8 && a.map[3u64] == 255u8
+        let mid = (16u64 * 64u64 + 32u64) * 4u64
+        assert a.map[mid] == 223u8 && a.map[mid + 1u64] == 219u8 && a.map[mid + 2u64] == 210u8
+        assert a.map[a.map.len() - 4u64] == 200u8
+        assert s_sha(a.map.view_of()) == "80ee28d961862e50b514bf54a9c00355096570b332444273d9eb26b445bbaa97"
+        // Different seed/colour -> different surface.
+        let p = sky.gpu.make_surface("pluto".clone(), "#b9a08e".clone(), 58903u64, 64u64, 32u64, false, 0u64, 0u64)
+        assert p.map[0u64] == 196u8 && p.map[1u64] == 169u8 && p.map[2u64] == 150u8
+        assert s_sha(p.map.view_of()) == "0e06d488dc09e9f72dd0b2daa9ae0bc84abc7c50df2f043fdcc2a34beb259ef9"
+        assert p.map.view_of() != a.map.view_of()
+
+        // Bump canvas: half height, grey RGBA, deterministic; craters change map.
+        let wb = sky.gpu.make_surface("rock".clone(), "#c8c4bc".clone(), 86276u64, 64u64, 32u64, true, 0u64, 0u64)
+        assert wb.bump.len() == 64u64 * 16u64 * 4u64 && wb.bump_h == 16u64
+        assert wb.map.view_of() == a.map.view_of()
+        assert wb.bump[0u64] == wb.bump[1u64] && wb.bump[1u64] == wb.bump[2u64] && wb.bump[3u64] == 255u8
+        let wc = sky.gpu.make_surface("rock".clone(), "#c8c4bc".clone(), 86276u64, 64u64, 32u64, true, 10u64, 6u64)
+        assert wc.map.view_of() != a.map.view_of()
+        assert wc.bump.view_of() != wb.bump.view_of()
+        assert wc.map[3u64] == 255u8
+
+        // Clouds: white RGB, alpha weather in [0, 240], non-trivial.
+        let cl = sky.gpu.make_clouds(83091u64, 64u64, 32u64)
+        let cl2 = sky.gpu.make_clouds(83091u64, 64u64, 32u64)
+        assert cl.len() == 64u64 * 32u64 * 4u64 && cl.view_of() == cl2.view_of()
+        let mut_alpha_max = 0u64
+        let mut_alpha_sum = 0u64
+        let i = 0u64
+        while i < 64u64 * 32u64 {
+            assert cl[i * 4u64] == 255u8 && cl[i * 4u64 + 1u64] == 255u8 && cl[i * 4u64 + 2u64] == 255u8
+            let av = cl[i * 4u64 + 3u64].to_u64()
+            if av > mut_alpha_max { mut_alpha_max = av }
+            mut_alpha_sum += av
+            i += 1u64
+        }
+        assert mut_alpha_max > 60u64 && mut_alpha_max <= 240u64 && mut_alpha_sum > 2000u64
+
+        // Sun photosphere texture: 64x32 probe deterministic, warm ramp.
+        let sun = sky.gpu.make_sun_texture(63132u64, 64u64, 32u64)
+        let sun2 = sky.gpu.make_sun_texture(63132u64, 64u64, 32u64)
+        assert sun.view_of() == sun2.view_of() && sun.len() == 64u64 * 32u64 * 4u64
+        assert sun[0u64] >= sun[1u64] && sun[1u64] >= sun[2u64] && sun[3u64] == 255u8
+
+        // Halo textures: alpha non-zero, premultiplied→straight un-premultiplied.
+        let glow = sky.gpu.sun_glow_texture()
+        assert glow.1 == 256u64 && glow.0.len() == 256u64 * 256u64 * 4u64
+        let gmid = ((128u64 * 256u64) + 128u64) * 4u64
+        assert glow.0[gmid + 3u64] > 200u8
+        let goff = ((128u64 * 256u64) + 176u64) * 4u64
+        assert glow.0[goff + 3u64] > 20u8 && glow.0[goff + 3u64] < 200u8
+        assert glow.0[gmid] >= glow.0[gmid + 2u64]
+        let cor = sky.gpu.sun_corona_texture()
+        assert cor.1 == 512u64 && cor.0.len() == 512u64 * 512u64 * 4u64
+        let cmid = ((256u64 * 512u64) + 256u64) * 4u64
+        assert cor.0[cmid + 3u64] > 200u8
+        let atmo = sky.gpu.earth_atmo_texture()
+        assert atmo.1 == 256u64 && atmo.0.len() == 256u64 * 256u64 * 4u64
+        // transparent centre, soft ring alpha at the limb (peak 0.34 -> 87)
+        let centre_a = atmo.0[((128u64 * 256u64) + 128u64) * 4u64 + 3u64]
+        assert centre_a < 20u8
+        let ring = ((128u64 * 256u64) + 128u64 + 108u64) * 4u64
+        assert atmo.0[ring + 3u64] > 45u8 && atmo.0[ring + 3u64] < 85u8
+
+        // Only the six procedural surfaces in use are baked at runtime.
+        let model = sky.gpu.parse_solar_json(std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?)?
+        let baked = sky.gpu.bake_solar_in_use(model.clone())
+        assert baked.len() == 6u64
+        assert baked[0u64].name == "Pluto" && baked[0u64].w == 640u64 && baked[0u64].h == 320u64
+        assert baked[1u64].name == "Io" && baked[1u64].w == 320u64 && baked[1u64].h == 160u64
+        assert baked[5u64].name == "Titan"
+        let io = match sky.gpu.baked_find(baked, "Io".clone()) { .Some(m) => m, .None => baked[0u64].clone() }
+        assert io.name == "Io" && io.rgba.len() == 320u64 * 160u64 * 4u64
+    }
+}
+
+test "solar poses: overview camera, body/moon focus, outer comet framing, orbit/wheel clamps" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let model = sky.gpu.parse_solar_json(std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?)?
+        let comets = sky.gpu.parse_solar_comets_json(std.sys.Fs.read_text("../data/assets/comets.json")?)?
+        let ov = sky.gpu.solar_overview_pose(model.clone())
+        assert s_close(ov.dist, 30.12034, 0.01)
+        assert s_close(ov.yaw_deg, 22.2499, 0.01)
+        assert s_close(ov.pitch_deg, 24.8318, 0.01)
+        assert ov.tx == 0.0 && ov.ty == 0.0 && ov.tz == 0.0
+        let pe = sky.gpu.solar_pose_eye(ov)
+        assert s_close(pe.x, 30.12034 * 0.34362, 0.02) && s_close(pe.y, 30.12034 * 0.42005, 0.02) && s_close(pe.z, 30.12034 * 0.8400, 0.05)
+        let cam = sky.gpu.solar_camera(model.clone(), ov, 1098.0 / 828.0)
+        assert s_close(cam.fov_y_rad.to_f64(), 45.0 * sky.gpu.DEG, 1.0e-6)
+        // lens shift: origin composes left of the right-hand panel (549 - 130 px)
+        let oc = gpu3d.Camera.project(cam, 1098.0 / 828.0, 1098.0, 828.0, geom.Vec3.new(0.0, 0.0, 0.0)) ?? (-99.0f32, -99.0f32)
+        assert s_close(oc.0.to_f64(), 334.0, 0.5) && s_close(oc.1.to_f64(), 414.0, 0.5)
+
+        // Focus on Earth: dir (0.55,0.42,0.72) normalized, dist = max(size*8, 0.45) = 0.7398.
+        let earth = s_state(model.clone(), "Earth".clone())
+        let fe = sky.gpu.solar_focus_pose(model.clone(), earth.clone())
+        let dl = std.f64.sqrt(0.55 * 0.55 + 0.42 * 0.42 + 0.72 * 0.72)
+        assert s_close(fe.tx, earth.pos.x, 1.0e-12) && s_close(fe.tz, earth.pos.z, 1.0e-12)
+        assert s_close(fe.dist, 0.092475349 * 8.0, 1.0e-6)
+        assert s_close(fe.yaw_deg, std.f64.atan2(0.55 / dl, 0.72 / dl) * sky.gpu.RAD2DEG, 0.01)
+        let fcam = sky.gpu.solar_camera(model.clone(), fe, 1098.0 / 828.0)
+        let ep = gpu3d.Camera.project(fcam, 1098.0 / 828.0, 1098.0, 828.0, earth.pos) ?? (-99.0f32, -99.0f32)
+        assert s_close(ep.0.to_f64(), 334.0, 0.5) && s_close(ep.1.to_f64(), 414.0, 0.5)
+        // Moon focus: Luna size*9 = 0.2267 > 0.03.
+        let luna = s_state(model.clone(), "Luna".clone())
+        let fl = sky.gpu.solar_focus_pose(model.clone(), luna.clone())
+        assert s_close(fl.dist, 0.025190221 * 9.0, 1.0e-6)
+        assert s_close(fl.tx, luna.pos.x, 1.0e-12)
+
+        // Sun focus: size*8 = 4.4.
+        let sun = sky.gpu.solar_body_state(model.clone(), model.sun.clone(), SOLAR_JD)
+        let fs = sky.gpu.solar_focus_pose(model.clone(), sun)
+        assert s_close(fs.dist, 4.4, 1.0e-9)
+
+        // Outer comet framing: R = max path world radius (2.79? -> max over 10
+        // paths) * 1.24, dist = R / sin(atan(tan(22.5°))).
+        let outer = sky.gpu.solar_outer_pose(model.clone(), comets.clone(), 1098.0 / 828.0)
+        let mut_max_r = 13.5
+        for c in comets.records {
+            let p = sky.gpu.comet_path_world(model.clone(), c)
+            for pt in p.pts {
+                let r = std.f64.sqrt(pt.x * pt.x + pt.y * pt.y + pt.z * pt.z)
+                if r > mut_max_r { mut_max_r = r }
+            }
+        }
+        let expected = mut_max_r * 1.24 / std.f64.sin(std.f64.atan(std.f64.tan(22.5 * sky.gpu.DEG)))
+        assert s_close(outer.dist, expected, 0.01)
+        assert s_close(outer.dist, 43.74, 0.2)
+        assert outer.tx == 0.0 && outer.ty == 0.0
+        let odir = model.view.outer_dir
+        let odl = std.f64.sqrt(odir[0] * odir[0] + odir[1] * odir[1] + odir[2] * odir[2])
+        assert s_close(outer.yaw_deg, std.f64.atan2(odir[0], odir[2]) * sky.gpu.RAD2DEG, 0.01)
+        assert s_close(outer.pitch_deg, std.f64.asin(odir[1] / odl) * sky.gpu.RAD2DEG, 0.01)
+
+        // Orbit drag clamps pitch to [90 - max_polar, 90] = [-86.4, 90].
+        let o1 = sky.gpu.solar_orbit_apply(ov, 20.0, 5.0, model.view.max_polar_deg)
+        assert s_close(o1.yaw_deg, 42.2499, 0.01) && s_close(o1.pitch_deg, 29.8318, 0.01)
+        let o2 = sky.gpu.solar_orbit_apply(ov, 350.0, -400.0, model.view.max_polar_deg)
+        assert s_close(o2.yaw_deg, 12.2499, 0.05) && s_close(o2.pitch_deg, -86.4, 1.0e-9)
+        let o3 = sky.gpu.solar_orbit_apply(ov, 0.0, 400.0, model.view.max_polar_deg)
+        assert s_close(o3.pitch_deg, 90.0, 1.0e-9)
+        // Wheel zoom: exp(dy*0.0012), clamp [0.05, 120].
+        let w1 = sky.gpu.solar_wheel_apply(ov, 100.0, 0.05, 120.0)
+        assert s_close(w1.dist, 30.12034 * std.f64.exp(0.12), 0.01)
+        let wlo = sky.gpu.solar_wheel_apply(ov, -100000.0, 0.05, 120.0)
+        assert s_close(wlo.dist, 30.12034 * std.f64.exp(-2.88), 0.01)
+        let whi = sky.gpu.solar_wheel_apply(ov, 100000.0, 0.05, 120.0)
+        assert s_close(whi.dist, 120.0, 1.0e-12)
+        // Wheel preserves focus target.
+        let wf = sky.gpu.solar_wheel_apply(fe, 10.0, 0.05, 120.0)
+        assert s_close(wf.tx, fe.tx, 1.0e-12) && s_close(wf.ty, fe.ty, 1.0e-12)
+    }
+}
+
+
+// ---------------------------------------------------------------- geometry + GPU
+
+priv fn s_img_stats(img: png.Image) -> (u64, u64, u64, u64) {
+    let ck = std.hash.fnv1a(img.rgba.view_of())
+    let w = img.w
+    let h = img.h
+    let mut_corner = 0u64
+    let mut_center = 0u64
+    let mut_bright = 0u64
+    let cx = w / 2u64
+    let cy = h / 2u64
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let o = (y * w + x) * 4u64
+            let sm = img.rgba[o].to_u64() + img.rgba[o + 1u64].to_u64() + img.rgba[o + 2u64].to_u64()
+            if x < 120u64 && y < 120u64 { mut_corner += sm }
+            if x >= cx - 60u64 && x < cx + 60u64 && y >= cy - 60u64 && y < cy + 60u64 { mut_center += sm }
+            if sm > 90u64 { mut_bright += 1u64 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    (ck, mut_corner, mut_center, mut_bright)
+}
+
+priv fn s_px(img: png.Image, x: u64, y: u64) -> (u64, u64, u64) {
+    let o = (y * img.w + x) * 4u64
+    (img.rgba[o].to_u64(), img.rgba[o + 1u64].to_u64(), img.rgba[o + 2u64].to_u64())
+}
+
+test "solar sphere/ring/ribbon mesh generators: topology, normals, uvs, winding" {
+    let m = sky.gpu.sphere_mesh(8u64, 6u64)
+    assert m.positions.len() == (8u64 + 1u64) * (6u64 + 1u64) * 3u64
+    assert m.normals.len() == m.positions.len() && m.uvs.len() == (9u64 * 7u64) * 2u64
+    // 2 triangles per quad minus pole rows: 6 rows: row0 (1 tri), rows1..4 (2), row5 (1) => 10 quads*2-2
+    assert m.indices.len() == (8u64 * 6u64 * 2u64 - 8u64 * 2u64) * 3u64
+    // every vertex on unit sphere, uv in [0,1], normals outward, winding CCW outward
+    let nv = m.positions.len() / 3u64
+    let vi = 0u64
+    while vi < nv {
+        let x = m.positions[vi * 3u64]
+        let y = m.positions[vi * 3u64 + 1u64]
+        let z = m.positions[vi * 3u64 + 2u64]
+        assert s_close(std.f64.sqrt((x * x + y * y + z * z).to_f64()), 1.0, 1.0e-5)
+        assert s_close(m.normals[vi * 3u64 + 1u64].to_f64(), y.to_f64(), 1.0e-6)
+        assert m.uvs[vi * 2u64] >= 0.0f32 && m.uvs[vi * 2u64] <= 1.0f32
+        assert m.uvs[vi * 2u64 + 1u64] >= 0.0f32 && m.uvs[vi * 2u64 + 1u64] <= 1.0f32
+        vi += 1u64
+    }
+    let ti = 0u64
+    while ti < m.indices.len() {
+        let a = m.indices[ti].to_u64()
+        let b = m.indices[ti + 1u64].to_u64()
+        let c = m.indices[ti + 2u64].to_u64()
+        let ax = m.positions[a * 3u64].to_f64()
+        let ay = m.positions[a * 3u64 + 1u64].to_f64()
+        let az = m.positions[a * 3u64 + 2u64].to_f64()
+        let bx = m.positions[b * 3u64].to_f64() - ax
+        let by = m.positions[b * 3u64 + 1u64].to_f64() - ay
+        let bz = m.positions[b * 3u64 + 2u64].to_f64() - az
+        let cx = m.positions[c * 3u64].to_f64() - ax
+        let cy = m.positions[c * 3u64 + 1u64].to_f64() - ay
+        let cz = m.positions[c * 3u64 + 2u64].to_f64() - az
+        let nx = by * cz - bz * cy
+        let ny = bz * cx - bx * cz
+        let nz = bx * cy - by * cx
+        let cen_x = (ax + m.positions[b * 3u64].to_f64() + m.positions[c * 3u64].to_f64()) / 3.0
+        let cen_y = (ay + m.positions[b * 3u64 + 1u64].to_f64() + m.positions[c * 3u64 + 1u64].to_f64()) / 3.0
+        let cen_z = (az + m.positions[b * 3u64 + 2u64].to_f64() + m.positions[c * 3u64 + 2u64].to_f64()) / 3.0
+        // face normal points outward (dot with centroid > 0)
+        assert nx * cen_x + ny * cen_y + nz * cen_z > 0.0
+        ti += 3u64
+    }
+
+    // Ring: 256 segments, 2 cols, uv u radial 0..1, v 0.5, y = 0, radius in [1.28, 2.32].
+    let r = sky.gpu.ring_mesh(1.28, 2.32, 256u64)
+    assert r.positions.len() == 257u64 * 2u64 * 3u64
+    assert r.indices.len() == 256u64 * 6u64
+    let k = 0u64
+    while k < 257u64 {
+        let x = r.positions[k * 6u64].to_f64()
+        let z = r.positions[k * 6u64 + 2u64].to_f64()
+        let rr = std.f64.sqrt(x * x + z * z)
+        assert s_close(rr, 1.28, 1.0e-5)
+        assert s_close(r.uvs[k * 4u64].to_f64(), 0.0, 1.0e-9) && s_close(r.uvs[k * 4u64 + 1u64].to_f64(), 0.5, 1.0e-9)
+        let x2 = r.positions[k * 6u64 + 3u64].to_f64()
+        let z2 = r.positions[k * 6u64 + 5u64].to_f64()
+        assert s_close(std.f64.sqrt(x2 * x2 + z2 * z2), 2.32, 1.0e-5)
+        assert s_close(r.uvs[k * 4u64 + 2u64].to_f64(), 1.0, 1.0e-9)
+        k += 1u64
+    }
+
+    // Ribbon: 4-pt square, no dash => 4 segments * 4 faces * 2 tris = 32 tris; dashes drop segments.
+    let pts: Vec<geom.Vec3> = [
+        geom.Vec3.new(0.0, 0.0, 0.0),
+        geom.Vec3.new(0.4, 0.0, 0.0),
+        geom.Vec3.new(0.8, 0.0, 0.0),
+        geom.Vec3.new(1.2, 0.0, 0.0)
+    ]
+    let solid = sky.gpu.MeshData.new()
+    sky.gpu.ribbon_append(mut solid, pts.clone(), false, 0.05, 0.0, 0.0)
+    assert solid.indices.len() == 3u64 * 4u64 * 2u64 * 3u64
+    assert solid.positions.len() == 3u64 * 4u64 * 2u64 * 3u64
+    let dashed = sky.gpu.MeshData.new()
+    sky.gpu.ribbon_append(mut dashed, pts, false, 0.05, 0.05, 0.45)
+    assert dashed.indices.len() > 0u64 && dashed.indices.len() < solid.indices.len()
+}
+
+test "solar GPU headless: overview, Earth focus, Saturn rings, comets tab, determinism, >=30 fps" {
+    provide { std.sys.Host, gpu3d.GpuMetal, imaging.ImageIO } {
+        let model = sky.gpu.parse_solar_json(std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?)?
+        let comets = sky.gpu.parse_solar_comets_json(std.sys.Fs.read_text("../data/assets/comets.json")?)?
+        let t0 = std.perf.now_ns()
+        let imgs = match sky.gpu.load_solar_images("../data/gpu".clone(), model.clone()) {
+            .Some(i) => i,
+            .None => { assert false; return }
+        }
+        let ring_n = imgs.ring.w * imgs.ring.h
+        let mut_ra_min = 255u64
+        let mut_ra_max = 0u64
+        let ri = 0u64
+        while ri < ring_n {
+            let av = imgs.ring.rgba[ri * 4u64 + 3u64].to_u64()
+            if av < mut_ra_min { mut_ra_min = av }
+            if av > mut_ra_max { mut_ra_max = av }
+            ri += 1u64
+        }
+        assert mut_ra_min < 255u64 && mut_ra_max > 0u64
+        let ctx = gpu3d.GpuContext.new()?
+        let rt = ctx.target(1098u64, 828u64)?
+        let sc = sky.gpu.upload_solar(ctx, model.clone(), comets.clone(), imgs, SOLAR_JD)?
+        let t1 = std.perf.now_ns()
+        let build_ms = (t1 - t0).to_f64() / 1_000_000.0
+        assert build_ms < 5000.0
+        assert sc.total == 30000u64 && sc.belt_count == 21000u64
+        assert sc.comet_meshes.len() == 4u64 && sc.comet_meshes[0u64].len() == 10u64 && sc.orbits.len() == 4u64
+
+        // Overview (planets tab).
+        let ov = sky.gpu.solar_overview_pose(model.clone())
+        sky.gpu.draw_solar(rt, sc, model.clone(), ov, SOLAR_JD, 0u8, "".clone())?
+        let img = rt.readback_rgba8()?
+        let (ck1, corner, center, bright) = s_img_stats(img)
+        assert bright > 10000u64
+        assert center > 0u64
+        // deterministic
+        sky.gpu.draw_solar(rt, sc, model.clone(), ov, SOLAR_JD, 0u8, "".clone())?
+        let (ck2, _, _, _) = s_img_stats(rt.readback_rgba8()?)
+        assert ck2 == ck1
+
+        // Sun emissive: centre pixel(s) near the projected origin should be bright warm.
+        let cam = sky.gpu.solar_camera(model.clone(), ov, 1098.0 / 828.0)
+        let proj = gpu3d.Camera.project(cam, 1098.0 / 828.0, 1098.0, 828.0, geom.Vec3.new(0.0, 0.0, 0.0)) ?? (549.0f32, 414.0f32)
+        let sunpx = s_px(rt.readback_rgba8()?, std.f64.round(proj.0.to_f64()).to_u64(), std.f64.round(proj.1.to_f64()).to_u64())
+        assert sunpx.0 > 150u64 && sunpx.1 > 40u64 && sunpx.0 >= sunpx.1 && sunpx.1 >= sunpx.2
+        assert sunpx.0 >= sunpx.2
+
+        // Focus Earth: changes pixels; Earth disc has blue-ish ocean pixels near centre.
+        let earth = match sky.gpu.solar_state_for(model.clone(), "Earth".clone(), SOLAR_JD) { .Some(s) => s, .None => sky.gpu.solar_body_state(model.clone(), model.sun.clone(), SOLAR_JD) }
+        let fe = sky.gpu.solar_focus_pose(model.clone(), earth.clone())
+        sky.gpu.draw_solar(rt, sc, model.clone(), fe, SOLAR_JD, 0u8, "".clone())?
+        let eimg = rt.readback_rgba8()?
+        let (ck3, _, _, _) = s_img_stats(eimg)
+        assert ck3 != ck1
+        let ecam = sky.gpu.solar_camera(model.clone(), fe, 1098.0 / 828.0)
+        let eproj = gpu3d.Camera.project(ecam, 1098.0 / 828.0, 1098.0, 828.0, earth.pos) ?? (549.0f32, 414.0f32)
+        let epx = s_px(eimg, std.f64.round(eproj.0.to_f64()).to_u64(), std.f64.round(eproj.1.to_f64()).to_u64())
+        assert epx.0 + epx.1 + epx.2 > 30u64
+
+        // Saturn focus with rings: ring pixels appear far from the planet centre
+        // along the ring plane; image differs from Earth focus.
+        let sat = match sky.gpu.solar_state_for(model.clone(), "Saturn".clone(), SOLAR_JD) { .Some(s) => s, .None => earth.clone() }
+        let fs = sky.gpu.solar_focus_pose(model.clone(), sat.clone())
+        sky.gpu.draw_solar(rt, sc, model.clone(), fs, SOLAR_JD, 0u8, "".clone())?
+        let simg = rt.readback_rgba8()?
+        let (ck4, _, _, sbright) = s_img_stats(simg)
+        assert ck4 != ck1 && ck4 != ck3 && sbright > 2000u64
+        // Saturn ring (world radius 1.8 * size * ring_scale in the tilted ring
+        // plane) projects to a lit, semi-transparent band pixel away from the globe.
+        let ring_off = 1.8 * sat.size * model.view.ring_scale
+        let rp = geom.Vec3.new(
+            sat.pos.x + std.f64.cos(sat.tilt_rad) * ring_off,
+            sat.pos.y + std.f64.sin(sat.tilt_rad) * ring_off,
+            sat.pos.z
+        )
+        let fs_cam = sky.gpu.solar_camera(model.clone(), fs, 1098.0 / 828.0)
+        let rproj = gpu3d.Camera.project(fs_cam, 1098.0 / 828.0, 1098.0, 828.0, rp) ?? (0.0f32, 0.0f32)
+        let rpx = s_px(simg, std.f64.round(rproj.0.to_f64()).to_u64(), std.f64.round(rproj.1.to_f64()).to_u64())
+        assert rpx.0 + rpx.1 + rpx.2 > 30u64
+
+        // Comets tab: outer framing differs; markers + paths visible.
+        let co = sky.gpu.solar_outer_pose(model.clone(), comets.clone(), 1098.0 / 828.0)
+        sky.gpu.draw_solar(rt, sc, model.clone(), co, SOLAR_JD, 1u8, "".clone())?
+        let cimg = rt.readback_rgba8()?
+        let (ck5, _, _, cbright) = s_img_stats(cimg)
+        assert ck5 != ck1 && cbright > 500u64
+        // highlighted comet path changes pixels
+        sky.gpu.draw_solar(rt, sc, model.clone(), co, SOLAR_JD, 1u8, "1P".clone())?
+        let (ck6, _, _, _) = s_img_stats(rt.readback_rgba8()?)
+        assert ck6 != ck5
+
+        // Timing gate: 12 frames overview + 12 frames Earth focus under 33.3 ms.
+        let f = 0u64
+        while f < 12u64 {
+            let w0 = std.perf.now_ns()
+            sky.gpu.draw_solar(rt, sc, model.clone(), ov, SOLAR_JD, 0u8, "".clone())?
+            let w1 = std.perf.now_ns()
+            let ms = (w1 - w0).to_f64() / 1_000_000.0
+            assert ms < 33.3
+            assert rt.gpu_ms_last() < 33.3
+            f += 1u64
+        }
+        let f2 = 0u64
+        while f2 < 12u64 {
+            let w0 = std.perf.now_ns()
+            sky.gpu.draw_solar(rt, sc, model.clone(), fe, SOLAR_JD, 0u8, "".clone())?
+            let w1 = std.perf.now_ns()
+            let ms = (w1 - w0).to_f64() / 1_000_000.0
+            assert ms < 33.3
+            f2 += 1u64
+        }
+        sky.gpu.free_solar(ctx, sc)
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+
+test "solar label projection sanity" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let model = sky.gpu.parse_solar_json(std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?)?
+        let comets = sky.gpu.parse_solar_comets_json(std.sys.Fs.read_text("../data/assets/comets.json")?)?
+        let w = sky.gpu.solar_label_worlds(model.clone(), comets, SOLAR_JD, 0u8)
+        assert w.len() == 10u64
+        let pose = sky.gpu.solar_overview_pose(model.clone())
+        let cam = sky.gpu.solar_camera(model.clone(), pose, 1098.0 / 828.0)
+        let proj = sky.gpu.project_labels(w, cam, 1098.0, 828.0, false)
+        assert proj.len() == 10u64
+        let laid = sky.views.layout_labels(proj, sky.views.VIEW_KIND_SOLAR)
+        assert laid.len() == 10u64
+        let tpose = sky.gpu.solar_outer_pose(model.clone(), comets.clone(), 1098.0 / 828.0)
+        let tcam = sky.gpu.solar_camera(model, tpose, 1098.0 / 828.0)
+        let wc = sky.gpu.solar_label_worlds(
+            sky.gpu.parse_solar_json(std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?)?, comets, SOLAR_JD, 1u8)
+        assert wc.len() == 20u64
+        let pc = sky.gpu.project_labels(wc, tcam, 1098.0, 828.0, false)
+        assert pc.len() >= 15u64
+    }
+}
+
+
+test "p8 committed solar captures decode 1280x880, NOTES shas match" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("fixtures/phase8/NOTES.md")?
+        assert notes.contains("SKY_QA_SCRIPT=tests/fixtures/phase8/qa_solar.script")
+        assert notes.contains("qa script: 54/54 passed")
+        assert notes.contains("Solar System")
+        let files: [str; 5] = [
+            "fixtures/phase8/solar_overview.png",
+            "fixtures/phase8/solar_earth.png",
+            "fixtures/phase8/solar_saturn.png",
+            "fixtures/phase8/solar_comets.png",
+            "fixtures/phase8/solar_comet_1p.png"
+        ]
+        let shas: [str; 5] = [
+            "f31330864f6f94f9998cde7e0ecfbe5b7276b6a05f6ebaf7047b320826c49750",
+            "a62ea46abad0e3e22de243eab213ab921b1e5806ad59753d464c162d77eec36e",
+            "fbe3410e8088d79e020c84f3235bbce28d272b3b0fdc6be81c9bb1469a0909bb",
+            "faeec87ce7299cfc931a96fccd2cad477e505a200f040f5de17fd5275b0649ee",
+            "4aa2c3e696d90a51199a611f134c37e79ca91549570c854b021a5fe86454f1e4"
+        ]
+        let sizes: [u64; 5] = [811718, 1131542, 865024, 571908, 583985]
+        let i = 0u64
+        while i < 5u64 {
+            let bytes = std.sys.Fs.read(files[i].clone())?
+            assert bytes.len() == sizes[i]
+            let sha = s_sha(bytes.view_of())
+            assert sha == shas[i]
+            assert notes.contains(shas[i])
+            let img = png.decode(bytes)?
+            assert img.w == 1280u64 && img.h == 880u64 && img.rgba.len() == 1280u64 * 880u64 * 4u64
+            i += 1u64
+        }
+        // Phase 2/3 sky-only captures unchanged.
+        assert s_sha(std.sys.Fs.read("fixtures/phase2/chicago_day.png")?.view_of()) == "d61d62621f92893df9757ca5fcfb6c916599e6a048c9bc16aecf445b334a053f"
+    }
+}

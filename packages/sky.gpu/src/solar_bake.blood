@@ -1,0 +1,763 @@
+/// Pure procedural surface bakers ported from `public/views/solar-system.html`
+/// (`gridFor`, `noise2`, `fbm`, `craters`, `makeSurface`, `data_storm`,
+/// `makeClouds`, `makeSunTexture`, `sunCoronaTexture` plus the small radial
+/// glow / atmosphere halo textures the GPU card draws). Deterministic; no GPU,
+/// no services. Rows are RGBA8 straight alpha, sRGB colour space.
+namespace sky.gpu
+
+/// Memoised noise grids per `(seed, cells)` (JS `GRID_CACHE`).
+pub struct GridCache {
+    pub keys: Vec<u64>,
+    pub grids: Vec<Vec<f32>>
+}
+
+pub fn GridCache.new() -> GridCache {
+    GridCache { keys: Vec.new<u64>(), grids: Vec.new<Vec<f32>>() }
+}
+
+priv fn grid_key(seed: u64, cells: u64) -> u64 {
+    (seed << 20u64) | (cells & 0xfffffu64)
+}
+
+/// `gridFor(seed, cells)`: mulberry-style 32-bit grid, `cells*cells` values
+/// in `[0, 1)` stored as f32 (JS Float32Array).
+priv fn grid_build(seed: u64, cells: u64) -> Vec<f32> {
+    let n = cells * cells
+    let out = Vec.with_capacity<f32>(n)
+    let mut_a: u32 = std.u32.wrapping_add(
+        std.u32.wrapping_mul(seed.to_u32(), 2654435761u32),
+        std.u32.wrapping_mul(cells.to_u32(), 40503u32)
+    )
+    let i = 0u64
+    while i < n {
+        mut_a = std.u32.wrapping_add(mut_a, 0x6D2B79F5u32)
+        let mut_t = std.u32.wrapping_mul(mut_a ^ (mut_a >> 15u32), 1u32 | mut_a)
+        mut_t = std.u32.wrapping_add(mut_t, std.u32.wrapping_mul(mut_t ^ (mut_t >> 7u32), 61u32 | mut_t)) ^ mut_t
+        let v = ((mut_t ^ (mut_t >> 14u32)).to_f64()) / 4294967296.0
+        out.push(v.to_f32())
+        i += 1u64
+    }
+    out
+}
+
+priv fn grid_index(mut cache: GridCache, seed: u64, cells: u64) -> u64 {
+    let key = grid_key(seed, cells)
+    let n = cache.keys.len()
+    let i = 0u64
+    while i < n {
+        if cache.keys[i] == key { return i }
+        i += 1u64
+    }
+    cache.keys.push(key)
+    cache.grids.push(grid_build(seed, cells))
+    n
+}
+
+/// `noise2(seed, cells, u, v)`: bilinear value noise, u wraps mod cells.
+priv fn noise2(mut cache: GridCache, seed: u64, cells: u64, u: f64, v: f64) -> f64 {
+    let gi = grid_index(mut cache, seed, cells)
+    let g = cache.grids[gi].view_of()
+    let cf = cells.to_f64()
+    let x = u * cf
+    let y = v * cf
+    let xi = std.f64.floor(x)
+    let yi = std.f64.floor(y)
+    let xf = x - xi
+    let yf = y - yi
+    let sx = xf * xf * (3.0 - 2.0 * xf)
+    let sy = yf * yf * (3.0 - 2.0 * yf)
+    let x0 = modf(xi, cf).to_u64()
+    let x1 = modf(xi + 1.0, cf).to_u64()
+    let y0 = modf(yi, cf).to_u64()
+    let y1 = modf(yi + 1.0, cf).to_u64()
+    let a = g[y0 * cells + x0].to_f64()
+    let b = g[y0 * cells + x1].to_f64()
+    let c = g[y1 * cells + x0].to_f64()
+    let d = g[y1 * cells + x1].to_f64()
+    let top = a + (b - a) * sx
+    let bot = c + (d - c) * sx
+    top + (bot - top) * sy
+}
+
+priv fn modf(x: f64, cells: f64) -> f64 {
+    let r = x % cells
+    if r < 0.0 { r + cells } else { r }
+}
+
+/// `fbm(seed, u, v, oct, cells0)`: octaves double the cell count each step.
+pub fn fbm(mut cache: GridCache, seed: u64, u: f64, v: f64, oct: u64, cells0: u64) -> f64 {
+    let mut_sum = 0.0
+    let mut_amp = 0.5
+    let mut_norm = 0.0
+    let mut_cells = cells0
+    let i = 0u64
+    while i < oct {
+        mut_sum += mut_amp * noise2(mut cache, seed + i * 17u64, mut_cells, u, v)
+        mut_norm += mut_amp
+        mut_amp *= 0.5
+        mut_cells *= 2u64
+        i += 1u64
+    }
+    mut_sum / mut_norm
+}
+
+priv fn mixc(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+pub fn clamp01(v: f64) -> f64 { if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+/// LCG used by `makeSurface` (`a = (a*1664525 + 1013904223) >>> 0`).
+pub struct SurfaceRng { pub a: u32 }
+
+pub fn SurfaceRng.new(seed: u64) -> SurfaceRng {
+    SurfaceRng { a: seed.to_u32() }
+}
+pub fn SurfaceRng.next(mut r: SurfaceRng) -> f64 {
+    r.a = std.u32.wrapping_add(std.u32.wrapping_mul(r.a, 1664525u32), 1013904223u32)
+    r.a.to_f64() / 4294967296.0
+}
+
+priv fn u8_round(x: f64) -> u8 {
+    let v = std.f64.round(x)
+    if v < 0.0 { 0u8 } else if v > 255.0 { 255u8 } else { v.to_u8() }
+}
+
+/// Canvas radial-gradient crater splats (source-over, premultiplied stops):
+/// 0 → black 0.30, 0.60 → black 0.12, 0.86 → white 0.15, 1 → transparent.
+pub fn craters(mut buf: Vec<u8>, w: u64, h: u64, count: u64, mut rng: SurfaceRng) {
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let ci = 0u64
+    while ci < count {
+        let x = rng.next() * wf
+        let y = rng.next() * hf
+        let r = 2.0 + std.f64.pow(rng.next(), 2.3) * (wf / 30.0)
+        let cx = x - r * 0.30
+        let cy = y - r * 0.30
+        let r0 = r * 0.05
+        let x0 = std.f64.floor(x - r).to_i64()
+        let x1 = std.f64.ceil(x + r).to_i64()
+        let y0 = std.f64.floor(y - r).to_i64()
+        let y1 = std.f64.ceil(y + r).to_i64()
+        let py = if y0 < 0i64 { 0i64 } else { y0 }
+        while py <= y1 && py < h.to_i64() {
+            let px = if x0 < 0i64 { 0i64 } else { x0 }
+            while px <= x1 && px < w.to_i64() {
+                let dx = px.to_f64() - cx
+                let dy = py.to_f64() - cy
+                let dist = std.f64.sqrt(dx * dx + dy * dy)
+                if dist <= r {
+                    let t = clamp01((dist - r0) / (r - r0))
+                    // premultiplied stop interpolation
+                    let mut_pr: f64 = 0.0
+                    let mut_pg: f64 = 0.0
+                    let mut_pb: f64 = 0.0
+                    let mut_pa: f64 = 0.0
+                    if t <= 0.60 {
+                        let k = t / 0.60
+                        mut_pa = mixc(0.30, 0.12, k)
+                    } else if t <= 0.86 {
+                        let k = (t - 0.60) / 0.26
+                        mut_pa = mixc(0.12, 0.15, k)
+                        mut_pr = mixc(0.0, 255.0 * 0.15, k)
+                        mut_pg = mut_pr
+                        mut_pb = mut_pr
+                    } else {
+                        let k = (t - 0.86) / 0.14
+                        mut_pa = mixc(0.15, 0.0, k)
+                        mut_pr = mixc(255.0 * 0.15, 0.0, k)
+                        mut_pg = mut_pr
+                        mut_pb = mut_pr
+                    }
+                    if mut_pa > 0.002 {
+                        let sr = if mut_pa > 1.0e-6 { mut_pr / mut_pa } else { 0.0 }
+                        let sg = if mut_pa > 1.0e-6 { mut_pg / mut_pa } else { 0.0 }
+                        let sb = if mut_pa > 1.0e-6 { mut_pb / mut_pa } else { 0.0 }
+                        let o = (py.to_u64() * w + px.to_u64()) * 4u64
+                        let inv = 1.0 - mut_pa
+                        buf[o] = u8_round(buf[o].to_f64() * inv + sr * mut_pa)
+                        buf[o + 1u64] = u8_round(buf[o + 1u64].to_f64() * inv + sg * mut_pa)
+                        buf[o + 2u64] = u8_round(buf[o + 2u64].to_f64() * inv + sb * mut_pa)
+                        buf[o + 3u64] = 255u8
+                    }
+                }
+                px += 1i64
+            }
+            py += 1i64
+        }
+        ci += 1u64
+    }
+}
+
+pub fn data_storm(seed: u64) -> bool { (seed % 5u64) == 1u64 }
+
+/// Result of one procedural surface bake: map RGBA8 + optional half-height
+/// bump map (RGBA8 grey, alpha 255; empty when `with_bump` is false).
+pub struct SurfaceBake {
+    pub map: Vec<u8>,
+    pub bump: Vec<u8>,
+    pub w: u64,
+    pub h: u64,
+    pub bump_h: u64
+}
+
+/// `makeSurface(kind, baseHex, seed, W, H, withBump)` + per-kind crater counts.
+pub fn make_surface(
+    kind: str,
+    base_hex: str,
+    seed: u64,
+    w: u64,
+    h: u64,
+    with_bump: bool,
+    craters_map: u64,
+    craters_bump: u64
+) -> SurfaceBake {
+    let base = hex_rgb(base_hex)
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let total = w * h * 4u64
+    let mut_buf = Vec.with_capacity<u8>(total)
+    let i0 = 0u64
+    while i0 < total { mut_buf.push(0u8); i0 += 1u64 }
+    let mut_gc = GridCache.new()
+    let y = 0u64
+    while y < h {
+        let v = y.to_f64() / hf
+        let lat = v * 2.0 - 1.0
+        let x = 0u64
+        while x < w {
+            let u = x.to_f64() / wf
+            let mut_r: f64 = 0.0
+            let mut_g: f64 = 0.0
+            let mut_b: f64 = 0.0
+            if kind == "gas" || kind == "ice" {
+                let gas = kind == "gas"
+                let bands = if gas { 15.0 } else { 6.0 }
+                let warp = (fbm(mut mut_gc, seed, u, v, 4u64, 3u64) - 0.5) * (if gas { 0.20 } else { 0.06 })
+                let t = v + warp
+                let band = std.f64.sin(t * PI * bands * 2.0) * 0.5 + std.f64.sin(t * PI * bands * 0.5) * 0.30
+                let turb = fbm(mut mut_gc, seed + 41u64, u, v, 4u64, 14u64) - 0.5
+                let f = 1.0 + band * 0.30 + turb * (if gas { 0.26 } else { 0.10 })
+                mut_r = base[0] * f
+                mut_g = base[1] * f
+                mut_b = base[2] * f
+                if gas && data_storm(seed) {
+                    let dx = (u - 0.68) * (wf / hf)
+                    let dy = v - 0.63
+                    let e = (dx * dx) / 0.020 + (dy * dy) / 0.0075
+                    if e < 1.0 {
+                        let wgt = 1.0 - e
+                        let sw = fbm(mut mut_gc, seed + 77u64, u, v, 3u64, 60u64) - 0.5
+                        mut_r = mixc(mut_r, 178.0 + sw * 54.0, wgt * 0.88)
+                        mut_g = mixc(mut_g, 92.0 + sw * 46.0, wgt * 0.88)
+                        mut_b = mixc(mut_b, 62.0 + sw * 38.0, wgt * 0.88)
+                    }
+                }
+                if !gas && (seed % 3u64) == 0u64 {
+                    let dx = (u - 0.42) * (wf / hf)
+                    let dy = v - 0.40
+                    let e = (dx * dx) / 0.012 + (dy * dy) / 0.004
+                    if e < 1.0 {
+                        let wgt = 1.0 - e
+                        mut_r = mixc(mut_r, base[0] * 0.44, wgt * 0.82)
+                        mut_g = mixc(mut_g, base[1] * 0.44, wgt * 0.82)
+                        mut_b = mixc(mut_b, base[2] * 0.58, wgt * 0.82)
+                    }
+                }
+            } else if kind == "earth" {
+                let wx = (fbm(mut mut_gc, seed + 5u64, u, v, 3u64, 4u64) - 0.5) * 0.22
+                let wy = (fbm(mut mut_gc, seed + 6u64, u, v, 3u64, 4u64) - 0.5) * 0.22
+                let hh = fbm(mut mut_gc, seed, u + wx, v + wy, 7u64, 5u64) * 0.80
+                    + fbm(mut mut_gc, seed + 9u64, u, v, 5u64, 26u64) * 0.20
+                if hh > 0.515 {
+                    let alt = clamp01((hh - 0.515) / 0.24)
+                    let arid = clamp01(std.f64.abs(lat) * 0.85 + (fbm(mut mut_gc, seed + 11u64, u, v, 3u64, 7u64) - 0.5) * 1.10)
+                    mut_r = mixc(52.0, 186.0, arid * 0.8)
+                    mut_g = mixc(104.0, 158.0, arid * 0.75)
+                    mut_b = mixc(58.0, 104.0, arid * 0.6)
+                    let shade = 0.70 + alt * 0.55
+                    mut_r *= shade
+                    mut_g *= shade
+                    mut_b *= shade
+                    let ice = clamp01((std.f64.abs(lat) - 0.84) / 0.14)
+                    mut_r = mixc(mut_r, 238.0, ice)
+                    mut_g = mixc(mut_g, 243.0, ice)
+                    mut_b = mixc(mut_b, 250.0, ice)
+                } else {
+                    let depth = clamp01((0.515 - hh) / 0.22)
+                    let shallow = clamp01(1.0 - depth * 3.2)
+                    mut_r = mixc(mixc(20.0, 8.0, depth), 46.0, shallow * 0.55)
+                    mut_g = mixc(mixc(78.0, 30.0, depth), 108.0, shallow * 0.55)
+                    mut_b = mixc(mixc(132.0, 68.0, depth), 140.0, shallow * 0.45)
+                }
+            } else if kind == "venus" {
+                let warp = (fbm(mut mut_gc, seed, u, v, 4u64, 3u64) - 0.5) * 0.40
+                let band = std.f64.sin((v + warp) * PI * 11.0) * 0.5 + 0.5
+                let turb = fbm(mut mut_gc, seed + 13u64, u, v, 5u64, 16u64) - 0.5
+                let f = 0.84 + band * 0.20 + turb * 0.20
+                mut_r = base[0] * f
+                mut_g = base[1] * f
+                mut_b = base[2] * f
+            } else if kind == "mars" {
+                let wx = (fbm(mut mut_gc, seed + 3u64, u, v, 3u64, 4u64) - 0.5) * 0.16
+                let big = fbm(mut mut_gc, seed, u + wx, v, 5u64, 5u64)
+                let fine = fbm(mut mut_gc, seed + 7u64, u, v, 5u64, 30u64)
+                let dark = clamp01((0.50 - big) / 0.15)
+                let f = 0.80 + fine * 0.42
+                mut_r = base[0] * f
+                mut_g = base[1] * f
+                mut_b = base[2] * f
+                mut_r = mixc(mut_r, 78.0, dark * 0.70)
+                mut_g = mixc(mut_g, 50.0, dark * 0.70)
+                mut_b = mixc(mut_b, 42.0, dark * 0.70)
+                let ice = clamp01((std.f64.abs(lat) - 0.88) / 0.10)
+                mut_r = mixc(mut_r, 240.0, ice)
+                mut_g = mixc(mut_g, 242.0, ice)
+                mut_b = mixc(mut_b, 244.0, ice)
+            } else {
+                let big = fbm(mut mut_gc, seed, u, v, 4u64, 5u64)
+                let fine = fbm(mut mut_gc, seed + 7u64, u, v, 6u64, 32u64)
+                let f = 0.72 + big * 0.36 + fine * 0.26
+                mut_r = base[0] * f
+                mut_g = base[1] * f
+                mut_b = base[2] * f
+                if kind == "pluto" {
+                    let hx = (u - 0.44) * 1.30
+                    let hy = v - 0.55
+                    let e = hx * hx / 0.030 + hy * hy / 0.016
+                    if e < 1.0 {
+                        let wgt = (1.0 - e) * 0.90
+                        mut_r = mixc(mut_r, 234.0, wgt)
+                        mut_g = mixc(mut_g, 224.0, wgt)
+                        mut_b = mixc(mut_b, 202.0, wgt)
+                    }
+                    let dk = clamp01((0.44 - big) / 0.12)
+                    mut_r = mixc(mut_r, 76.0, dk * 0.7)
+                    mut_g = mixc(mut_g, 62.0, dk * 0.7)
+                    mut_b = mixc(mut_b, 54.0, dk * 0.7)
+                }
+            }
+            let o = (y * w + x) * 4u64
+            mut_buf[o] = u8_round(mut_r)
+            mut_buf[o + 1u64] = u8_round(mut_g)
+            mut_buf[o + 2u64] = u8_round(mut_b)
+            mut_buf[o + 3u64] = 255u8
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let mut_rng = SurfaceRng.new(seed)
+    if kind == "rock" || kind == "pluto" || kind == "mars" {
+        if craters_map > 0u64 {
+            craters(mut mut_buf, w, h, craters_map, mut mut_rng)
+        }
+    }
+    let mut_bump = Vec.new<u8>()
+    let mut_bh = 0u64
+    if with_bump {
+        let bh = std.f64.round(hf / 2.0).to_u64()
+        mut_bh = bh
+        let btotal = w * bh * 4u64
+        let j = 0u64
+        while j < btotal { mut_bump.push(0u8); j += 1u64 }
+        let mut_bgc = GridCache.new()
+        let by = 0u64
+        while by < bh {
+            let bv = by.to_f64() / bh.to_f64()
+            let bx = 0u64
+            while bx < w {
+                let bu = bx.to_f64() / wf
+                let mut_h = fbm(mut mut_bgc, seed + 31u64, bu, bv, 6u64, 7u64) * 0.65
+                    + fbm(mut mut_bgc, seed + 32u64, bu, bv, 5u64, 30u64) * 0.35
+                if kind == "mars" { mut_h = 1.0 - mut_h }
+                let g8 = u8_round(clamp01(mut_h) * 255.0)
+                let o = (by * w + bx) * 4u64
+                mut_bump[o] = g8
+                mut_bump[o + 1u64] = g8
+                mut_bump[o + 2u64] = g8
+                mut_bump[o + 3u64] = 255u8
+                bx += 1u64
+            }
+            by += 1u64
+        }
+        if (kind == "rock" || kind == "pluto") && craters_bump > 0u64 {
+            craters(mut mut_bump, w, bh, craters_bump, mut mut_rng)
+        }
+    }
+    SurfaceBake { map: mut_buf, bump: mut_bump, w: w, h: h, bump_h: mut_bh }
+}
+
+/// `makeClouds(seed, W, H)`: white RGBA with weather alpha.
+pub fn make_clouds(seed: u64, w: u64, h: u64) -> Vec<u8> {
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let total = w * h * 4u64
+    let mut_buf = Vec.with_capacity<u8>(total)
+    let z = 0u64
+    while z < total { mut_buf.push(255u8); z += 1u64 }
+    let mut_gc = GridCache.new()
+    let y = 0u64
+    while y < h {
+        let v = y.to_f64() / hf
+        let lat = v * 2.0 - 1.0
+        let belt = 0.62 + 0.38 * std.f64.cos(lat * PI * 2.2)
+        let x = 0u64
+        while x < w {
+            let u = x.to_f64() / wf
+            let wx = (fbm(mut mut_gc, seed + 2u64, u, v, 3u64, 5u64) - 0.5) * 0.18
+            let n = fbm(mut mut_gc, seed, u + wx, v, 6u64, 6u64) * 0.74
+                + fbm(mut mut_gc, seed + 3u64, u, v, 5u64, 28u64) * 0.26
+            let a = clamp01((n * belt - 0.40) / 0.30)
+            let o = (y * w + x) * 4u64
+            mut_buf[o] = 255u8
+            mut_buf[o + 1u64] = 255u8
+            mut_buf[o + 2u64] = 255u8
+            mut_buf[o + 3u64] = u8_round(a * 240.0)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    mut_buf
+}
+
+/// `makeSunTexture(seed)`: 1024×512 granulation + plage texture (the web's
+/// procedural photosphere; replaced by `sun.jpg` when the photo map loads).
+pub fn make_sun_texture(seed: u64, w: u64, h: u64) -> Vec<u8> {
+    let wf = w.to_f64()
+    let hf = h.to_f64()
+    let total = w * h * 4u64
+    let mut_buf = Vec.with_capacity<u8>(total)
+    let z = 0u64
+    while z < total { mut_buf.push(0u8); z += 1u64 }
+    let mut_gc = GridCache.new()
+    let y = 0u64
+    while y < h {
+        let v = y.to_f64() / hf
+        let x = 0u64
+        while x < w {
+            let u = x.to_f64() / wf
+            let gran = fbm(mut mut_gc, seed, u, v, 4u64, 48u64)
+            let mott = fbm(mut mut_gc, seed + 9u64, u, v, 3u64, 6u64)
+            let plage = clamp01((mott - 0.60) / 0.22)
+            let val = clamp01(0.56 + gran * 0.56 + plage * 0.32)
+            let o = (y * w + x) * 4u64
+            mut_buf[o] = u8_round(255.0 * val)
+            mut_buf[o + 1u64] = u8_round(255.0 * clamp01(val * 0.93))
+            mut_buf[o + 2u64] = u8_round(255.0 * clamp01(val * 0.78))
+            mut_buf[o + 3u64] = 255u8
+            x += 1u64
+        }
+        y += 1u64
+    }
+    mut_buf
+}
+
+// ---------------------------------------------------------------- halo textures
+
+/// Premultiplied float RGBA canvas used by the 2D gradient halo bakes.
+priv struct PxCanvas {
+    w: u64,
+    h: u64,
+    r: Vec<f32>,
+    g: Vec<f32>,
+    b: Vec<f32>,
+    a: Vec<f32>
+}
+
+priv fn px_canvas_new(w: u64, h: u64) -> PxCanvas {
+    let n = w * h
+    let mut_r = Vec.with_capacity<f32>(n)
+    let mut_g = Vec.with_capacity<f32>(n)
+    let mut_b = Vec.with_capacity<f32>(n)
+    let mut_a = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        mut_r.push(0.0f32)
+        mut_g.push(0.0f32)
+        mut_b.push(0.0f32)
+        mut_a.push(0.0f32)
+        i += 1u64
+    }
+    PxCanvas { w: w, h: h, r: mut_r, g: mut_g, b: mut_b, a: mut_a }
+}
+
+/// Source-over a straight-alpha sRGB colour + coverage at pixel (x, y).
+priv fn px_over(mut c: PxCanvas, x: u64, y: u64, sr: f64, sg: f64, sb: f64, sa: f64) {
+    if x >= c.w || y >= c.h { return }
+    let o = y * c.w + x
+    let inv = 1.0 - sa
+    c.r[o] = (c.r[o].to_f64() * inv + sr * sa).to_f32()
+    c.g[o] = (c.g[o].to_f64() * inv + sg * sa).to_f32()
+    c.b[o] = (c.b[o].to_f64() * inv + sb * sa).to_f32()
+    c.a[o] = (c.a[o].to_f64() * inv + sa).to_f32()
+}
+
+/// `'lighter'` (additive premultiplied) composite of a straight colour.
+priv fn px_add(mut c: PxCanvas, x: u64, y: u64, sr: f64, sg: f64, sb: f64, sa: f64) {
+    if x >= c.w || y >= c.h { return }
+    let o = y * c.w + x
+    c.r[o] = (c.r[o].to_f64() + sr * sa).to_f32()
+    c.g[o] = (c.g[o].to_f64() + sg * sa).to_f32()
+    c.b[o] = (c.b[o].to_f64() + sb * sa).to_f32()
+    c.a[o] = (c.a[o].to_f64() + sa).to_f32()
+}
+
+/// Unpremultiply to RGBA8 straight alpha (clamped). The RGB is faded by
+/// `alpha^(1/2.2)` so a Screen-blended quad (gpu3d Screen multiplies fragment
+/// RGB by alpha without using texture alpha) fades to black at transparent
+/// edges instead of painting a hard rectangle.
+priv fn px_to_rgba(c: PxCanvas) -> Vec<u8> {
+    let n = c.w * c.h
+    let out = Vec.with_capacity<u8>(n * 4u64)
+    let i = 0u64
+    while i < n {
+        let a = std.f64.min(c.a[i].to_f64(), 1.0)
+        let mut_r = 0.0
+        let mut_g = 0.0
+        let mut_b = 0.0
+        if a > 1.0e-6 {
+            mut_r = std.f64.min(c.r[i].to_f64() / a, 255.0)
+            mut_g = std.f64.min(c.g[i].to_f64() / a, 255.0)
+            mut_b = std.f64.min(c.b[i].to_f64() / a, 255.0)
+        }
+        let fade = std.f64.pow(a, 1.0 / 2.2)
+        out.push(u8_round(mut_r * fade))
+        out.push(u8_round(mut_g * fade))
+        out.push(u8_round(mut_b * fade))
+        out.push(u8_round(a * 255.0))
+        i += 1u64
+    }
+    out
+}
+
+/// Sun glow sprite (web `buildSun` 256² radial gradient).
+pub fn sun_glow_texture() -> (Vec<u8>, u64) {
+    let n = 256u64
+    let c = px_canvas_new(n, n)
+    let half = n.to_f64() * 0.5
+    let mut_y = 0u64
+    while mut_y < n {
+        let mut_x = 0u64
+        while mut_x < n {
+            let dx = (mut_x.to_f64() + 0.5) - half
+            let dy = (mut_y.to_f64() + 0.5) - half
+            let t = clamp01(std.f64.sqrt(dx * dx + dy * dy) / half)
+            // stops: 0 (255,246,226,.95), .24 (255,224,170,.45), .55 (255,188,116,.12), 1 (0,0,0,0)
+            let mut_aa: f64 = 0.0
+            let mut_rr: f64 = 0.0
+            let mut_gg: f64 = 0.0
+            let mut_bb: f64 = 0.0
+            if t <= 0.24 {
+                let k = t / 0.24
+                mut_aa = mixc(0.95, 0.45, k)
+                mut_rr = 255.0
+                mut_gg = mixc(246.0, 224.0, k)
+                mut_bb = mixc(226.0, 170.0, k)
+            } else if t <= 0.55 {
+                let k = (t - 0.24) / 0.31
+                mut_aa = mixc(0.45, 0.12, k)
+                mut_rr = 255.0
+                mut_gg = mixc(224.0, 188.0, k)
+                mut_bb = mixc(170.0, 116.0, k)
+            } else {
+                let k = (t - 0.55) / 0.45
+                mut_aa = mixc(0.12, 0.0, k)
+                mut_rr = 255.0
+                mut_gg = mixc(188.0, 0.0, k)
+                mut_bb = mixc(116.0, 0.0, k)
+            }
+            px_over(mut c, mut_x, mut_y, mut_rr, mut_gg, mut_bb, mut_aa)
+            mut_x += 1u64
+        }
+        mut_y += 1u64
+    }
+    (px_to_rgba(c), n)
+}
+
+/// Sun corona sprite (web `sunCoronaTexture` 512²): radial halo plus 72
+/// curved tapered streamers added with `'lighter'`.
+pub fn sun_corona_texture() -> (Vec<u8>, u64) {
+    let n = 512u64
+    let c = px_canvas_new(n, n)
+    let half = n.to_f64() * 0.5
+    let mut_y = 0u64
+    while mut_y < n {
+        let mut_x = 0u64
+        while mut_x < n {
+            let dx = (mut_x.to_f64() + 0.5) - half
+            let dy = (mut_y.to_f64() + 0.5) - half
+            let t = clamp01(std.f64.sqrt(dx * dx + dy * dy) / half)
+            let mut_aa: f64 = 0.0
+            let mut_rr: f64 = 0.0
+            let mut_gg: f64 = 0.0
+            let mut_bb: f64 = 0.0
+            if t <= 0.13 {
+                let k = t / 0.13
+                mut_aa = mixc(0.92, 0.50, k)
+                mut_rr = 255.0
+                mut_gg = mixc(250.0, 242.0, k)
+                mut_bb = mixc(240.0, 218.0, k)
+            } else if t <= 0.28 {
+                let k = (t - 0.13) / 0.15
+                mut_aa = mixc(0.50, 0.15, k)
+                mut_rr = 255.0
+                mut_gg = mixc(242.0, 216.0, k)
+                mut_bb = mixc(218.0, 162.0, k)
+            } else if t <= 0.56 {
+                let k = (t - 0.28) / 0.28
+                mut_aa = mixc(0.15, 0.04, k)
+                mut_rr = 255.0
+                mut_gg = mixc(216.0, 192.0, k)
+                mut_bb = mixc(162.0, 124.0, k)
+            } else {
+                let k = (t - 0.56) / 0.44
+                mut_aa = mixc(0.04, 0.0, k)
+                mut_rr = 255.0
+                mut_gg = mixc(192.0, 0.0, k)
+                mut_bb = mixc(124.0, 0.0, k)
+            }
+            px_over(mut c, mut_x, mut_y, mut_rr, mut_gg, mut_bb, mut_aa)
+            mut_x += 1u64
+        }
+        mut_y += 1u64
+    }
+    // streamers
+    let mut_seed = 7u32
+    let i = 0u64
+    while i < 72u64 {
+        mut_seed = std.u32.wrapping_add(std.u32.wrapping_mul(mut_seed, 1664525u32), 1013904223u32)
+        let a = (mut_seed.to_f64() / 4294967296.0) * PI * 2.0
+        mut_seed = std.u32.wrapping_add(std.u32.wrapping_mul(mut_seed, 1664525u32), 1013904223u32)
+        let bend = (mut_seed.to_f64() / 4294967296.0 - 0.5) * 0.32
+        mut_seed = std.u32.wrapping_add(std.u32.wrapping_mul(mut_seed, 1664525u32), 1013904223u32)
+        let r0 = n.to_f64() * (0.10 + (mut_seed.to_f64() / 4294967296.0) * 0.02)
+        mut_seed = std.u32.wrapping_add(std.u32.wrapping_mul(mut_seed, 1664525u32), 1013904223u32)
+        let len = n.to_f64() * (0.09 + std.f64.pow(mut_seed.to_f64() / 4294967296.0, 2.3) * 0.24)
+        let step = 6u64
+        let s = 0u64
+        while s < step {
+            let t0 = s.to_f64() / step.to_f64()
+            let t1 = (s + 1u64).to_f64() / step.to_f64()
+            let tm = (t0 + t1) * 0.5
+            let ao = a + bend * tm
+            let ra = r0 + len * t0
+            let rb = r0 + len * t1
+            mut_seed = std.u32.wrapping_add(std.u32.wrapping_mul(mut_seed, 1664525u32), 1013904223u32)
+            let a0 = (0.050 + (mut_seed.to_f64() / 4294967296.0) * 0.035) * std.f64.pow(1.0 - tm, 1.5)
+            mut_seed = std.u32.wrapping_add(std.u32.wrapping_mul(mut_seed, 1664525u32), 1013904223u32)
+            let lw = (1.0 + (mut_seed.to_f64() / 4294967296.0) * 2.6) * (1.0 - 0.55 * tm)
+            let a1 = a + bend * t1
+            let x0 = half + std.f64.cos(ao) * ra
+            let y0 = half + std.f64.sin(ao) * ra
+            let x1 = half + std.f64.cos(a1) * rb
+            let y1 = half + std.f64.sin(a1) * rb
+            let dx = x1 - x0
+            let dy = y1 - y0
+            let seglen = std.f64.sqrt(dx * dx + dy * dy)
+            let steps = std.f64.max(1.0, std.f64.ceil(seglen)).to_u64()
+            let k = 0u64
+            let rad = lw * 0.5
+            while k <= steps {
+                let tt = k.to_f64() / steps.to_f64()
+                let cx = x0 + dx * tt
+                let cy = y0 + dy * tt
+                let px0 = std.f64.floor(cx - rad - 1.0).to_i64()
+                let px1 = std.f64.ceil(cx + rad + 1.0).to_i64()
+                let py0 = std.f64.floor(cy - rad - 1.0).to_i64()
+                let py1 = std.f64.ceil(cy + rad + 1.0).to_i64()
+                let py = if py0 < 0i64 { 0i64 } else { py0 }
+                while py <= py1 && py < n.to_i64() {
+                    let px = if px0 < 0i64 { 0i64 } else { px0 }
+                    while px <= px1 && px < n.to_i64() {
+                        let ddx = px.to_f64() + 0.5 - cx
+                        let ddy = py.to_f64() + 0.5 - cy
+                        let d = std.f64.sqrt(ddx * ddx + ddy * ddy)
+                        let cov = clamp01(rad + 0.5 - d)
+                        if cov > 0.0 {
+                            px_add(mut c, px.to_u64(), py.to_u64(), 255.0, 242.0, 214.0, a0 * cov)
+                        }
+                        px += 1i64
+                    }
+                    py += 1i64
+                }
+                k += 1u64
+            }
+            s += 1u64
+        }
+        i += 1u64
+    }
+    (px_to_rgba(c), n)
+}
+
+/// Earth atmosphere rim halo (approximates the web Fresnel `ATMO_FRAG`
+/// shell): transparent centre, soft blue limb ring, no daylight-side gating
+/// (gpu3d has no custom shaders — documented gap).
+pub fn earth_atmo_texture() -> (Vec<u8>, u64) {
+    let n = 256u64
+    let c = px_canvas_new(n, n)
+    let half = n.to_f64() * 0.5
+    let mut_y = 0u64
+    while mut_y < n {
+        let mut_x = 0u64
+        while mut_x < n {
+            let dx = (mut_x.to_f64() + 0.5) - half
+            let dy = (mut_y.to_f64() + 0.5) - half
+            let t = std.f64.sqrt(dx * dx + dy * dy) / half
+            // ring peak just inside the limb (Earth fills radius 1/1.16 of the quad)
+            let limb = 0.86
+            let w = 0.065
+            let mut_aa: f64 = 0.0
+            if t < limb - w {
+                let k = clamp01((t - (limb - 2.4 * w)) / (1.4 * w))
+                mut_aa = 0.04 * k * k
+            } else if t <= limb {
+                let k = (t - (limb - w)) / w
+                mut_aa = mixc(0.04, 0.26, k)
+            } else {
+                let k = (t - limb) / (1.1 * w)
+                if k < 1.0 { mut_aa = mixc(0.26, 0.0, k) }
+            }
+            mut_aa = clamp01(mut_aa)
+            let mix_k = clamp01((t - (limb - w)) / w)
+            let rr = mixc(0.22 * 255.0, 0.62 * 255.0, mix_k)
+            let gg = mixc(0.48 * 255.0, 0.82 * 255.0, mix_k)
+            let bb = 1.0 * 255.0
+            px_over(mut c, mut_x, mut_y, rr, gg, bb, mut_aa)
+            mut_x += 1u64
+        }
+        mut_y += 1u64
+    }
+    (px_to_rgba(c), n)
+}
+
+/// One baked procedural surface bound to its body name.
+pub struct BakedMap {
+    pub name: str,
+    pub w: u64,
+    pub h: u64,
+    pub rgba: Vec<u8>
+}
+
+/// Bake the procedural surfaces actually visible with the photo maps loaded
+/// (web `map = PHOTO[name] || SURFACES[name]`): Pluto + Io, Europa, Ganymede,
+/// Callisto, Titan. Deterministic; one GridCache per surface.
+pub fn bake_solar_in_use(model: SolarModel) -> Vec<BakedMap> {
+    let out = Vec.with_capacity<BakedMap>(6)
+    for s in model.bake_bodies {
+        if s.name == "Pluto" {
+            let b = make_surface(s.kind.clone(), s.colour.clone(), s.seed, s.w, s.h, s.with_bump, s.craters_map, s.craters_bump)
+            out.push(BakedMap { name: s.name.clone(), w: s.w, h: s.h, rgba: b.map })
+        }
+    }
+    for s in model.bake_moons {
+        if s.name == "Luna" { continue }
+        let b = make_surface(s.kind.clone(), s.colour.clone(), s.seed, s.w, s.h, s.with_bump, s.craters_map, s.craters_bump)
+        out.push(BakedMap { name: s.name.clone(), w: s.w, h: s.h, rgba: b.map })
+    }
+    out
+}
+
+pub fn baked_find(baked: Vec<BakedMap>, name: str) -> Option<BakedMap> {
+    for b in baked {
+        if b.name == name { return .Some(b.clone()) }
+    }
+    .None
+}

@@ -196,13 +196,16 @@ lives in `sky.app`.
 
 ## Wave 5a — right-column view entries
 
-The top-right cluster shows `SKY`, `LAYERS`, `GALAXIES` (`Msg.OpenGalaxyAtlas`)
-and `MILKY WAY` (`Msg.OpenMilkyWay`) in web order beside the existing panel
-toggles; both open the live GPU view cards hosted by `sky.views` (Solar System
-entry arrives with Wave 5b). The buttons are always available (not part of
-the `SKY_HUD_PICKER` gate). Wave 5a.1 (view-card polish: labels, panel copy,
-tuned gpu3d gains) does not touch `sky.hud`, so every HUD-on capture and the
-6/6 golden matrix stay byte-identical.
+The top-right cluster shows `SKY`, `LAYERS`, `GALAXIES` (`Msg.OpenGalaxyAtlas`),
+`MILKY WAY` (`Msg.OpenMilkyWay`) and, since Wave 5b, `SOLAR SYSTEM`
+(`Msg.OpenSolarSystem`) in web order beside the existing panel toggles; each
+opens the live GPU view card hosted by `sky.views`. The buttons are always
+available (not part of the `SKY_HUD_PICKER` gate). Wave 5a.1 did not touch
+`sky.hud` (HUD captures stayed byte-identical then); Wave 5b adds the new
+button and regenerated every HUD-on capture and the 6/6 matrix baselines
+(`report.json` and phase2/3 sky-only captures unchanged). New `Msg` arms:
+`OpenSolarSystem`, `ViewSolarTab(u8)`, `ViewSolarBody(str)`,
+`ViewSolarComet(str)`.
 
 ## Related tests / evidence
 

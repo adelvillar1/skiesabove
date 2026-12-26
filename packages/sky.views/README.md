@@ -1,11 +1,11 @@
-# sky.views — modal GPU view-card host (Galaxy Atlas + Milky Way)
+# sky.views — modal GPU view-card host (Galaxy Atlas, Milky Way, Solar System)
 
 Use when a Blood app needs the Wave 5a live `gpu3d` modal cards: Galaxy Atlas
 (ten galaxies, orbit camera, presets, switcher, measured/adopted HUD panel)
 and Milky Way (320,900-star model, labels, presets, HUD panel), presented as
 an image inside the card UI.
 
-Status: **v0.1.0** (Wave 5a), Blood 0.0.19, macOS arm64. Depends on
+Status: **v0.2.0** (Wave 5b), Blood 0.0.19, macOS arm64. Depends on
 `sky.gpu`, `sky.hud` (Msg), `sky.model`/`sky.data` (via app), Plasma `geom`,
 `gpu3d` v0.1.0 (`allow_ffi`, `ffi.symbols: ["gpu3d_*"]`), `imaging`
 (`allow_ffi`) and `ui` (`allow_ffi`). The app root provides
@@ -20,7 +20,7 @@ Status: **v0.1.0** (Wave 5a), Blood 0.0.19, macOS arm64. Depends on
     `VIEW_SCRIM_A = 0.66`, `INFO_PANEL_W = 356`, `INFO_PANEL_RIGHT = 14`,
     `INFO_PANEL_TOP = 46`, `INFO_PANEL_LEFT = 728`, `TITLE_CHROME_W = 486`,
     `TITLE_CHROME_H_GALAXY = 252`, `TITLE_CHROME_H_MILKY = 168`,
-    `LABEL_DX = 9`, `LABEL_UP = 32`, `LABEL_H = 26`, `LABEL_CHAR_W = 6.8`,
+    `LABEL_DX = 14`, `LABEL_UP = 38` (5a.2), `LABEL_H = 26`, `LABEL_CHAR_W = 6.8`,
     `VIEW_KIND_GALAXY = 0`, `VIEW_KIND_MILKY = 1`, kicker/title/copy strings
     (`GALAXY_KICKER`, `MILKY_KICKER`, `MILKY_TITLE`, `MILKY_EYEBROW`,
     `MILKY_SUB`, `MILKY_METHOD` incl. adopted pattern-speed line,
@@ -117,3 +117,35 @@ QA script and matrix roots. `SKY_QA_SCRIPT` verbs/expects live in
   zoom, preset, galaxy switch, labels); closed views cost nothing.
 - Tests: `tests/p7_views_tests.blood`; evidence + reproducibility:
   `tests/fixtures/phase7/NOTES.md`; bench `BENCH-VIEWS.md`.
+
+## Wave 5b — Solar System card (v0.2.0) + Wave 5a.2 polish
+
+- `src/solar_draw.blood`: `draw_solar_card` modal shell, title (`The Solar
+  System`, `HELIOCENTRIC · J2000 ECLIPTIC`), right `BODIES` panel with
+  clickable Sun/planets/Pluto rows + `SELECTED` body panel (kind, orbital
+  elements, heliocentric distance, radius/rotation/period/tilt, moon rows with
+  `% R⊕`, JPL source column, SOURCE notes), comet list/facts panel,
+  `PLANETS`/`COMETS` tabs, bottom-left readout (FOCUS, CAMERA DIST u, EPOCH
+  JD, `POINTS (SAMPLED)`, `SCALE — NOT TO SCALE` + 5 scale lines), hints +
+  `LABELS`, credits (`Solar System Scope CC BY 4.0 · KyleGough solar-system ·
+  JPL SBDB`). Uses the shared label overlay; labels for a focused body are
+  suppressed.
+- `views.blood`: `VIEW_KIND_SOLAR = 2`, `solar_*` copy/scale constants,
+  `ViewState` solar fields (`tab`, `body`, `comet_des`, `solar_jd`, target
+  `tx/ty/tz`, cached `solar`/`solar_comets`), `is_solar`, `solar_pose`,
+  `open_solar_loaded`, `set_solar_tab`, `select_body`, `select_comet`,
+  solar branches in `reset_pose`/`orbit`/`wheel`, `close` clears solar state,
+  `readout_total_label` = `POINTS (SAMPLED)` for every kind (5a.2),
+  `label_chrome_blocked` solar chrome boxes.
+- `view_gpu.blood`: `ViewGpu.solar_scene`, `pump(..., gpu_dir: str)` (needs
+  `std.sys.Fs`, `imaging.ImageIO`): decodes + bakes + uploads Solar lazily on
+  first open (`solar_scene_key = "s"`), renders via `sky.gpu.draw_solar`,
+  frees the other scene kind on switch/close, skips the focused body's label.
+- `views_draw.blood` (5a.2): anchor markers now dark halo 10.8 px + light
+  keyline ring 8.4 px + dark gap 6.4 px + light dot 4.2 px (Sun: dark halo +
+  warm ring + dark centre); 6-step leaders; pill offset 14 px right / 38 px up
+  (left flip near panel) so Nucleus / Galactic Centre read clear of the core;
+  info panel typography 10.6/9.8/8.8 key/value/source, notes 11.4, sources
+  10.2–10.4.
+- Tests/evidence: `tests/solar_tests.blood`, `tests/fixtures/phase8/NOTES.md`,
+  `BENCH-VIEWS.md`.

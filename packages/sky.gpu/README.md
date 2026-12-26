@@ -1,13 +1,14 @@
-# sky.gpu — Galaxy Atlas and Milky Way GPU scenes
+# sky.gpu — Galaxy Atlas, Milky Way and Solar System GPU scenes
 
 Use when a Blood app wants the Wave 5a `gpu3d` scene builders and pure
 sampling/camera/pose math for the Galaxy Atlas (ten galaxies) and Milky Way
 view cards.
 
-Status: **v0.1.0** (Wave 5a), Blood 0.0.19, macOS arm64. Depends on Plasma
-`geom` v0.2.0 and `gpu3d` v0.1.0 (`allow_ffi: true`, `ffi.symbols:
-["gpu3d_*"]`; headless usage also provides `gpu3d.GpuMetal`). No window, no
-app state, no `pkg/ui` drawing.
+Status: **v0.2.0** (Wave 5b), Blood 0.0.19, macOS arm64. Depends on Plasma
+`geom` v0.2.0, `gpu3d` v0.2.0 (`allow_ffi: true`), `imaging` (`allow_ffi: true`,
+ImageIO decode; `ffi.symbols: ["gpu3d_*", "plasma_decode_*"]`; headless usage
+also provides `gpu3d.GpuMetal` + `imaging.ImageIO`). No window, no app state,
+no `pkg/ui` drawing.
 
 ## Source map / API
 
@@ -110,3 +111,47 @@ with `ffi.symbols: ["gpu3d_*"]`.
 - Dev/build: `packages/sky.gpu/README.md` is the package contract; tests are
   `tests/p7_views_tests.blood`; bench in `BENCH-VIEWS.md`; evidence in
   `tests/fixtures/phase7/NOTES.md`.
+
+## Wave 5b — Solar System card (v0.2.0)
+
+- `src/solar_types.blood`: `SolarModel` (constants, `SolarView`, Sun/planets/
+  Pluto `SolarBody` element pairs, `SolarMoon`, `SolarBelt`, bake specs,
+  `SolarStarCfg`, `SolarBeltCfg`), `CometRecord`/`SolarComets`, `OrbitPos`,
+  `BodyState`, `SolarPose`, `SolarPoints`, `CloudData`, `LabelWorld`.
+- `src/solar_parse.blood`: `parse_solar_json`, `parse_solar_comets_json`
+  (`std.json.Cursor`), `comet_short_name`.
+- `src/solar_math.blood`: `orbit_position`/`solve_kepler` (JPL Standish,
+  rates from J2000), `orbit_world`/`ecl_to_world` (radial log compression),
+  `body_radius`, `moon_orbit_radius`/`moon_radius_of`, `solar_body_state`,
+  `solar_moon_state`, `solar_state_for`, `solar_system_states`,
+  `solar_find_body`/`solar_find_moon`; `comet_rotate`/`comet_helio`
+  (elliptic/parabolic/hyperbolic), `comet_period`, `comet_orbit_path`
+  (480 pts, open arcs ≤260 au), `comet_path_world`; `build_solar_points`
+  (9,000 stars + 14,000 asteroid + 7,000 Kuiper = 30,000), `build_comet_markers`;
+  `solar_overview_pose` (web eye dir, dist ×1.15), `solar_outer_pose`,
+  `solar_focus_pose`, `solar_orbit_apply`/`solar_wheel_apply`, `solar_camera`
+  (45° fov, lens-shift 215 px right so the scene clears the 356 px panel),
+  `solar_label_worlds` (10 bodies / 20 on comets), `hex_rgb`/`srgb_linear`/
+  `hex_linear`, `radial_u`, `Trng`.
+- `src/solar_bake.blood`: `GridCache`/`grid_build`/`noise2`/`fbm` (mulberry32
+  grid), `SurfaceRng`, `make_surface` (rock/pluto/mars/venus/gas/sun kinds +
+  craters/bump), `make_clouds` (640×320), `make_sun_texture` (1024×512),
+  `sun_glow_texture` (256²), `sun_corona_texture` (512²),
+  `earth_atmo_texture` (256²), `bake_solar_in_use` (Pluto + 5 moon rocks;
+  Luna photo), `baked_find`. All deterministic; halo textures pre-fade RGB
+  by `alpha^(1/2.2)` for gpu3d Screen quads.
+- `src/solar_scene.blood`: `sphere_mesh(sw,sh)` (three.js topology),
+  `ring_mesh(inner,outer,seg)`, `ribbon_append` (4-sided dashed ribbons),
+  `load_solar_images(gpu_dir, model)` (decode 17 committed maps + bake in-use
+  surfaces), `upload_solar(ctx, model, comets, images, jd) -> SolarHandles`
+  (sphere, ring, dome, 4 orbit LOD meshes, 4×10 comet LOD meshes, 27 textures,
+  stars/belts/markers/halos point clouds), `draw_solar(rt, sc, model, pose, jd,
+  tab, selected_des)` (sky dome → orbits → comet paths → additive points →
+  Sun Screen halos → Sun emissive sphere → Saturn ring → lit planets/Earth
+  clouds/shadow/high/atmo → moons; Earth night lights ×1.3; day-gated rim
+  halo; halos skipped when a focused body occludes the Sun), `free_solar`.
+- Limits: gpu3d v0.2 has no custom shaders/bloom/ACES/mipmaps/normal maps/
+  lines and points have no depth test; Earth data maps (`earth_normal`,
+  `earth_rough`, `earth_clouds_bump`) are uploaded but unused; orbits use
+  4 distance-LOD ribbons instead of 1 px lines; T=0 snapshot.
+- Tests: `tests/solar_tests.blood`; evidence: `tests/fixtures/phase8/NOTES.md`.

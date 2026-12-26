@@ -1,0 +1,957 @@
+/// GPU scene for the Solar System card: decodes the 17 committed maps,
+/// uploads them plus the procedural bakes, builds the unit UV sphere / Saturn
+/// ring / orbit and comet ribbons, and draws the heliocentric scene (sky dome
+/// backdrop, orbit ribbons, additive belts + 9,000 background stars, comets,
+/// Sun halo + emissive photosphere, lit textured planets/Pluto/moons, Earth's
+/// cloud layers + rim halo, Saturn's ring). Mirrors `solar-system.html`.
+namespace sky.gpu
+
+pub const SOLAR_SPHERE_SEG_W: u64 = 64u64
+pub const SOLAR_SPHERE_SEG_H: u64 = 44u64
+pub const SOLAR_DOME_SEG_W: u64 = 48u64
+pub const SOLAR_DOME_SEG_H: u64 = 24u64
+pub const SOLAR_ORBIT_WIDTH: f64 = 0.030
+pub const SOLAR_COMET_WIDTH: f64 = 0.052
+/// Muted planet-orbit line colour (web `0x5f7896`) + opacity 0.16.
+pub fn orbit_colour() -> [f32; 3] { [0.114, 0.190, 0.304] }
+/// Sun light + ambient (web PointLight 0xfff3dc ×3.0 + Ambient 0xbcd0e8 ×0.08;
+/// tuned down for gpu3d's linear LDR pipeline without ACES bloom).
+pub fn solar_sun_color() -> [f32; 3] { [1.22, 1.10, 0.88] }
+pub fn solar_ambient() -> [f32; 3] { [0.060, 0.075, 0.096] }
+
+/// Decoded committed textures + procedural bakes (CPU side, dropped after
+/// upload).
+pub struct SolarImages {
+    pub sun: imaging.Decoded,
+    pub mercury: imaging.Decoded,
+    pub venus: imaging.Decoded,
+    pub earth: imaging.Decoded,
+    pub mars: imaging.Decoded,
+    pub jupiter: imaging.Decoded,
+    pub saturn: imaging.Decoded,
+    pub uranus: imaging.Decoded,
+    pub neptune: imaging.Decoded,
+    pub moon: imaging.Decoded,
+    pub earth_night: imaging.Decoded,
+    pub earth_clouds: imaging.Decoded,
+    pub earth_normal: imaging.Decoded,
+    pub earth_rough: imaging.Decoded,
+    pub earth_clouds_bump: imaging.Decoded,
+    pub ring: imaging.Decoded,
+    pub sky: imaging.Decoded,
+    pub baked: Vec<BakedMap>
+}
+
+priv fn read_decode(dir: str, name: str) -> Option<imaging.Decoded> needs { std.sys.Fs, imaging.ImageIO } {
+    let path = std.path.join(dir, name)
+    let opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+    let bytes = match opt {
+        .Some(b) => b,
+        .None => return .None
+    }
+    let dec: Option<imaging.Decoded> = try { .Some(imaging.decode_any(bytes.view_of())?) } catch { _ => .None }
+    dec
+}
+
+/// Read and decode the 17 committed maps from `<gpu_dir>/textures` and bake
+/// the six procedural surfaces the web actually uses with photo maps loaded
+/// (Pluto + Io/Europa/Ganymede/Callisto/Titan).
+pub fn load_solar_images(gpu_dir: str, model: SolarModel) -> Option<SolarImages> needs { std.sys.Fs, imaging.ImageIO } {
+    let tdir = std.path.join(gpu_dir, "textures".clone())
+    let sun = read_decode(tdir.clone(), "sun.jpg".clone()) ?? return .None
+    let mercury = read_decode(tdir.clone(), "mercury.jpg".clone()) ?? return .None
+    let venus = read_decode(tdir.clone(), "venus.jpg".clone()) ?? return .None
+    let earth = read_decode(tdir.clone(), "earth.jpg".clone()) ?? return .None
+    let mars = read_decode(tdir.clone(), "mars.jpg".clone()) ?? return .None
+    let jupiter = read_decode(tdir.clone(), "jupiter.jpg".clone()) ?? return .None
+    let saturn = read_decode(tdir.clone(), "saturn.jpg".clone()) ?? return .None
+    let uranus = read_decode(tdir.clone(), "uranus.jpg".clone()) ?? return .None
+    let neptune = read_decode(tdir.clone(), "neptune.jpg".clone()) ?? return .None
+    let moon = read_decode(tdir.clone(), "moon.jpg".clone()) ?? return .None
+    let earth_night = read_decode(tdir.clone(), "earth_night.jpg".clone()) ?? return .None
+    let earth_clouds = read_decode(tdir.clone(), "earth_clouds.png".clone()) ?? return .None
+    let earth_normal = read_decode(tdir.clone(), "earth_normal.jpg".clone()) ?? return .None
+    let earth_rough = read_decode(tdir.clone(), "earth_rough.jpg".clone()) ?? return .None
+    let earth_clouds_bump = read_decode(tdir.clone(), "earth_clouds_bump.jpg".clone()) ?? return .None
+    let ring = read_decode(tdir.clone(), "saturn_ring.png".clone()) ?? return .None
+    let sky = read_decode(tdir.clone(), "stars_milky_way.jpg".clone()) ?? return .None
+    let baked = bake_solar_in_use(model)
+    .Some(SolarImages {
+        sun: sun,
+        mercury: mercury,
+        venus: venus,
+        earth: earth,
+        mars: mars,
+        jupiter: jupiter,
+        saturn: saturn,
+        uranus: uranus,
+        neptune: neptune,
+        moon: moon,
+        earth_night: earth_night,
+        earth_clouds: earth_clouds,
+        earth_normal: earth_normal,
+        earth_rough: earth_rough,
+        earth_clouds_bump: earth_clouds_bump,
+        ring: ring,
+        sky: sky,
+        baked: baked
+    })
+}
+
+// ---------------------------------------------------------------- mesh builders
+
+pub struct MeshData {
+    pub positions: Vec<f32>,
+    pub normals: Vec<f32>,
+    pub uvs: Vec<f32>,
+    pub indices: Vec<u32>
+}
+
+pub fn MeshData.new() -> MeshData {
+    MeshData {
+        positions: Vec.new<f32>(),
+        normals: Vec.new<f32>(),
+        uvs: Vec.new<f32>(),
+        indices: Vec.new<u32>()
+    }
+}
+
+/// Three.js `SphereGeometry(1, sw, sh)` topology: phi 0..2π around +Y starting
+/// at -X (x=-cos φ sin θ, y=cos θ, z=sin φ sin θ), uv (u, 1-v), CCW outward.
+pub fn sphere_mesh(sw: u64, sh: u64) -> MeshData {
+    let m = MeshData.new()
+    let cols = sw + 1u64
+    let iy = 0u64
+    while iy <= sh {
+        let v = iy.to_f64() / sh.to_f64()
+        let theta = v * PI
+        let st = std.f64.sin(theta)
+        let ct = std.f64.cos(theta)
+        let ix = 0u64
+        while ix <= sw {
+            let u = ix.to_f64() / sw.to_f64()
+            let phi = u * TAU
+            let x = -std.f64.cos(phi) * st
+            let y = ct
+            let z = std.f64.sin(phi) * st
+            m.positions.push(x.to_f32())
+            m.positions.push(y.to_f32())
+            m.positions.push(z.to_f32())
+            m.normals.push(x.to_f32())
+            m.normals.push(y.to_f32())
+            m.normals.push(z.to_f32())
+            m.uvs.push(u.to_f32())
+            m.uvs.push((1.0 - v).to_f32())
+            ix += 1u64
+        }
+        iy += 1u64
+    }
+    let jy = 0u64
+    while jy < sh {
+        let jx = 0u64
+        while jx < sw {
+            let a = jx + cols * jy
+            let b = jx + cols * (jy + 1u64)
+            let c = (jx + 1u64) + cols * (jy + 1u64)
+            let d = (jx + 1u64) + cols * jy
+            if jy != 0u64 {
+                m.indices.push(a.to_u32())
+                m.indices.push(b.to_u32())
+                m.indices.push(d.to_u32())
+            }
+            if jy != sh - 1u64 {
+                m.indices.push(b.to_u32())
+                m.indices.push(c.to_u32())
+                m.indices.push(d.to_u32())
+            }
+            jx += 1u64
+        }
+        jy += 1u64
+    }
+    m
+}
+
+/// Ring / annulus in the local XZ plane (normal +Y): radial uv `(t, 0.5)`,
+/// `t = (r - inner)/(outer - inner)` — matches the web `RingGeometry` rotated
+/// -π/2 about X and its `vT` radial strip sample.
+pub fn ring_mesh(inner: f64, outer: f64, segments: u64) -> MeshData {
+    let m = MeshData.new()
+    let i = 0u64
+    while i <= segments {
+        let a = (i.to_f64() / segments.to_f64()) * TAU
+        let ca = std.f64.cos(a)
+        let sa = std.f64.sin(a)
+        let v0 = (inner * ca).to_f32()
+        let v1 = (inner * sa).to_f32()
+        let v2 = (outer * ca).to_f32()
+        let v3 = (outer * sa).to_f32()
+        m.positions.push(v0)
+        m.positions.push(0.0f32)
+        m.positions.push(v1)
+        m.positions.push(v2)
+        m.positions.push(0.0f32)
+        m.positions.push(v3)
+        let j = 0u64
+        while j < 2u64 {
+            m.normals.push(0.0f32)
+            m.normals.push(1.0f32)
+            m.normals.push(0.0f32)
+            j += 1u64
+        }
+        m.uvs.push(0.0f32)
+        m.uvs.push(0.5f32)
+        m.uvs.push(1.0f32)
+        m.uvs.push(0.5f32)
+        i += 1u64
+    }
+    let k = 0u64
+    while k < segments {
+        let a = (k * 2u64).to_u32()
+        let b = (k * 2u64 + 1u64).to_u32()
+        let c = ((k + 1u64) * 2u64 + 1u64).to_u32()
+        let d = ((k + 1u64) * 2u64).to_u32()
+        m.indices.push(a)
+        m.indices.push(b)
+        m.indices.push(c)
+        m.indices.push(a)
+        m.indices.push(c)
+        m.indices.push(d)
+        k += 1u64
+    }
+    m
+}
+
+priv fn v3_len(v: geom.Vec3) -> f64 { std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z) }
+
+/// Append a thin 4-sided ribbon along `pts` to `out`. `width` is the world
+/// half-width; optional dash/gap lengths drop segments by cumulative length
+/// (web `LineDashedMaterial` dashSize 0.30 / gapSize 0.20 for comets).
+pub fn ribbon_append(mut out: MeshData, pts: Vec<geom.Vec3>, closed: bool, width: f64, dash: f64, gap: f64) {
+    let n = pts.len()
+    if n < 2u64 { return }
+    let segs = if closed { n } else { n - 1u64 }
+    let period = dash + gap
+    let cum = 0.0
+    let s = 0u64
+    while s < segs {
+        let p0 = pts[s]
+        let p1 = if s + 1u64 < n { pts[s + 1u64] } else { pts[0u64] }
+        let mut_dx = p1.x - p0.x
+        let mut_dy = p1.y - p0.y
+        let mut_dz = p1.z - p0.z
+        let len = std.f64.sqrt(mut_dx * mut_dx + mut_dy * mut_dy + mut_dz * mut_dz)
+        if len < 1.0e-9 { s += 1u64; continue }
+        let mid = cum + len * 0.5
+        let include = if dash > 0.0 && gap > 0.0 {
+            let ph = mid - std.f64.floor(mid / period) * period
+            ph < dash
+        } else {
+            true
+        }
+        if include {
+            let tx = mut_dx / len
+            let ty = mut_dy / len
+            let tz = mut_dz / len
+            // basis perpendicular to the tangent
+            let mut_ax: f64 = 0.0
+            let mut_ay: f64 = 1.0
+            let mut_az: f64 = 0.0
+            if std.f64.abs(ty) > 0.9 {
+                mut_ax = 1.0
+                mut_ay = 0.0
+            }
+            let mut_ux: f64 = ty * mut_az - tz * mut_ay
+            let mut_uy: f64 = tz * mut_ax - tx * mut_az
+            let mut_uz: f64 = tx * mut_ay - ty * mut_ax
+            let ul = std.f64.sqrt(mut_ux * mut_ux + mut_uy * mut_uy + mut_uz * mut_uz)
+            if ul > 1.0e-9 {
+                mut_ux /= ul
+                mut_uy /= ul
+                mut_uz /= ul
+                let vx = ty * mut_uz - tz * mut_uy
+                let vy = tz * mut_ux - tx * mut_uz
+                let vz = tx * mut_uy - ty * mut_ux
+                // four diamond corners around the axis: +u, +v, -u, -v
+                let base = (out.positions.len() / 3u64).to_u32()
+                let d = 0u64
+                while d < 4u64 {
+                    let mut_ox = if d == 0u64 { mut_ux } else if d == 1u64 { vx } else if d == 2u64 { -mut_ux } else { -vx }
+                    let mut_oy = if d == 0u64 { mut_uy } else if d == 1u64 { vy } else if d == 2u64 { -mut_uy } else { -vy }
+                    let mut_oz = if d == 0u64 { mut_uz } else if d == 1u64 { vz } else if d == 2u64 { -mut_uz } else { -vz }
+                    let ox = mut_ox * width
+                    let oy = mut_oy * width
+                    let oz = mut_oz * width
+                    out.positions.push((p0.x + ox).to_f32())
+                    out.positions.push((p0.y + oy).to_f32())
+                    out.positions.push((p0.z + oz).to_f32())
+                    out.positions.push((p1.x + ox).to_f32())
+                    out.positions.push((p1.y + oy).to_f32())
+                    out.positions.push((p1.z + oz).to_f32())
+                    d += 1u64
+                }
+                let vn = 0u64
+                while vn < 8u64 {
+                    out.normals.push(0.0f32)
+                    out.normals.push(1.0f32)
+                    out.normals.push(0.0f32)
+                    out.uvs.push(0.0f32)
+                    out.uvs.push(0.0f32)
+                    vn += 1u64
+                }
+                let face = 0u64
+                while face < 4u64 {
+                    let a = base + (face * 2u64).to_u32()
+                    let b = a + 1u32
+                    let c = base + (((face + 1u64) % 4u64) * 2u64).to_u32()
+                    let dd = c + 1u32
+                    // tri (a, a+1, d+1) and (a, d+1, d); both sides (cull off)
+                    out.indices.push(a)
+                    out.indices.push(b)
+                    out.indices.push(dd)
+                    out.indices.push(a)
+                    out.indices.push(dd)
+                    out.indices.push(c)
+                    face += 1u64
+                }
+            }
+        }
+        cum += len
+        s += 1u64
+    }
+}
+
+priv fn mesh_append(mut out: MeshData, src: MeshData) {
+    let base = (out.positions.len() / 3u64).to_u32()
+    for v in src.positions { out.positions.push(v) }
+    for v in src.normals { out.normals.push(v) }
+    for v in src.uvs { out.uvs.push(v) }
+    for i in src.indices { out.indices.push(i + base) }
+}
+
+// ---------------------------------------------------------------- textures
+
+pub struct SolarTextures {
+    pub sun: gpu3d.Texture,
+    pub mercury: gpu3d.Texture,
+    pub venus: gpu3d.Texture,
+    pub earth: gpu3d.Texture,
+    pub mars: gpu3d.Texture,
+    pub jupiter: gpu3d.Texture,
+    pub saturn: gpu3d.Texture,
+    pub uranus: gpu3d.Texture,
+    pub neptune: gpu3d.Texture,
+    pub moon: gpu3d.Texture,
+    pub pluto: gpu3d.Texture,
+    pub io: gpu3d.Texture,
+    pub europa: gpu3d.Texture,
+    pub ganymede: gpu3d.Texture,
+    pub callisto: gpu3d.Texture,
+    pub titan: gpu3d.Texture,
+    pub earth_night: gpu3d.Texture,
+    pub earth_clouds: gpu3d.Texture,
+    pub earth_shadow: gpu3d.Texture,
+    pub ring: gpu3d.Texture,
+    pub sky: gpu3d.Texture,
+    pub glow: gpu3d.Texture,
+    pub corona: gpu3d.Texture,
+    pub atmo: gpu3d.Texture,
+    pub earth_normal: gpu3d.Texture,
+    pub earth_rough: gpu3d.Texture,
+    pub earth_clouds_bump: gpu3d.Texture
+}
+
+pub struct SolarHandles {
+    pub sphere: gpu3d.Mesh,
+    pub ring_mesh: gpu3d.Mesh,
+    pub dome: gpu3d.Mesh,
+    pub orbits: Vec<gpu3d.Mesh>,
+    pub comet_meshes: Vec<Vec<gpu3d.Mesh>>,
+    pub tex: SolarTextures,
+    pub stars: gpu3d.PointCloud,
+    pub belts: gpu3d.PointCloud,
+    pub markers: gpu3d.PointCloud,
+    pub halos: gpu3d.PointCloud,
+    pub belt_count: u64,
+    pub total: u64
+}
+
+priv fn upload_rgba(ctx: gpu3d.GpuContext, rgba: [u8], w: u64, h: u64, srgb: bool) -> gpu3d.Texture needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    gpu3d.GpuContext.texture(ctx, rgba, w, h, srgb)?
+}
+
+priv fn upload_img(ctx: gpu3d.GpuContext, img: imaging.Decoded, srgb: bool) -> gpu3d.Texture needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    gpu3d.GpuContext.texture(ctx, img.rgba.view_of(), img.w, img.h, srgb)?
+}
+
+/// Black RGB + the cloud deck's alpha (web shadow shell uses the cloud map as
+/// a black basic material), shifted by the web uv offset (0.028, -0.012).
+priv fn build_cloud_shadow(clouds: imaging.Decoded) -> Vec<u8> {
+    let w = clouds.w
+    let h = clouds.h
+    let out = Vec.with_capacity<u8>(w * h * 4u64)
+    let off_x = (0.028 * w.to_f64()).to_i64()
+    let off_y = (-0.012 * h.to_f64()).to_i64()
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let mut_sx = (x.to_i64() + off_x) % w.to_i64()
+            if mut_sx < 0i64 { mut_sx += w.to_i64() }
+            let mut_sy = (y.to_i64() + off_y) % h.to_i64()
+            if mut_sy < 0i64 { mut_sy += h.to_i64() }
+            let si = (mut_sy.to_u64() * w + mut_sx.to_u64()) * 4u64
+            out.push(0u8)
+            out.push(0u8)
+            out.push(0u8)
+            out.push(clouds.rgba[si + 3u64])
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+/// Pre-tint the saturn_ring.png strip (`rgb * 2.6 * (1.06, 1.02, 0.95)`), the
+/// web shader's back-lit icy tint (gpu3d meshes have no tint uniform).
+priv fn build_ring_tinted(ring: imaging.Decoded, tint: [f64; 3]) -> Vec<u8> {
+    let n = ring.w * ring.h
+    let out = Vec.with_capacity<u8>(n * 4u64)
+    let i = 0u64
+    while i < n {
+        let o = i * 4u64
+        let r = std.f64.round(std.f64.min(ring.rgba[o].to_f64() * tint[0], 255.0)).to_u64()
+        let g = std.f64.round(std.f64.min(ring.rgba[o + 1u64].to_f64() * tint[1], 255.0)).to_u64()
+        let b = std.f64.round(std.f64.min(ring.rgba[o + 2u64].to_f64() * tint[2], 255.0)).to_u64()
+        out.push(r.to_u8())
+        out.push(g.to_u8())
+        out.push(b.to_u8())
+        out.push(ring.rgba[o + 3u64])
+        i += 1u64
+    }
+    out
+}
+
+/// Upload the decoded maps + procedural bakes and build every solar scene
+/// handle (meshes, textures, point clouds at `jd`).
+pub fn upload_solar(
+    ctx: gpu3d.GpuContext,
+    model: SolarModel,
+    comets: SolarComets,
+    images: SolarImages,
+    jd: f64
+) -> SolarHandles needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let sphere_d = sphere_mesh(SOLAR_SPHERE_SEG_W, SOLAR_SPHERE_SEG_H)
+    let sphere = gpu3d.GpuContext.mesh(ctx, sphere_d.positions.view_of(), sphere_d.normals.view_of(), sphere_d.uvs.view_of(), sphere_d.indices.view_of())?
+    let ring_d = ring_mesh(model.view.ring_inner, model.view.ring_outer, model.view.ring_segments)
+    let ring_mesh_h = gpu3d.GpuContext.mesh(ctx, ring_d.positions.view_of(), ring_d.normals.view_of(), ring_d.uvs.view_of(), ring_d.indices.view_of())?
+    let dome_d = sphere_mesh(SOLAR_DOME_SEG_W, SOLAR_DOME_SEG_H)
+    let dome = gpu3d.GpuContext.mesh(ctx, dome_d.positions.view_of(), dome_d.normals.view_of(), dome_d.uvs.view_of(), dome_d.indices.view_of())?
+    // Planet + Pluto orbit ribbons and comet paths at 4 camera-distance LOD
+    // widths (web draws 1 px lines; a fixed world width balloons up close).
+    let t_cent = (jd - model.jd_j2000) / 36525.0
+    let mut_orb_pts = Vec.with_capacity<Vec<geom.Vec3>>(9)
+    for p in model.planets {
+        let pts = Vec.with_capacity<geom.Vec3>(model.orbit_n + 1u64)
+        let i = 0u64
+        while i <= model.orbit_n {
+            let m = (i.to_f64() / model.orbit_n.to_f64()) * TAU - PI
+            pts.push(orbit_world(orbit_position(p.clone(), t_cent, .Some(m))))
+            i += 1u64
+        }
+        mut_orb_pts.push(pts)
+    }
+    let pluto_pts = Vec.with_capacity<geom.Vec3>(model.orbit_n + 1u64)
+    let pi = 0u64
+    while pi <= model.orbit_n {
+        let m = (pi.to_f64() / model.orbit_n.to_f64()) * TAU - PI
+        pluto_pts.push(orbit_world(orbit_position(model.pluto.clone(), t_cent, .Some(m))))
+        pi += 1u64
+    }
+    mut_orb_pts.push(pluto_pts)
+    let mut_comet_paths = Vec.with_capacity<Vec<geom.Vec3>>(comets.records.len())
+    let mut_comet_closed = Vec.with_capacity<bool>(comets.records.len())
+    for c in comets.records {
+        let path = comet_path_world(model.clone(), c)
+        mut_comet_paths.push(path.pts)
+        mut_comet_closed.push(path.closed)
+    }
+    let lod_w: [f64; 4] = [0.00108, 0.00315, 0.0072, 0.018]
+    let orbits_v = Vec.with_capacity<gpu3d.Mesh>(4)
+    let li = 0u64
+    while li < 4u64 {
+        let w = lod_w[li]
+        let omd = MeshData.new()
+        let oi = 0u64
+        while oi < mut_orb_pts.len() {
+            ribbon_append(mut omd, mut_orb_pts[oi].clone(), false, w, 0.0, 0.0)
+            oi += 1u64
+        }
+        orbits_v.push(gpu3d.GpuContext.mesh(ctx, omd.positions.view_of(), omd.normals.view_of(), omd.uvs.view_of(), omd.indices.view_of())?)
+        li += 1u64
+    }
+    let comet_meshes = Vec.with_capacity<Vec<gpu3d.Mesh>>(4)
+    let ci = 0u64
+    while ci < 4u64 {
+        let w = lod_w[ci]
+        let meshes = Vec.with_capacity<gpu3d.Mesh>(mut_comet_paths.len())
+        let k = 0u64
+        while k < mut_comet_paths.len() {
+            let md = MeshData.new()
+            ribbon_append(mut md, mut_comet_paths[k].clone(), mut_comet_closed[k], w, model.view.comet_dash, model.view.comet_gap)
+            meshes.push(gpu3d.GpuContext.mesh(ctx, md.positions.view_of(), md.normals.view_of(), md.uvs.view_of(), md.indices.view_of())?)
+            k += 1u64
+        }
+        comet_meshes.push(meshes)
+        ci += 1u64
+    }
+    // Point fields.
+    let pts = build_solar_points(model.clone())
+    let stars = gpu3d.GpuContext.point_cloud(ctx, pts.stars.positions.view_of(), pts.stars.colors.view_of(), pts.stars.sizes.view_of(), pts.stars.alphas.view_of())?
+    let belts = gpu3d.GpuContext.point_cloud(ctx, pts.belts.positions.view_of(), pts.belts.colors.view_of(), pts.belts.sizes.view_of(), pts.belts.alphas.view_of())?
+    let (mcloud, hcloud) = build_comet_markers(model.clone(), comets, jd)
+    let markers = gpu3d.GpuContext.point_cloud(ctx, mcloud.positions.view_of(), mcloud.colors.view_of(), mcloud.sizes.view_of(), mcloud.alphas.view_of())?
+    let halos = gpu3d.GpuContext.point_cloud(ctx, hcloud.positions.view_of(), hcloud.colors.view_of(), hcloud.sizes.view_of(), hcloud.alphas.view_of())?
+    // Textures.
+    let baked = images.baked
+    let t_sun = upload_img(ctx, images.sun, true)?
+    let t_mercury = upload_img(ctx, images.mercury, true)?
+    let t_venus = upload_img(ctx, images.venus, true)?
+    let t_earth = upload_img(ctx, images.earth, true)?
+    let t_mars = upload_img(ctx, images.mars, true)?
+    let t_jupiter = upload_img(ctx, images.jupiter, true)?
+    let t_saturn = upload_img(ctx, images.saturn, true)?
+    let t_uranus = upload_img(ctx, images.uranus, true)?
+    let t_neptune = upload_img(ctx, images.neptune, true)?
+    let t_moon = upload_img(ctx, images.moon, true)?
+    let t_earth_night = upload_img(ctx, images.earth_night, true)?
+    let shadow_bytes = build_cloud_shadow(images.earth_clouds)
+    let cw = images.earth_clouds.w
+    let ch = images.earth_clouds.h
+    let t_earth_clouds = upload_img(ctx, images.earth_clouds, true)?
+    let t_earth_shadow = upload_rgba(ctx, shadow_bytes.view_of(), cw, ch, true)?
+    let ring_bytes = build_ring_tinted(images.ring, model.view.ring_tint)
+    let rw = images.ring.w
+    let rh = images.ring.h
+    let t_ring = upload_rgba(ctx, ring_bytes.view_of(), rw, rh, true)?
+    let t_sky = upload_img(ctx, images.sky, true)?
+    let t_earth_normal = upload_img(ctx, images.earth_normal, false)?
+    let t_earth_rough = upload_img(ctx, images.earth_rough, false)?
+    let t_earth_clouds_bump = upload_img(ctx, images.earth_clouds_bump, false)?
+    // Procedural halo/night fallbacks.
+    let g = sun_glow_texture()
+    let t_glow = upload_rgba(ctx, g.0.view_of(), g.1, g.1, true)?
+    let cor = sun_corona_texture()
+    let t_corona = upload_rgba(ctx, cor.0.view_of(), cor.1, cor.1, true)?
+    let at = earth_atmo_texture()
+    let t_atmo = upload_rgba(ctx, at.0.view_of(), at.1, at.1, true)?
+    // Pluto + 5 moon rock bakes.
+    let t_pluto = upload_baked(ctx, baked.clone(), "Pluto".clone())?
+    let t_io = upload_baked(ctx, baked.clone(), "Io".clone())?
+    let t_europa = upload_baked(ctx, baked.clone(), "Europa".clone())?
+    let t_ganymede = upload_baked(ctx, baked.clone(), "Ganymede".clone())?
+    let t_callisto = upload_baked(ctx, baked.clone(), "Callisto".clone())?
+    let t_titan = upload_baked(ctx, baked, "Titan".clone())?
+    SolarHandles {
+        sphere: sphere,
+        ring_mesh: ring_mesh_h,
+        dome: dome,
+        orbits: orbits_v,
+        comet_meshes: comet_meshes,
+        tex: SolarTextures {
+            sun: t_sun,
+            mercury: t_mercury,
+            venus: t_venus,
+            earth: t_earth,
+            mars: t_mars,
+            jupiter: t_jupiter,
+            saturn: t_saturn,
+            uranus: t_uranus,
+            neptune: t_neptune,
+            moon: t_moon,
+            pluto: t_pluto,
+            io: t_io,
+            europa: t_europa,
+            ganymede: t_ganymede,
+            callisto: t_callisto,
+            titan: t_titan,
+            earth_night: t_earth_night,
+            earth_clouds: t_earth_clouds,
+            earth_shadow: t_earth_shadow,
+            ring: t_ring,
+            sky: t_sky,
+            glow: t_glow,
+            corona: t_corona,
+            atmo: t_atmo,
+            earth_normal: t_earth_normal,
+            earth_rough: t_earth_rough,
+            earth_clouds_bump: t_earth_clouds_bump
+        },
+        stars: stars,
+        belts: belts,
+        markers: markers,
+        halos: halos,
+        belt_count: pts.belt_count,
+        total: pts.total
+    }
+}
+
+priv fn upload_baked(ctx: gpu3d.GpuContext, baked: Vec<BakedMap>, name: str) -> gpu3d.Texture needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    match baked_find(baked, name) {
+        .Some(m) => gpu3d.GpuContext.texture(ctx, m.rgba.view_of(), m.w, m.h, true)?,
+        .None => gpu3d.GpuContext.texture(ctx, [255u8, 255u8, 255u8, 255u8], 1u64, 1u64, true)?
+    }
+}
+
+/// Release every GPU handle of a solar scene.
+pub fn free_solar(ctx: gpu3d.GpuContext, sc: SolarHandles) needs { gpu3d.GpuMetal } {
+    let _ = (sc.sphere.release(ctx) ?? ())
+    let _ = (sc.ring_mesh.release(ctx) ?? ())
+    let _ = (sc.dome.release(ctx) ?? ())
+    for m in sc.orbits {
+        let _ = (m.release(ctx) ?? ())
+    }
+    for group in sc.comet_meshes {
+        for m in group {
+            let _ = (m.release(ctx) ?? ())
+        }
+    }
+    let _ = (sc.stars.release(ctx) ?? ())
+    let _ = (sc.belts.release(ctx) ?? ())
+    let _ = (sc.markers.release(ctx) ?? ())
+    let _ = (sc.halos.release(ctx) ?? ())
+    let t = sc.tex
+    let _ = (t.sun.release(ctx) ?? ())
+    let _ = (t.mercury.release(ctx) ?? ())
+    let _ = (t.venus.release(ctx) ?? ())
+    let _ = (t.earth.release(ctx) ?? ())
+    let _ = (t.mars.release(ctx) ?? ())
+    let _ = (t.jupiter.release(ctx) ?? ())
+    let _ = (t.saturn.release(ctx) ?? ())
+    let _ = (t.uranus.release(ctx) ?? ())
+    let _ = (t.neptune.release(ctx) ?? ())
+    let _ = (t.moon.release(ctx) ?? ())
+    let _ = (t.pluto.release(ctx) ?? ())
+    let _ = (t.io.release(ctx) ?? ())
+    let _ = (t.europa.release(ctx) ?? ())
+    let _ = (t.ganymede.release(ctx) ?? ())
+    let _ = (t.callisto.release(ctx) ?? ())
+    let _ = (t.titan.release(ctx) ?? ())
+    let _ = (t.earth_night.release(ctx) ?? ())
+    let _ = (t.earth_clouds.release(ctx) ?? ())
+    let _ = (t.earth_shadow.release(ctx) ?? ())
+    let _ = (t.ring.release(ctx) ?? ())
+    let _ = (t.sky.release(ctx) ?? ())
+    let _ = (t.glow.release(ctx) ?? ())
+    let _ = (t.corona.release(ctx) ?? ())
+    let _ = (t.atmo.release(ctx) ?? ())
+    let _ = (t.earth_normal.release(ctx) ?? ())
+    let _ = (t.earth_rough.release(ctx) ?? ())
+    let _ = (t.earth_clouds_bump.release(ctx) ?? ())
+}
+
+// ---------------------------------------------------------------- draw
+
+priv fn body_transform(pos: geom.Vec3, tilt_rad: f64, spin_rad: f64, scale: f64) -> geom.Mat4 {
+    let t = geom.Mat4.translation(pos)
+    let rz = geom.Mat4.rotation_z(tilt_rad.to_f32())
+    let ry = geom.Mat4.rotation_y(spin_rad.to_f32())
+    let s = geom.Mat4.scale(geom.Vec3.new(scale, scale, scale))
+    geom.Mat4.mul(geom.Mat4.mul(geom.Mat4.mul(t, rz), ry), s)
+}
+
+priv fn sphere_model(pos: geom.Vec3, tilt_rad: f64, spin_rad: f64, scale: f64) -> geom.Mat4 {
+    body_transform(pos, tilt_rad, spin_rad, scale)
+}
+
+/// Screen-space centre + pixel radius of a sphere of `world_r` at `centre`,
+/// or `.None` when behind the camera.
+pub struct ScreenDisc {
+    pub cx: f32,
+    pub cy: f32,
+    pub r: f32
+}
+
+priv fn project_disc(cam: gpu3d.Camera, w: f32, h: f32, centre: geom.Vec3, world_r: f64) -> Option<ScreenDisc> {
+    let aspect = w / h
+    let c = gpu3d.Camera.project(cam, aspect, w, h, centre)?
+    // camera right = normalize(cross(forward, up))
+    let fwd0 = geom.Vec3.sub(cam.target, cam.eye)
+    let fwd_len = v3_len(fwd0)
+    if fwd_len < 1.0e-9 { return .None }
+    let fwd = geom.Vec3.new(fwd0.x / fwd_len, fwd0.y / fwd_len, fwd0.z / fwd_len)
+    let right0 = geom.Vec3.cross(fwd, cam.up)
+    let rl = v3_len(right0)
+    if rl < 1.0e-9 { return .None }
+    let right = geom.Vec3.new(right0.x / rl, right0.y / rl, right0.z / rl)
+    let edge = geom.Vec3.new(centre.x + right.x * world_r, centre.y + right.y * world_r, centre.z + right.z * world_r)
+    let e = gpu3d.Camera.project(cam, aspect, w, h, edge)?
+    let dx = e.0 - c.0
+    let dy = e.1 - c.1
+    .Some(ScreenDisc { cx: c.0, cy: c.1, r: std.f32.sqrt(dx * dx + dy * dy) })
+}
+
+priv fn draw_halo_quad(rt: gpu3d.RenderTarget, tex: gpu3d.Texture, d: ScreenDisc, alpha: f32) -> () needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    if d.r <= 0.5f32 { return }
+    let opts = gpu3d.QuadOpts.default()
+    opts.alpha = alpha
+    opts.blend = .Screen
+    let tr = gpu3d.QuadTransform.from_rect(d.cx - d.r, d.cy - d.r, d.r * 2.0f32, d.r * 2.0f32)
+    rt.draw_textured_quad(tex, tr, opts)?
+}
+
+priv fn planet_texture(sc: SolarHandles, name: str) -> Option<gpu3d.Texture> {
+    let t = sc.tex
+    if name == "Mercury" { return .Some(t.mercury) }
+    if name == "Venus" { return .Some(t.venus) }
+    if name == "Earth" { return .Some(t.earth) }
+    if name == "Mars" { return .Some(t.mars) }
+    if name == "Jupiter" { return .Some(t.jupiter) }
+    if name == "Saturn" { return .Some(t.saturn) }
+    if name == "Uranus" { return .Some(t.uranus) }
+    if name == "Neptune" { return .Some(t.neptune) }
+    if name == "Pluto" { return .Some(t.pluto) }
+    .None
+}
+
+priv fn moon_texture(sc: SolarHandles, name: str) -> Option<gpu3d.Texture> {
+    let t = sc.tex
+    if name == "Luna" { return .Some(t.moon) }
+    if name == "Io" { return .Some(t.io) }
+    if name == "Europa" { return .Some(t.europa) }
+    if name == "Ganymede" { return .Some(t.ganymede) }
+    if name == "Callisto" { return .Some(t.callisto) }
+    if name == "Titan" { return .Some(t.titan) }
+    .None
+}
+
+/// Render one frame of the Solar System scene into `rt` (1098×828 sRGB) at
+/// the app's snapshot `jd`, `tab` (0 planets / 1 comets) and optional
+/// selected comet `des`. Caller reads `rt.gpu_ms_last()` afterwards.
+pub fn draw_solar(
+    rt: gpu3d.RenderTarget,
+    sc: SolarHandles,
+    model: SolarModel,
+    pose: SolarPose,
+    jd: f64,
+    tab: u8,
+    selected_des: str
+) -> () needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let w = rt.w.to_f32()
+    let h = rt.h.to_f32()
+    let aspect = w / h
+    let cam = solar_camera(model.clone(), pose, aspect)
+    let bg = scene_bg()
+    rt.begin_frame(bg, 1.0)?
+    // 1. Milky Way sky backdrop dome (radius 1000, rotation 0.35/0.8/0.55,
+    //    additive gain 16 via ambient, tint 0.94/0.97/1.06).
+    let dm = geom.Mat4.mul(
+        geom.Mat4.mul(
+            geom.Mat4.mul(
+                geom.Mat4.mul(geom.Mat4.rotation_x(0.35f32), geom.Mat4.rotation_y(0.8f32)),
+                geom.Mat4.rotation_z(0.55f32)
+            ),
+            geom.Mat4.scale(geom.Vec3.new(1000.0, 1000.0, 1000.0))
+        ),
+        geom.Mat4.identity()
+    )
+    let dmo = gpu3d.MeshOpts.default()
+    dmo.model = dm
+    dmo.albedo = .Some(sc.tex.sky)
+    dmo.sun_color = [0.0f32, 0.0f32, 0.0f32]
+    dmo.ambient = [16.0f32 * 0.94f32, 16.0f32 * 0.97f32, 16.0f32 * 1.06f32]
+    dmo.cull_back = false
+    dmo.depth_test = true
+    rt.draw_mesh(sc.dome, cam, dmo)?
+    // 2. Orbit ribbons (unlit web colour 0x5f7896, opacity 0.16).
+    let omo = gpu3d.MeshOpts.default()
+    omo.albedo = .None
+    omo.sun_color = [0.0f32, 0.0f32, 0.0f32]
+    omo.ambient = [0.0f32, 0.0f32, 0.0f32]
+    omo.emissive = orbit_colour()
+    omo.emissive_strength = 1.3f32
+    omo.alpha = 0.16f32
+    omo.blend_alpha = true
+    omo.cull_back = false
+    omo.depth_test = true
+    let lod: u64 = if pose.dist < 2.0 { 0u64 } else if pose.dist < 5.0 { 1u64 } else if pose.dist < 12.0 { 2u64 } else { 3u64 }
+    rt.draw_mesh(sc.orbits[lod], cam, omo)?
+    // 2b. Comets (outer view): dashed osculating paths.
+    if tab == 1u8 {
+        let ncom = sc.comet_meshes[lod].len()
+        let i = 0u64
+        while i < ncom {
+            if i < model.view.comet_colours.len() {
+                let col = hex_linear(model.view.comet_colours[i].clone())
+                let cmo = gpu3d.MeshOpts.default()
+                cmo.albedo = .None
+                cmo.sun_color = [0.0f32, 0.0f32, 0.0f32]
+                cmo.ambient = [0.0f32, 0.0f32, 0.0f32]
+                cmo.emissive = [col[0].to_f32(), col[1].to_f32(), col[2].to_f32()]
+                cmo.emissive_strength = 1.3f32
+                let hi = selected_des.len() > 0u64 && i < 10u64 && model.view.comet_short_keys[i] == selected_des
+                cmo.alpha = if hi { model.view.comet_path_highlight_opacity.to_f32() } else { model.view.comet_path_opacity.to_f32() }
+                cmo.blend_alpha = true
+                cmo.cull_back = false
+                cmo.depth_test = true
+                rt.draw_mesh(sc.comet_meshes[lod][i], cam, cmo)?
+            }
+            i += 1u64
+        }
+    }
+    // 3. Background stars + belts (additive), comet halo/markers.
+    let po = gpu3d.PointOpts.default()
+    po.additive = true
+    po.size_scale = 1.0f32
+    po.fade = 1.0f32
+    rt.draw_points(sc.stars, cam, po)?
+    rt.draw_points(sc.belts, cam, po)?
+    if tab == 1u8 {
+        rt.draw_points(sc.halos, cam, po)?
+        let mpo = gpu3d.PointOpts.default()
+        mpo.additive = false
+        rt.draw_points(sc.markers, cam, mpo)?
+    }
+    // 4. Sun glow + corona screen halos (behind the bodies). When a focused
+    //    body sits almost directly between the camera and the Sun, skip the
+    //    huge angular halos (they would wash the body out; web depth/bloom
+    //    hides them behind the occluding body).
+    let sun_radius = body_radius(model.sun_r, model.sun_r)
+    let sun_pos = geom.Vec3.new(0.0, 0.0, 0.0)
+    let mut_skip_halo = false
+    if pose.tx != 0.0 || pose.ty != 0.0 || pose.tz != 0.0 {
+        let tgt = geom.Vec3.new(pose.tx, pose.ty, pose.tz)
+        let vo = geom.Vec3.normalize(geom.Vec3.sub(sun_pos, cam.eye))
+        let vt = geom.Vec3.normalize(geom.Vec3.sub(tgt, cam.eye))
+        let d = vo.x * vt.x + vo.y * vt.y + vo.z * vt.z
+        if d > 0.94 { mut_skip_halo = true }
+    }
+    if !mut_skip_halo {
+        match project_disc(cam, w, h, sun_pos, sun_radius * model.view.sun_glow_scale) {
+            .Some(d) => draw_halo_quad(rt, sc.tex.glow, d, model.view.sun_glow_opacity.to_f32())?,
+            .None => ()
+        }
+        match project_disc(cam, w, h, sun_pos, sun_radius * model.view.sun_corona_scale) {
+            .Some(d) => draw_halo_quad(rt, sc.tex.corona, d, model.view.sun_corona_opacity.to_f32())?,
+            .None => ()
+        }
+    }
+    // 5. Sun photosphere (emissive map, web SUN_FRAG gain 1.36).
+    let sun_spin = (jd - model.jd_j2000) / model.sun.rot_p * TAU
+    let smo = gpu3d.MeshOpts.default()
+    smo.model = sphere_model(sun_pos, 0.0, sun_spin * 0.02, sun_radius)
+    smo.albedo = .None
+    smo.emissive_map = .Some(sc.tex.sun)
+    smo.emissive_strength = 1.36f32
+    smo.sun_color = [0.0f32, 0.0f32, 0.0f32]
+    smo.ambient = [0.0f32, 0.0f32, 0.0f32]
+    smo.cull_back = true
+    smo.depth_test = true
+    rt.draw_mesh(sc.sphere, cam, smo)?
+    // 6. Planets + Pluto.
+    let bodies = solar_system_states(model.clone(), jd)
+    for st in bodies {
+        if st.is_sun { continue }
+        // Saturn ring first (depth resolves the behind/in-front halves).
+        if st.name == "Saturn" {
+            let rmo = gpu3d.MeshOpts.default()
+            rmo.model = body_transform(st.pos, st.tilt_rad, 0.0, st.size * model.view.ring_scale)
+            rmo.albedo = .Some(sc.tex.ring)
+            rmo.sun_color = [0.0f32, 0.0f32, 0.0f32]
+            rmo.ambient = [1.0f32, 1.0f32, 1.0f32]
+            rmo.alpha = model.view.ring_opacity.to_f32()
+            rmo.blend_alpha = true
+            rmo.cull_back = false
+            rmo.depth_test = true
+            rt.draw_mesh(sc.ring_mesh, cam, rmo)?
+        }
+        let sun_dir = geom.Vec3.normalize(geom.Vec3.new(-st.pos.x, -st.pos.y, -st.pos.z))
+        let mo = gpu3d.MeshOpts.default()
+        mo.model = sphere_model(st.pos, st.tilt_rad, st.spin_rad, st.size)
+        match planet_texture(sc, st.name.clone()) {
+            .Some(t) => mo.albedo = .Some(t),
+            .None => ()
+        }
+        if st.name == "Earth" {
+            // Night lights additive map (gpu3d gap: emissive_map is not
+            // terminator-gated; reduced strength keeps day-side cities faint).
+            mo.emissive_map = .Some(sc.tex.earth_night)
+            mo.emissive_strength = 1.3f32
+        }
+        mo.sun_dir = sun_dir
+        mo.sun_color = solar_sun_color()
+        mo.ambient = solar_ambient()
+        mo.cull_back = true
+        mo.depth_test = true
+        rt.draw_mesh(sc.sphere, cam, mo)?
+        if st.name == "Earth" {
+            // Cloud shadow, cloud deck, high deck (lit white clouds in alpha).
+            let sh = gpu3d.MeshOpts.default()
+            sh.model = sphere_model(st.pos, st.tilt_rad, st.clouds_rad, st.size * model.view.shadow_scale)
+            sh.albedo = .Some(sc.tex.earth_shadow)
+            sh.sun_dir = sun_dir
+            sh.sun_color = [0.0f32, 0.0f32, 0.0f32]
+            sh.ambient = [1.0f32, 1.0f32, 1.0f32]
+            sh.alpha = model.view.shadow_opacity.to_f32()
+            sh.blend_alpha = true
+            sh.cull_back = true
+            sh.depth_test = true
+            rt.draw_mesh(sc.sphere, cam, sh)?
+            let cl = gpu3d.MeshOpts.default()
+            cl.model = sphere_model(st.pos, st.tilt_rad, st.clouds_rad, st.size * model.view.clouds_scale)
+            cl.albedo = .Some(sc.tex.earth_clouds)
+            cl.sun_dir = sun_dir
+            cl.sun_color = solar_sun_color()
+            cl.ambient = solar_ambient()
+            cl.alpha = model.view.clouds_opacity.to_f32()
+            cl.blend_alpha = true
+            cl.cull_back = true
+            cl.depth_test = true
+            rt.draw_mesh(sc.sphere, cam, cl)?
+            let hi = gpu3d.MeshOpts.default()
+            hi.model = sphere_model(st.pos, st.tilt_rad, st.high_rad, st.size * model.view.high_scale)
+            hi.albedo = .Some(sc.tex.earth_clouds)
+            hi.sun_dir = sun_dir
+            hi.sun_color = solar_sun_color()
+            hi.ambient = solar_ambient()
+            hi.alpha = model.view.high_opacity.to_f32()
+            hi.blend_alpha = true
+            hi.cull_back = true
+            hi.depth_test = true
+            rt.draw_mesh(sc.sphere, cam, hi)?
+            // Blue rim halo (Fresnel shell approximation), gated toward the
+            // sunlit hemisphere (web ATMO_FRAG `day` factor); the night side
+            // keeps only a faint trace.
+            let vc = geom.Vec3.normalize(geom.Vec3.sub(cam.eye, st.pos))
+            let phase = vc.x * sun_dir.x + vc.y * sun_dir.y + vc.z * sun_dir.z
+            let lit = clamp01(phase * 0.5 + 0.5)
+            let atmo_a = 0.62 * (0.12 + 0.88 * lit)
+            if atmo_a > 0.03 {
+                match project_disc(cam, w, h, st.pos, st.size * model.view.atmo_scale / 0.86) {
+                    .Some(d) => draw_halo_quad(rt, sc.tex.atmo, d, atmo_a.to_f32())?,
+                    .None => ()
+                }
+            }
+        }
+    }
+    // 7. Moons.
+    for m in model.moons {
+        let st = match solar_moon_state(model.clone(), m.clone(), jd) {
+            .Some(s) => s,
+            .None => continue
+        }
+        let sun_dir = geom.Vec3.normalize(geom.Vec3.new(-st.pos.x, -st.pos.y, -st.pos.z))
+        let mo = gpu3d.MeshOpts.default()
+        mo.model = sphere_model(st.pos, 0.0, st.spin_rad, st.size)
+        match moon_texture(sc, st.name.clone()) {
+            .Some(t) => mo.albedo = .Some(t),
+            .None => ()
+        }
+        mo.sun_dir = sun_dir
+        mo.sun_color = solar_sun_color()
+        mo.ambient = solar_ambient()
+        mo.cull_back = true
+        mo.depth_test = true
+        rt.draw_mesh(sc.sphere, cam, mo)?
+    }
+    rt.end_frame()?
+}

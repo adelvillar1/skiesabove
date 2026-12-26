@@ -1,0 +1,500 @@
+/// Solar System view card drawing (Wave 5b): same 1100×830 modal shell as the
+/// Wave 5a cards; title block, Bodies / Selected / Comets panel with clickable
+/// body & comet rows and measured/source rows, PLANETS | COMETS tabs, scale /
+/// readout panel, LABELS chip, labels overlay (reused from views_draw), close.
+namespace sky.views
+
+priv fn sd_ink() -> ui.Color { ui.Color.srgb(238u8, 234u8, 224u8, 1.0) }
+priv fn sd_dim() -> ui.Color { ui.Color.srgb(186u8, 191u8, 198u8, 1.0) }
+priv fn sd_faint() -> ui.Color { ui.Color.srgb(148u8, 154u8, 162u8, 1.0) }
+priv fn sd_text_dim() -> ui.Color { ui.Color.srgb(206u8, 209u8, 214u8, 1.0) }
+priv fn sd_warm() -> ui.Color { ui.Color.srgb(230u8, 184u8, 144u8, 1.0) }
+priv fn sd_accent() -> ui.Color { ui.Color.srgb(168u8, 200u8, 228u8, 1.0) }
+priv fn sd_accent_a(a: f32) -> ui.Color { ui.Color.srgb(168u8, 200u8, 228u8, a) }
+priv fn sd_hairline() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 0.20) }
+priv fn sd_dark() -> ui.Color { ui.Color.srgb(8u8, 11u8, 18u8, 1.0) }
+priv fn sd_panel_bg() -> ui.Color { ui.Color.srgb(8u8, 10u8, 15u8, 0.985) }
+priv fn sd_panel_bg_solid() -> ui.Color { ui.Color.srgb(7u8, 9u8, 15u8, 0.98) }
+
+priv fn sd_text(mut v: ui.View<sky.hud.Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
+}
+
+priv fn sd_panel(mut v: ui.View<sky.hud.Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(sd_panel_bg()),
+        border_w: 1.0,
+        border: .Some(sd_hairline()),
+        radius: 8.0,
+        pad: ui.Insets.all(11.0)
+    })
+}
+
+priv fn sd_kind_label(kind: str) -> str {
+    if kind == "rock" || kind == "venus" || kind == "earth" || kind == "mars" { "terrestrial".clone() }
+    else if kind == "gas" { "gas giant".clone() }
+    else if kind == "ice" { "ice giant".clone() }
+    else if kind == "pluto" { "dwarf planet".clone() }
+    else if kind == "sun" { "G2V star".clone() }
+    else { "body".clone() }
+}
+
+/// `toFixed`-style numeric text (0..4 decimals, grouped integers above 10k).
+priv fn sd_num(x: f64, d: u64) -> str { sky.hud.fixed(x, d) }
+
+priv fn sd_km(x: f64, d: u64) -> str {
+    if x >= 10000.0 { sky.gpu.group_digits(std.f64.round(x).to_u64()) } else { sky.hud.fixed(x, d) }
+}
+
+/// Card shell shared with the Wave 5a cards; call as a direct child of the
+/// root zstack.
+pub fn draw_solar_card(mut v: ui.View<sky.hud.Msg>, vs: ViewState, gpu_ready: bool) {
+    if !vs.open { return }
+    let scrim = ui.Color.srgb(0u8, 0u8, 0u8, VIEW_SCRIM_A)
+    let stack_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(scrim) })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let panel_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(sd_panel_bg_solid()),
+        border_w: 1.0,
+        border: .Some(sd_accent_a(0.30)),
+        radius: 10.0,
+        pad: ui.Insets.zero(),
+        clip_children: true
+    })
+    let v0 = vs.clone()
+    v.stack("view_overlay", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+        v.rect("view_scrim", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(sky.hud.Msg.CloseView)
+        v.decorative()
+        v.col("view_center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("view_middle", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                v.stack("view_panel", ui.Box {
+                    style: panel_st,
+                    w: .Fixed { pt: VIEW_PANEL_W },
+                    h: .Fixed { pt: VIEW_PANEL_H }
+                }) { mut v =>
+                    v.key(.Escape, ui.Mods {}, sky.hud.Msg.CloseView)
+                    draw_canvas(mut v, v0.clone(), gpu_ready)
+                    if v0.labels_on && v0.labels.len() > 0u64 {
+                        draw_labels(mut v, v0.clone())
+                    }
+                    draw_solar_title(mut v, v0.clone())
+                    draw_solar_info(mut v, v0.clone())
+                    draw_solar_close(mut v)
+                    draw_solar_readout(mut v, v0.clone())
+                    draw_solar_controls(mut v, v0.clone())
+                    draw_solar_tabs(mut v, v0.clone())
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+// ---------------------------------------------------------------- title / close
+
+priv fn draw_solar_title(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
+    let kicker_st = sd_text(mut v, 10.2, ui.FACE_MONO, sd_accent())
+    let title_st = sd_text(mut v, 30.0, ui.FACE_SEMIBOLD, sd_ink())
+    let sub_st = sd_text(mut v, 11.6, ui.FACE_REGULAR, sd_text_dim())
+    v.col("view_title_at", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .Start,
+        align: .Start,
+        pad: ui.Insets { left: 24.0, top: 16.0, right: 0.0, bottom: 0.0, specified: true }
+    }) { mut v =>
+        v.col("view_title", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
+            v.text("view_kicker", SOLAR_KICKER.clone(), kicker_st)
+            v.text("view_title_h1", SOLAR_TITLE.clone(), title_st)
+            v.text_box("view_sub", SOLAR_SUB.clone(), .Fixed { pt: 430.0 }, .Hug, sub_st)
+        }
+    }
+}
+
+priv fn draw_solar_close(mut v: ui.View<sky.hud.Msg>) {
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(10u8, 14u8, 22u8, 0.85)),
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14)),
+        color: .Some(sd_ink()),
+        border_w: 1.0,
+        border: .Some(sd_hairline()),
+        radius: 7.0,
+        font: ui.Font.sized(15.0, ui.FACE_MEDIUM)
+    })
+    v.col("view_close_at", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .Start,
+        align: .End,
+        pad: ui.Insets { left: 0.0, top: 14.0, right: 20.0, bottom: 0.0, specified: true }
+    }) { mut v =>
+        v.button_box("view_close", "✕", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, st, sky.hud.Msg.CloseView)
+    }
+}
+
+// ---------------------------------------------------------------- tabs
+
+priv fn draw_solar_tabs(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
+    let seg_base = v.style(ui.Style {
+        bg: .Some(sd_panel_bg()),
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10)),
+        color: .Some(sd_dim()),
+        border_w: 1.0,
+        border: .Some(sd_hairline()),
+        radius: 4.0,
+        pad: ui.Insets.xy(12.0, 5.0),
+        font: ui.Font.sized(10.4, ui.FACE_REGULAR)
+    })
+    let seg_on = v.style(ui.Style {
+        bg: .Some(sd_accent_a(0.92)),
+        hover_bg: .Some(sd_accent()),
+        color: .Some(sd_dark()),
+        border_w: 1.0,
+        border: .Some(sd_accent()),
+        radius: 4.0,
+        pad: ui.Insets.xy(12.0, 5.0),
+        font: ui.Font.sized(10.4, ui.FACE_SEMIBOLD)
+    })
+    let on_p = vs.tab == 0u8
+    let on_c = vs.tab == 1u8
+    v.col("solar_tabs_at", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .End,
+        align: .Center,
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 18.0, specified: true }
+    }) { mut v =>
+        v.row("solar_tabs", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.button_box("tab_planets", "PLANETS", .Hug, .Hug, if on_p { seg_on } else { seg_base }, sky.hud.Msg.ViewSolarTab(0u8))
+            v.button_box("tab_comets", "COMETS", .Hug, .Hug, if on_c { seg_on } else { seg_base }, sky.hud.Msg.ViewSolarTab(1u8))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- readout / controls
+
+priv fn sd_readout_row(mut v: ui.View<sky.hud.Msg>, key: str, k: str, val: str, kst: ui.StyleId, vst: ui.StyleId) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        v.text("k", k, kst)
+        v.space()
+        v.text("v", val, vst)
+    }
+}
+
+priv fn draw_solar_readout(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
+    let panel_st = sd_panel(mut v)
+    let kst = sd_text(mut v, 9.2, ui.FACE_MONO, sd_text_dim())
+    let vst = sd_text(mut v, 9.8, ui.FACE_MONO, sd_ink())
+    let head_st = sd_text(mut v, 8.8, ui.FACE_MONO, sd_warm())
+    let line_st = sd_text(mut v, 8.8, ui.FACE_MONO, sd_dim())
+    let focus = if vs.body.len() > 0u64 {
+        vs.body.clone()
+    } else if vs.comet_des.len() > 0u64 {
+        vs.comet_des.clone()
+    } else if vs.tab == 1u8 {
+        "Outer view".clone()
+    } else {
+        "Overview".clone()
+    }
+    v.col("view_readout_at", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .End,
+        align: .Start,
+        pad: ui.Insets { left: 24.0, top: 0.0, right: 0.0, bottom: 20.0, specified: true }
+    }) { mut v =>
+        v.col("view_readout", ui.Box { style: panel_st, w: .Fixed { pt: 300.0 }, h: .Hug, gap: 2.5 }) { mut v =>
+            sd_readout_row(mut v, "r_focus", "FOCUS", focus, kst, vst)
+            sd_readout_row(mut v, "r_dist", "CAMERA DIST", "${sd_num(vs.dist, 2)} u", kst, vst)
+            sd_readout_row(mut v, "r_jd", "EPOCH JD", sd_num(vs.solar_jd, 2), kst, vst)
+            sd_readout_row(mut v, "r_n", readout_total_label(vs.kind), sky.gpu.group_digits(vs.total), kst, vst)
+            v.spacer("scale_gap", .Fill, .Fixed { pt: 5.0 })
+            v.text("scale_head", SOLAR_SCALE_HEAD.clone(), head_st)
+            v.text_box("scale_1", SOLAR_SCALE_1.clone(), .Fill, .Hug, line_st)
+            v.text_box("scale_2", SOLAR_SCALE_2.clone(), .Fill, .Hug, line_st)
+            v.text_box("scale_3", SOLAR_SCALE_3.clone(), .Fill, .Hug, line_st)
+            v.text_box("scale_4", SOLAR_SCALE_4.clone(), .Fill, .Hug, line_st)
+            v.text_box("scale_5", SOLAR_SCALE_5.clone(), .Fill, .Hug, line_st)
+        }
+    }
+}
+
+priv fn draw_solar_controls(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
+    let chip_off = v.style(ui.Style {
+        bg: .Some(sd_panel_bg()),
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.10)),
+        color: .Some(sd_dim()),
+        border_w: 1.0,
+        border: .Some(sd_hairline()),
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        font: ui.Font.sized(9.6, ui.FACE_MONO)
+    })
+    let chip_on = v.style(ui.Style {
+        bg: .Some(sd_accent_a(0.15)),
+        hover_bg: .Some(sd_accent_a(0.24)),
+        color: .Some(sd_accent()),
+        border_w: 1.0,
+        border: .Some(sd_accent_a(0.55)),
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        font: ui.Font.sized(9.6, ui.FACE_MONO)
+    })
+    let hint_st = sd_text(mut v, 9.0, ui.FACE_MONO, sd_dim())
+    let labels_on = vs.labels_on
+    v.col("view_controls_at", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .End,
+        align: .End,
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 20.0, bottom: 22.0, specified: true }
+    }) { mut v =>
+        v.col("view_controls", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .End }) { mut v =>
+            v.row("view_chips", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                v.text("hint", "drag to orbit · scroll to zoom · select a body", hint_st)
+                let lc_st = if labels_on { chip_on } else { chip_off }
+                v.button_box("view_labels", "LABELS", .Hug, .Hug, lc_st, sky.hud.Msg.ViewSetLabels(!labels_on))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- info panel
+
+priv fn sd_row(
+    mut v: ui.View<sky.hud.Msg>, key: str, k: str, val: str, src: str,
+    kst: ui.StyleId, vst: ui.StyleId, sst: ui.StyleId
+) {
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Start }) { mut v =>
+        v.text_box("k", k, .Fixed { pt: 86.0 }, .Hug, kst)
+        v.text_box("v", val, .Fill, .Hug, vst)
+        v.text_box("s", src, .Fixed { pt: 70.0 }, .Hug, sst)
+    }
+}
+
+priv fn sd_click_row(mut v: ui.View<sky.hud.Msg>, key: str, name: str, right: str, msg: sky.hud.Msg) {
+    let row_st = v.style(ui.Style {
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.07)),
+        radius: 3.0,
+        pad: ui.Insets.xy(4.0, 3.0)
+    })
+    let nst = sd_text(mut v, 10.6, ui.FACE_MEDIUM, sd_ink())
+    let rst = sd_text(mut v, 9.6, ui.FACE_MONO, sd_dim())
+    v.row(key, ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+        v.text("n", name, nst)
+        v.space()
+        v.text("d", right, rst)
+    }
+    v.on_click(msg.clone())
+}
+
+priv fn draw_solar_info(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
+    let panel_st = sd_panel(mut v)
+    let hdr_st = sd_text(mut v, 10.4, ui.FACE_MONO, sd_accent())
+    let sec_st = sd_text(mut v, 9.4, ui.FACE_MONO, sd_warm())
+    let kst = sd_text(mut v, 10.6, ui.FACE_REGULAR, sd_ink())
+    let vst = sd_text(mut v, 9.8, ui.FACE_MONO, sd_ink())
+    let sst = sd_text(mut v, 8.8, ui.FACE_MONO, sd_dim())
+    let note_st = sd_text(mut v, 11.4, ui.FACE_REGULAR, sd_text_dim())
+    let src_st = sd_text(mut v, 10.4, ui.FACE_REGULAR, sd_text_dim())
+    let credit_st = sd_text(mut v, 8.8, ui.FACE_MONO, sd_faint())
+    let name_st = sd_text(mut v, 21.0, ui.FACE_SEMIBOLD, sd_ink())
+    let kind_st = sd_text(mut v, 9.2, ui.FACE_MONO, sd_warm())
+    let model = match vs.solar.clone() { .Some(m) => m, .None => return }
+    let comets = match vs.solar_comets.clone() { .Some(c) => c, .None => return }
+    let selected_body = vs.body.len() > 0u64
+    let selected_comet = vs.comet_des.len() > 0u64
+    let hdr = if selected_body || selected_comet {
+        "SELECTED".clone()
+    } else if vs.tab == 1u8 {
+        "COMETS — OUTER VIEW".clone()
+    } else {
+        "BODIES".clone()
+    }
+    v.col("view_info_at", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .Start,
+        align: .End,
+        pad: ui.Insets { left: 0.0, top: INFO_PANEL_TOP, right: INFO_PANEL_RIGHT, bottom: 0.0, specified: true }
+    }) { mut v =>
+        v.col("view_info", ui.Box { style: panel_st, w: .Fixed { pt: INFO_PANEL_W }, h: .Hug, gap: 3.0 }) { mut v =>
+            v.row("info_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.text("info_hdr", hdr, hdr_st)
+                v.space()
+                if selected_body || selected_comet {
+                    let back_st = v.style(ui.Style {
+                        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.06)),
+                        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14)),
+                        color: .Some(sd_dim()),
+                        border_w: 1.0,
+                        border: .Some(sd_hairline()),
+                        radius: 4.0,
+                        pad: ui.Insets.xy(6.0, 2.0),
+                        font: ui.Font.sized(8.8, ui.FACE_MONO)
+                    })
+                    if selected_body {
+                        v.button_box("info_back", "all bodies", .Hug, .Hug, back_st, sky.hud.Msg.ViewSolarBody("".clone()))
+                    } else {
+                        v.button_box("info_back", "all comets", .Hug, .Hug, back_st, sky.hud.Msg.ViewSolarComet(vs.comet_des.clone()))
+                    }
+                }
+            }
+            if selected_body {
+                draw_body_panel(mut v, vs, model.clone(), kst, vst, sst, note_st, src_st, name_st, kind_st, sec_st)
+            } else if selected_comet {
+                draw_comet_panel(mut v, vs, model.clone(), comets.clone(), kst, vst, sst, note_st, src_st, name_st, kind_st)
+            } else if vs.tab == 1u8 {
+                draw_comet_list(mut v, model.clone(), comets.clone(), kst, vst, sst, note_st, src_st, sec_st)
+            } else {
+                draw_body_list(mut v, vs, model.clone(), kst, vst, sst, note_st, src_st, sec_st)
+            }
+            v.spacer("credit_gap", .Fill, .Fixed { pt: 3.0 })
+            v.text_box("credit", SOLAR_CREDIT.clone(), .Fill, .Hug, credit_st)
+        }
+    }
+}
+
+priv fn draw_body_list(
+    mut v: ui.View<sky.hud.Msg>, vs: ViewState, model: sky.gpu.SolarModel,
+    kst: ui.StyleId, vst: ui.StyleId, sst: ui.StyleId, note_st: ui.StyleId, src_st: ui.StyleId, sec_st: ui.StyleId
+) {
+    let states = sky.gpu.solar_system_states(model.clone(), vs.solar_jd)
+    let idx = 0u64
+    for st in states {
+        let right = if st.is_sun { "0 au".clone() } else { "${sd_num(st.r_au, 2)} au" }
+        sd_click_row(mut v, "brow_${idx}", st.name.clone(), right, sky.hud.Msg.ViewSolarBody(st.name.clone()))
+        idx += 1u64
+    }
+    v.text_box("note_fields", "Point fields. Asteroid belt 2.06–3.28 au · Kuiper belt 30–50 au — drawn as constant-size points, the only unresolvable bodies here.", .Fill, .Hug, note_st)
+    v.text_box("note_scale", "Scale. Radius 4·log₁₀(1 + au/0.12); body 0.55·(R/R☉)^0.38; moons true ratio to host, moon orbits compressed; positions real, scales stated compromises.", .Fill, .Hug, note_st)
+    v.text("src_lbl", "SOURCES", sec_st)
+    v.text_box("src_a", "· Orbital elements: JPL SSD “Approximate Positions of the Planets” (Standish & Williams), Table 1, valid 1800–2050 AD. Pluto: JPL SBDB, epoch JD 2457588.5.", .Fill, .Hug, src_st)
+    v.text_box("src_b", "· Radii and rotation: JPL Planetary Physical Parameters (IAU WG 2015, Archinal et al.). Moon orbits: JPL planetary satellite parameters.", .Fill, .Hug, src_st)
+}
+
+priv fn draw_body_panel(
+    mut v: ui.View<sky.hud.Msg>, vs: ViewState, model: sky.gpu.SolarModel,
+    kst: ui.StyleId, vst: ui.StyleId, sst: ui.StyleId, note_st: ui.StyleId, src_st: ui.StyleId,
+    name_st: ui.StyleId, kind_st: ui.StyleId, sec_st: ui.StyleId
+) {
+    let st = match sky.gpu.solar_state_for(model.clone(), vs.body.clone(), vs.solar_jd) {
+        .Some(s) => s,
+        .None => return
+    }
+    v.text("sel_name", st.name.clone(), name_st)
+    if st.is_moon {
+        let moon = match sky.gpu.solar_find_moon(model.clone(), st.name.clone()) { .Some(m) => m, .None => return }
+        let host = match sky.gpu.solar_find_body(model.clone(), moon.host.clone()) { .Some(h) => h, .None => return }
+        v.text("sel_kind", "moon of ${moon.host}", kind_st)
+        sd_row(mut v, "r_radius", "Mean radius", "${sd_km(moon.r_km, 1)} km", "JPL", kst, vst, sst)
+        sd_row(mut v, "r_period", "Orbital period", "${sd_num(moon.p_days, 3)} d", "JPL", kst, vst, sst)
+        sd_row(mut v, "r_a", "Semi-major axis", "${sky.gpu.group_digits(moon.a_km.to_u64())} km", "JPL", kst, vst, sst)
+        sd_row(mut v, "r_ratio", "Ratio to ${moon.host}", "${sd_num(moon.r_km / host.r_km * 100.0, 2)}%", "derived", kst, vst, sst)
+        v.text_box("note_moon_ratio", "Radius shown at true ratio to ${moon.host}; the orbit distance is compressed so the moon stays in frame.", .Fill, .Hug, note_st)
+        v.text("src_lbl", "SOURCE", sec_st)
+        v.text_box("src_moon", "JPL planetary satellite physical parameters.", .Fill, .Hug, src_st)
+        return
+    }
+    let body = match sky.gpu.solar_find_body(model.clone(), st.name.clone()) { .Some(b) => b, .None => return }
+    let is_sun = st.is_sun
+    v.text("sel_kind", sd_kind_label(body.kind.clone()), kind_st)
+    if !is_sun {
+        sd_row(mut v, "r_a", "Semi-major axis a", "${sd_num(st.orbit.a, 4)} au", "JPL", kst, vst, sst)
+        sd_row(mut v, "r_e", "Eccentricity e", sd_num(st.orbit.e, 5), "JPL", kst, vst, sst)
+        sd_row(mut v, "r_i", "Inclination i", "${sd_num(st.orbit.inc_deg, 3)}°", "JPL", kst, vst, sst)
+        sd_row(mut v, "r_dist", "Heliocentric dist.", "${sd_num(st.r_au, 3)} au", "JPL", kst, vst, sst)
+    }
+    let rdec = if body.r_km > 10000.0 { 0u64 } else { 1u64 }
+    sd_row(mut v, "r_radius", "Equatorial radius", "${sd_km(body.r_km, rdec)} km", "JPL", kst, vst, sst)
+    sd_row(mut v, "r_rot", "Rotation period", "${sd_num(std.f64.abs(body.rot_p), 4)} d", "JPL", kst, vst, sst)
+    if !is_sun {
+        sd_row(mut v, "r_orb", "Orbital period", "${sd_num(body.orb_p, 3)} y", "JPL", kst, vst, sst)
+    }
+    sd_row(mut v, "r_tilt", "Axial tilt", "${sd_num(body.tilt_deg, 2)}°", "JPL", kst, vst, sst)
+    // Moons of this host: selectable rows.
+    let idx = 0u64
+    for m in model.moons {
+        if m.host == body.name {
+            let ratio = m.r_km / body.r_km * 100.0
+            sd_click_row(mut v, "mrow_${idx}", m.name.clone(), "${sd_num(ratio, 2)}% R⊕", sky.hud.Msg.ViewSolarBody(m.name.clone()))
+            idx += 1u64
+        }
+    }
+    if idx > 0u64 {
+        v.text_box("note_host_moons", "Moons shown — radii at true ratio to ${body.name}; orbit distances compressed.", .Fill, .Hug, note_st)
+    }
+    v.text("src_lbl", "SOURCE", sec_st)
+    if is_sun {
+        v.text_box("src_body", "Solar parameters: IAU nominal solar radius (695,700 km), rotation 25.38 d, axial tilt 7.25° (JPL).", .Fill, .Hug, src_st)
+    } else if body.name == "Pluto" {
+        v.text_box("src_body", "JPL Small-Body Database, object 134340, epoch JD 2457588.5; physical parameters from JPL/IAU.", .Fill, .Hug, src_st)
+    } else {
+        v.text_box("src_body", "JPL SSD Approximate Positions of the Planets (Standish), Table 1; physical parameters from JPL/IAU.", .Fill, .Hug, src_st)
+    }
+}
+
+priv fn draw_comet_list(
+    mut v: ui.View<sky.hud.Msg>, model: sky.gpu.SolarModel, comets: sky.gpu.SolarComets,
+    kst: ui.StyleId, vst: ui.StyleId, sst: ui.StyleId, note_st: ui.StyleId, src_st: ui.StyleId, sec_st: ui.StyleId
+) {
+    let idx = 0u64
+    for c in comets.records {
+        let right = match sky.gpu.comet_period(c.clone()) {
+            .Some(p) => "${sd_num(p, 1)} y",
+            .None => "open".clone()
+        }
+        sd_click_row(mut v, "crow_${idx}", sky.gpu.comet_short_name(model.clone(), c.des.clone()), right, sky.hud.Msg.ViewSolarComet(c.des.clone()))
+        idx += 1u64
+    }
+    v.text_box("note_comets", "Ten notable comets on JPL SBDB osculating elements; paths are the osculating conics (open arcs cut at 260 au).", .Fill, .Hug, note_st)
+    v.text("src_lbl", "SOURCES", sec_st)
+    v.text_box("src_comets", "· JPL Small-Body Database (osculating J2000 ecliptic elements). Period from Kepler’s third law where e < 1; e ≥ 1 listed as open.", .Fill, .Hug, src_st)
+}
+
+priv fn draw_comet_panel(
+    mut v: ui.View<sky.hud.Msg>, vs: ViewState, model: sky.gpu.SolarModel, comets: sky.gpu.SolarComets,
+    kst: ui.StyleId, vst: ui.StyleId, sst: ui.StyleId, note_st: ui.StyleId, src_st: ui.StyleId,
+    name_st: ui.StyleId, kind_st: ui.StyleId
+) {
+    let c = match find_des(comets.clone(), vs.comet_des.clone()) { .Some(c) => c, .None => return }
+    v.text("sel_name", c.fullname.clone(), name_st)
+    v.text("sel_kind", "comet · JPL SBDB", kind_st)
+    sd_row(mut v, "r_e", "Eccentricity e", sd_num(c.e, 5), "SBDB", kst, vst, sst)
+    sd_row(mut v, "r_q", "Perihelion q", "${sd_num(c.q, 3)} au", "SBDB", kst, vst, sst)
+    sd_row(mut v, "r_i", "Inclination i", "${sd_num(c.i_deg, 2)}°", "SBDB", kst, vst, sst)
+    sd_row(mut v, "r_om", "Ascending node Ω", "${sd_num(c.om_deg, 2)}°", "SBDB", kst, vst, sst)
+    sd_row(mut v, "r_w", "Arg. perihelion ω", "${sd_num(c.w_deg, 2)}°", "SBDB", kst, vst, sst)
+    sd_row(mut v, "r_tp", "Perihelion Tp", "JD ${sd_num(c.tp_jd, 2)}", "SBDB", kst, vst, sst)
+    if c.e < 1.0 {
+        let a = c.q / (1.0 - c.e)
+        sd_row(mut v, "r_a", "Semi-major axis a", "${sd_num(a, 2)} au", "derived", kst, vst, sst)
+    }
+    let pstr = match sky.gpu.comet_period(c.clone()) {
+        .Some(p) => "${sd_num(p, 1)} y",
+        .None => "open".clone()
+    }
+    sd_row(mut v, "r_period", "Period", pstr, "derived", kst, vst, sst)
+    let h = sky.gpu.comet_helio(c.clone(), vs.solar_jd, model.k_gauss)
+    sd_row(mut v, "r_dist", "Heliocentric dist.", "${sd_num(h.0, 3)} au", "computed", kst, vst, sst)
+    if c.e < 1.0 {
+        v.text_box("note_path", "Path. Closed osculating ellipse; shared radial log compression with the planet orbits.", .Fill, .Hug, note_st)
+    } else {
+        v.text_box("note_path", "Path. Open osculating conic, drawn to 260 au; shared radial log compression with the planet orbits.", .Fill, .Hug, note_st)
+    }
+    let ep = match c.epoch_jd { .Some(e) => sd_num(e, 1), .None => "—".clone() }
+    v.text_box("src_comet", "Source. JPL Small-Body Database, osculating J2000 ecliptic elements, epoch JD ${ep}; period from Kepler’s third law for e < 1.", .Fill, .Hug, src_st)
+}
+
+priv fn find_des(comets: sky.gpu.SolarComets, des: str) -> Option<sky.gpu.CometRecord> {
+    for c in comets.records {
+        if c.des == des { return .Some(c.clone()) }
+    }
+    .None
+}

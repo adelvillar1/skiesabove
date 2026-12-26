@@ -703,3 +703,38 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   + ≥30 fps gate, ViewGpu pump/present/labels/release, committed
   capture/NOTES hash audit); QA 50/50, 16/16, 18/18, 18/18, 60/60; matrix 6/6
   byte-identical; fresh-copy sweep green.
+
+## Wave 5b — Solar System view + 5a.2 polish
+
+- `state.blood`: `AppState.assets_dir` (set in `prepare_app` from
+  `assets_dir()`: `SKY_ASSETS_DIR` else `data/assets` / `../data/assets`),
+  `open_solar_view` (lazy parse/cache `solar_system_model.json` +
+  `data/assets/comets.json` at the observer JD, closes picker/card, error
+  strings on failure), `on_msg` arms `OpenSolarSystem`, `ViewSolarTab(t)`,
+  `ViewSolarBody(name)`, `ViewSolarComet(des)`; `pump_view` forwards
+  `gpu_dir` and needs `std.sys.Fs, imaging.ImageIO` (also added to
+  `capture_once`/`flush_runner`).
+- `qa.blood`: verbs `solar_open`, `solar_close`, `solar_tab planets|comets`,
+  `solar_body <name>` (empty allowed), `solar_comet <des>` (empty allowed),
+  `solar_orbit dy dp`, `solar_wheel dy`, `solar_labels on|off`; expects
+  `solar_tab`, `solar_body`, `solar_comet` (empty expected allowed), and
+  `view_kind` now returns `solar`. Generic `view_orbit`/`view_wheel`/
+  `view_labels`/`view_close` work on the solar card.
+- `selftest.blood`: +3 checks (`st_solar_views`) → **90/90**: solar model +
+  sampling determinism, solar card state/framing (open, orbit, wheel, Earth/
+  Saturn/Luna focus distances, unknown body ignored, overview reset, comets
+  tab/outer framing, comet select/untoggle, close/reopen, card-closes-view),
+  and 5a.2 copy/label-offset/dust constants.
+- `main.blood`: `run_view_bench` adds the solar bake breakdown
+  (`make_sun_texture`, `bake_solar_in_use`, halo textures), decode+bake,
+  upload, and 30-frame overview/Earth/comets timings; `SKY_VIEW_BENCH=1`.
+- Wave 5a.2 in `sky.gpu`/`sky.views`/`sky.hud`: Milky Way counter now
+  `POINTS (SAMPLED)` (honest 320,900 = stars+dust), anchor halo/keyline
+  rings, pill offset 14/38 px, `DUST_GAIN 0.20`/`DUST_MAX_ALPHA 0.25`, denser
+  readable info panel, new `SOLAR SYSTEM` button. All HUD-on captures,
+  phase7 captures and the six matrix baselines were regenerated (hashes in
+  the phase4/5/6/7/8 NOTES and tests); `report.json` and phase2/3 sky-only
+  captures unchanged.
+- Counts: tests **139** (`tests/solar_tests.blood` 10 new), selftest **90**,
+  QA 50/50 + 16/16 + 18/18 + 18/18 + 60/60 + 54/54 (phase8), matrix 6/6
+  byte-identical. Evidence: `tests/fixtures/phase8/NOTES.md`.

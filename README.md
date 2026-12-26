@@ -1,4 +1,4 @@
-# Skies Above — Blood app (Wave 5a)
+# Skies Above — Blood app (Wave 5b)
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, with OSM
 buildings, the real horizon, and live `gpu3d` modal view cards for the Galaxy
@@ -10,9 +10,9 @@ under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`).
 - `packages/sky.model` — pure state, observer presets, time controls, saved places schema
 - `packages/sky.scene` — pure micro3d scene builders (stars, Milky Way band, lines, bodies, ground, horizon, OSM)
 - `packages/sky.data` — OSM/terrain/geocode clients, local clock (`tz`) lookups, cache, settings store, assets
-- `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting, top-right `GALAXIES`/`MILKY WAY` view entries
-- `packages/sky.gpu` — Wave 5a `gpu3d` scene builders: JSON model parsing, deterministic Galaxy Atlas/Milky Way sampling, CPU diffuse bake, camera/pose/projection/scale math, upload/draw/free
-- `packages/sky.views` — Wave 5a modal view-card host: `ViewState`, 1098×828 GPU target presented through external texture slot 1, orbit/zoom/presets/labels/chrome, info panels
+- `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting, top-right `GALAXIES`/`MILKY WAY`/`SOLAR SYSTEM` view entries
+- `packages/sky.gpu` — Wave 5a/5b `gpu3d` scene builders: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free
+- `packages/sky.views` — Wave 5a/5b modal view-card host: `ViewState`, 1098×828 GPU target presented through external texture slot 1, orbit/zoom/presets/tabs/labels/chrome, info panels
 - `packages/sky.app` — entry, runner loop, input, render pipeline, IP locate glue, view pump/QA hooks
 - `tests` — golden captures, fixtures, state/selftest tests
 - `data/gpu/` — Wave 5 GPU data assets (`scripts/gen_gpu_assets.py`): `textures/` (17 Solar System Scope maps + `manifest.json`, 18 files / 8,747,786 bytes, verbatim), `galaxies.json` (10 Galaxy Atlas records from `galaxies-data.js`), `milkyway_model.json` (COUNTS/P/ARMS/rotation/LOOK/VIEWS/labels/HUD rows + line ranges), `solar_system_model.json` (8 planets + Pluto + Sun + 6 moons, belts, constants, prebake inventory), `NOTES.md` (provenance sha256 tables, engine/sampling/prebake inventories, Wave 5a/5b/5c port notes)
@@ -383,14 +383,75 @@ fix, honest copy, readable panel, anchored labels):
   soft veil ≤0.55), T=0 snapshot (no rotation animation). Documented in
   `packages/sky.gpu/README.md` / `packages/sky.views/README.md`.
 
+
+**Wave 5b is done** (Solar System live GPU view card + 5a.2 polish, 2026-12-25):
+
+- `packages/sky.gpu` (v0.2.0, adds `imaging` decode): `solar_types`/
+  `solar_parse`/`solar_math` (JPL Kepler positions at the app JD, moon local
+  frames, comet heliocentric propagation + osculating paths capped 260 au,
+  `Trng` belt/star sampling = 14,000 asteroid + 7,000 Kuiper + 9,000 stars =
+  30,000 points, `solar_*` poses/camera/orbit/wheel, label worlds),
+  `solar_bake` (port of web `makeSurface`/`makeClouds`/`makeSunTexture` +
+  glow/corona/atmo halo textures; Pluto + 5 moon surfaces baked at open; Sun
+  1024×512 kept — 64.7 ms), `solar_scene` (decode 17 committed maps via
+  `imaging`, UV sphere 64×44, Saturn ring annulus 1.28–2.32, orbit + comet
+  dashed ribbons at 4 distance LODs, lit textured `draw_mesh` bodies with
+  tuned LDR sun/ambient, Earth night lights/cloud shadow/clouds/high deck +
+  day-gated rim halo, sky dome `stars_milky_way` ×16, additive stars/belts,
+  comet markers/halos, Sun emissive photosphere ×1.36 + Screen glow/corona).
+- `packages/sky.views`: `solar_draw` card (`The Solar System`, bodies panel
+  with clickable rows + SELECTED fact rows/JPL sources + moon rows + comet
+  list/facts, PLANETS/COMETS tabs, readout with honest scale formulas +
+  credits, labels with anchor halo/keyline, focused-body label suppressed,
+  close/Esc, blocks input); `ViewState` gains `tab/body/comet_des/solar_jd/
+  solar/solar_comets/target-grounded pose`; `pump` takes `gpu_dir` and lazily
+  decodes/bakes/uploads on first open, caches `solar_scene` for the session,
+  releases on close.
+- `sky.hud`: `SOLAR SYSTEM` button after `MILKY WAY` (every HUD-on capture +
+  matrix regenerated; report.json and phase2/3 unchanged). Wave 5a.2 polish:
+  readout label unified to `POINTS (SAMPLED)` for all cards, anchor dark
+  halo/keyline rings + 6-step leaders, pill offset 14/38 px (Nucleus/Galactic
+  Centre clear of the core), `DUST_GAIN 0.20` / `DUST_MAX_ALPHA 0.25`
+  (angular probe 43.3→44.1% max bin jump, 0 hard jumps), panel fine print
+  10.4–11.4 px with non-breaking unit labels.
+- QA/env: `msg solar_open`, `solar_close`, `solar_tab planets|comets`,
+  `solar_body <name>` (empty = overview), `solar_comet <des>` (empty = clear),
+  `solar_orbit dy dp`, `solar_wheel dy`, `solar_labels on|off` (+ generic
+  `view_*` aliases); expects `solar_tab`, `solar_body`, `solar_comet`,
+  `view_kind solar`, `view_points 30000`. `SKY_ASSETS_DIR` fallback for
+  `data/assets`; `SKY_VIEW_BENCH=1` now also times the Solar overview / Earth
+  / comets views + bake breakdown.
+- Evidence: `tests/fixtures/phase8/NOTES.md` — five 1280×880 captures
+  (`solar_overview.png` `f3133086…`, `solar_earth.png` `a62ea46a…`,
+  `solar_saturn.png` `fbe3410e…`, `solar_comets.png` `faeec87c…`,
+  `solar_comet_1p.png` `4aa2c3e6…`), `qa_solar.script` 54/54, bench
+  `BENCH-VIEWS.md` (bake sun 64.7 ms / surfaces 85.4 ms / halos 9.1 ms;
+  total lazy build 267 ms; frames 0.6–0.9 ms wall / 0.3–0.4 ms GPU,
+  1,092–1,540 fps). Regenerated: six phase7 captures (new hashes in
+  `tests/fixtures/phase7/NOTES.md`), `phase4/hud_day.png` `adee995d…`,
+  `hud_night.png` `59dd8349…`, `qa_script_capture.png` `d35a20e7…`, six
+  matrix PNGs (`report.json` `fa9081d8…` unchanged), `phase5/picker_open.png`
+  `c6160d10…`, `phase6/constellation_card.png` `0195792a…`,
+  `phase6/located.png` `a0e2218b…`; phase2/3 sky-only unchanged.
+- Counts: `blood check` ok; tests **139** (`solar_tests.blood` 10 + `p7`
+  golden hashes updated); selftest **90/90** (+3 solar/polish checks, twice
+  without `SKY_STORE_DIR`); QA 50/50, 16/16, 18/18, 18/18, 60/60, 54/54
+  (phase8); matrix 6/6 byte-identical.
+- Limits: no custom shaders/ACES/bloom/mipmaps/normal maps/line primitives in
+  gpu3d v0.2 — Sun uses emissive ×1.36 (no SUN_FRAG gain), Earth night lights
+  are not terminator-gated (×1.3), night side is dimmer than the web view;
+  camera eye/target lens-shifted 215 px and overview dist ×1.15 to clear the
+  356 px panel; orbit/comet lines are 4-LOD ribbons approximating 1–2 px
+  (web 1 px lines); Earth normal/rough/bump maps uploaded but unused.
+
 ## QA / env hooks (all in `sky.app.main`)
 
 | Env | Purpose |
 | --- | --- |
-| `SKY_QA=selftest` | headless HUD render + 87 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
-| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, and Wave-5a `galaxy_*`/`milky_*`/`view_*` verbs); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
+| `SKY_QA=selftest` | headless HUD render + 90 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
+| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, and Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*` verbs); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
 | `SKY_QA_MATRIX=1` | capture/compare the 6-frame golden matrix (`golden` thresholds + `report.json`); optional `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>` |
-| `SKY_VIEW_BENCH=1` | Wave 5a per-view bench (galaxy m31/m51/ngc1300 + Milky Way 4 presets): build, median wall/GPU ms and fps at 1098×828 (`BENCH-VIEWS.md`) |
+| `SKY_VIEW_BENCH=1` | Wave 5a/5b per-view bench (galaxy m31/m51/ngc1300, Milky Way 4 presets, Solar overview/Earth/comets + bake breakdown): build, median wall/GPU ms and fps at 1098×828 (`BENCH-VIEWS.md`) |
 | `SKY_GPU_DIR=<dir>` | root of `data/gpu` (default `data/gpu` or `../data/gpu`) |
 | `SKY_HUD=1` | enable the HUD overlay on captures (interactive runs default on; captures default off) |
 | `SKY_HUD_PANELS=sky,layers` | open right-column panels on captures (`sky`, `layers`, `all`, `none`) |

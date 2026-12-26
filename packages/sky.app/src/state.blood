@@ -107,7 +107,9 @@ pub struct AppState {
     /// runner flush and QA paths pump into the same target).
     pub view_gpu: sky.views.ViewGpu,
     /// Root directory of `data/gpu` (set once in `prepare_app`).
-    pub gpu_dir: str
+    pub gpu_dir: str,
+    /// Root directory of `data/assets` (set once in `prepare_app`).
+    pub assets_dir: str
 }
 
 /// Runtime data configuration (store/cache root, optional fixtures dir, and
@@ -165,7 +167,8 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         clock_valid: false,
         views: sky.views.ViewState.closed(),
         view_gpu: sky.views.ViewGpu.new(),
-        gpu_dir: "data/gpu".clone()
+        gpu_dir: "data/gpu".clone(),
+        assets_dir: "data/assets".clone()
     }
 }
 
@@ -1156,6 +1159,23 @@ pub fn gpu_dir() -> str needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+/// Root of the asset data (`SKY_ASSETS_DIR`, else `data/assets` /
+/// `../data/assets` relative to cwd, else `data/assets`).
+pub fn assets_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var_non_empty("SKY_ASSETS_DIR") {
+        .Some(d) => d,
+        .None => {
+            if std.sys.Fs.exists("data/assets".clone()) ?? false {
+                "data/assets".clone()
+            } else if std.sys.Fs.exists("../data/assets".clone()) ?? false {
+                "../data/assets".clone()
+            } else {
+                "data/assets".clone()
+            }
+        }
+    }
+}
+
 priv fn read_gpu_text(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
     let path = std.path.join(dir, name.clone())
     let raw: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
@@ -1250,12 +1270,55 @@ pub fn open_milky_view(mut app: AppState) needs { std.sys.Fs } {
     }
 }
 
+/// Open the Solar System modal at the observer's snapshot JD. Parses
+/// `data/gpu/solar_system_model.json` and `data/assets/comets.json` lazily
+/// (cached in view state); closes picker/card first.
+pub fn open_solar_view(mut app: AppState) needs { std.sys.Fs } {
+    if app.picker.open { close_picker(mut app) }
+    if app.card.open { close_card(mut app) }
+    app.hud.preset_open = false
+    let jd = app.state.time.jd
+    let mut_vs = app.views.clone()
+    let model_opt: Option<sky.gpu.SolarModel> = match mut_vs.solar.clone() {
+        .Some(m) => .Some(m),
+        .None => match read_gpu_text(app.gpu_dir.clone(), "solar_system_model.json".clone()) {
+            .Some(text) => try { .Some(sky.gpu.parse_solar_json(text)?) } catch { _ => .None },
+            .None => .None
+        }
+    }
+    let model = match model_opt {
+        .Some(m) => m,
+        .None => {
+            app.views = sky.views.ViewState.closed()
+            app.views.error = "solar_system_model.json could not be read".clone()
+            return
+        }
+    }
+    let comets_opt: Option<sky.gpu.SolarComets> = match mut_vs.solar_comets.clone() {
+        .Some(c) => .Some(c),
+        .None => match read_gpu_text(app.assets_dir.clone(), "comets.json".clone()) {
+            .Some(text) => try { .Some(sky.gpu.parse_solar_comets_json(text)?) } catch { _ => .None },
+            .None => .None
+        }
+    }
+    let comets = match comets_opt {
+        .Some(c) => c,
+        .None => {
+            app.views = sky.views.ViewState.closed()
+            app.views.error = "comets.json could not be read".clone()
+            return
+        }
+    }
+    sky.views.open_solar_loaded(mut mut_vs, model, comets, jd)
+    app.views = mut_vs
+}
+
 /// Pump the live GPU view pipeline into `window` (called from the interactive
 /// runner flush and before every QA/headless capture draw).
 pub fn pump_view(mut app: AppState, mut window: ui.Window) -> bool needs {
-    gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost
+    gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO
 } {
-    sky.views.pump(mut app.view_gpu, mut app.views, mut window)
+    sky.views.pump(mut app.view_gpu, mut app.views, mut window, app.gpu_dir.clone())
 }
 
 /// HUD / interaction message update. Pure state transitions plus the Phase-3
@@ -1446,6 +1509,16 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
         }
         .ViewNextGalaxy => { if app.views.open && app.views.is_galaxy() { app.views.next_galaxy() } }
         .OpenMilkyWay => open_milky_view(mut app)
+        .OpenSolarSystem => open_solar_view(mut app)
+        .ViewSolarTab(t) => {
+            if app.views.open && app.views.is_solar() { app.views.set_solar_tab(t) }
+        }
+        .ViewSolarBody(name) => {
+            if app.views.open && app.views.is_solar() { app.views.select_body(name) }
+        }
+        .ViewSolarComet(des) => {
+            if app.views.open && app.views.is_solar() { app.views.select_comet(des) }
+        }
         .ViewPreset(n) => { if app.views.open { app.views.select_preset(n) } }
         .ViewOrbit(dy, dp) => { if app.views.open { app.views.orbit(dy, dp) } }
         .ViewWheel(dy) => { if app.views.open { app.views.wheel(dy) } }
