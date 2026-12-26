@@ -1,4 +1,4 @@
-# Skies Above — Blood app (Wave 7 Phase 4 + 3.1)
+# Skies Above — Blood app (Wave 7 Phase 5 polish)
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, rendered
 through the whole-scene gpu3d v0.8.0 HDR pipeline (dome `CustomShader`,
@@ -875,6 +875,57 @@ probes); selftest **92/92**; `blood check` ok; legacy `SKY_SKY=legacy` day/night
 5.9–9.3 ms wall (101–368 fps noisy shared machine), AO GPU 0.2–0.7 ms; table in
 `BENCH-VIEWS.md`.
 
+## Wave 7 Phase 5 — HDR look polish DONE (2026-12-26)
+
+Vision-driven polish on the HDR path only (legacy `SKY_SKY=legacy` and
+`SKY_AO=off` day parity unchanged):
+
+- **Night window gain `HDR_EMISSIVE_GAIN` 2.4 → 3.0** (`ground_gpu.blood`):
+  foreground window halos visibly present (warm mid-tone halo pixels 459 →
+  3,651, energy 51k → 300k; distant tower windows get subtle glow) while cores
+  stay warm and unclipped (max red 249 < 250, zero r≥250/near-white pixels,
+  max warm luma 221.3). 2.9 sat below the bloom-threshold cliff (442 halo px).
+- **Milky Way HDR band** (`sky_gpu.blood`): still 8,000 web points, now three
+  additive sprites per point — core ×5.5 / alpha 0.011, wide halo ×12 / ×0.5,
+  new broadest low-alpha halo **×48 / alpha ×0.20** (coefficient 0.0022) — plus
+  contrast compression of alpha and sprite radius toward the visible-band mean
+  (`k 0.75 / 0.375`). Night band mean 22.68 → 29.21, p50 10.0 → 17.8, p99
+  91.8 → 83.1, frac>80 2.99% → 1.98%, granularity 1.57 → 1.11; vision reads a
+  broad diffuse galactic band with feathered wings and soft mottling instead
+  of a narrow smoke plume. (Deviation from the suggested ×22 / 0.012–0.02
+  layer: that read narrow and pushed band mean to 41; documented in phase11
+  NOTES.)
+- **Brightest-star HDR glint:** catalog stars with `mag ≤ 2.5` (95 catalog,
+  14 inside the north night view) multiply linear HDR colour × 3.5 only;
+  fainter stars unchanged. Top-20 star ring (2..9 px) energy 108,651 → 156,436;
+  vision: ~8–12 restrained soft halos, tasteful; constellation line alpha
+  untouched.
+- **Eclipse capture:** new capture-only env `SKY_CAPTURE_FOV=<deg>` writes
+  `View.fov_y_deg` directly (bypasses the 20–110° model clamp; app zoom limits
+  unchanged; `AppState.capture_fov` + `app_view`). `hdr_eclipse.png` shot at
+  `SKY_CAPTURE_FOV=12` → Sun/Moon discs ~40 px (radii 20.25/20.51 px, offset
+  5.50/13.19 px), so the faithful 0.1915° offset / coverage 0.58434 partial
+  reads as an **asymmetric bright crescent upper-left of a dark Moon disc**,
+  not a ring. Eclipse-only glow dimming squared `(1−cov·0.9)²`; eclipse-only
+  sky suppression `(1−cov·0.9)²` on stars/Milky Way/planet/comet brightness
+  and `line_alpha` (zero local-contrast specks outside 75 px; old speck gone);
+  Moon ambient/hemisphere fill × `(1−cov·0.9)`. No stray specks on dimmed
+  day-blue sky.
+- **Optional far-ground/ridge aerial blend:** evaluated via seam pixel probe
+  (sky (193,205,216) → ridge navy (6,15,32) → ground olive (126,134,112));
+  **not applied** — would alter web-parity ridge palette or re-introduce the
+  documented ground-fog pale sliver; stays a documented structural limit.
+- **Evidence:** 19 PNGs regenerated (phase2 night, phase4 hud night + QA
+  capture, matrix dusk/night ×1280/1024, phase6 card, phase9 art_night/off/
+  orion, phase10 night/OSM/dusk/QA night, phase11 dusk/night/night_osm/eclipse;
+  49 other PNGs unchanged, 68 total); every affected NOTES sha/size + hash
+  test updated; QA `qa_hdr` 20/20 (sky_points 10222/8697), phase4 50/50,
+  phase5 16/16, phase6 18/18+18/18, phase7 60/60, phase8 54/54, phase9 34/34,
+  phase10 24/24; tests **175/175** (+1 eclipse suppression test), selftest
+  92/92, matrix 6/6 byte-identical, `report.json` unchanged; legacy
+  `SKY_SKY=legacy` (`fabce25f…`/`08eb891e…`) and `SKY_AO=off` (`52de9fb4…`)
+  byte-identical; day/sun_glare captures unchanged. Bench: see `BENCH-VIEWS.md`.
+
 ## QA / env hooks (all in `sky.app.main`)
 
 | Env | Purpose |
@@ -899,7 +950,7 @@ probes); selftest **92/92**; `blood check` ok; legacy `SKY_SKY=legacy` day/night
 | `SKY_CARD=<name>` | open a constellation card (e.g. `SKY_CARD=Orion`) before capture/render; lazy WebP decode via `imaging` (ImageIO) |
 | `SKY_ART_DIR=<dir>` | constellation card art root override (default `data/art`, else `../data/art` when run from `tests/`) |
 | `SKY_IPLOC_FIXTURE=<file>` | Phase-6c `USE MY LOCATION` fixture: parse the recorded ipwho.is JSON body instead of networking (no network; deterministic QA/tests) |
-| `SKY_CAPTURE_PNG=<path>` | headless `golden.capture_png` capture; optional `SKY_CAPTURE_JD=<jd>`, `SKY_CAPTURE_SIZE=WxH`, and Wave 7 look override `SKY_CAPTURE_YAW=<deg>` + `SKY_CAPTURE_PITCH=<deg>` |
+| `SKY_CAPTURE_PNG=<path>` | headless `golden.capture_png` capture; optional `SKY_CAPTURE_JD=<jd>`, `SKY_CAPTURE_SIZE=WxH`, Wave 7 look overrides `SKY_CAPTURE_YAW=<deg>` + `SKY_CAPTURE_PITCH=<deg>`, and Wave 7 Phase 5 capture-only `SKY_CAPTURE_FOV=<deg>` (`View.fov_y_deg`, bypasses model clamp; used for zoomed `hdr_eclipse`) |
 | `SKY_BENCH=1` | CPU bench for day/dusk/night frames (`SKY_BENCH_ITERS=<n>`) |
 | `SKY_LAYERS=osm,horizon,art,…` | initial layers ON at startup (loads on demand; `art` lazily parses sharp `data/art/art.json` + decodes visible plates) |
 | `SKY_DATA_FIXTURES=<dir>` | seed fixture cache from committed Overpass/terrarium files (forces offline) |

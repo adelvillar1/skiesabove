@@ -290,9 +290,42 @@ pub fn build_scene(state: sky.model.State, view: sky.scene.View, assets: sky.dat
 
 /// Wave 7 HDR path scene inputs: the web Milky Way count
 /// (`sky.scene.MILKY_POINT_COUNT_HDR = 8000` instead of the legacy 3,600);
-/// everything else identical to `build_scene`.
+/// everything else identical to `build_scene` except the Wave 7 Phase 5
+/// eclipse sky-suppression: during a visible solar eclipse the HDR fade floor
+/// is multiplied by `(1 - coverage*0.9)^2` (cov 0.5843 → 0.225×) for stars,
+/// Milky Way points, planets/comets and constellation lines so no stray star
+/// specks / vector lines show on the dimmed day-blue sky (legacy micro3d path
+/// keeps the literal web fade).
 pub fn build_scene_hdr(state: sky.model.State, view: sky.scene.View, assets: sky.data.Assets, layers: sky.model.Layers) -> SceneInputs {
-    build_scene_with_milky(state, view, assets, layers, sky.scene.MILKY_POINT_COUNT_HDR)
+    let out = build_scene_with_milky(state, view, assets, layers, sky.scene.MILKY_POINT_COUNT_HDR)
+    if out.coverage > 0.0 {
+        let k0 = geom.clamp(1.0 - out.coverage * 0.9, 0.0, 1.0)
+        let k = k0 * k0
+        let i = 0u64
+        while i < out.stars.len() {
+            out.stars[i].bright = (out.stars[i].bright.to_f64() * k).to_f32()
+            i += 1u64
+        }
+        let j = 0u64
+        while j < out.milky.len() {
+            out.milky[j].bright = (out.milky[j].bright.to_f64() * k).to_f32()
+            j += 1u64
+        }
+        let p = 0u64
+        while p < out.bodies.len() {
+            let is_planet_or_comet = match out.bodies[p].kind {
+                .Planet(_) => true,
+                .Comet(_) => true,
+                _ => false
+            }
+            if is_planet_or_comet {
+                out.bodies[p].bright = (out.bodies[p].bright.to_f64() * k).to_f32()
+            }
+            p += 1u64
+        }
+        out.line_alpha = out.line_alpha * k
+    }
+    out
 }
 
 /// `build_scene` with an explicit Milky Way point count.

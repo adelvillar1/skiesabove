@@ -5,10 +5,12 @@ and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
 Way and Solar System view cards, the Wave 5c on-sky constellation ART
 overlay, or the Wave 6b enhanced ground pass.
 
-Status: **v0.8.0** (Wave 7 Phase 4 SSAO wiring + Phase 3.1 look alignment:
-`ground_prepass` depth pre-pass → `AoPass.compute` → `MeshOpts.ao` on the HDR
-ground pass with `SKY_AO=off` Phase 3 byte parity; 8,000-point 2-sprite Milky
-Way on HDR, widened Sun glare + eclipse dim, window gain 2.4; v0.7.0 Wave 7
+Status: **v0.8.0** (Wave 7 Phase 5 HDR look polish + Phase 4 SSAO wiring +
+Phase 3.1 look alignment: window emissive gain 3.0, 8,000-point 3-sprite
+Milky Way with broadest ×48 halo + contrast compression, brightest-star HDR
+glint (`mag ≤ 2.5`, ×3.5), squared eclipse glow dim + Moon dim + eclipse sky
+suppression; `ground_prepass` depth pre-pass → `AoPass.compute` → `MeshOpts.ao`
+on the HDR ground pass with `SKY_AO=off` Phase 3 byte parity; v0.7.0 Wave 7
 Phase 3 whole-scene HDR: dome `CustomShader`, additive HDR sky/Sun point
 clouds, Moon sphere, line ribbons, shared `Rgba16f` 4× MSAA `depth_readable`
 target + `PostChain` web defaults, slot-3 present; v0.6.1 Wave 6b.4 raw-linear
@@ -23,6 +25,22 @@ Plasma `geom` v0.2.0, `gpu3d` **v0.8.0** (`allow_ffi: true`; uses `TargetOpts`,
 `gpu3d.GpuMetal` + `imaging.ImageIO`, `std.sys.Fs`, and
 `ui.WindowHost`/`ui.MacUnsafeHost` for `art_pump`/`ground_pump`/`sky_hdr_pump`
 presentation). No window creation, no app state, no `pkg/ui` drawing.
+
+## Wave 7 Phase 5 — HDR look polish (`v0.8.0`)
+
+- `ground_gpu.blood`: `HDR_EMISSIVE_GAIN` **3.0** (was 2.4) — warm mid-tone
+  window halo pixels 459 → 3,651 while max red 249 < 250 and no r≥250 / all-
+  channel ≥250 pixels.
+- `sky_gpu.blood`: `MILKY_HDR_ALPHA_SCALE 0.011`, `MILKY_HDR_HALO2_SCALE 48.0`,
+  `MILKY_HDR_HALO2_ALPHA 0.20`, `MILKY_HDR_CONTRAST_BLEND 0.75`,
+  `STAR_HDR_GLINT_MAG 2.5`, `STAR_HDR_GLINT_GAIN 3.5`; `push_milky_points`
+  emits core + halo + broadest halo per point with alpha/radius contrast
+  compression (`milky_hdr_bright`/`milky_hdr_radius`) toward the visible-band
+  means; `push_star_points` multiplies linear colour ×3.5 only for stars with
+  `mag ≤ 2.5`; eclipse glow gains use `(1 − cov·0.9)²`.
+- `sky_hdr.blood`: Moon sphere ambient + hemisphere fill × `(1 − cov·0.9)` during
+  eclipse so the offset new-Moon side stays dark.
+- Deviations/limits + probes: `tests/fixtures/phase11/NOTES.md`.
 
 ## Wave 7 Phase 4 + 3.1 — AO wiring + look alignment (`v0.8.0`)
 

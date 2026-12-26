@@ -127,7 +127,12 @@ pub struct AppState {
     /// Root directory of `data/gpu` (set once in `prepare_app`).
     pub gpu_dir: str,
     /// Root directory of `data/assets` (set once in `prepare_app`).
-    pub assets_dir: str
+    pub assets_dir: str,
+    /// Wave 7 Phase 5 capture-only view override: `SKY_CAPTURE_FOV=<deg>` sets
+    /// `View.fov_y_deg` directly (bypasses the interactive 20..110° FOV clamp
+    /// so the eclipse capture can zoom to the Sun/Moon disc). `.None` = model
+    /// `look.fov_deg`.
+    pub capture_fov: Option<f64>
 }
 
 /// Runtime data configuration (store/cache root, optional fixtures dir, and
@@ -193,7 +198,8 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         osm_rev: 0u64,
         horizon_rev: 0u64,
         gpu_dir: "data/gpu".clone(),
-        assets_dir: "data/assets".clone()
+        assets_dir: "data/assets".clone(),
+        capture_fov: .None
     }
 }
 
@@ -1382,7 +1388,7 @@ pub fn pump_art(mut app: AppState, mut window: ui.Window) -> bool needs {
     if app.art_gpu.catalog_error || app.art_gpu.catalog.len() == 0u64 {
         return sky.gpu.art_release(mut app.art_gpu, mut window)
     }
-    let view = view_for(app.state, app.width.to_f64(), app.height.to_f64())
+    let view = app_view(app, app.width.to_f64(), app.height.to_f64())
     let obs = app.state.observer
     let jd = app.state.time.jd
     let sky_st = astro.sky_state(astro.Observer { lat_deg: obs.lat_deg, lon_deg: obs.lon_deg }, jd)
@@ -1406,6 +1412,23 @@ pub fn pump_art(mut app: AppState, mut window: ui.Window) -> bool needs {
     )
 }
 
+/// View for the current app state with the Wave 7 Phase 5 capture-only
+/// `SKY_CAPTURE_FOV` override applied to `View.fov_y_deg` (bypasses the model
+/// look clamp). `.None` = plain `view_for(state, w, h)`.
+priv fn app_view(app: AppState, width: f64, height: f64) -> sky.scene.View {
+    let v = view_for(app.state, width, height)
+    match app.capture_fov {
+        .Some(f) => sky.scene.View {
+            yaw_deg: v.yaw_deg,
+            pitch_deg: v.pitch_deg,
+            fov_y_deg: f,
+            width: v.width,
+            height: v.height
+        },
+        .None => v
+    }
+}
+
 /// Pump the Wave 6b enhanced ground pass for the current state into `window`.
 /// Only passes OSM/horizon geometry when the layer is on and the data revision
 /// differs from the built one (the GPU caches meshes until the data changes).
@@ -1425,7 +1448,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
         if app.ground_legacy {
             return sky.gpu.ground_release(mut app.ground_gpu, mut window) || rel_hdr
         }
-        let view = view_for(app.state, app.width.to_f64(), app.height.to_f64())
+        let view = app_view(app, app.width.to_f64(), app.height.to_f64())
         let obs = app.state.observer
         let jd = app.state.time.jd
         let sky_st = astro.sky_state(astro.Observer { lat_deg: obs.lat_deg, lon_deg: obs.lon_deg }, jd)
@@ -1492,7 +1515,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
     if app.ground_gpu.bound || app.ground_gpu.ctx is .Some(_) || app.ground_gpu.target is .Some(_) {
         mut_rel_legacy = sky.gpu.ground_release(mut app.ground_gpu, mut window)
     }
-    let view = view_for(app.state, app.width.to_f64(), app.height.to_f64())
+    let view = app_view(app, app.width.to_f64(), app.height.to_f64())
     let obs = app.state.observer
     let jd = app.state.time.jd
     let sky_st = astro.sky_state_with_comets(

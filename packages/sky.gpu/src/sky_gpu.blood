@@ -61,18 +61,36 @@ pub const CORONA_HDR: f64 = 1.4
 pub const SUN_GLOW_HDR_WIDE: f64 = 3.0
 pub const SUN_GLOW_WIDE_SCALE: f64 = 1.9
 pub const SUN_GLOW_WIDE_ALPHA: f64 = 0.16
-/// Milky Way HDR path look (Phase 3.1): 8,000 web points rendered with larger
-/// soft additive sprites plus a wide low-alpha halo sprite per point and a
-/// linear HDR gain (1.5 → colour channels 1.17/1.20/1.29 > 1) so the band
-/// reads as a diffuse cloud instead of a grainy dot column. Per-point alpha
-/// is scaled by 0.04 to keep overlapping sprites low-contrast instead of
-/// discrete bright blobs. Legacy micro3d path unchanged (3,600 points, web
-/// 1.6+u*1.6 sizes).
+/// Milky Way HDR path look: 8,000 web points rendered with three additive
+/// sprite layers per point and a linear HDR gain (1.5 → colour channels
+/// 1.17/1.20/1.29 > 1) so the band reads as a broad diffuse cloud instead of
+/// a grainy dot column. Layers: core (`2·radius·5.5`, alpha `bright·0.011`),
+/// wide halo (`×12`, alpha `×0.5`) and — Wave 7 Phase 5 — a broadest
+/// low-alpha halo (`×48`, alpha `×0.20` → coefficient 0.0022 at bright=1)
+/// tuned empirically with probes/vision: the suggested ×22 / alpha 0.012–0.02
+/// third layer raised the night band mean 22.7 → 41 (test bound <35) and still
+/// read as a narrow smoke plume; ×48 at low alpha widens the low-frequency
+/// halo and flattens the band (mean 29.2, p50 11→17.8, p99 92→83, frac>80
+/// 2.99%→1.98%). Contrast compression: alpha and sprite radius are blended
+/// toward the visible-band mean (`b' = b + k*(mean - b)`, k = 0.75; radius
+/// k/2) to flatten clumpy point variance while keeping mean energy/fade.
+/// Legacy micro3d path unchanged (3,600 points, web 1.6+u*1.6 sizes).
 pub const MILKY_HDR_SIZE_SCALE: f64 = 5.5
 pub const MILKY_HDR_GAIN: f64 = 1.5
-pub const MILKY_HDR_ALPHA_SCALE: f64 = 0.04
+pub const MILKY_HDR_ALPHA_SCALE: f64 = 0.011
 pub const MILKY_HDR_HALO_SCALE: f64 = 12.0
 pub const MILKY_HDR_HALO_ALPHA: f64 = 0.5
+pub const MILKY_HDR_HALO2_SCALE: f64 = 48.0
+pub const MILKY_HDR_HALO2_ALPHA: f64 = 0.20
+pub const MILKY_HDR_CONTRAST_BLEND: f64 = 0.75
+/// Wave 7 Phase 5: brightest-star HDR glint — only catalogue stars at or
+/// brighter than `STAR_HDR_GLINT_MAG` (mag ≤ 2.5: 95 of 2,851 catalog stars,
+/// 14 inside the committed 1280×880 north-facing night view) get their linear
+/// HDR colour multiplied by `STAR_HDR_GLINT_GAIN` so they cross the 0.85
+/// bloom threshold and show a restrained halo; fainter stars are left
+/// untouched (vision: ~8–12 visible soft halos, tasteful/restrained).
+pub const STAR_HDR_GLINT_MAG: f64 = 2.5
+pub const STAR_HDR_GLINT_GAIN: f64 = 3.5
 /// Web constellation line colour `0x5d7fa6` (sRGB hex → linear in
 /// `line_colour_linear`) and web `lineMat.opacity` factor 0.42 lives in
 /// `sky.scene.line_alpha`.
@@ -416,12 +434,22 @@ pub fn push_star_points(mut c: SkyCloud, stars: [sky.scene.StarSpec]) {
     let r = sky.scene.STAR_SPHERE_RADIUS
     for s in stars {
         let pos = sky_pos(s.alt_deg, s.az_deg, r)
-        sky_cloud_push(
-            mut c, pos,
-            s.rgb.r, s.rgb.g, s.rgb.b,
-            s.bright.to_f64(),
-            s.radius_px.to_f64() * 2.0
-        )
+        if s.mag <= STAR_HDR_GLINT_MAG {
+            // Bright-star HDR glint: linear colour × gain (crosses bloom).
+            sky_cloud_push(
+                mut c, pos,
+                s.rgb.r * STAR_HDR_GLINT_GAIN, s.rgb.g * STAR_HDR_GLINT_GAIN, s.rgb.b * STAR_HDR_GLINT_GAIN,
+                s.bright.to_f64(),
+                s.radius_px.to_f64() * 2.0
+            )
+        } else {
+            sky_cloud_push(
+                mut c, pos,
+                s.rgb.r, s.rgb.g, s.rgb.b,
+                s.bright.to_f64(),
+                s.radius_px.to_f64() * 2.0
+            )
+        }
     }
 }
 
@@ -434,27 +462,51 @@ pub fn star_points(stars: [sky.scene.StarSpec]) -> SkyCloud {
 /// Appends the Milky Way band points: radius `STAR_SPHERE_RADIUS *
 /// MILKY_RADIUS_FACTOR`, web colour `(0.78, 0.80, 0.86)` scaled by
 /// `MILKY_HDR_GAIN` (linear HDR so overlaps glow), alpha `MilkySpec.bright`
-/// (`br * 0.30 * day_fade * 0.9`). Each band point emits two additive sprites
-/// (Phase 3.1): a larger core (`2 * radius_px * MILKY_HDR_SIZE_SCALE`) and a
-/// wide low-alpha halo (`2 * radius_px * MILKY_HDR_HALO_SCALE`, alpha ×
-/// `MILKY_HDR_HALO_ALPHA`) so the 8,000 web points read as a diffuse band
-/// (legacy micro3d keeps the web 1.6+u*1.6 single sprites).
+/// (`br * 0.30 * day_fade * 0.9`). Each band point emits three additive
+/// sprites (Wave 7 Phase 5): core (`2 * radius_px * MILKY_HDR_SIZE_SCALE`),
+/// wide halo (`* MILKY_HDR_HALO_SCALE`, alpha × `MILKY_HDR_HALO_ALPHA`) and
+/// broadest halo (`* MILKY_HDR_HALO2_SCALE`, alpha × `MILKY_HDR_HALO2_ALPHA`),
+/// with alpha and radius contrast-compressed toward the visible-band means
+/// (`milky_hdr_bright` / `milky_hdr_radius`) so the 8,000 web points read as a
+/// broad diffuse band (legacy micro3d keeps the web 1.6+u*1.6 single sprites).
 pub fn push_milky_points(mut c: SkyCloud, milky: [sky.scene.MilkySpec]) {
     let r = sky.scene.STAR_SPHERE_RADIUS * sky.scene.MILKY_RADIUS_FACTOR
     let col = sky.scene.milky_rgb()
+    // Mean alpha + radius of the visible band (contrast compression reference).
+    let sum = 0.0
+    let rsum = 0.0
+    let n = 0u64
+    for m in milky {
+        sum += m.bright.to_f64()
+        rsum += m.radius_px.to_f64()
+        n += 1u64
+    }
+    let mean = if n > 0u64 { sum / n.to_f64() } else { 0.0 }
+    let rmean = if n > 0u64 { rsum / n.to_f64() } else { 0.0 }
     for m in milky {
         let pos = sky_pos(m.alt_deg, m.az_deg, r)
+        let b = milky_hdr_bright(m.bright.to_f64(), mean)
+        let rad = milky_hdr_radius(m.radius_px.to_f64(), rmean)
+        // core (×5.5)
         sky_cloud_push(
             mut c, pos,
             col.r * MILKY_HDR_GAIN, col.g * MILKY_HDR_GAIN, col.b * MILKY_HDR_GAIN,
-            m.bright.to_f64() * MILKY_HDR_ALPHA_SCALE,
-            m.radius_px.to_f64() * 2.0 * MILKY_HDR_SIZE_SCALE
+            b * MILKY_HDR_ALPHA_SCALE,
+            rad * 2.0 * MILKY_HDR_SIZE_SCALE
         )
+        // wide halo (×12)
         sky_cloud_push(
             mut c, pos,
             col.r * MILKY_HDR_GAIN, col.g * MILKY_HDR_GAIN, col.b * MILKY_HDR_GAIN,
-            m.bright.to_f64() * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_HALO_ALPHA,
-            m.radius_px.to_f64() * 2.0 * MILKY_HDR_HALO_SCALE
+            b * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_HALO_ALPHA,
+            rad * 2.0 * MILKY_HDR_HALO_SCALE
+        )
+        // broadest low-alpha halo (×28)
+        sky_cloud_push(
+            mut c, pos,
+            col.r * MILKY_HDR_GAIN, col.g * MILKY_HDR_GAIN, col.b * MILKY_HDR_GAIN,
+            b * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_HALO2_ALPHA,
+            rad * 2.0 * MILKY_HDR_HALO2_SCALE
         )
     }
 }
@@ -463,6 +515,21 @@ pub fn milky_points(milky: [sky.scene.MilkySpec]) -> SkyCloud {
     let c = sky_cloud_new()
     push_milky_points(mut c, milky)
     c
+}
+
+/// Contrast-compressed band alpha: blends `b` toward the visible-band mean
+/// (`b' = b + k*(mean - b)`, k = `MILKY_HDR_CONTRAST_BLEND`) so clumpy point
+/// brightness variance flattens; the band mean (and day fade) is preserved.
+pub fn milky_hdr_bright(b: f64, mean: f64) -> f64 {
+    b + MILKY_HDR_CONTRAST_BLEND * (mean - b)
+}
+
+/// Contrast-compressed band sprite radius: half of the brightness blend
+/// (`k = 0.75/2 = 0.375` toward the mean radius) so the per-point size
+/// variance (`1.6 + u*1.6`) flattens too.
+pub fn milky_hdr_radius(r: f64, mean_r: f64) -> f64 {
+    let k = MILKY_HDR_CONTRAST_BLEND * 0.5
+    r + k * (mean_r - r)
 }
 
 /// Sun position/scale snapshot extracted from the body field (Copy).
@@ -560,7 +627,10 @@ pub fn build_body_points(
 /// `SUN_GLOW_HDR_WIDE` 3.0) — then the disc (`SUN_DISC_SCALE` web diameter ×
 /// `SUN_DISC_HDR = 4.0`, stop 0 colour, alpha 1) and the totality corona
 /// (`CORONA_SCALE * moon radius` diameter × `CORONA_HDR`, alpha 1 only when
-/// `eclipse_total`).
+/// `eclipse_total`). Wave 7 Phase 5 eclipse: all four glow ring gains are
+/// multiplied by `(1 − cov·0.9)^2` (squared over the Phase 3.1 linear dim) so
+/// at the zoomed eclipse FOV the 256-px glow sprite stops blooming over the
+/// Moon disc and the exposed crescent stays readable; cov = 0 is unchanged.
 pub struct SunBuild {
     pub cloud: SkyCloud
     pub glare_peak: f64
@@ -586,32 +656,39 @@ pub fn build_sun_points(
     // down further (× (1 − cov·0.9)) so the dark Moon disc is not veiled by
     // bloom from the brightened glow rings (disc/corona unchanged).
     let glare_dim = 1.0 - cov * 0.9
+    // Wave 7 Phase 5: at the zoomed eclipse capture FOV the 78-unit web glow
+    // sprite scales with the 40-px disc, so its 256-px glow ring would bloom
+    // over the Moon disc and wash the exposed crescent into a symmetric halo.
+    // Square the coverage dimming for the glow gains on top of the web
+    // opacity fade (cov 0.5843 → 0.225×) so the glow rings stay below the
+    // 0.85 bloom threshold and the disc crescent (HDR 4.0) drives the bloom.
+    let glare_dim2 = glare_dim * glare_dim
     let glow = sun_glow_stops()
     let disc = sun_disc_stops()
     // outer halo (stop 0.36)
     sky_cloud_push(
         mut c, pos,
-        glow[2u64].r * SUN_GLOW_HDR_OUT * glare_dim,
-        glow[2u64].g * SUN_GLOW_HDR_OUT * glare_dim,
-        glow[2u64].b * SUN_GLOW_HDR_OUT * glare_dim,
+        glow[2u64].r * SUN_GLOW_HDR_OUT * glare_dim2,
+        glow[2u64].g * SUN_GLOW_HDR_OUT * glare_dim2,
+        glow[2u64].b * SUN_GLOW_HDR_OUT * glare_dim2,
         opacity * glow[2u64].a,
         glow_px
     )
     // mid halo (stop 0.14)
     sky_cloud_push(
         mut c, pos,
-        glow[1u64].r * SUN_GLOW_HDR_MID * glare_dim,
-        glow[1u64].g * SUN_GLOW_HDR_MID * glare_dim,
-        glow[1u64].b * SUN_GLOW_HDR_MID * glare_dim,
+        glow[1u64].r * SUN_GLOW_HDR_MID * glare_dim2,
+        glow[1u64].g * SUN_GLOW_HDR_MID * glare_dim2,
+        glow[1u64].b * SUN_GLOW_HDR_MID * glare_dim2,
         opacity * glow[1u64].a,
         glow_px * 0.5
     )
     // inner halo (stop 0)
     sky_cloud_push(
         mut c, pos,
-        glow[0u64].r * SUN_GLOW_HDR_IN * glare_dim,
-        glow[0u64].g * SUN_GLOW_HDR_IN * glare_dim,
-        glow[0u64].b * SUN_GLOW_HDR_IN * glare_dim,
+        glow[0u64].r * SUN_GLOW_HDR_IN * glare_dim2,
+        glow[0u64].g * SUN_GLOW_HDR_IN * glare_dim2,
+        glow[0u64].b * SUN_GLOW_HDR_IN * glare_dim2,
         opacity * glow[0u64].a,
         glow_px * 0.28
     )
@@ -619,9 +696,9 @@ pub fn build_sun_points(
     // peak below bloom threshold, surrounds the bloomed ring as soft glare)
     sky_cloud_push(
         mut c, pos,
-        glow[2u64].r * SUN_GLOW_HDR_WIDE * glare_dim,
-        glow[2u64].g * SUN_GLOW_HDR_WIDE * glare_dim,
-        glow[2u64].b * SUN_GLOW_HDR_WIDE * glare_dim,
+        glow[2u64].r * SUN_GLOW_HDR_WIDE * glare_dim2,
+        glow[2u64].g * SUN_GLOW_HDR_WIDE * glare_dim2,
+        glow[2u64].b * SUN_GLOW_HDR_WIDE * glare_dim2,
         opacity * SUN_GLOW_WIDE_ALPHA,
         glow_px * SUN_GLOW_WIDE_SCALE
     )

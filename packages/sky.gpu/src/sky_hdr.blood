@@ -610,7 +610,6 @@ pub fn sky_hdr_pump(
     }
 
     let light = ground_lighting(render_sun_alt_deg, coverage)
-    let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     let moon_tex_opt = g.moon_tex
     let moon_mesh_opt = g.moon_mesh
@@ -658,8 +657,30 @@ pub fn sky_hdr_pump(
                             o.albedo = .Some(mtex)
                             o.sun_dir = sun_dir
                             o.sun_color = light.sun_color
-                            o.ambient = light.ambient
-                            o.hemi = .Some(hemi)
+                            // Wave 7 Phase 5: during a visible eclipse the Moon's
+                            // earth-facing side is unlit (new moon); scale its
+                            // ambient + hemisphere fill by (1 − cov·0.9) so the
+                            // dark disc reads against the day-blue sky and the
+                            // offset partial shows the bright crescent.
+                            let cov_m = geom.clamp(coverage, 0.0, 1.0)
+                            let moon_dim = if cov_m > 0.0 { 1.0 - cov_m * 0.9 } else { 1.0 }
+                            o.ambient = [
+                                (light.ambient[0].to_f64() * moon_dim).to_f32(),
+                                (light.ambient[1].to_f64() * moon_dim).to_f32(),
+                                (light.ambient[2].to_f64() * moon_dim).to_f32()
+                            ]
+                            o.hemi = .Some(gpu3d.Hemi.new(
+                                [
+                                    (light.hemi_sky[0].to_f64() * moon_dim).to_f32(),
+                                    (light.hemi_sky[1].to_f64() * moon_dim).to_f32(),
+                                    (light.hemi_sky[2].to_f64() * moon_dim).to_f32()
+                                ],
+                                [
+                                    (light.hemi_ground[0].to_f64() * moon_dim).to_f32(),
+                                    (light.hemi_ground[1].to_f64() * moon_dim).to_f32(),
+                                    (light.hemi_ground[2].to_f64() * moon_dim).to_f32()
+                                ]
+                            ))
                             o.cull_back = true
                             o.depth_test = true
                             o.blend_alpha = false

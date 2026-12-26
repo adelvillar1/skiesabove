@@ -343,6 +343,40 @@ HDR frame, post chain and presentation. Gate 60 fps (16 ms): steady
 2.6–5.1 ms wall (~196–378 fps), ~3–6× under budget; whole frame GPU
 (scene + bloom/ACES post) 1.0–1.4 ms. Same M4 / Blood 0.0.19 / gpu3d v0.8.0.
 
+## Wave 7 Phase 5 — HDR look polish (measured 2026-12-26, release build)
+
+Same `SKY_HDR_BENCH=1` command (OSM fixtures + horizon, 1280×880), two runs
+after the window-gain 3.0 / 3-sprite Milky Way (×48 broad halo) / star-glint /
+eclipse changes. First frame now includes 10,222 (dusk) / 8,697 (night) visible
+sky sprites; wall-clock variance on the shared machine is large, GPU medians
+stable.
+
+| Measurement | Day | Dusk | Night |
+| --- | ---: | ---: | ---: |
+| First frame total ms | 55.9–62.0 | 27.5–64.3 | 35.9–36.3 |
+| — `tex_ms` | 13.9–17.0 | 9.3–14.6 | 9.5–10.8 |
+| — `ground_build_ms` | 5.9–6.1 | 6.1–11.7 | 6.6–7.6 |
+| — pre-pass GPU ms (first) | 0.8–2.0 | 0.0–0.1 | 0.1–0.9 |
+| — AO compute GPU ms (first) | 0.6–0.7 | 0.2–0.7 | 0.3–2.6 |
+| — scene GPU ms (first) | 1.0 | 3.1–22.9 | 3.6–7.5 |
+| — post GPU ms (first) | 0.9–6.0 | 1.1–1.2 | 1.0 |
+| Steady wall ms (30 frames) | 2.8–5.8 | 9.0–10.7 | 8.8–12.6 |
+| Steady combined GPU ms | 0.7–2.1 | 3.6–4.4 | 3.0–4.4 |
+| — scene GPU ms (steady) | 0.2–1.0 | 3.1–3.7 | 2.5–3.6 |
+| — post GPU ms (steady) | 0.5–1.1 | 0.5–0.6 | 0.5–0.7 |
+| Steady AO GPU ms | 0.2 | 0.2 | 0.2–0.3 |
+| Steady fps | 172–363 | 93–111 | 79–113 |
+| Points / lines / ground tris | 7 / 335 / 3010 (steady 6) | 10222 / 313 / 3010 | 8697 / 335 / 3010 |
+
+Gate 60 fps (16 ms): worst steady wall **12.6 ms** (79 fps) — PASS. The
+broad ×48 Milky Way halo (8,000 sprites up to ~150 px diameter) raises the
+dusk/night scene GPU fill cost from 0.8–2.4 ms (2-sprite Phase 4/3.1) to
+2.5–3.7 ms; post (0.5–1.2 ms) and AO (0.2–0.7 ms) are unchanged. Day is
+byte-identical to Phase 4/3.1 (no extra sprites: stars only, no Milky Way at
+day fade; window gain only affects OSM night). Trade-off accepted: vision
+requires the broad diffuse band over a narrow plume; steady frame remains
+under the 16 ms gate.
+
 ## Wave 7 Phase 4 + 3.1 — SSAO on the HDR pass + look alignment (measured 2026-12-26, release build)
 
 Same command (`SKY_HDR_BENCH=1` with OSM fixtures + horizon, 1280×880); two

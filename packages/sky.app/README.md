@@ -1041,7 +1041,10 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   (so capture-less scripts observe ready counters; same-key pumps no-op).
 - **Capture hooks:** `SKY_CAPTURE_YAW=<deg>` + `SKY_CAPTURE_PITCH=<deg>` apply
   a look override before `SKY_CAPTURE_PNG` (used for `hdr_sun_glare` and
-  `hdr_eclipse`).
+  `hdr_eclipse`); Wave 7 Phase 5 adds capture-only `SKY_CAPTURE_FOV=<deg>`
+  (`AppState.capture_fov`, `app_view` writes `View.fov_y_deg` directly,
+  bypassing the model 20–110° clamp; app zoom limits unchanged; used for
+  zoomed `hdr_eclipse` at 12°).
 - **Bench:** `SKY_HDR_BENCH=1` (uses `osm,horizon` fixtures) prints first-frame
   (incl. `tex_ms`, `ground_build_ms`, shadow/scene/post GPU ms) and 30-frame
   steady median wall/GPU/fps for day/dusk/night; numbers in `BENCH-VIEWS.md`
@@ -1055,3 +1058,27 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   QA 50/16/18/18/60/54/34/24/19. Deviations (Sun as HDR point layers from
   radial stops, HDR-only window emissive gain 3.5, flat-normal Moon sphere,
   no AO yet) in `tests/fixtures/phase11/NOTES.md`.
+
+## Wave 7 Phase 5 — HDR look polish (2026-12-26)
+
+- **Look (HDR path only):** night window `HDR_EMISSIVE_GAIN` 3.0 (halo pixels
+  459→3,651, max red 249, no clipping); Milky Way 8,000-point 3-sprite band
+  (third ×48/alpha ×0.20 halo + alpha/radius contrast compression, mean
+  22.68→29.21, p99 91.8→83.1, reads broad diffuse band); brightest-star glint
+  `mag ≤ 2.5` ×3.5 linear (14 in north view, ~8–12 restrained halos); eclipse
+  capture zoomed at `SKY_CAPTURE_FOV=12` (~40 px discs, asymmetric crescent,
+  no stray specks) via capture-only `AppState.capture_fov`/`app_view`,
+  eclipse-only Moon ambient/hemi dim × `(1−cov·0.9)` in `sky_hdr.blood`,
+  glow gain `(1−cov·0.9)²`, and `build_scene_hdr` eclipse suppression
+  `(1−cov·0.9)²` on stars/Milky Way/planet/comet brightness and `line_alpha`.
+- **Evidence:** 19 PNGs regenerated (phase2 night, phase4 HUD night + QA
+  capture, matrix dusk/night ×2 sizes, phase6 card, phase9 art_night/off/
+  orion, phase10 night/OSM/dusk/QA night, phase11 dusk/night/night_osm/
+  eclipse); 49 unchanged; 68 total; affected NOTES sha/size + hash tests
+  updated; `qa_hdr` 20/20 (sky_points 10222/8697), all QA scripts pass; tests
+  **175/175**, selftest 92/92, matrix 6/6 byte-identical; legacy `SKY_SKY=
+  legacy` and `SKY_AO=off` day hashes preserved. Bench `SKY_HDR_BENCH=1`:
+  steady wall day 2.8–5.8 / dusk 9.0–10.7 / night 8.8–12.6 ms (worst 12.6 ms
+  < 16 ms gate, 79–363 fps), combined GPU 0.7–2.1 / 3.6–4.4 / 3.0–4.4 ms
+  (broad halo fill trade-off; post 0.5–1.2, AO 0.2–0.7). Optional ridge/ground
+  aerial blend probed and not applied (documented structural limit).
