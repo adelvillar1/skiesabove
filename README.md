@@ -386,7 +386,8 @@ fix, honest copy, readable panel, anchored labels):
   after baseline regeneration; fresh-copy verification green.
 - Limits: gpu3d v0.2 round soft additive points (no custom HDR/bloom/mipmaps),
   CPU-baked 512² LDR glow, dark normal-over dust approximation (≤0.22 alpha,
-  soft veil ≤0.55), T=0 snapshot (no rotation animation). Documented in
+  soft veil ≤0.55), T=0 snapshot at Wave 5a (Views Stage B added live clocks
+  and spin animation). Documented in
   `packages/sky.gpu/README.md` / `packages/sky.views/README.md`.
 
 
@@ -1004,11 +1005,11 @@ Vision-driven polish on the HDR path only (legacy `SKY_SKY=legacy` and
   checks). New QA verbs `view_play`, `view_time`, `view_diff`, `view_speed`,
   `view_now`; expects `view_playing`, `view_diff`, `solar_speed`, `spin_myr`,
   `solar_jd`, `diff_mix`. New `tests/fixtures/phase12/` (`qa_anim.script`
-  30/30 + `galaxy_m31_t10.png` `95484bd6…`, `milky_diff_t10.png`
-  `f8dc1a80…`, `solar_1x.png` `110ef85d…` + NOTES).
+  30/30 + `galaxy_m31_t10.png` `be83083e…`, `milky_diff_t10.png`
+  `ff8890c8…`, `solar_1x.png` `110ef85d…` + NOTES).
 - **Captures:** Stage B regenerated the 6 phase7 + 5 phase8 cards for the new
-  visible controls (phase7 new sha `a1b93791…`/`2c851c48…`/`a3d45c58…`/
-  `b1f2974c…`/`9c29c1b0…`/`3f679b25…`; phase8 `71f03c42…`/`9a0daf1e…`/
+  visible controls (phase7 new sha `62d033ea…`/`7c127491…`/`0c43189b…`/
+  `00803da5…`/`0f559651…`/`b1600c51…`; phase8 `71f03c42…`/`9a0daf1e…`/
   `dc76d68e…`/`ab46fd73…`/`e7474986…`). Pixel diffs vs Stage A are 2,640–4,194
   px (phase7) and 6,145–6,159 px (phase8), from the new controls rows, live
   epoch readout and `showcase` label projection; t=0 scene points unchanged.
@@ -1016,6 +1017,14 @@ Vision-driven polish on the HDR path only (legacy `SKY_SKY=legacy` and
   HUD) byte-identical. Bench (`SKY_VIEW_BENCH=1`): galaxy 2.3–2.9 ms wall
   (347–434 fps), Milky Way 2.7–3.2 ms (314–365 fps), solar 0.6–1.0 ms
   (1029–1616 fps).
+- **Footer copy polish (2026-12-26):** `GALAXY_UNITS`/`MILKY_UNITS` now
+  `1 unit = 1 kpc · galactic plane XZ, +Y north · epoch T live (see readout)`
+  (was `… epoch T = 0 (snapshot)`) so the info-panel footer no longer
+  contradicts the live epoch readout. Regenerated 6 phase7 + 2 phase12
+  captures (`solar_1x.png` unchanged); NOTES sha/size tables and
+  `p7_views_tests`/`anim_tests` hashes updated; all other PNGs byte-identical.
+  Prior hashes: phase7 `a1b93791…`/`2c851c48…`/`a3d45c58…`/`b1f2974c…`/
+  `9c29c1b0…`/`3f679b25…`, phase12 `95484bd6…`/`f8dc1a80…`.
 - **Deviation/limits:** Milky ring/spoke share the scene `cyl_spin` (showcase
   KI-9 allows one marker override per frame, used by the Sun marker), so the
   spoke shears slightly under DIFFERENTIAL instead of staying static as on

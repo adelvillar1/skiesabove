@@ -289,8 +289,10 @@ with `ffi.symbols: ["gpu3d_*"]`.
   0.32) and the 27° bar are visible.
 - Bake uses `BAKE_SIZE = 512` (web 2048 HalfFloat) because CPU bake + no
   mipmaps; full record point counts are used.
-- Epoch is a T=0 snapshot; rotation curve/pattern-speed math is ported and
-  tested but there is no shader rotation animation.
+- Epoch started as a T=0 snapshot in Wave 5a; Views Stage B animates it live
+  (`spin_myr`/`playing`/`diff_on`, `showcase` spin models) and the footer copy
+  reads `epoch T live (see readout)`. Rotation curve/pattern-speed math is
+  ported and tested.
 - Dev/build: `packages/sky.gpu/README.md` is the package contract; tests are
   `tests/p7_views_tests.blood`; bench in `BENCH-VIEWS.md`; evidence in
   `tests/fixtures/phase7/NOTES.md`.
@@ -356,7 +358,7 @@ with `ffi.symbols: ["gpu3d_*"]`.
   terminator-gated night lights are not possible without custom shaders;
   Earth data maps (`earth_normal`, `earth_rough`, `earth_clouds_bump`) are
   uploaded but unused; orbits use 4 distance-LOD ribbons instead of 1 px
-  lines; T=0 snapshot.
+  lines; Wave 5b had a T=0 snapshot (Views Stage B made the solar epoch live).
 - Tests: `tests/solar_tests.blood`; evidence: `tests/fixtures/phase8/NOTES.md`.
 
 ## Wave 5c — on-sky constellation ART runtime (`v0.3.0`, `src/art_gpu.blood`)

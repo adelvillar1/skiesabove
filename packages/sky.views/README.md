@@ -134,8 +134,10 @@ QA script and matrix roots. `SKY_QA_SCRIPT` verbs/expects live in
   controls).
 - Panel content is complete without scrolling at 1280×880; label counts per
   preset 2/2/2 (galaxy) and 6/6/3 (Milky Way) unchanged by the 5a.1 layout.
-- No animation loop: frames render only on state revision changes (orbit,
-  zoom, preset, galaxy switch, labels); closed views cost nothing.
+- Animation loop (Views Stage B): the 33 ms runner tick advances an open card
+  clock (`apply_tick`) and re-pumps on revision change; frames otherwise render
+  only on state revision changes (orbit, zoom, preset, galaxy switch, labels);
+  closed views cost nothing.
 - Tests: `tests/p7_views_tests.blood`; evidence + reproducibility:
   `tests/fixtures/phase7/NOTES.md`; bench `BENCH-VIEWS.md`.
 
