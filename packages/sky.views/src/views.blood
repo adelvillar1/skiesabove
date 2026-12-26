@@ -504,75 +504,54 @@ pub fn readout_epoch_label(kind: u8) -> str {
 
 // ---------------------------------------------------------------- label layout & copy helpers
 
-/// Axis-aligned box in canvas coordinates.
-@derive(Copy)
-pub struct LabelBox {
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32
-}
-
-pub fn LabelBox.of(x: f32, y: f32, w: f32, h: f32) -> LabelBox {
-    LabelBox { x: x, y: y, w: w, h: h }
-}
-
-/// Width estimate for a label pill (text size 11.2 + horizontal padding).
-pub fn label_pill_width(name: str) -> f32 {
-    12.0 + name.len().to_f32() * LABEL_CHAR_W
-}
-
-/// Pill box for an anchor at (x, y): offset up-right by default, up-left when
-/// `left` (so near-panel labels sit left of the right panel instead of under it).
-pub fn label_pill_box(x: f32, y: f32, name: str, left: bool) -> LabelBox {
-    let w = label_pill_width(name)
-    let px = if left { x - LABEL_DX - w } else { x + LABEL_DX }
-    LabelBox.of(px, y - LABEL_UP, w, LABEL_H)
-}
-
-/// Anchor marker box (covers the dot / Sun ring).
-pub fn label_anchor_box(x: f32, y: f32) -> LabelBox {
-    LabelBox.of(x - 6.0, y - 6.0, 12.0, 12.0)
-}
-
-pub fn label_box_hit(a: LabelBox, b: LabelBox, pad: f32) -> bool {
-    a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y
-}
-
-pub fn label_point_in(x: f32, y: f32, b: LabelBox, pad: f32) -> bool {
-    x >= b.x - pad && x <= b.x + b.w + pad && y >= b.y - pad && y <= b.y + b.h + pad
-}
-
-/// True when `b` intersects the modal chrome inside the 1098×828 canvas
-/// (title block, close button, info panel, readout, controls).
-pub fn label_chrome_blocked(b: LabelBox, kind: u8) -> bool {
+/// Label chrome rectangles in canvas pixels (title block, close button, info
+/// panel, readout/scale, controls, and for solar the bottom tabs + readout
+/// panel), from the shared layout constants.
+pub fn label_chrome(kind: u8) -> Vec<viewcard.ChromeRect> {
+    let out = Vec.with_capacity<viewcard.ChromeRect>(6)
     if kind == VIEW_KIND_SOLAR {
         // title block (top-left)
-        if label_box_hit(b, LabelBox.of(14.0, 10.0, 470.0, 168.0), 2.0) { return true }
+        out.push(viewcard.ChromeRect.new(14.0, 10.0, 470.0, 168.0))
         // close button (top-right)
-        if label_box_hit(b, LabelBox.of(1034.0, 8.0, 54.0, 48.0), 2.0) { return true }
+        out.push(viewcard.ChromeRect.new(1034.0, 8.0, 54.0, 48.0))
         // bodies & sources panel (right)
-        if label_box_hit(b, LabelBox.of(INFO_PANEL_LEFT, 44.0, 1098.0 - INFO_PANEL_RIGHT - INFO_PANEL_LEFT, 672.0), 2.0) { return true }
+        out.push(viewcard.ChromeRect.new(INFO_PANEL_LEFT, 44.0, 1098.0 - INFO_PANEL_RIGHT - INFO_PANEL_LEFT, 672.0))
         // scale / readout panel (bottom-left)
-        if label_box_hit(b, LabelBox.of(14.0, 638.0, 312.0, 184.0), 2.0) { return true }
+        out.push(viewcard.ChromeRect.new(14.0, 638.0, 312.0, 184.0))
         // Tabs (bottom centre)
-        if label_box_hit(b, LabelBox.of(420.0, 760.0, 258.0, 62.0), 2.0) { return true }
+        out.push(viewcard.ChromeRect.new(420.0, 760.0, 258.0, 62.0))
         // controls (bottom-right)
-        if label_box_hit(b, LabelBox.of(760.0, 690.0, 334.0, 132.0), 2.0) { return true }
-        return false
+        out.push(viewcard.ChromeRect.new(760.0, 690.0, 334.0, 132.0))
+        return out
     }
     let title_h = if kind == VIEW_KIND_MILKY { TITLE_CHROME_H_MILKY } else { TITLE_CHROME_H_GALAXY }
     // title block (top-left)
-    if label_box_hit(b, LabelBox.of(14.0, 10.0, TITLE_CHROME_W, title_h), 2.0) { return true }
+    out.push(viewcard.ChromeRect.new(14.0, 10.0, TITLE_CHROME_W, title_h))
     // close button (top-right)
-    if label_box_hit(b, LabelBox.of(1034.0, 8.0, 54.0, 48.0), 2.0) { return true }
+    out.push(viewcard.ChromeRect.new(1034.0, 8.0, 54.0, 48.0))
     // parameters & sources panel (right)
-    if label_box_hit(b, LabelBox.of(INFO_PANEL_LEFT, 44.0, 1098.0 - INFO_PANEL_RIGHT - INFO_PANEL_LEFT, 672.0), 2.0) { return true }
+    out.push(viewcard.ChromeRect.new(INFO_PANEL_LEFT, 44.0, 1098.0 - INFO_PANEL_RIGHT - INFO_PANEL_LEFT, 672.0))
     // readout (bottom-left)
-    if label_box_hit(b, LabelBox.of(14.0, 698.0, 268.0, 124.0), 2.0) { return true }
+    out.push(viewcard.ChromeRect.new(14.0, 698.0, 268.0, 124.0))
     // controls (bottom-right)
-    if label_box_hit(b, LabelBox.of(760.0, 690.0, 334.0, 132.0), 2.0) { return true }
-    false
+    out.push(viewcard.ChromeRect.new(760.0, 690.0, 334.0, 132.0))
+    out
+}
+
+/// Label placement rule per card kind: pill-side (up-right/up-left) for the
+/// galaxy and Milky Way cards, ten alternating candidate slots for solar.
+pub fn label_rule(kind: u8) -> viewcard.SlotRule {
+    if kind == VIEW_KIND_SOLAR {
+        viewcard.SlotRule.candidate_slots()
+    } else {
+        viewcard.SlotRule.pill_side()
+    }
+}
+
+/// True when `b` intersects the card's modal chrome (pad 2).
+pub fn label_chrome_blocked(b: viewcard.LabelBox, kind: u8) -> bool {
+    let chrome = label_chrome(kind)
+    viewcard.callout_chrome_blocked(b, chrome.view_of(), 2.0)
 }
 
 /// Remove a trailing ` (tag)` from an adopted-row value so the right-column
@@ -584,6 +563,20 @@ pub fn strip_tag_suffix(value: str, tag: str) -> str {
         return value[0u64..value.len() - suffix.len()].clone()
     }
     value.clone()
+}
+
+/// Switcher tile display name: the explicit `short` label when present (the
+/// wrapped record: m83 → "M83"), else the record name/title fallback.
+pub fn switcher_name(rec: sky.gpu.GalaxyRecord) -> str {
+    if rec.short.len() > 0u64 {
+        rec.short.clone()
+    } else if rec.name.len() > 0u64 {
+        rec.name.clone()
+    } else if rec.title.len() > 0u64 {
+        rec.title.clone()
+    } else {
+        rec.short.clone()
+    }
 }
 
 /// Switcher sub-label: catalog id that differs from the display name; when the

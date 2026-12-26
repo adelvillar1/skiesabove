@@ -1,0 +1,482 @@
+/// Headless click-routing regression tests for the Galaxy Atlas, Milky Way
+/// and Solar System view cards (plus the map picker result rows): every
+/// interactive control is clicked at its rect centre and corner through a
+/// real `ui.Scene` Move/Down/Up dispatch and must emit exactly its expected
+/// `sky.hud.Msg` (never an empty sequence and never a canvas / surface
+/// passthrough such as ViewDown..ViewUp). Also pins the viewcard label overlay
+/// not swallowing control clicks and the on_click attach-order lint.
+namespace sky.tests
+
+pub struct ViewHarness {
+    pub vs: sky.views.ViewState,
+    pub last: str = "",
+    pub count: u64 = 0u64,
+    pub checked: u64 = 0u64,
+    pub seq: str = ""
+}
+
+pub fn view_harness(vs: sky.views.ViewState) -> ViewHarness {
+    ViewHarness { vs: vs.clone(), last: "".clone(), count: 0u64, checked: 0u64, seq: "".clone() }
+}
+
+pub struct PickerHarness {
+    pub p: sky.hud.PickerState,
+    pub last: str = "",
+    pub count: u64 = 0u64,
+    pub checked: u64 = 0u64,
+    pub seq: str = ""
+}
+
+pub fn picker_harness(p: sky.hud.PickerState) -> PickerHarness {
+    PickerHarness { p: p.clone(), last: "".clone(), count: 0u64, checked: 0u64, seq: "".clone() }
+}
+
+priv fn msg_text(move m: sky.hud.Msg) -> str {
+    match move m {
+        .ViewGalaxy(id) => "ViewGalaxy(${id})".clone(),
+        .ViewPreset(n) => "ViewPreset(${n})".clone(),
+        .ViewSetLabels(b) => if b { "ViewSetLabels(true)".clone() } else { "ViewSetLabels(false)".clone() },
+        .CloseView => "CloseView".clone(),
+        .ViewSolarTab(t) => "ViewSolarTab(${t})".clone(),
+        .ViewSolarBody(nm) => "ViewSolarBody(${nm})".clone(),
+        .ViewSolarComet(d) => "ViewSolarComet(${d})".clone(),
+        .PickerResultPick(i) => "PickerResultPick(${i})".clone(),
+        .ViewDown(a, b) => "ViewDown(${a},${b})".clone(),
+        .ViewMove(a, b) => "ViewMove(${a},${b})".clone(),
+        .ViewUp => "ViewUp".clone(),
+        .ViewWheel(d) => "ViewWheel(${d})".clone(),
+        _ => "other-msg".clone()
+    }
+}
+
+pub fn view_on(mut h: ViewHarness, move m: sky.hud.Msg, move cmds: ui.Cmds<sky.hud.Msg>) -> ui.Cmds<sky.hud.Msg> {
+    let t = msg_text(move m)
+    h.last = t.clone()
+    h.count += 1u64
+    h.seq = if h.seq.len() == 0u64 { t } else { "${h.seq}|${t}" }
+    cmds
+}
+
+pub fn picker_on(mut h: PickerHarness, move m: sky.hud.Msg, move cmds: ui.Cmds<sky.hud.Msg>) -> ui.Cmds<sky.hud.Msg> {
+    let t = msg_text(move m)
+    h.last = t.clone()
+    h.count += 1u64
+    h.seq = if h.seq.len() == 0u64 { t } else { "${h.seq}|${t}" }
+    cmds
+}
+
+pub fn draw_card_scene(h: ViewHarness, mut v: ui.View<sky.hud.Msg>) {
+    sky.views.draw_card(mut v, h.vs.clone(), false)
+}
+
+pub fn draw_picker_scene(h: PickerHarness, mut v: ui.View<sky.hud.Msg>) {
+    sky.hud.draw_picker(mut v, h.p.clone())
+}
+
+priv fn click_view_at(mut w: ui.Scene<sky.hud.Msg>, mut h: ViewHarness, x: f32, y: f32) -> str {
+    h.last = "".clone()
+    h.seq = "".clone()
+    let _ = w.input_with(mut h, .Move { x: x, y: y }, draw_card_scene, view_on)
+    let _ = w.input_with(mut h, .Down { x: x, y: y }, draw_card_scene, view_on)
+    let _ = w.input_with(mut h, .Up { x: x, y: y }, draw_card_scene, view_on)
+    if h.seq.len() == 0u64 { "(none)".clone() } else { h.seq.clone() }
+}
+
+pub fn expect_click(
+    mut w: ui.Scene<sky.hud.Msg>,
+    mut h: ViewHarness,
+    id: ui.Id,
+    label: str,
+    dx: f32,
+    dy: f32,
+    want: str
+) {
+    match w.rect_of(id) {
+        .Some(r) => {
+            let seq = click_view_at(mut w, mut h, r.x + r.w * dx, r.y + r.h * dy)
+            let _ = label
+            assert seq == want
+            assert !seq.starts_with("ViewDown(") && !seq.contains("|ViewUp")
+            h.checked += 1u64
+        }
+        .None => {
+            let _ = label
+            assert false
+        }
+    }
+}
+
+priv fn click_picker_at(mut w: ui.Scene<sky.hud.Msg>, mut h: PickerHarness, x: f32, y: f32) -> str {
+    h.last = "".clone()
+    h.seq = "".clone()
+    let _ = w.input_with(mut h, .Move { x: x, y: y }, draw_picker_scene, picker_on)
+    let _ = w.input_with(mut h, .Down { x: x, y: y }, draw_picker_scene, picker_on)
+    let _ = w.input_with(mut h, .Up { x: x, y: y }, draw_picker_scene, picker_on)
+    if h.seq.len() == 0u64 { "(none)".clone() } else { h.seq.clone() }
+}
+
+priv fn expect_picker_click(
+    mut w: ui.Scene<sky.hud.Msg>,
+    mut h: PickerHarness,
+    id: ui.Id,
+    dx: f32,
+    dy: f32,
+    want: str
+) {
+    match w.rect_of(id) {
+        .Some(r) => {
+            let seq = click_picker_at(mut w, mut h, r.x + r.w * dx, r.y + r.h * dy)
+            assert seq == want
+            h.checked += 1u64
+        }
+        .None => assert false
+    }
+}
+
+priv fn panel_id() -> ui.Id {
+    ui.Id.root().child("view_overlay").child("view_overlay_center").child("view_overlay_middle").child("view_overlay_panel")
+}
+
+priv fn open_scene(vs: sky.views.ViewState) -> ui.Scene<sky.hud.Msg> {
+    let w = ui.Scene.open<sky.hud.Msg>(64u64, 1280.0, 880.0)
+    w.prefer(ui.MotionPref.Instant)
+    let h = view_harness(vs)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(h, mut sh, ui.OutlineText {}, draw_card_scene)
+    w
+}
+
+test "views click routing: galaxy and Milky Way card buttons" {
+    provide { std.sys.Host } {
+        let cat = sky.gpu.parse_galaxies_json(std.sys.Fs.read_text("../data/gpu/galaxies.json")?)? 
+        let vs0 = sky.views.ViewState.closed()
+        sky.views.open_galaxy_loaded(mut vs0, cat.clone(), "m31".clone())
+        let w = open_scene(vs0.clone())
+        let sh = ui.FakeShell {}
+        let _ = sh
+        let h = view_harness(vs0.clone())
+        let panel = panel_id()
+        let sw = panel.child("view_title_at").child("view_title").child("view_switcher")
+        let order: [str; 10] = ["m31", "m33", "m51", "m104", "m81", "m101", "ngc1300", "ngc4565", "m83", "m64"]
+        let i = 0u64
+        while i < 10u64 {
+            let r = i / 5u64
+            let gid = order[i].clone()
+            let cell = sw.child("sw_row_${r}").child("sw_${gid}")
+            let want = "ViewGalaxy(${gid})"
+            expect_click(mut w, mut h, cell, "cell centre", 0.5, 0.5, want.clone())
+            expect_click(mut w, mut h, cell, "cell corner", 0.12, 0.25, want.clone())
+            expect_click(mut w, mut h, cell.child("sw_name"), "cell name", 0.5, 0.5, want.clone())
+            expect_click(mut w, mut h, cell.child("sw_code"), "cell code", 0.5, 0.5, want.clone())
+            i += 1u64
+        }
+        // sw_m83 (M83 / NGC 5236) stays inside its 88x38 cell (single line each).
+        let cell83 = sw.child("sw_row_1").child("sw_m83")
+        match w.rect_of(cell83) {
+            .Some(cr) => {
+                match w.rect_of(cell83.child("sw_name")) {
+                    .Some(nr) => {
+                        match w.rect_of(cell83.child("sw_code")) {
+                            .Some(dr) => {
+                                assert nr.w <= cr.w && nr.h > 0.0
+                                assert dr.w <= cr.w && dr.h > 0.0
+                                assert nr.y + nr.h <= dr.y
+                                assert dr.y + dr.h <= cr.y + cr.h
+                            }
+                            .None => assert false
+                        }
+                    }
+                    .None => assert false
+                }
+            }
+            .None => assert false
+        }
+        let presets = panel.child("view_controls_at").child("view_controls").child("vp")
+        let pi = 0u64
+        while pi < 4u64 {
+            let pid = presets.child("vp_${pi}")
+            let want = "ViewPreset(${pi})"
+            expect_click(mut w, mut h, pid, "preset centre", 0.5, 0.5, want.clone())
+            expect_click(mut w, mut h, pid, "preset corner", 0.15, 0.25, want.clone())
+            pi += 1u64
+        }
+        let chip = panel.child("view_controls_at").child("view_controls").child("view_chips").child("view_labels")
+        expect_click(mut w, mut h, chip, "labels centre", 0.5, 0.5, "ViewSetLabels(false)".clone())
+        expect_click(mut w, mut h, chip, "labels corner", 0.15, 0.25, "ViewSetLabels(false)".clone())
+        let close = panel.child("view_close_at").child("view_close")
+        expect_click(mut w, mut h, close, "close centre", 0.5, 0.5, "CloseView".clone())
+        expect_click(mut w, mut h, close, "close corner", 0.2, 0.2, "CloseView".clone())
+        let scrim = click_view_at(mut w, mut h, 8.0, 8.0)
+        assert scrim == "CloseView"
+        // Canvas drag input still routes to ViewDown/ViewUp on an empty area.
+        match w.rect_of(panel.child("view_canvas")) {
+            .Some(cr) => {
+                let seq = click_view_at(mut w, mut h, cr.x + cr.w * 0.5, cr.y + cr.h * 0.5)
+                assert seq.starts_with("ViewDown(") && seq.contains("|ViewUp")
+            }
+            .None => assert false
+        }
+        assert h.checked == 4u64 * 10u64 + 2u64 * 4u64 + 2u64 * 2u64
+
+        // Label/callout overlay over controls does not swallow clicks.
+        let panel_r = match w.rect_of(panel) { .Some(r) => r, .None => return }
+        let vp0_r = match w.rect_of(presets.child("vp_0")) { .Some(r) => r, .None => return }
+        let chip_r = match w.rect_of(chip) { .Some(r) => r, .None => return }
+        let labels = Vec.new<sky.gpu.ScreenLabel>()
+        labels.push(sky.gpu.ScreenLabel {
+            name: "Nucleus".clone(),
+            cls: "star".clone(),
+            x: 500.0,
+            y: 400.0,
+            pri: 0u32,
+            left: false,
+            px: vp0_r.x - panel_r.x,
+            py: vp0_r.y - panel_r.y,
+            hi: false
+        })
+        labels.push(sky.gpu.ScreenLabel {
+            name: "Sun".clone(),
+            cls: "sun".clone(),
+            x: chip_r.x + chip_r.w * 0.5 - panel_r.x,
+            y: chip_r.y + chip_r.h * 0.5 - panel_r.y,
+            pri: 1u32,
+            left: false,
+            px: 300.0,
+            py: 300.0,
+            hi: false
+        })
+        let vs_l = vs0.clone()
+        vs_l.labels = labels
+        let wl = open_scene(vs_l.clone())
+        let hl = view_harness(vs_l.clone())
+        let panel_l = panel_id()
+        match wl.rect_of(panel_l.child("view_lbl_0").child("pill")) {
+            .Some(pr) => {
+                let cx = vp0_r.x + vp0_r.w * 0.5
+                let cy = vp0_r.y + vp0_r.h * 0.5
+                assert cx >= pr.x && cx <= pr.x + pr.w && cy >= pr.y && cy <= pr.y + pr.h
+            }
+            .None => assert false
+        }
+        let presets_l = panel_l.child("view_controls_at").child("view_controls").child("vp")
+        let chip_l = panel_l.child("view_controls_at").child("view_controls").child("view_chips").child("view_labels")
+        expect_click(mut wl, mut hl, presets_l.child("vp_0"), "overlay preset centre", 0.5, 0.5, "ViewPreset(0)".clone())
+        expect_click(mut wl, mut hl, presets_l.child("vp_0"), "overlay preset corner", 0.15, 0.25, "ViewPreset(0)".clone())
+        expect_click(mut wl, mut hl, chip_l, "overlay chip centre", 0.5, 0.5, "ViewSetLabels(false)".clone())
+        expect_click(mut wl, mut hl, chip_l, "overlay chip corner", 0.15, 0.25, "ViewSetLabels(false)".clone())
+
+        // Milky Way card: presets, LABELS chip (off -> on), close, scrim.
+        let mw = sky.gpu.parse_milkyway_json(std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?)? 
+        let vm = sky.views.ViewState.closed()
+        sky.views.open_milky_loaded(mut vm, mw)
+        sky.views.ViewState.set_labels(mut vm, false)
+        let wm = open_scene(vm.clone())
+        let hm = view_harness(vm.clone())
+        let pm = panel_id()
+        let mpresets = pm.child("view_controls_at").child("view_controls").child("vp")
+        let mi = 0u64
+        while mi < 4u64 {
+            let pidx = mpresets.child("vp_${mi}")
+            let want = "ViewPreset(${mi})"
+            expect_click(mut wm, mut hm, pidx, "milky preset centre", 0.5, 0.5, want.clone())
+            expect_click(mut wm, mut hm, pidx, "milky preset corner", 0.15, 0.25, want.clone())
+            mi += 1u64
+        }
+        let mchip = pm.child("view_controls_at").child("view_controls").child("view_chips").child("view_labels")
+        expect_click(mut wm, mut hm, mchip, "milky labels centre", 0.5, 0.5, "ViewSetLabels(true)".clone())
+        expect_click(mut wm, mut hm, mchip, "milky labels corner", 0.15, 0.25, "ViewSetLabels(true)".clone())
+        let mclose = pm.child("view_close_at").child("view_close")
+        expect_click(mut wm, mut hm, mclose, "milky close centre", 0.5, 0.5, "CloseView".clone())
+        expect_click(mut wm, mut hm, mclose, "milky close corner", 0.2, 0.2, "CloseView".clone())
+        let mscrim = click_view_at(mut wm, mut hm, 8.0, 8.0)
+        assert mscrim == "CloseView"
+        assert hm.checked == 2u64 * 4u64 + 2u64 * 2u64
+    }
+}
+
+test "views click routing: solar card tabs, rows, selection and back" {
+    provide { std.sys.Host } {
+        let model = sky.gpu.parse_solar_json(std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?)? 
+        let comets = sky.gpu.parse_solar_comets_json(std.sys.Fs.read_text("../data/assets/comets.json")?)? 
+        let vs0 = sky.views.ViewState.closed()
+        sky.views.open_solar_loaded(mut vs0, model.clone(), comets.clone(), 2460000.0)
+        let w = open_scene(vs0.clone())
+        let h = view_harness(vs0.clone())
+        let panel = panel_id()
+        let tabs = panel.child("solar_tabs_at").child("solar_tabs_center").child("solar_tabs")
+        expect_click(mut w, mut h, tabs.child("solar_tabs_0"), "tab planets centre", 0.5, 0.5, "ViewSolarTab(0)".clone())
+        expect_click(mut w, mut h, tabs.child("solar_tabs_0"), "tab planets corner", 0.15, 0.25, "ViewSolarTab(0)".clone())
+        expect_click(mut w, mut h, tabs.child("solar_tabs_1"), "tab comets centre", 0.5, 0.5, "ViewSolarTab(1)".clone())
+        expect_click(mut w, mut h, tabs.child("solar_tabs_1"), "tab comets corner", 0.15, 0.25, "ViewSolarTab(1)".clone())
+        let info = panel.child("view_info_at").child("view_info")
+        let states = sky.gpu.solar_system_states(model.clone(), vs0.solar_jd)
+        let bi = 0u64
+        while bi < states.len() {
+            let name = states[bi].name.clone()
+            let row = info.child("brow_${bi}")
+            let want = "ViewSolarBody(${name})"
+            expect_click(mut w, mut h, row, "body row centre", 0.5, 0.5, want.clone())
+            expect_click(mut w, mut h, row, "body row corner", 0.12, 0.30, want.clone())
+            expect_click(mut w, mut h, row.child("line").child("chev"), "body row chev", 0.5, 0.5, want.clone())
+            bi += 1u64
+        }
+        let chip = panel.child("view_controls_at").child("view_controls").child("view_chips").child("view_labels")
+        expect_click(mut w, mut h, chip, "solar labels centre", 0.5, 0.5, "ViewSetLabels(false)".clone())
+        expect_click(mut w, mut h, chip, "solar labels corner", 0.15, 0.25, "ViewSetLabels(false)".clone())
+        let close = panel.child("view_close_at").child("view_close")
+        expect_click(mut w, mut h, close, "solar close centre", 0.5, 0.5, "CloseView".clone())
+        expect_click(mut w, mut h, close, "solar close corner", 0.2, 0.2, "CloseView".clone())
+        let scrim = click_view_at(mut w, mut h, 8.0, 8.0)
+        assert scrim == "CloseView"
+        assert h.checked == 2u64 * 2u64 + states.len() * 3u64 + 2u64 * 2u64
+
+        // Selected body (Saturn): back button + moon rows.
+        let vs_s = vs0.clone()
+        sky.views.ViewState.select_body(mut vs_s, "Saturn".clone())
+        let ws = open_scene(vs_s.clone())
+        let hs = view_harness(vs_s.clone())
+        let infos = panel_id().child("view_info_at").child("view_info")
+        let back = infos.child("info_hdr_row").child("info_back")
+        expect_click(mut ws, mut hs, back, "body back centre", 0.5, 0.5, "ViewSolarBody()".clone())
+        expect_click(mut ws, mut hs, back, "body back corner", 0.15, 0.25, "ViewSolarBody()".clone())
+        let mcount = 0u64
+        for m in model.moons {
+            if m.host == "Saturn" {
+                let mrow = infos.child("mrow_${mcount}")
+                let want = "ViewSolarBody(${m.name})"
+                expect_click(mut ws, mut hs, mrow, "moon row centre", 0.5, 0.5, want.clone())
+                expect_click(mut ws, mut hs, mrow, "moon row corner", 0.12, 0.30, want.clone())
+                expect_click(mut ws, mut hs, mrow.child("line").child("chev"), "moon row chev", 0.5, 0.5, want.clone())
+                mcount += 1u64
+            }
+        }
+        assert mcount > 0u64
+        assert hs.checked == 2u64 + mcount * 3u64
+
+        // Comets tab: crow rows -> ViewSolarComet(des).
+        let vs_c = vs0.clone()
+        sky.views.ViewState.set_solar_tab(mut vs_c, 1u8)
+        let wc = open_scene(vs_c.clone())
+        let hc = view_harness(vs_c.clone())
+        let infoc = panel_id().child("view_info_at").child("view_info")
+        let ci = 0u64
+        while ci < comets.records.len() {
+            let des = comets.records[ci].des.clone()
+            let crow = infoc.child("crow_${ci}")
+            let want = "ViewSolarComet(${des})"
+            expect_click(mut wc, mut hc, crow, "comet row centre", 0.5, 0.5, want.clone())
+            expect_click(mut wc, mut hc, crow, "comet row corner", 0.12, 0.30, want.clone())
+            expect_click(mut wc, mut hc, crow.child("line").child("chev"), "comet row chev", 0.5, 0.5, want.clone())
+            ci += 1u64
+        }
+        assert hc.checked == comets.records.len() * 3u64
+
+        // Selected comet: back -> ViewSolarComet(des).
+        let vs_sc = vs0.clone()
+        let first_des = comets.records[0u64].des.clone()
+        sky.views.ViewState.select_comet(mut vs_sc, first_des.clone())
+        let wsc = open_scene(vs_sc.clone())
+        let hsc = view_harness(vs_sc.clone())
+        let infosc = panel_id().child("view_info_at").child("view_info")
+        let backc = infosc.child("info_hdr_row").child("info_back")
+        let want_back = "ViewSolarComet(${first_des})"
+        expect_click(mut wsc, mut hsc, backc, "comet back centre", 0.5, 0.5, want_back.clone())
+        expect_click(mut wsc, mut hsc, backc, "comet back corner", 0.15, 0.25, want_back.clone())
+        assert hsc.checked == 2u64
+
+        // Callout pill over a body row does not swallow the row click.
+        let panel_r = match w.rect_of(panel) { .Some(r) => r, .None => return }
+        let brow0_r = match w.rect_of(info.child("brow_0")) { .Some(r) => r, .None => return }
+        let labels = Vec.new<sky.gpu.ScreenLabel>()
+        let pwidth = viewcard.callout_pill_width("Earth".clone(), sky.views.label_rule(sky.views.VIEW_KIND_SOLAR))
+        labels.push(sky.gpu.ScreenLabel {
+            name: "Earth".clone(),
+            cls: "planet".clone(),
+            x: 300.0,
+            y: 300.0,
+            pri: 0u32,
+            left: false,
+            px: brow0_r.x + brow0_r.w * 0.5 - panel_r.x - pwidth * 0.5,
+            py: brow0_r.y + brow0_r.h * 0.5 - panel_r.y - 13.0,
+            hi: false
+        })
+        let vs_ov = vs0.clone()
+        vs_ov.labels = labels
+        let wov = open_scene(vs_ov.clone())
+        let hov = view_harness(vs_ov.clone())
+        match wov.rect_of(panel_id().child("view_lbl_0").child("pill")) {
+            .Some(pr) => {
+                let cx = brow0_r.x + brow0_r.w * 0.5
+                let cy = brow0_r.y + brow0_r.h * 0.5
+                assert cx >= pr.x && cx <= pr.x + pr.w && cy >= pr.y && cy <= pr.y + pr.h
+            }
+            .None => assert false
+        }
+        let info_ov = panel_id().child("view_info_at").child("view_info")
+        expect_click(mut wov, mut hov, info_ov.child("brow_0"), "overlay brow centre", 0.5, 0.5, "ViewSolarBody(${states[0u64].name})".clone())
+        expect_click(mut wov, mut hov, info_ov.child("brow_0"), "overlay brow corner", 0.12, 0.30, "ViewSolarBody(${states[0u64].name})".clone())
+    }
+}
+
+test "views click routing: picker result rows emit PickerResultPick" {
+    provide { std.sys.Host } {
+        let p = sky.hud.PickerState.closed()
+        p.open = true
+        p.results.push(sky.hud.PickerResult {
+            name: "Chicago".clone(),
+            display_name: "Chicago, Cook County, Illinois, United States".clone(),
+            lat_deg: 41.8755616,
+            lon_deg: -87.6244212
+        })
+        p.results.push(sky.hud.PickerResult {
+            name: "Shanghai".clone(),
+            display_name: "Shanghai, China".clone(),
+            lat_deg: 31.2304,
+            lon_deg: 121.4737
+        })
+        let w = ui.Scene.open<sky.hud.Msg>(64u64, 1280.0, 880.0)
+        w.prefer(ui.MotionPref.Instant)
+        let h = picker_harness(p.clone())
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(h, mut sh, ui.OutlineText {}, draw_picker_scene)
+        let side = ui.Id.root().child("picker_overlay").child("picker_center").child("picker_middle").child("picker_panel").child("picker_body").child("picker_side")
+        let hh = picker_harness(p.clone())
+        let r0 = side.child("res_0")
+        expect_picker_click(mut w, mut hh, r0, 0.5, 0.5, "PickerResultPick(0)".clone())
+        expect_picker_click(mut w, mut hh, r0, 0.10, 0.25, "PickerResultPick(0)".clone())
+        expect_picker_click(mut w, mut hh, r0.child("name"), 0.5, 0.5, "PickerResultPick(0)".clone())
+        expect_picker_click(mut w, mut hh, r0.child("disp"), 0.5, 0.5, "PickerResultPick(0)".clone())
+        let r1 = side.child("res_1")
+        expect_picker_click(mut w, mut hh, r1, 0.5, 0.5, "PickerResultPick(1)".clone())
+        expect_picker_click(mut w, mut hh, r1, 0.10, 0.25, "PickerResultPick(1)".clone())
+        expect_picker_click(mut w, mut hh, r1.child("name"), 0.5, 0.5, "PickerResultPick(1)".clone())
+        expect_picker_click(mut w, mut hh, r1.child("disp"), 0.5, 0.5, "PickerResultPick(1)".clone())
+        assert hh.checked == 8u64
+    }
+}
+
+test "views click routing: no on_click attached after a closing block brace" {
+    provide { std.sys.Host } {
+        let files: [str; 4] = [
+            "../packages/sky.views/src/views_draw.blood",
+            "../packages/sky.views/src/solar_draw.blood",
+            "../packages/sky.hud/src/card_draw.blood",
+            "../packages/sky.hud/src/picker_draw.blood"
+        ]
+        let fi = 0u64
+        while fi < 4u64 {
+            let src = std.sys.Fs.read_text(files[fi])?
+            let prev = "".clone()
+            for ln in src.split("\n") {
+                let t = ln.trim()
+                if t.len() > 0u64 {
+                    if t.contains("on_click(") {
+                        assert !std.text.ends_with(prev, "}")
+                    }
+                    prev = t.clone()
+                }
+            }
+            fi += 1u64
+        }
+    }
+}

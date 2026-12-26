@@ -5,12 +5,15 @@ Use when a Blood app needs the Wave 5a live `gpu3d` modal cards: Galaxy Atlas
 and Milky Way (320,900-star model, labels, presets, HUD panel), presented as
 an image inside the card UI.
 
-Status: **v0.2.0** (Wave 5b), Blood 0.0.19, macOS arm64. Depends on
+Status: **v0.3.0** (Views Stage A), Blood 0.0.19, macOS arm64. Depends on
 `sky.gpu`, `sky.hud` (Msg), `sky.model`/`sky.data` (via app), Plasma `geom`,
-`gpu3d` v0.1.0 (`allow_ffi`, `ffi.symbols: ["gpu3d_*"]`), `imaging`
-(`allow_ffi`) and `ui` (`allow_ffi`). The app root provides
+`gpu3d` v0.8.0 (`allow_ffi`, `ffi.symbols: ["gpu3d_*"]`), `imaging`
+(`allow_ffi`), `ui` (`allow_ffi`), and Plasma **`viewcard` v0.1.1** (pinned
+submodule `plasma/viewcard`; modal shell, corners, panel/kv rows, segmented,
+chips, click rows/cells and callout overlay). The app root provides
 `std.sys.Host`, `ui.WindowHost`, `ui.MacUnsafeHost`, `gpu3d.GpuMetal`,
-`imaging.ImageIO`.
+`imaging.ImageIO`; `sky.app` and `tests` declare `Dep { name: "viewcard" }`
+too (selftest geometry / click-routing tests).
 
 ## Files
 
@@ -25,11 +28,14 @@ Status: **v0.2.0** (Wave 5b), Blood 0.0.19, macOS arm64. Depends on
     (`GALAXY_KICKER`, `MILKY_KICKER`, `MILKY_TITLE`, `MILKY_EYEBROW`,
     `MILKY_SUB`, `MILKY_METHOD` incl. adopted pattern-speed line,
     `GALAXY_UNITS`/`MILKY_UNITS`).
-  - label/copy helpers: `LabelBox`, `label_pill_width`, `label_pill_box`,
-    `label_anchor_box`, `label_box_hit`, `label_point_in`,
-    `label_chrome_blocked` (title/close/info panel/readout/controls),
+  - label/copy helpers: `label_chrome(kind)` (title/close/info panel/readout/
+    controls/tabs chrome rects for `viewcard`), `label_rule(kind)`
+    (pill-side for galaxy/Milky Way, ten candidate slots for solar),
+    `label_chrome_blocked` (delegates to `viewcard.callout_chrome_blocked`),
     `strip_tag_suffix` (removes duplicated " (adopted)"/" (NED)"),
-    `switcher_code` (name-differs catalog id; NGC 1300 → ESO 547-31, M83).
+    `switcher_name` (explicit `short` label first: m83 → M83; else name/title),
+    `switcher_code` (name-differs catalog id; NGC 1300 → ESO 547-31; m83 M83 →
+    NGC 5236).
   - `ViewState` fields: `open`, `kind`, `galaxy_id`, `preset`, `yaw_deg`,
     `pitch_deg`, `dist`, `roll_rad`, `labels_on`, `dragging`, `rev`, caches
     (`cat`, `milky`, `active_gal`, `active_milky`), `world_labels`, projected
@@ -55,35 +61,46 @@ Status: **v0.2.0** (Wave 5b), Blood 0.0.19, macOS arm64. Depends on
       (records `build_ms`, `built_points`), renders `sky.gpu.draw_scene`, then
       `gpu3d.present_to_window(ctx, rt, window, ViewGpu.slot(), false)` and
       sets `image_ready`; projects labels with `sky.gpu.project_labels` and
-      runs `layout_labels` (anchor not under chrome; pill up-right or
-      up-left near the right panel; rejects pills colliding with chrome,
-      other pills or anchors; sets `ScreenLabel.left`).
+      runs `layout_labels` → `viewcard.layout_callouts` with the app's chrome
+      rects and `SlotRule` (anchor not under chrome; pill up-right or up-left
+      near the right panel, or ten solar candidate slots; rejects pills
+      colliding with chrome, other pills or anchors; sets
+      `ScreenLabel.left`).
     - returns true when texture binding, image or labels changed; callers
       call `scene.invalidate()` and present a frame. Interactive runner flush
       and QA/capture paths call it every turn/step.
   - `ViewGpu` fields: `ctx`, `target`, `scene`, `bound`, `built_key`,
     `rendered_rev`, `image_ready`, `failed`, `build_ms`, `wall_ms`, `gpu_ms`,
     `built_points`.
-- `src/views_draw.blood` — `draw_card(mut v, vs, gpu_ready)`: full-viewport
-  scrim (0.66, `blocks_input: true`) + centred 1100×830 panel (`clip_children`)
-  with:
+- `src/views_draw.blood` — `draw_card(mut v, vs, gpu_ready)`: Plasma
+  `viewcard.draw_shell` (full-viewport scrim 0.66 + centred 1100×830 panel with
+  Escape + scrim close) with `viewcard.corner` wrappers (`view_title_at`,
+  `view_info_at`, `view_close_at`, `view_readout_at`, `view_controls_at`),
+  `close_button`, `panel`, `kv_row`/`section`, `segmented` (`vp_0..3`),
+  `chips_row`/`chip` (`view_labels`), `click_cell` for the switcher grid (the
+  `on_click` is attached to the cell container first) and `draw_callouts` for
+  the label overlay (keys `view_lbl_<i>…`). Content:
   - 1098×828 image of `gpu3d.image_id(slot)` when `gpu_ready`, else a
     "building galaxy scene…/Milky Way…" placeholder; pointer drag orbits
     (`Msg.ViewDown/Move/Up`), wheel zooms (`Msg.ViewWheel`).
   - title block: kicker 10.2 px, h1 title 30 px, designation 11 px, eyebrow
     10.4 px, sub 11.8 px, galaxy switcher grid 5×2 (`Msg.ViewGalaxy`, 88×38
-    tiles, names + unique codes: NGC 1300 → ESO 547-31, M83, etc.); close ✕
-    button and `v.key(.Escape, …, Msg.CloseView)`; scrim click closes.
+    tiles via `viewcard.click_cell`, names + unique codes: short label M83 →
+    NGC 5236, NGC 1300 → ESO 547-31, etc.); close ✕ button and
+    `viewcard.draw_shell` Escape binding; scrim click closes.
   - parameters & sources panel (356 px wide, right 14, top 46, pad 11):
     galaxy `MEASURED` rows + `MODEL — ADOPTED` rows (values with the
     duplicated " (tag)" stripped; tag gold when `adopted`/`NED`) + method
     note 11.4 px + sources 10.2 px; Milky Way 12 HUD rows (adopted tag warm)
     + METHOD + 7 sources; units/epoch line docked once at panel bottom (no
     footer strip elsewhere); fonts key 10.8 / value 10.0 / source 9.0.
-  - labels: anchor marker at the projected 3D point (dark halo + 4.8 px ink
-    dot; Sun = 9.6 px warm ring with dark centre + amber pill), 4-step 1.5 px
-    leader, dark pill (bg 0.92, 1 px border, radius 5, pad 6×4) with 11.2 px
-    text offset 9 px right / 32 px up (left-flipped near the right panel).
+  - labels: `viewcard.draw_callouts` — anchor marker at the projected 3D
+    point (dark halo + light keyline + dark gap + 4.2 px ink dot; Sun = 9.6 px
+    warm ring with dark centre + amber pill; selected comet = 14 px accent
+    halo + accent pill), 6-step 1.5 px leader, dark pill (bg 0.92, 1 px
+    border, radius 5, pad 6×4) with 11.2 px text; layout via
+    `viewcard.layout_callouts` (pill-side for galaxy/Milky Way, 10 candidate
+    slots for solar; `label_chrome` obstacles).
   - readout (`CAMERA RADIUS <d> kpc`, `MODEL EPOCH`/`EPOCH 0 Myr`, `POINTS
     (SAMPLED)`/`STARS` with commas, NICE scale bar + kpc/ly labels); preset
     segmented control (`Msg.ViewPreset`), `LABELS` chip
@@ -121,20 +138,23 @@ QA script and matrix roots. `SKY_QA_SCRIPT` verbs/expects live in
 
 ## Wave 5b — Solar System card (v0.2.0) + Wave 5a.2 polish
 
-- `src/solar_draw.blood`: `draw_solar_card` modal shell, title (`The Solar
-  System`, `HELIOCENTRIC · J2000 ECLIPTIC`), right `BODIES` panel with
-  clickable Sun/planets/Pluto rows + `SELECTED` body panel (kind, orbital
-  elements, heliocentric distance, radius/rotation/period/tilt, moon rows with
-  `% R⊕`, JPL source column, SOURCE notes), comet list/facts panel,
-  `PLANETS`/`COMETS` tabs, bottom-left readout (FOCUS, CAMERA DIST u + `u =
-  scaled scene units (au log-compressed)` legend, EPOCH JD, `POINTS (SAMPLED)`,
-  `SCALE — NOT TO SCALE` + 5 scale lines), hints + `LABELS`, two-line credits
+- `src/solar_draw.blood`: `draw_solar_card` on the shared `viewcard` shell
+  and corners; title (`The Solar System`), right `BODIES` panel
+  (`viewcard.panel` + `kv_row` rows) with clickable Sun/planets/Pluto rows +
+  `SELECTED` body panel (kind, orbital elements, heliocentric distance,
+  radius/rotation/period/tilt, moon rows with `% R⊕`, JPL source column,
+  SOURCE notes), comet list/facts panel, `PLANETS`/`COMETS` tabs
+  (`viewcard.segmented` cells `solar_tabs_0/1`), bottom-left readout (FOCUS,
+  CAMERA DIST u + `u = scaled scene units (au log-compressed)` legend, EPOCH
+  JD, `POINTS (SAMPLED)`, `SCALE — NOT TO SCALE` + 5 scale lines), hints +
+  `LABELS` chip, two-line credits
   (`Solar System Scope (CC BY 4.0) · KyleGough solar-system` / `JPL SBDB ·
-  JPL SSD planetary data`). Wave 5b.1: selected body/comet keeps the list
-  visible above its detail panel with the selected row highlighted (accent fill
-  + border + chevron), rows have a stronger hover, `sd_row` key column 104 px,
-  credit 10 px high-contrast, readout unit legend. Uses the shared label
-  overlay; labels for a focused body are suppressed.
+  JPL SSD planetary data`). Body/moon/comet rows use `viewcard.click_row`
+  (container-first `on_click`, with an inner `line` row preserving the
+  horizontal layout) and the selected row highlight. Wave 5b.1: selected
+  body/comet keeps the list visible above its detail panel; `sd_row` key
+  column 104 px, credit 10 px high-contrast, readout unit legend. Uses the
+  shared label overlay; labels for a focused body are suppressed.
 - `views.blood`: `VIEW_KIND_SOLAR = 2`, `solar_*` copy/scale constants (Wave
   5b.1 subtitle names Pluto (dwarf planet) and both belts; `SOLAR_CREDIT` +
   `SOLAR_CREDIT_2`), `ViewState` solar fields (`tab`, `body`, `comet_des`,
@@ -150,11 +170,11 @@ QA script and matrix roots. `SKY_QA_SCRIPT` verbs/expects live in
   on every revision), renders via `sky.gpu.draw_solar`, frees the other scene
   kind on switch/close, recomputes solar labels from the active tab every
   frame, promotes and highlights (`hi`) the selected comet's label, and
-  suppresses a focused body's own label. `layout_labels` (Wave 5b.1): solar
-  labels try 10 candidate pill offsets (`solar_label_candidate`,
-  `solar_label_slot` alternating left/right and up/down), avoid all anchors,
-  and always place a highlighted selected-comet pill; non-solar views keep the
-  original two-position layout byte-for-byte.
+  suppresses a focused body's own label. `layout_labels` → `viewcard.layout_callouts`
+  (Stage A): solar labels use `SlotRule.candidate_slots()` (10 candidate pill
+  offsets alternating left/right and up/down, avoiding all anchors) and always
+  place a highlighted selected-comet pill; non-solar views use
+  `SlotRule.pill_side()` (two-position layout byte-for-byte).
 - `views_draw.blood` (5a.2/5b.1): anchor markers dark halo 10.8 px + light
   keyline ring 8.4 px + dark gap 6.4 px + light dot 4.2 px (Sun: dark halo +
   warm ring + dark centre; selected comet: extra 14 px accent halo); 6-step
@@ -163,3 +183,30 @@ QA script and matrix roots. `SKY_QA_SCRIPT` verbs/expects live in
   notes 11.4, credit 10.0 px `sd_text_dim`.
 - Tests/evidence: `tests/solar_tests.blood`,
   `tests/fixtures/phase8/NOTES.md`, `BENCH-VIEWS.md`.
+
+## Views Stage A (2026-12-26) — button fixes + viewcard adoption
+
+- **Buttons:** `on_click` moved to the first statement inside the switcher
+  cell (`viewcard.click_cell`), solar body/moon/comet rows
+  (`viewcard.click_row`) and the picker search result rows (`picker_draw.blood`);
+  the container now receives the click (previously only the tiny `sw_code` /
+  `›` chevron / result `disp` leaf did; other clicks fell through to the
+  canvas `ViewDown/ViewUp`). `tests/views_click_tests.blood` drives every
+  control's rect centre and corner through a real headless `ui.Scene` and
+  asserts the exact `sky.hud.Msg` (never an empty sequence or canvas
+  passthrough), plus an overlay-does-not-swallow check, picker result rows,
+  and a static `on_click`-after-`}` lint.
+- **viewcard v0.1.1** (Plasma submodule `plasma/viewcard`): shell/scrim/
+  Escape, corners, info/readout panels, `kv_row`/`section`, segmented presets
+  and tabs, chips/chips_row, click rows/cells and callout layout/draw.
+  App-side keeps canvas/image input, switcher `switcher_name`/`switcher_code`,
+  copy constants, info row data, readout/scale bar, `strip_tag_suffix` and
+  astronomy content. v0.1.1 fixed `draw_shell` centring (the v0.1.0 shell
+  omitted right/bottom Fill spacers; see its known-issues KI-11).
+- **Switcher label:** `sw_m83` uses the explicit `short` label `M83` over
+  `NGC 5236` (single-line in the 88×38 cell); phase7 galaxy captures
+  `galaxy_m31_observed` `7374eb411e16…`, `galaxy_m31_face` `6f82b5113f07…`,
+  `galaxy_ngc4565_edge` `96b807c87cc5…` regenerated; Milky Way + solar + all
+  other captures byte-identical.
+- Tests add `tests/views_click_tests.blood` (4); `sky.app`/`tests` declare
+  `Dep { name: "viewcard" }`.

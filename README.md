@@ -1,4 +1,4 @@
-# Skies Above — Blood app (Wave 7 Phase 5 polish)
+# Skies Above — Blood app (Wave 7 Phase 5 polish + Views Stage A)
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, rendered
 through the whole-scene gpu3d v0.8.0 HDR pipeline (dome `CustomShader`,
@@ -925,6 +925,43 @@ Vision-driven polish on the HDR path only (legacy `SKY_SKY=legacy` and
   92/92, matrix 6/6 byte-identical, `report.json` unchanged; legacy
   `SKY_SKY=legacy` (`fabce25f…`/`08eb891e…`) and `SKY_AO=off` (`52de9fb4…`)
   byte-identical; day/sun_glare captures unchanged. Bench: see `BENCH-VIEWS.md`.
+
+## Views Stage A — button fixes + viewcard adoption (2026-12-26)
+
+- **Dead buttons fixed** by moving `on_click` to the first statement inside the
+  container block (pkg/ui attaches it to the last-declared node otherwise):
+  Galaxy Atlas switcher cells (`sw_*`), Milky Way/galaxy presets & LABELS
+  remain button nodes, Solar body/moon/comet rows (`brow_*`/`mrow_*`/`crow_*`)
+  and the map picker search-result rows (`res_*` in `picker_draw.blood`).
+- **Click-routing regression test** `tests/views_click_tests.blood` (4 tests,
+  headless `ui.Scene` 1280×880, no GPU/window): every control rect centre and
+  corner at Move/Down/Up emits exactly its `sky.hud.Msg` (never empty, never a
+  `ViewDown|ViewUp` canvas passthrough), label/callout overlay does not swallow
+  clicks (pill over preset / row, marker over LABELS chip), picker result rows
+  emit `PickerResultPick(i)`, plus a static lint forbidding `on_click` after a
+  closing block brace. Tests **179/179** fresh-copy (`BLOOD_NO_VERDICT_CACHE=1`).
+- **Plasma `viewcard` pinned** as submodule `plasma/viewcard` (canonical tag
+  **v0.1.1**, commit `47e127f`; v0.1.0 `037fbbe` had `draw_shell` missing the
+  right/bottom Fill spacers so the panel aligned bottom-right — fixed upstream
+  with a centring assertion + KI-11, then pinned). `sky.views` consumes
+  `draw_shell`, `corner`, `close_button`, `panel`, `kv_row`/`section`,
+  `segmented`, `chips_row`/`chip`, `click_row`/`click_cell`,
+  `layout_callouts`/`draw_callouts`; app keeps canvas/input, switcher
+  name/code, copy, info-row data, readout/scale bar and astronomy. Picker/card
+  chrome stayed app-side (only the picker row click fix landed).
+- **Switcher label fix:** `sw_m83` uses the explicit `short` label `M83` over
+  `NGC 5236` so the 88×38 cell is single-line (`switcher_name`). Only the 3
+  phase7 galaxy captures changed: `galaxy_m31_observed.png` 529,724 B
+  `7374eb411e16…`, `galaxy_m31_face.png` 947,514 B `6f82b5113f07…`,
+  `galaxy_ngc4565_edge.png` 391,177 B `96b807c87cc5…` (747 px diff at
+  m83 tile 395..439 × 206..237); 3 Milky Way captures, all phase8 solar
+  captures and all other committed PNGs stayed byte-identical
+  (`diff -rq tests/fixtures` empty in fresh copy after rerunning every QA
+  script; 68 PNGs total).
+- **Verified fresh copy** (rsync excl. `.blood`/`.git`): `blood check` ok;
+  tests **179/179** (4 new); selftest **92/92** ×2 no store; QA 50·16·18·18·
+  60·54·34·24·20; matrix 6/6 byte-identical; `SKY_SKY=legacy`
+  `fabce25f…`/`08eb891e…` and `SKY_AO=off` day `52de9fb4…` unchanged.
 
 ## QA / env hooks (all in `sky.app.main`)
 

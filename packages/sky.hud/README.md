@@ -45,7 +45,10 @@ lives in `sky.app`.
 - `src/picker_draw.blood` — Phase-5 modal drawing: `draw_picker` (full-viewport
   scrim + centered 760 px panel), `draw_picker_map` (468×384 clipped map
   container with absolutely placed tile images + canvas crosshair + pointer/
-  wheel input), `draw_picker_header/search/side/footer`.
+  wheel input), `draw_picker_header/search/side/footer`. Search result rows
+  (`res_<i>`) attach `Msg.PickerResultPick(i)` as the first statement inside
+  the row container so clicking anywhere on the row (not only the tiny
+  `disp` leaf) picks the result (`tests/views_click_tests.blood`).
 
 ## Picker contract (Phase 5)
 
