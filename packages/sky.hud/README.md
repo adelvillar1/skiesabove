@@ -242,3 +242,29 @@ button and regenerated every HUD-on capture and the 6/6 matrix baselines
   above.
 - ART off is the default and leaves all previous HUD captures byte-identical;
   the row change shifts rows/capture hashes (Phase 4/5/6/7/8/9 NOTES).
+
+## Wave 6a — chrome-safe title gutter
+
+- **Window chrome rule**: pkg/ui live windows are `NSWindow` with
+  `NSWindowStyleMaskFullSizeContentView` + transparent unified titlebar
+  (`plasma/ui mac/shell_mac.m`), so native traffic lights (close/minimize/zoom,
+  ~`x 8–68, y 8–24`) draw over the content top-left. **Never draw HUD content
+  in the top-left safe box `x < 76, y < 28`** (except intentional
+  full-viewport modal scrims, which sit behind native controls).
+- **Constants** (`sky.hud.blood`): `CHROME_SAFE_LEFT = 88.0` (title gutter x)
+  and `HUD_LEFT_PAD = 16.0` (panel/dock inset); the comment cites the
+  fullSizeContentView/traffic-light geometry.
+- **Layout** (`draw.blood` `draw_hud`): the left column stays at
+  `HUD_LEFT_PAD = 16` and `y = 14`; the title block is wrapped in a
+  `title_gutter` column with `pad.left = CHROME_SAFE_LEFT - HUD_LEFT_PAD`
+  (same flow height, so Facing/Observer stay at their existing y). Title ink
+  is now `x 88..281, y 15..62` (gold eyebrow dot at `(90, 19) = c_gold`);
+  `hud_obstacles` title rect is `(88, 14, 360, 74)` so constellation label
+  declutter avoids it. `hud_obstacles` still returns 5 rects; the facing
+  panel starts below the title rect at `y = 98` and the right column starts at
+  `x = vp_w - 16 - 264` (744 at 1024×768), far from the title's right edge.
+- **Evidence**: `tests/p4_hud_tests.blood` `p4 chrome-safe title gutter` test
+  (authored source x/constant, obstacle rects at 1280 and 1024, safe-box
+  pixel probe vs `phase2/chicago_night.png`, gold dot pixel) and all HUD
+  captures regenerated (hashes in each phase `NOTES.md`); phase2/3 sky-only
+  captures stay byte-identical; matrix `report.json` unchanged.

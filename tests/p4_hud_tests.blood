@@ -847,10 +847,11 @@ test "p4 committed HUD captures decode, show HUD over the sky, and NOTES hashes 
         // HUD night vs day captures differ.
         let (hddiff, _) = p4_diff_pixels(night, day)
         assert hddiff > 200000u64
-        // A gold panel pixel: title eyebrow dot area / dark HUD panel corner
-        // is non-black at (24, 24) inside the title region on the day frame.
-        let at = (24u64 * 1280u64 + 24u64) * 4u64
-        assert day.rgba[at].to_u64() + day.rgba[at + 1u64].to_u64() + day.rgba[at + 2u64].to_u64() > 30u64
+        // The title's gold dot moved to the chrome-safe gutter: exact c_gold
+        // pixel at (90, 19) on the day frame (dot spans x 88..92, y 17..21).
+        let at = (19u64 * 1280u64 + 90u64) * 4u64
+        assert day.rgba[at].to_u64() == 232u64 && day.rgba[at + 1u64].to_u64() == 196u64
+        assert day.rgba[at + 2u64].to_u64() == 138u64
         // Existing Phase-2/3 captures unchanged hashes (also asserted in their
         // own tests).
         let day_sha = p4_hex(std.crypto.sha256(std.sys.Fs.read("../tests/fixtures/phase2/chicago_day.png")?.view_of()))
@@ -870,5 +871,81 @@ test "p4 committed HUD captures decode, show HUD over the sky, and NOTES hashes 
         assert notes.contains("SKY_CAPTURE_SIZE=1280x880")
         assert notes.contains("tests/fixtures/phase4/hud_night.png")
         assert notes.contains("tests/fixtures/phase4/hud_day.png")
+    }
+}
+
+// ---------------------------------------------------------------- chrome-safe gutter
+
+test "p4 chrome-safe title gutter: authored x, obstacles, and safe-box pixels" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        // Authored placement: the title block is drawn in a gutter wrapper
+        // offset by CHROME_SAFE_LEFT (pkg/ui live windows are fullSizeContentView
+        // with native traffic lights over the content top-left ~76x28 px).
+        assert sky.hud.CHROME_SAFE_LEFT >= 76.0 && sky.hud.CHROME_SAFE_LEFT == 88.0
+        let draw = std.sys.Fs.read_text("../packages/sky.hud/src/draw.blood")?
+        assert draw.contains("title_gutter")
+        assert draw.contains("left: CHROME_SAFE_LEFT - HUD_LEFT_PAD")
+        assert draw.contains("draw_title(mut v, data.clone())")
+        let hud_src = std.sys.Fs.read_text("../packages/sky.hud/src/sky.hud.blood")?
+        assert hud_src.contains("pub const CHROME_SAFE_LEFT: f32 = 88.0")
+        assert hud_src.contains("geom.Rect.new(CHROME_SAFE_LEFT.to_f64(), 14.0, 360.0, 74.0)")
+
+        // hud_obstacles carries the title rect at the chrome-safe x, clear of
+        // the facing panel below and the right column at 1280 and 1024 widths.
+        let ui = sky.hud.HudUi.new(sky.model.State.default(2461395.75).observer)
+        let obs = sky.hud.hud_obstacles(ui.clone(), 1280.0, 880.0)
+        assert obs.len() == 5u64
+        assert obs[0].x >= sky.hud.CHROME_SAFE_LEFT.to_f64()
+        assert obs[0].x == 88.0 && obs[0].y == 14.0 && obs[0].w == 360.0 && obs[0].h == 74.0
+        assert obs[0].y + obs[0].h <= obs[1].y
+        let obs_1024 = sky.hud.hud_obstacles(ui.clone(), 1024.0, 768.0)
+        assert obs_1024[0].x + obs_1024[0].w < obs_1024[4].x
+        assert obs_1024[4].x == 1024.0 - 16.0 - 264.0
+
+        // Pixel probe on hud_night.png: the 0..76 x 0..28 chrome-safe box is
+        // exactly the sky-only pixels (no HUD ink), and the first title ink /
+        // gold dot appears at x >= 80 (at the authored gutter x=88).
+        let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase4/hud_night.png")?)?
+        let sky = png.decode(std.sys.Fs.read("../tests/fixtures/phase2/chicago_night.png")?)?
+        assert night.w == 1280u64 && night.h == 880u64 && sky.w == 1280u64 && sky.h == 880u64
+        let bad = 0u64
+        let sy = 0u64
+        while sy < 28u64 {
+            let sx = 0u64
+            while sx < 76u64 {
+                let at = (sy * 1280u64 + sx) * 4u64
+                if night.rgba[at] != sky.rgba[at]
+                    || night.rgba[at + 1u64] != sky.rgba[at + 1u64]
+                    || night.rgba[at + 2u64] != sky.rgba[at + 2u64] {
+                    bad += 1u64
+                }
+                sx += 1u64
+            }
+            sy += 1u64
+        }
+        assert bad == 0u64
+        let min_x = 1000u64
+        let ink = 0u64
+        let ty = 0u64
+        while ty < 68u64 {
+            let tx = 0u64
+            while tx < 600u64 {
+                let at = (ty * 1280u64 + tx) * 4u64
+                if night.rgba[at] != sky.rgba[at]
+                    || night.rgba[at + 1u64] != sky.rgba[at + 1u64]
+                    || night.rgba[at + 2u64] != sky.rgba[at + 2u64] {
+                    ink += 1u64
+                    if tx < min_x { min_x = tx }
+                }
+                tx += 1u64
+            }
+            ty += 1u64
+        }
+        assert ink > 500u64
+        assert min_x >= 80u64 && min_x <= 90u64
+        // Gold eyebrow dot at the authored gutter: (90, 19) is c_gold.
+        let dot = (19u64 * 1280u64 + 90u64) * 4u64
+        assert night.rgba[dot].to_u64() == 232u64 && night.rgba[dot + 1u64].to_u64() == 196u64
+        assert night.rgba[dot + 2u64].to_u64() == 138u64
     }
 }

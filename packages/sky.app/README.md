@@ -825,3 +825,37 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   phase8 five solar captures (HUD strip + gpu3d v0.3.0 Screen fix on halo
   quads); phase6 constellation_card and phase2/3 sky-only byte-identical.
 
+## Wave 6a — chrome-safe HUD title gutter
+
+- **Window chrome fact**: pkg/ui live windows are `NSWindow` with
+  `NSWindowStyleMaskFullSizeContentView` + `Window.titlebarAppearsTransparent`
+  + hidden title (`plasma/ui mac/shell_mac.m`) and native traffic lights, so
+  the close/minimize/zoom cluster (~`x 8–68, y 8–24`) draws over the content's
+  top-left corner. Headless captures never showed this.
+- **Layout**: `sky.hud.CHROME_SAFE_LEFT = 88.0` (and `HUD_LEFT_PAD = 16.0`)
+  moved the top-left title block to `x = 88` (`y = 14`; ink `x 88..281`,
+  `y 15..62`) through a `title_gutter` wrapper in `draw_hud`; the Facing and
+  Observer panels and the bottom dock keep `x = 16` and their y positions
+  (`71..296`, `304..463` panel runs unchanged). The same layout is used in
+  live windows and headless captures; no other HUD element draws in
+  `x < 76, y < 28` except the intentional full-viewport modal scrims (behind
+  native controls). `hud_obstacles` title rect is `(88, 14, 360, 74)` so
+  constellation label declutter avoids the new title block too.
+- **Tests**: `tests/p4_hud_tests.blood` new `p4 chrome-safe title gutter` test
+  asserts authored x/obstacle rect/non-overlap at 1280 and 1024 widths and
+  pixel-probes `hud_night.png` against `phase2/chicago_night.png`: safe box
+  `0..76 × 0..28` has zero HUD ink, first ink `x >= 80` (at 88), gold dot
+  `(90,19) = (232,196,138)`. Selftest's obstacle check asserts the title rect
+  x >= `CHROME_SAFE_LEFT` (count stays 92).
+- **Regeneration**: all HUD/matrix captures, phase5 `picker_open.png`, phase6
+  `located.png` + `constellation_card.png` (also catches up the Wave 5c drawer
+  row behind the card), phase7 six, phase8 five, phase9 five; `report.json`
+  unchanged `fa9081d8…`; phase2/3 sky-only byte-identical. Details/hashes in
+  each phase `NOTES.md`. QA `qa_day_night.script` capture command has **no**
+  `SKY_HUD_PANELS` (its committed state is the default layers-drawer-open HUD;
+  adding `SKY_HUD_PANELS=sky,layers` opens both panels and renders a different
+  frame while still passing 50/50).
+- **Counts**: tests **148** (147 + 1), selftest **92/92** twice without
+  `SKY_STORE_DIR`, QA 50/50 + 16/16 + 18/18 + 18/18 + 60/60 + 54/54 + 34/34,
+  matrix 6/6 byte-identical; fresh rsync copy `blood check` ok.
+

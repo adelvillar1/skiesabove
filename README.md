@@ -1,4 +1,4 @@
-# Skies Above — Blood app (Wave 5c, final)
+# Skies Above — Blood app (Wave 6a)
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, with OSM
 buildings, the real horizon, and live `gpu3d` modal view cards for the Galaxy
@@ -533,6 +533,44 @@ the main sky dome, Milky Way band, constellation lines, bodies, ground/ridge
 and HUD stay the existing stylized micro3d/ui3d renderer; textured bodies,
 HDR haze/bloom in the main sky were *not* replaced (gpu3d owns the offscreen
 view cards + ART overlay instead).
+
+**Wave 6a — chrome-safe HUD title gutter DONE (2026-12-26):** the top-left
+title block no longer sits under the native macOS window controls. pkg/ui
+live windows are `NSWindow` `NSWindowStyleMaskFullSizeContentView` with a
+transparent unified titlebar (`plasma/ui mac/shell_mac.m`), so the traffic
+lights (close/minimize/zoom, ~`x 8–68, y 8–24`) draw over the content
+top-left. `sky.hud.CHROME_SAFE_LEFT = 88.0` and `HUD_LEFT_PAD = 16.0` are named
+constants; `draw_hud` wraps the title in a `title_gutter` column offset by
+`CHROME_SAFE_LEFT - HUD_LEFT_PAD` (same `y = 14`; title ink `x 88..281`,
+`y 15..62`), leaving the Facing/Observer panels and bottom dock at `x = 16`
+with unchanged y. `hud_obstacles` title rect moves to `(88, 14, 360, 74)`.
+Chrome sweep: the only authored top-left HUD element in `x < 76, y < 28` was
+the title (top-right cluster / bottom corners / centered modals are outside;
+`sky.views` card titles are inside the centered 1100×830 card; modal scrims
+intentionally span the viewport behind native controls). New regression test
+`p4 chrome-safe title gutter` asserts the authored x, the obstacle rect and
+the pixel-exact safe box `0..76 × 0..28` against sky-only night pixels (gold
+dot at `(90, 19)` = c_gold); `tests/p4_hud_tests.blood` also updated its old
+title pixel probe. Regenerated (honest, documented commands): phase4
+`hud_day.png` `9c0dbaae…` (738,286 B), `hud_night.png` `b11cf49f…` (483,460
+B), `qa/qa_script_capture.png` `d2cca69e…` (588,915 B; documented command has
+no `SKY_HUD_PANELS` — default layers-only HUD state), all six matrix baselines
+(`day_1280` `9c0dbaae…`, `dusk_1280` `064885e5…`, `night_1280` `b11cf49f…`,
+`day_1024` `e9326eae…`, `dusk_1024` `2927a52f…`, `night_1024` `2f4286e7…`;
+refilled from an empty matrix dir, second `SKY_QA_MATRIX=1` 6/6 byte-identical,
+`report.json` unchanged `fa9081d8…`), phase5 `picker_open.png` `da28208c…`,
+phase6 `located.png` `97542adf…`, `constellation_card.png` `c1c9bd77…` (also
+catches up the Wave 5c `DAYLIGHT | ART` drawer row in the strip behind the
+card), phase7 six captures (`42d402c1…`, `3683787e…`, `7a926b39…`,
+`f1d4a097…`, `060e02fc…`, `27e4f02c…`), phase8 five solar captures
+(`c22d01e0…`, `5e3e2054…`, `219051dc…`, `7ee3afb1…`, `5387cce7…`), phase9
+five art captures (`a302c3a4…`, `323ac6cc…`, `57eab85d…`, `85884eb2…`,
+`617820da…`); phase2/3 sky-only captures stay byte-identical (`d61d6262…`,
+`4297fb05…`, `3a58b070…`). NOTES hash tables and hash-asserting tests updated,
+selftest stays **92/92** (obstacle check now also asserts the chrome-safe title
+x), tests **148** (one new test), QA 50/50 + 16/16 + 18/18 + 18/18 + 60/60 +
+54/54 + 34/34, matrix 6/6 byte-identical; fresh rsync copy `blood check` ok +
+all green.
 
 ## QA / env hooks (all in `sky.app.main`)
 
