@@ -43,47 +43,129 @@ pub fn ViewGpu.slot() -> ui.ExternalSlot {
     ui.ExternalSlot { raw: VIEW_SLOT_RAW }
 }
 
+/// Solar label candidate slot → pill box. Ten candidate positions around the
+/// anchor (right/left, up/down, far up/down, side-middle) so crowded inner
+/// system labels and comet labels can be decluttered without dropping.
+pub fn solar_label_candidate(x: f32, y: f32, name: str, slot: u64) -> sky.views.LabelBox {
+    let w = sky.views.label_pill_width(name)
+    if slot == 0u64 { return sky.views.LabelBox.of(x + 14.0, y - 38.0, w, sky.views.LABEL_H) }
+    if slot == 1u64 { return sky.views.LabelBox.of(x - 14.0 - w, y - 38.0, w, sky.views.LABEL_H) }
+    if slot == 2u64 { return sky.views.LabelBox.of(x + 14.0, y + 14.0, w, sky.views.LABEL_H) }
+    if slot == 3u64 { return sky.views.LabelBox.of(x - 14.0 - w, y + 14.0, w, sky.views.LABEL_H) }
+    if slot == 4u64 { return sky.views.LabelBox.of(x + 26.0, y - 66.0, w, sky.views.LABEL_H) }
+    if slot == 5u64 { return sky.views.LabelBox.of(x - 26.0 - w, y - 66.0, w, sky.views.LABEL_H) }
+    if slot == 6u64 { return sky.views.LabelBox.of(x + 26.0, y + 42.0, w, sky.views.LABEL_H) }
+    if slot == 7u64 { return sky.views.LabelBox.of(x - 26.0 - w, y + 42.0, w, sky.views.LABEL_H) }
+    if slot == 8u64 { return sky.views.LabelBox.of(x + 18.0, y - 13.0, w, sky.views.LABEL_H) }
+    sky.views.LabelBox.of(x - 18.0 - w, y - 13.0, w, sky.views.LABEL_H)
+}
+
+/// Alternate the primary up/down direction between consecutive solar labels
+/// (odd entries try up-left / down-left first) so clustered labels fan out.
+pub fn solar_label_slot(index: u64, attempt: u64) -> u64 {
+    if index % 2u64 == 1u64 {
+        if attempt < 8u64 { attempt ^ 1u64 } else { 17u64 - attempt }
+    } else {
+        attempt
+    }
+}
+
 /// Place projected labels: keep only anchors not under chrome, offset each
 /// pill up-right (or up-left near the right panel), reject pills that collide
 /// with chrome, other pills or other anchors; priority order is preserved.
+/// Solar labels try ten candidate offsets around the anchor (alternating
+/// sides) so inner-system and comet labels can all be placed.
 pub fn layout_labels(projected: Vec<sky.gpu.ScreenLabel>, kind: u8) -> Vec<sky.gpu.ScreenLabel> {
     let out = Vec.with_capacity<sky.gpu.ScreenLabel>(projected.len())
     let boxes = Vec.with_capacity<sky.views.LabelBox>(projected.len())
     let dots_x = Vec.with_capacity<f32>(projected.len())
     let dots_y = Vec.with_capacity<f32>(projected.len())
+    let anchors_x = Vec.with_capacity<f32>(projected.len())
+    let anchors_y = Vec.with_capacity<f32>(projected.len())
+    let ai = 0u64
+    while ai < projected.len() {
+        anchors_x.push(projected[ai].x)
+        anchors_y.push(projected[ai].y)
+        ai += 1u64
+    }
+    let index = 0u64
     for l in projected {
         let anchor = sky.views.label_anchor_box(l.x, l.y)
-        if sky.views.label_chrome_blocked(anchor, kind) { continue }
-        let mut_tries = 0u64
+        if sky.views.label_chrome_blocked(anchor, kind) {
+            index += 1u64
+            continue
+        }
         let mut_ok = false
         let mut_left = false
         let mut_chosen = sky.views.LabelBox.of(0.0, 0.0, 0.0, 0.0)
-        while mut_tries < 2u64 && !mut_ok {
-            let left = mut_tries == 1u64
-            let bx = sky.views.label_pill_box(l.x, l.y, l.name.clone(), left)
-            if bx.x >= 4.0 && bx.x + bx.w <= 1094.0 && bx.y >= 4.0 && bx.y + bx.h <= 824.0 {
-                if !sky.views.label_chrome_blocked(bx, kind) {
-                    let mut_hit = false
-                    let bi = 0u64
-                    while bi < boxes.len() {
-                        let pb = boxes[bi]
-                        if sky.views.label_box_hit(bx, pb, 3.0) { mut_hit = true }
-                        if sky.views.label_point_in(l.x, l.y, pb, 5.0) { mut_hit = true }
-                        bi += 1u64
-                    }
-                    let di = 0u64
-                    while di < dots_x.len() {
-                        if sky.views.label_point_in(dots_x[di], dots_y[di], bx, 5.0) { mut_hit = true }
-                        di += 1u64
-                    }
-                    if !mut_hit {
-                        mut_ok = true
-                        mut_left = left
-                        mut_chosen = bx
+        if kind == VIEW_KIND_SOLAR {
+            let mut_tries = 0u64
+            while mut_tries < 10u64 && !mut_ok {
+                let slot = solar_label_slot(index, mut_tries)
+                let bx = solar_label_candidate(l.x, l.y, l.name.clone(), slot)
+                if bx.x >= 4.0 && bx.x + bx.w <= 1094.0 && bx.y >= 4.0 && bx.y + bx.h <= 824.0 {
+                    if !sky.views.label_chrome_blocked(bx, kind) {
+                        let mut_hit = false
+                        let bi = 0u64
+                        while bi < boxes.len() {
+                            let pb = boxes[bi]
+                            if sky.views.label_box_hit(bx, pb, 3.0) { mut_hit = true }
+                            bi += 1u64
+                        }
+                        let di = 0u64
+                        while di < dots_x.len() {
+                            if sky.views.label_point_in(dots_x[di], dots_y[di], bx, 5.0) { mut_hit = true }
+                            di += 1u64
+                        }
+                        let qi = 0u64
+                        while qi < anchors_x.len() {
+                            if sky.views.label_point_in(anchors_x[qi], anchors_y[qi], bx, 3.0) { mut_hit = true }
+                            qi += 1u64
+                        }
+                        if !mut_hit {
+                            mut_ok = true
+                            mut_chosen = bx
+                        }
                     }
                 }
+                mut_tries += 1u64
             }
-            mut_tries += 1u64
+            // The selected comet always gets a pill (its own label is the
+            // link between the list and the scene).
+            if !mut_ok && l.hi {
+                mut_chosen = solar_label_candidate(l.x, l.y, l.name.clone(), 0u64)
+                mut_ok = true
+            }
+            mut_left = mut_chosen.x + mut_chosen.w * 0.5 < l.x
+        } else {
+            let mut_tries = 0u64
+            while mut_tries < 2u64 && !mut_ok {
+                let left = mut_tries == 1u64
+                let bx = sky.views.label_pill_box(l.x, l.y, l.name.clone(), left)
+                if bx.x >= 4.0 && bx.x + bx.w <= 1094.0 && bx.y >= 4.0 && bx.y + bx.h <= 824.0 {
+                    if !sky.views.label_chrome_blocked(bx, kind) {
+                        let mut_hit = false
+                        let bi = 0u64
+                        while bi < boxes.len() {
+                            let pb = boxes[bi]
+                            if sky.views.label_box_hit(bx, pb, 3.0) { mut_hit = true }
+                            if sky.views.label_point_in(l.x, l.y, pb, 5.0) { mut_hit = true }
+                            bi += 1u64
+                        }
+                        let di = 0u64
+                        while di < dots_x.len() {
+                            if sky.views.label_point_in(dots_x[di], dots_y[di], bx, 5.0) { mut_hit = true }
+                            di += 1u64
+                        }
+                        if !mut_hit {
+                            mut_ok = true
+                            mut_left = left
+                            mut_chosen = bx
+                        }
+                    }
+                }
+                mut_tries += 1u64
+            }
         }
         if mut_ok {
             boxes.push(mut_chosen)
@@ -91,8 +173,11 @@ pub fn layout_labels(projected: Vec<sky.gpu.ScreenLabel>, kind: u8) -> Vec<sky.g
             dots_y.push(l.y)
             let mut_nl = l.clone()
             mut_nl.left = mut_left
+            mut_nl.px = mut_chosen.x
+            mut_nl.py = mut_chosen.y
             out.push(mut_nl)
         }
+        index += 1u64
     }
     out
 }
@@ -184,7 +269,11 @@ pub fn pump(
         }
     }
     let key = vs.scene_key()
-    let need_scene = gpu.scene is .None || gpu.built_key != key
+    let need_scene = if vs.kind == VIEW_KIND_SOLAR {
+        gpu.solar_scene is .None || gpu.built_key != key
+    } else {
+        gpu.scene is .None || gpu.built_key != key
+    }
     if need_scene {
         let ctx = match gpu.ctx { .Some(c) => c, .None => return false }
         // free the previous scene first
@@ -225,7 +314,6 @@ pub fn pump(
                     gpu.built_points = ssc.total
                     gpu.solar_scene = .Some(ssc)
                     gpu.failed = false
-                    vs.world_labels = sky.gpu.solar_label_worlds(model, comets, vs.solar_jd, vs.tab)
                 }
                 .None => {
                     gpu.failed = true
@@ -328,8 +416,52 @@ pub fn pump(
     let labels = Vec.with_capacity<sky.gpu.ScreenLabel>(vs.world_labels.len())
     if vs.labels_on {
         let cam = match mut_cam_opt { .Some(c) => c, .None => return false }
-        let projected = sky.gpu.project_labels(vs.world_labels.clone(), cam, VIEW_W.to_f32(), VIEW_H.to_f32(), vs.kind == VIEW_KIND_MILKY)
-        for l in layout_labels(projected, vs.kind) {
+        // Solar labels follow the active tab / selection every frame (the GPU
+        // scene cache is keyed by kind, not by the label set).
+        if vs.kind == VIEW_KIND_SOLAR {
+            match vs.solar.clone() {
+                .Some(model) => {
+                    match vs.solar_comets.clone() {
+                        .Some(comets) => {
+                            vs.world_labels = sky.gpu.solar_label_worlds(model, comets, vs.solar_jd, vs.tab)
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        let projected: Vec<sky.gpu.ScreenLabel> = sky.gpu.project_labels(vs.world_labels.clone(), cam, VIEW_W.to_f32(), VIEW_H.to_f32(), vs.kind == VIEW_KIND_MILKY)
+        let mut_proj: Vec<sky.gpu.ScreenLabel> = Vec.with_capacity<sky.gpu.ScreenLabel>(projected.len())
+        if vs.kind == VIEW_KIND_SOLAR && vs.comet_des.len() > 0u64 {
+            match vs.solar.clone() {
+                .Some(model) => {
+                    let short = sky.gpu.comet_short_name(model, vs.comet_des.clone())
+                    let i = 0u64
+                    while i < projected.len() {
+                        if projected[i].cls == "comet" && projected[i].name == short {
+                            let mut_sel = projected[i].clone()
+                            mut_sel.hi = true
+                            mut_proj.push(mut_sel)
+                        }
+                        i += 1u64
+                    }
+                    let j = 0u64
+                    while j < projected.len() {
+                        if !(projected[j].cls == "comet" && projected[j].name == short) {
+                            mut_proj.push(projected[j].clone())
+                        }
+                        j += 1u64
+                    }
+                }
+                .None => {
+                    for p in projected { mut_proj.push(p.clone()) }
+                }
+            }
+        } else {
+            for p in projected { mut_proj.push(p.clone()) }
+        }
+        for l in layout_labels(mut_proj, vs.kind) {
             // A focused solar body's own pill is suppressed: it would sit on
             // the globe it names; the info panel carries the selection.
             if vs.kind == VIEW_KIND_SOLAR && vs.body.len() > 0u64 && l.name == vs.body { continue }

@@ -79,11 +79,42 @@ GPU 3.4 ms, 259.5 fps; m51 face 280,350 — 218.3 ms, 2.8 ms, 2.3 ms, 356.1
 fps; ngc1300 edge 229,300 — 210.0 ms, 2.3 ms, 1.9 ms, 438.4 fps; Milky Way
 320,900 — build 208.0–208.7 ms, wall 2.7–3.3 ms, GPU 2.4–3.0 ms, 300–364 fps.
 
+## Wave 5b.1 — Solar System polish (re-measured 2026-12-25, same release build)
+
+Command: `SKY_VIEW_BENCH=1 SKY_STORE_DIR=$(mktemp -d) /tmp/skyapp`.
+
+Bake/build breakdown:
+
+| Stage | ms |
+| --- | ---: |
+| Sun photosphere 1024×512 (`make_sun_texture`) | 39.5 |
+| 6 baked surfaces — Pluto 640×320 + Io/Europa/Ganymede/Callisto/Titan 320×160 (`bake_solar_in_use`) | 84.2 |
+| Halo textures — glow 256², corona 512², Earth atmo 256² | 8.9 |
+| Decode 17 committed maps + all bakes (`load_solar_images`) | 228.6 |
+| GPU upload (27 textures incl. CPU-prefiltered maps, sphere/ring/dome, 4 orbit LODs, 4×10 comet LOD ribbons, 2 shared + 20 per-comet point clouds) | 52.0 |
+| **Total lazy build (decode + bake + upload, once per open)** | **280.7** |
+
+| View | Points | Median wall ms | Median GPU ms | fps |
+| --- | ---: | ---: | ---: | ---: |
+| Solar overview (PLANETS) | 30,000 | 0.9 | 0.4 | 1072.5 |
+| Earth focus | 30,000 | 0.5 | 0.2 | 1827.0 |
+| Outer view (COMETS) | 30,000 | 0.6 | 0.3 | 1585.7 |
+
+Gate: ≥30 fps. Solar frames cost ≤0.9 ms wall, ~33× headroom. Same run,
+galaxy/milky rows: m31 observed 207,900 — build 180.3 ms, wall 3.0 ms, GPU
+2.4 ms, 337.2 fps; m51 face 280,350 — 210.5 ms, 3.0 ms, 2.5 ms, 331.3 fps;
+ngc1300 edge 229,300 — 209.5 ms, 2.3 ms, 1.9 ms, 443.2 fps; Milky Way 320,900
+— build 208.3 ms, wall 3.0–3.4 ms, GPU 2.6–2.9 ms, 295–332 fps. Wave 5b.1
+adds CPU prefiltering at upload (sky 8× box + 3×3 blur; albedo/cloud 4× box;
+ring strip 8× radial; night mask 8× box + boost) — lazy build 280.7 ms vs
+267.0 ms in Wave 5b (prefiltering ~14 ms, still well under the 0.4 s budget).
+
 Galaxy/Milky cards added (same run): `DUST_GAIN 0.20`, `DUST_MAX_ALPHA 0.25`
 (Wave 5a.2) — no frame-time change (dust point count unchanged).
 
-Fresh rsync-copy re-run (final verification, same release build): bake sun
-41.5 ms / surfaces 83.5 ms / halos 9.3 ms; decode+bake 268.1 ms; upload
-37.2 ms; lazy build 305.3 ms; overview/Earth/comets wall 1.1 / 0.8 / 0.6 ms,
-GPU 0.6 / 0.4 / 0.3 ms, 938.0 / 1238.4 / 1545.7 fps (run-to-run spread
-41–65 ms Sun bake, 267–322 ms total build; same order).
+Fresh rsync-copy re-run (final verification, same release build):
+`bake sun_ms=42.8 surfaces_ms=83.3 halo_ms=8.0`; `decode_bake_ms=271.0`;
+`upload_ms=51.4`; `build_ms=322.4`; overview/Earth/comets wall
+`1.1 / 0.5 / 0.6 ms`, GPU `0.6 / 0.2 / 0.3 ms`, `947.1 / 1856.6 / 1627.3 fps`
+(run-to-run spread: Sun bake 39–64 ms, total lazy build 281–322 ms — same
+order).

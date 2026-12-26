@@ -172,20 +172,58 @@ pub fn draw_labels(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
         radius: 5.0,
         pad: ui.Insets.xy(6.0, 4.0)
     })
+    let pill_hi_st = v.style(ui.Style {
+        bg: .Some(c_accent_a(0.28)),
+        border_w: 1.0,
+        border: .Some(c_accent()),
+        radius: 5.0,
+        pad: ui.Insets.xy(7.0, 4.0)
+    })
+    let dot_hi_st = v.style(ui.Style { bg: .Some(c_accent_a(0.50)), radius: 7.0 })
     let ink_st = style_text(mut v, 11.2, ui.FACE_MEDIUM, c_label_text())
     let sun_st = style_text(mut v, 11.2, ui.FACE_SEMIBOLD, c_warm())
     let comet_st = style_text(mut v, 11.2, ui.FACE_MEDIUM, c_accent())
+    let hi_st = style_text(mut v, 11.2, ui.FACE_SEMIBOLD, c_label_text())
     let n = vs.labels.len()
     let i = 0u64
     while i < n {
         let l = vs.labels[i]
         let is_sun = l.cls == "sun"
-        let box = label_pill_box(l.x, l.y, l.name.clone(), l.left)
-        // leader segment from anchor edge to the nearest pill corner
-        let sx = if l.left { l.x - 2.8 } else { l.x + 2.8 }
-        let sy = l.y - 2.8
-        let tx = if l.left { box.x + box.w - 1.5 } else { box.x + 1.5 }
-        let ty = box.y + box.h - 1.5
+        let box = sky.views.LabelBox.of(l.px, l.py, sky.views.label_pill_width(l.name.clone()), sky.views.LABEL_H)
+        // leader segment from anchor edge to the nearest pill edge
+        let mut_sx: f32 = if l.left { l.x - 2.8 } else { l.x + 2.8 }
+        let mut_sy: f32 = l.y - 2.8
+        let mut_tx: f32 = if l.left { box.x + box.w - 1.5 } else { box.x + 1.5 }
+        let mut_ty: f32 = box.y + box.h - 1.5
+        if vs.kind == VIEW_KIND_SOLAR {
+            let pcx = box.x + box.w * 0.5
+            let pcy = box.y + box.h * 0.5
+            let vx = pcx - l.x
+            let vy = pcy - l.y
+            let vl = std.f32.sqrt(vx * vx + vy * vy)
+            if vl > 1.0e-6 {
+                mut_sx = l.x + vx / vl * 2.8
+                mut_sy = l.y + vy / vl * 2.8
+            }
+            if l.x < box.x {
+                mut_tx = box.x + 1.5
+            } else if l.x > box.x + box.w {
+                mut_tx = box.x + box.w - 1.5
+            } else {
+                mut_tx = l.x
+            }
+            if l.y < box.y {
+                mut_ty = box.y + 1.5
+            } else if l.y > box.y + box.h {
+                mut_ty = box.y + box.h - 1.5
+            } else {
+                mut_ty = l.y
+            }
+        }
+        let sx = mut_sx
+        let sy = mut_sy
+        let tx = mut_tx
+        let ty = mut_ty
         let lst = if is_sun { lead_sun_st } else { lead_st }
         let k = 0u64
         while k < 6u64 {
@@ -197,6 +235,9 @@ pub fn draw_labels(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
         }
         // anchor marker: dark halo + light keyline ring + dark gap + ink dot
         // (keeps the anchor legible over bright cores/limbs).
+        if l.hi {
+            place_dot(mut v, "view_lbl_${i}_dot_hi", l.x - 7.0, l.y - 7.0, 14.0, 14.0, dot_hi_st)
+        }
         place_dot(mut v, "view_lbl_${i}_dot_bg", l.x - 5.4, l.y - 5.4, 10.8, 10.8, dot_dark_st)
         if is_sun {
             place_dot(mut v, "view_lbl_${i}_dot_ring", l.x - 4.8, l.y - 4.8, 9.6, 9.6, sun_ring_st)
@@ -212,6 +253,7 @@ pub fn draw_labels(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
         let mut_tst = ink_st
         if is_sun { mut_pst = pill_sun_st; mut_tst = sun_st }
         if is_comet { mut_pst = pill_comet_st; mut_tst = comet_st }
+        if l.hi { mut_pst = pill_hi_st; mut_tst = hi_st }
         let pst = mut_pst
         let tst = mut_tst
         v.col("view_lbl_${i}", ui.Box {

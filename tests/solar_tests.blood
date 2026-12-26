@@ -183,7 +183,8 @@ test "solar comets: heliocentric positions, periods and osculating paths" {
         assert l0.len() == 10u64 && l0[0u64].name == "Sun" && l0[0u64].cls == "sun"
         assert l0[3u64].name == "Earth" && l0[9u64].name == "Pluto"
         let l1 = sky.gpu.solar_label_worlds(model.clone(), comets, SOLAR_JD, 1u8)
-        assert l1.len() == 20u64 && l1[10u64].name == "1P/Halley" && l1[10u64].cls == "comet"
+        assert l1.len() == 10u64 && l1[0u64].name == "1P/Halley" && l1[0u64].cls == "comet"
+        assert l1[9u64].cls == "comet"
     }
 }
 
@@ -218,7 +219,8 @@ test "solar star field and belts: seeded trng sampling is deterministic and fait
         assert s_close(a.belts.positions[k * 3u64].to_f64(), 2.704546, 1.0e-3)
         assert s_close(a.belts.positions[k * 3u64 + 1u64].to_f64(), 0.810164, 1.0e-3)
         assert s_close(a.belts.positions[k * 3u64 + 2u64].to_f64(), 9.652096, 1.0e-3)
-        assert s_close(a.belts.sizes[k].to_f64(), 1.0, 1.0e-6)
+        assert s_close(a.belts.sizes[k].to_f64(), 1.2, 1.0e-6)
+        assert s_close(a.belts.alphas[k].to_f64(), 0.28, 1.0e-6)
     }
 }
 
@@ -287,11 +289,13 @@ test "solar procedural bakers: deterministic, pixel probes vs web formulas, halo
         assert cor.0[cmid + 3u64] > 200u8
         let atmo = sky.gpu.earth_atmo_texture()
         assert atmo.1 == 256u64 && atmo.0.len() == 256u64 * 256u64 * 4u64
-        // transparent centre, soft ring alpha at the limb (peak 0.34 -> 87)
+        // transparent centre, narrow blue ring alpha at the limb (peak 0.30)
         let centre_a = atmo.0[((128u64 * 256u64) + 128u64) * 4u64 + 3u64]
-        assert centre_a < 20u8
+        assert centre_a < 10u8
         let ring = ((128u64 * 256u64) + 128u64 + 108u64) * 4u64
-        assert atmo.0[ring + 3u64] > 45u8 && atmo.0[ring + 3u64] < 85u8
+        assert atmo.0[ring + 3u64] > 30u8 && atmo.0[ring + 3u64] < 70u8
+        // the ring is blue (B channel > R channel after pre-fade)
+        assert atmo.0[ring + 2u64] > atmo.0[ring] && atmo.0[ring + 3u64] > 0u8
 
         // Only the six procedural surfaces in use are baked at runtime.
         let model = sky.gpu.parse_solar_json(std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?)?
@@ -414,6 +418,111 @@ priv fn s_img_stats(img: png.Image) -> (u64, u64, u64, u64) {
 priv fn s_px(img: png.Image, x: u64, y: u64) -> (u64, u64, u64) {
     let o = (y * img.w + x) * 4u64
     (img.rgba[o].to_u64(), img.rgba[o + 1u64].to_u64(), img.rgba[o + 2u64].to_u64())
+}
+
+test "solar prefilter helpers: box downsample, ring strip, sky backdrop, night lights, cloud shadow" {
+    // 4x4 RGBA: R = x*10, G = y*10, B = 5, A = 200 -> 2x2 box averages.
+    let src = Vec.with_capacity<u8>(64)
+    let y = 0u64
+    while y < 4u64 {
+        let x = 0u64
+        while x < 4u64 {
+            src.push((x * 10u64).to_u8())
+            src.push((y * 10u64).to_u8())
+            src.push(5u8)
+            src.push(200u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let ds = sky.gpu.prefilter_box(src.clone(), 4u64, 4u64, 2u64)
+    assert ds.1 == 2u64 && ds.2 == 2u64 && ds.0.len() == 16u64
+    // block (0,0) averages x=0,1 y=0,1 -> R=5, G=5, B=5, A=200
+    assert ds.0[0u64] == 5u8 && ds.0[1u64] == 5u8 && ds.0[3u64] == 200u8
+    // block (1,0) -> R=(20+30)/2=25, G=5
+    assert ds.0[4u64] == 25u8 && ds.0[5u64] == 5u8
+    // block (0,1) -> R=5, G=25
+    assert ds.0[8u64] == 5u8 && ds.0[9u64] == 25u8
+    // factor 1 keeps values
+    let id = sky.gpu.prefilter_box(src, 4u64, 4u64, 1u64)
+    assert id.1 == 4u64 && id.0[4u64] == 10u8
+
+    // Ring strip horizontal filter: 8x2, columns 0..3 = 40, 4..7 = 200 -> 2x2.
+    let rs = Vec.with_capacity<u8>(64)
+    let ry = 0u64
+    while ry < 2u64 {
+        let rx = 0u64
+        while rx < 8u64 {
+            let rv: u8 = if rx < 4u64 { 40u8 } else { 200u8 }
+            rs.push(rv)
+            rs.push(100u8)
+            rs.push(100u8)
+            rs.push(128u8)
+            rx += 1u64
+        }
+        ry += 1u64
+    }
+    let rds = sky.gpu.prefilter_ring_x(imaging.Decoded { w: 8u64, h: 2u64, rgba: rs }, 4u64)
+    assert rds.1 == 2u64 && rds.2 == 2u64 && rds.0.len() == 16u64
+    assert rds.0[0u64] == 40u8 && rds.0[4u64] == 200u8 && rds.0[3u64] == 128u8
+
+    // Sky backdrop: 16x8 constant 10 -> 2x1 blurred, alpha 255.
+    let sky_px = Vec.with_capacity<u8>(16u64 * 8u64 * 4u64)
+    let sy = 0u64
+    while sy < 8u64 {
+        let sx = 0u64
+        while sx < 16u64 {
+            sky_px.push(10u8)
+            sky_px.push(20u8)
+            sky_px.push(30u8)
+            sky_px.push(255u8)
+            sx += 1u64
+        }
+        sy += 1u64
+    }
+    let skyb = sky.gpu.build_sky_backdrop(imaging.Decoded { w: 16u64, h: 8u64, rgba: sky_px })
+    assert skyb.1 == 2u64 && skyb.2 == 1u64 && skyb.0.len() == 8u64
+    assert skyb.0[0u64] == 10u8 && skyb.0[1u64] == 20u8 && skyb.0[2u64] == 30u8 && skyb.0[3u64] == 255u8
+
+    // Night lights: 16x8 with a 8x8 city block at value 60 and floor 21
+    // -> 2x1: block 0 boosted to 255, block 1 gated to 0.
+    let nl = Vec.with_capacity<u8>(16u64 * 8u64 * 4u64)
+    let ny = 0u64
+    while ny < 8u64 {
+        let nx = 0u64
+        while nx < 16u64 {
+            let v: u8 = if nx < 8u64 { 60u8 } else { 21u8 }
+            nl.push(v)
+            nl.push(v)
+            nl.push(v)
+            nl.push(255u8)
+            nx += 1u64
+        }
+        ny += 1u64
+    }
+    let nlb = sky.gpu.build_earth_night_lights(imaging.Decoded { w: 16u64, h: 8u64, rgba: nl })
+    assert nlb.1 == 2u64 && nlb.2 == 1u64 && nlb.0.len() == 8u64
+    assert nlb.0[0u64] == 255u8 && nlb.0[4u64] == 0u8 && nlb.0[7u64] == 255u8
+
+    // Cloud shadow: 100x100, alpha 200 only at (2, 99); offset truncates
+    // (0.028*w=2.8 -> 2, -0.012*h=-1.2 -> -1) so out(0,0) reads src(2, 99)
+    // -> alpha 200, RGB 0.
+    let cs = Vec.with_capacity<u8>(100u64 * 100u64 * 4u64)
+    let cy = 0u64
+    while cy < 100u64 {
+        let cx = 0u64
+        while cx < 100u64 {
+            let av: u8 = if cx == 2u64 && cy == 99u64 { 200u8 } else { 7u8 }
+            cs.push(9u8)
+            cs.push(9u8)
+            cs.push(9u8)
+            cs.push(av)
+            cx += 1u64
+        }
+        cy += 1u64
+    }
+    let sh = sky.gpu.build_cloud_shadow(cs, 100u64, 100u64)
+    assert sh[0u64] == 0u8 && sh[1u64] == 0u8 && sh[2u64] == 0u8 && sh[3u64] == 200u8
 }
 
 test "solar sphere/ring/ribbon mesh generators: topology, normals, uvs, winding" {
@@ -574,6 +683,31 @@ test "solar GPU headless: overview, Earth focus, Saturn rings, comets tab, deter
         let rproj = gpu3d.Camera.project(fs_cam, 1098.0 / 828.0, 1098.0, 828.0, rp) ?? (0.0f32, 0.0f32)
         let rpx = s_px(simg, std.f64.round(rproj.0.to_f64()).to_u64(), std.f64.round(rproj.1.to_f64()).to_u64())
         assert rpx.0 + rpx.1 + rpx.2 > 30u64
+        // Ring occlusion: a near-side ring point (ring radius 1.8, body-frame
+        // angle 30°) projects inside the globe silhouette in front of it and
+        // must be a bright warm ring pixel; a far-side point at angle 250°
+        // projects inside the globe too but is occluded by the opaque globe
+        // (dark pixel, no bright ring).
+        let r_ring = 1.8 * sat.size * model.view.ring_scale
+        let a_near = 30.0 * sky.gpu.DEG
+        let near_w = geom.Vec3.new(
+            sat.pos.x + std.f64.cos(a_near) * r_ring * std.f64.cos(sat.tilt_rad),
+            sat.pos.y + std.f64.cos(a_near) * r_ring * std.f64.sin(sat.tilt_rad),
+            sat.pos.z + std.f64.sin(a_near) * r_ring
+        )
+        let np = gpu3d.Camera.project(fs_cam, 1098.0 / 828.0, 1098.0, 828.0, near_w) ?? (0.0f32, 0.0f32)
+        let npx = s_px(simg, std.f64.round(np.0.to_f64()).to_u64(), std.f64.round(np.1.to_f64()).to_u64())
+        assert npx.0 + npx.1 + npx.2 > 330u64
+        assert npx.0 > npx.2
+        let a_far = 250.0 * sky.gpu.DEG
+        let far_w = geom.Vec3.new(
+            sat.pos.x + std.f64.cos(a_far) * r_ring * std.f64.cos(sat.tilt_rad),
+            sat.pos.y + std.f64.cos(a_far) * r_ring * std.f64.sin(sat.tilt_rad),
+            sat.pos.z + std.f64.sin(a_far) * r_ring
+        )
+        let fp2 = gpu3d.Camera.project(fs_cam, 1098.0 / 828.0, 1098.0, 828.0, far_w) ?? (0.0f32, 0.0f32)
+        let fpx = s_px(simg, std.f64.round(fp2.0.to_f64()).to_u64(), std.f64.round(fp2.1.to_f64()).to_u64())
+        assert fpx.0 + fpx.1 + fpx.2 < 300u64
 
         // Comets tab: outer framing differs; markers + paths visible.
         let co = sky.gpu.solar_outer_pose(model.clone(), comets.clone(), 1098.0 / 828.0)
@@ -625,13 +759,27 @@ test "solar label projection sanity" {
         assert proj.len() == 10u64
         let laid = sky.views.layout_labels(proj, sky.views.VIEW_KIND_SOLAR)
         assert laid.len() == 10u64
+        // No two solar pills overlap and none covers another anchor dot.
+        let i0 = 0u64
+        while i0 < laid.len() {
+            let bi0 = sky.views.LabelBox.of(laid[i0].px, laid[i0].py, sky.views.label_pill_width(laid[i0].name.clone()), sky.views.LABEL_H)
+            let j0 = i0 + 1u64
+            while j0 < laid.len() {
+                let bj0 = sky.views.LabelBox.of(laid[j0].px, laid[j0].py, sky.views.label_pill_width(laid[j0].name.clone()), sky.views.LABEL_H)
+                assert !sky.views.label_box_hit(bi0, bj0, 0.0)
+                j0 += 1u64
+            }
+            i0 += 1u64
+        }
         let tpose = sky.gpu.solar_outer_pose(model.clone(), comets.clone(), 1098.0 / 828.0)
         let tcam = sky.gpu.solar_camera(model, tpose, 1098.0 / 828.0)
         let wc = sky.gpu.solar_label_worlds(
             sky.gpu.parse_solar_json(std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?)?, comets, SOLAR_JD, 1u8)
-        assert wc.len() == 20u64
+        assert wc.len() == 10u64
         let pc = sky.gpu.project_labels(wc, tcam, 1098.0, 828.0, false)
-        assert pc.len() >= 15u64
+        assert pc.len() >= 8u64
+        let laid_c = sky.views.layout_labels(pc, sky.views.VIEW_KIND_SOLAR)
+        assert laid_c.len() == 10u64
     }
 }
 
@@ -650,13 +798,13 @@ test "p8 committed solar captures decode 1280x880, NOTES shas match" {
             "fixtures/phase8/solar_comet_1p.png"
         ]
         let shas: [str; 5] = [
-            "f31330864f6f94f9998cde7e0ecfbe5b7276b6a05f6ebaf7047b320826c49750",
-            "a62ea46abad0e3e22de243eab213ab921b1e5806ad59753d464c162d77eec36e",
-            "fbe3410e8088d79e020c84f3235bbce28d272b3b0fdc6be81c9bb1469a0909bb",
-            "faeec87ce7299cfc931a96fccd2cad477e505a200f040f5de17fd5275b0649ee",
-            "4aa2c3e696d90a51199a611f134c37e79ca91549570c854b021a5fe86454f1e4"
+            "c9c282dd96acac6ff60b8fe6f9cbeb01b0498163bb01b2283c57ba595154da58",
+            "c263241bcb65a3b90cfffbed086ae979b72573afe987d530e6ec6fccfad32c57",
+            "e127a69904992b1378840eec14fb4684ee7929218c264b7d6180721b5316cf5d",
+            "c869f6ad1e45ebe38d30d026f8a95f69cd895cd7690df366700a849a2bad9463",
+            "3ec3757fba3ea1ecf87e593cc546f41231ef8e1a59b9ea0afe50022a0e1304c2"
         ]
-        let sizes: [u64; 5] = [811718, 1131542, 865024, 571908, 583985]
+        let sizes: [u64; 5] = [487609, 628673, 429297, 411123, 433384]
         let i = 0u64
         while i < 5u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?

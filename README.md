@@ -444,6 +444,31 @@ fix, honest copy, readable panel, anchored labels):
   356 px panel; orbit/comet lines are 4-LOD ribbons approximating 1–2 px
   (web 1 px lines); Earth normal/rough/bump maps uploaded but unused.
 
+**Wave 5b.1 — Solar System polish DONE (2026-12-25):** six vision-review
+defects fixed (details + probes in `tests/fixtures/phase8/NOTES.md`):
+background sky dome CPU-prefiltered (8× box + 3×3 blur → 256×128, gain 7.0
+instead of raw 2048×1024 ×16 which amplified JPEG macroblocks into ~27 px
+mosaic patches) and star sprites capped at 0.62× (max 2.48 px) / fade 0.78;
+Saturn ring now drawn after the opaque globe with depth test + alpha blend +
+cull none (near half over the globe, far half occluded), ring strip filtered
+8× radially, warm ivory pre-tint 0.60 / opacity 0.80; Earth albedo/cloud maps
+prefiltered 4×, cloud shadow from prefiltered alpha, night map gated into a
+256×128 city-lights mask, Earth ambient/sun retuned, narrower bluer day-gated
+atmosphere rim; Kuiper belt 1.2× size / 1.6× colour / 1.4× alpha, 10-candidate
+solar label declutter (10/10 labels, 0 overlaps), selected body/comet list row
+highlighted above its details, Pluto (dwarf planet) copy, 10 px two-line
+credits, readout `u` legend; COMETS tab labels all ten comets, per-comet
+marker/halo clouds with selected comet enlarged/highlighted, selected comet
+label pill/anchor, open conics sparser dashes; `pump` solar scene cache fixed
+(no per-frame decode+bake+upload). Five phase8 captures regenerated
+(`solar_overview.png` `c9c282dd…` 487,609 B, `solar_earth.png` `c263241b…`
+628,673 B, `solar_saturn.png` `e127a699…` 429,297 B, `solar_comets.png`
+`c869f6ad…` 411,123 B, `solar_comet_1p.png` `3ec3757f…` 433,384 B), QA 54/54
+(label counts 10/0/1/10/10), bench overview/earth/comets 0.9/0.5/0.6 ms wall
+(1,072/1,827/1,586 fps), lazy build 280.7 ms; non-solar captures byte-identical.
+Counts: tests **140**, selftest **90**, QA 50/50+16/16+18/18+18/18+60/60+54/54,
+matrix 6/6.
+
 ## QA / env hooks (all in `sky.app.main`)
 
 | Env | Purpose |

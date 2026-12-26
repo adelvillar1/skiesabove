@@ -738,3 +738,34 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
 - Counts: tests **139** (`tests/solar_tests.blood` 10 new), selftest **90**,
   QA 50/50 + 16/16 + 18/18 + 18/18 + 60/60 + 54/54 (phase8), matrix 6/6
   byte-identical. Evidence: `tests/fixtures/phase8/NOTES.md`.
+
+## Wave 5b.1 — Solar System polish
+
+- Six vision-review defects fixed in `sky.gpu`/`sky.views` (see
+  `tests/fixtures/phase8/NOTES.md` for probes): (1) sky dome photo map
+  CPU-prefiltered 8× + 3×3 blur to 256×128 with gain 7.0 and star sprites
+  capped at 0.62×/fade 0.78 (kills the ~27 px JPEG-macroblock mosaic and hard
+  square specks in every solar view); (2) Saturn ring drawn after the opaque
+  globe with depth test + alpha blend + cull none, ring strip box-filtered 8×
+  radially, pre-tint scaled 0.60, opacity 0.80 (near half crosses in front of
+  the globe, far half occluded, warm translucent ivory instead of clipped
+  white); (3) Earth albedo/cloud maps prefiltered 4×, cloud shadow from the
+  prefiltered cloud alpha, night map converted to a 256×128 gated city-lights
+  mask (land floor removed, cities boosted), Earth ambient/sun retuned,
+  atmosphere ring narrower and bluer; (4) Kuiper belt 1.2× size / 1.6×
+  colour / 1.4× alpha, 10-candidate solar label declutter (10/10 overview and
+  comets labels, 0 overlaps), selected body row highlighted while the details
+  panel is shown, Pluto (dwarf planet) copy, credit split into two readable
+  10 px lines, readout `u` unit legend; (5) COMETS tab labels only the ten
+  comets, per-comet marker/halo clouds with enlarged highlighted selected
+  comet, selected comet label pill/anchor style, open conics sparser dashes;
+  (6) no key/value wrapping, readable credit/source text.
+- `sky.views.pump` solar GPU scene cache fixed to key on `gpu.solar_scene` +
+  `built_key` (no per-frame decode+bake+upload).
+- Regenerated all five phase8 captures: `solar_overview.png` 487,609 B
+  `c9c282dd…`, `solar_earth.png` 628,673 B `c263241b…`, `solar_saturn.png`
+  429,297 B `e127a699…`, `solar_comets.png` 411,123 B `c869f6ad…`,
+  `solar_comet_1p.png` 433,384 B `3ec3757f…`; `qa_solar.script` 54/54
+  (label counts 10/0/1/10/10). Non-solar captures unchanged (verified by
+  hash). Counts: tests **140** (new prefilter test + ring occlusion asserts),
+  selftest **90**, QA 50/50+16/16+18/18+18/18+60/60+54/54, matrix 6/6.

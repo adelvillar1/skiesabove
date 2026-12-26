@@ -604,6 +604,10 @@ pub fn build_solar_points(model: SolarModel) -> SolarPoints {
     let belts = CloudSink.new()
     for belt in model.belts {
         let base = hex_linear(belt.colour.clone())
+        let is_ku = belt.name == "Kuiper belt"
+        let cscale = if is_ku { SOLAR_KUIPER_COLOUR_SCALE } else { 1.0 }
+        let sscale = if is_ku { SOLAR_KUIPER_SIZE_SCALE } else { 1.0 }
+        let ascale = if is_ku { SOLAR_KUIPER_ALPHA_SCALE } else { 1.0 }
         let bi = 0u64
         while bi < belt.count {
             let r = belt.r_min + std.f64.pow(mut_t.next(), bc.r_pow) * (belt.r_max - belt.r_min)
@@ -618,9 +622,9 @@ pub fn build_solar_points(model: SolarModel) -> SolarPoints {
             let wy = z * s
             let wz = -y * s
             let raw_size = belt.size_min + mut_t.next() * (belt.size_max - belt.size_min)
-            let size = clamp(raw_size * bc.size_unit, bc.size_min, bc.size_max)
+            let size = clamp(raw_size * bc.size_unit, bc.size_min, bc.size_max) * sscale
             let vv = bc.value_base + mut_t.next() * bc.value_span
-            cloud_push(mut belts, wx, wy, wz, base[0] * vv, base[1] * vv, base[2] * vv, bc.brightness, size)
+            cloud_push(mut belts, wx, wy, wz, base[0] * vv * cscale, base[1] * vv * cscale, base[2] * vv * cscale, bc.brightness * ascale, size)
             mut_ck = mix_f(mut_ck, wx)
             mut_ck = mix_f(mut_ck, wy)
             mut_ck = mix_f(mut_ck, wz)
@@ -657,16 +661,12 @@ pub fn build_comet_markers(model: SolarModel, comets: SolarComets, jd: f64) -> (
 }
 
 /// Labels for the solar scene: Sun + 8 planets + Pluto at their world
-/// positions; comet short names when the COMETS tab is active.
+/// positions. On the COMETS tab only the ten comet short names are labelled
+/// (web behaviour: comet labels appear on the comets view) so all ten comets
+/// get a pill without crowding.
 pub fn solar_label_worlds(model: SolarModel, comets: SolarComets, jd: f64, tab: u8) -> Vec<LabelWorld> {
     let out = Vec.with_capacity<LabelWorld>(20)
-    let states = solar_system_states(model.clone(), jd)
     let mut_pri = 0u32
-    for st in states {
-        let cls = if st.is_sun { "sun".clone() } else if st.name == "Pluto" { "body".clone() } else { "planet".clone() }
-        out.push(LabelWorld { name: st.name.clone(), cls: cls, x: st.pos.x, y: st.pos.y, z: st.pos.z, pri: mut_pri })
-        mut_pri += 1u32
-    }
     if tab == 1u8 {
         for c in comets.records {
             let e = comet_helio(c.clone(), jd, model.k_gauss)
@@ -681,6 +681,13 @@ pub fn solar_label_worlds(model: SolarModel, comets: SolarComets, jd: f64, tab: 
             })
             mut_pri += 1u32
         }
+        return out
+    }
+    let states = solar_system_states(model.clone(), jd)
+    for st in states {
+        let cls = if st.is_sun { "sun".clone() } else if st.name == "Pluto" { "body".clone() } else { "planet".clone() }
+        out.push(LabelWorld { name: st.name.clone(), cls: cls, x: st.pos.x, y: st.pos.y, z: st.pos.z, pri: mut_pri })
+        mut_pri += 1u32
     }
     out
 }

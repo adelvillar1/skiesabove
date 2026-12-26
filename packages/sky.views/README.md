@@ -125,27 +125,40 @@ QA script and matrix roots. `SKY_QA_SCRIPT` verbs/expects live in
   clickable Sun/planets/Pluto rows + `SELECTED` body panel (kind, orbital
   elements, heliocentric distance, radius/rotation/period/tilt, moon rows with
   `% R⊕`, JPL source column, SOURCE notes), comet list/facts panel,
-  `PLANETS`/`COMETS` tabs, bottom-left readout (FOCUS, CAMERA DIST u, EPOCH
-  JD, `POINTS (SAMPLED)`, `SCALE — NOT TO SCALE` + 5 scale lines), hints +
-  `LABELS`, credits (`Solar System Scope CC BY 4.0 · KyleGough solar-system ·
-  JPL SBDB`). Uses the shared label overlay; labels for a focused body are
-  suppressed.
-- `views.blood`: `VIEW_KIND_SOLAR = 2`, `solar_*` copy/scale constants,
-  `ViewState` solar fields (`tab`, `body`, `comet_des`, `solar_jd`, target
-  `tx/ty/tz`, cached `solar`/`solar_comets`), `is_solar`, `solar_pose`,
-  `open_solar_loaded`, `set_solar_tab`, `select_body`, `select_comet`,
-  solar branches in `reset_pose`/`orbit`/`wheel`, `close` clears solar state,
-  `readout_total_label` = `POINTS (SAMPLED)` for every kind (5a.2),
-  `label_chrome_blocked` solar chrome boxes.
+  `PLANETS`/`COMETS` tabs, bottom-left readout (FOCUS, CAMERA DIST u + `u =
+  scaled scene units (au log-compressed)` legend, EPOCH JD, `POINTS (SAMPLED)`,
+  `SCALE — NOT TO SCALE` + 5 scale lines), hints + `LABELS`, two-line credits
+  (`Solar System Scope (CC BY 4.0) · KyleGough solar-system` / `JPL SBDB ·
+  JPL SSD planetary data`). Wave 5b.1: selected body/comet keeps the list
+  visible above its detail panel with the selected row highlighted (accent fill
+  + border + chevron), rows have a stronger hover, `sd_row` key column 104 px,
+  credit 10 px high-contrast, readout unit legend. Uses the shared label
+  overlay; labels for a focused body are suppressed.
+- `views.blood`: `VIEW_KIND_SOLAR = 2`, `solar_*` copy/scale constants (Wave
+  5b.1 subtitle names Pluto (dwarf planet) and both belts; `SOLAR_CREDIT` +
+  `SOLAR_CREDIT_2`), `ViewState` solar fields (`tab`, `body`, `comet_des`,
+  `solar_jd`, target `tx/ty/tz`, cached `solar`/`solar_comets`), `is_solar`,
+  `solar_pose`, `open_solar_loaded`, `set_solar_tab`, `select_body`,
+  `select_comet`, solar branches in `reset_pose`/`orbit`/`wheel`, `close`
+  clears solar state, `readout_total_label` = `POINTS (SAMPLED)` for every
+  kind (5a.2), `label_chrome_blocked` solar chrome boxes.
 - `view_gpu.blood`: `ViewGpu.solar_scene`, `pump(..., gpu_dir: str)` (needs
   `std.sys.Fs`, `imaging.ImageIO`): decodes + bakes + uploads Solar lazily on
-  first open (`solar_scene_key = "s"`), renders via `sky.gpu.draw_solar`,
-  frees the other scene kind on switch/close, skips the focused body's label.
-- `views_draw.blood` (5a.2): anchor markers now dark halo 10.8 px + light
+  first open (`solar_scene_key = "s"`) and caches it by `built_key` (Wave 5b.1
+  fix: the old check required `gpu.scene`, so solar rebuilt decode+bake+upload
+  on every revision), renders via `sky.gpu.draw_solar`, frees the other scene
+  kind on switch/close, recomputes solar labels from the active tab every
+  frame, promotes and highlights (`hi`) the selected comet's label, and
+  suppresses a focused body's own label. `layout_labels` (Wave 5b.1): solar
+  labels try 10 candidate pill offsets (`solar_label_candidate`,
+  `solar_label_slot` alternating left/right and up/down), avoid all anchors,
+  and always place a highlighted selected-comet pill; non-solar views keep the
+  original two-position layout byte-for-byte.
+- `views_draw.blood` (5a.2/5b.1): anchor markers dark halo 10.8 px + light
   keyline ring 8.4 px + dark gap 6.4 px + light dot 4.2 px (Sun: dark halo +
-  warm ring + dark centre); 6-step leaders; pill offset 14 px right / 38 px up
-  (left flip near panel) so Nucleus / Galactic Centre read clear of the core;
-  info panel typography 10.6/9.8/8.8 key/value/source, notes 11.4, sources
-  10.2–10.4.
-- Tests/evidence: `tests/solar_tests.blood`, `tests/fixtures/phase8/NOTES.md`,
-  `BENCH-VIEWS.md`.
+  warm ring + dark centre; selected comet: extra 14 px accent halo); 6-step
+  leaders to the nearest pill edge; solar pills use the `layout_labels`
+  `px/py` positions; info panel typography 10.6–10.8/9.8/9.6 key/value/source,
+  notes 11.4, credit 10.0 px `sd_text_dim`.
+- Tests/evidence: `tests/solar_tests.blood`,
+  `tests/fixtures/phase8/NOTES.md`, `BENCH-VIEWS.md`.

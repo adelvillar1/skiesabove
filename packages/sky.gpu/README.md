@@ -131,8 +131,9 @@ with `ffi.symbols: ["gpu3d_*"]`.
   `solar_overview_pose` (web eye dir, dist ×1.15), `solar_outer_pose`,
   `solar_focus_pose`, `solar_orbit_apply`/`solar_wheel_apply`, `solar_camera`
   (45° fov, lens-shift 215 px right so the scene clears the 356 px panel),
-  `solar_label_worlds` (10 bodies / 20 on comets), `hex_rgb`/`srgb_linear`/
-  `hex_linear`, `radial_u`, `Trng`.
+  `solar_label_worlds` (10 bodies / 10 comet short names on the comets
+  tab), `hex_rgb`/`srgb_linear`/`hex_linear`, `radial_u`, `Trng`; Kuiper
+  belt points 1.2× size / 1.6× colour / 1.4× alpha (`SOLAR_KUIPER_*`).
 - `src/solar_bake.blood`: `GridCache`/`grid_build`/`noise2`/`fbm` (mulberry32
   grid), `SurfaceRng`, `make_surface` (rock/pluto/mars/venus/gas/sun kinds +
   craters/bump), `make_clouds` (640×320), `make_sun_texture` (1024×512),
@@ -142,16 +143,35 @@ with `ffi.symbols: ["gpu3d_*"]`.
   by `alpha^(1/2.2)` for gpu3d Screen quads.
 - `src/solar_scene.blood`: `sphere_mesh(sw,sh)` (three.js topology),
   `ring_mesh(inner,outer,seg)`, `ribbon_append` (4-sided dashed ribbons),
+  `prefilter_box`, `prefilter_ring_x`, `prefilter_blur3`, `build_sky_backdrop`,
+  `build_earth_night_lights`, `build_cloud_shadow`, `build_ring_tinted`,
   `load_solar_images(gpu_dir, model)` (decode 17 committed maps + bake in-use
   surfaces), `upload_solar(ctx, model, comets, images, jd) -> SolarHandles`
   (sphere, ring, dome, 4 orbit LOD meshes, 4×10 comet LOD meshes, 27 textures,
-  stars/belts/markers/halos point clouds), `draw_solar(rt, sc, model, pose, jd,
-  tab, selected_des)` (sky dome → orbits → comet paths → additive points →
-  Sun Screen halos → Sun emissive sphere → Saturn ring → lit planets/Earth
-  clouds/shadow/high/atmo → moons; Earth night lights ×1.3; day-gated rim
-  halo; halos skipped when a focused body occludes the Sun), `free_solar`.
+  stars/belts + 10 per-comet marker/halo point clouds), `draw_solar(rt, sc,
+  model, pose, jd, tab, selected_des)` (prefiltered sky dome gain 7 →
+  orbits → comet paths (open e≥1 gap ×1.7) → additive points (stars size
+  scale 0.62/fade 0.78) → comet halos/markers (+ selected comet enlarged) →
+  Sun Screen halos → Sun emissive sphere → lit planets (Saturn globe then
+  its alpha ring, drawn after the globe so the near half passes in front and
+  the far half is occluded) / Earth clouds/shadow/high/atmo → moons; Earth
+  night lights use the gated 256×128 city mask; day-gated rim halo; halos
+  skipped when a focused body occludes the Sun), `free_solar`.
+- Wave 5b.1 polish constants/behaviour: sky dome is `build_sky_backdrop`
+  (raw 2048×1024 JPEG box-averaged 8× + 3×3 blur → 256×128; removes the
+  ~27 px JPEG-macroblock mosaic), `SOLAR_SKY_GAIN 7.0`, `SOLAR_STAR_SIZE_SCALE
+  0.62`, `SOLAR_STAR_FADE 0.78`, `SOLAR_RING_TINT_SCALE 0.60`,
+  `SOLAR_RING_OPACITY 0.80`, `SOLAR_NIGHT_STRENGTH 1.15`,
+  `SOLAR_CLOUDS_OPACITY_SCALE 1.06`, `SOLAR_OPEN_COMET_GAP_SCALE 1.7`,
+  `solar_earth_ambient() = [0.032,0.040,0.055]`, `solar_earth_sun_color() =
+  [1.50,1.36,1.10]`; albedo/cloud maps prefiltered 4× at upload (512×256),
+  ring strip 8× radially, night map gated to city lights; Earth atmo ring
+  narrower and bluer (`earth_atmo_texture` w 0.036, peak 0.30).
 - Limits: gpu3d v0.2 has no custom shaders/bloom/ACES/mipmaps/normal maps/
-  lines and points have no depth test; Earth data maps (`earth_normal`,
-  `earth_rough`, `earth_clouds_bump`) are uploaded but unused; orbits use
-  4 distance-LOD ribbons instead of 1 px lines; T=0 snapshot.
+  lines and points have no depth test; gpu3d ties depth write to depth test
+  so the Saturn ring writes depth after the globe; ring/planet shadows and
+  terminator-gated night lights are not possible without custom shaders;
+  Earth data maps (`earth_normal`, `earth_rough`, `earth_clouds_bump`) are
+  uploaded but unused; orbits use 4 distance-LOD ribbons instead of 1 px
+  lines; T=0 snapshot.
 - Tests: `tests/solar_tests.blood`; evidence: `tests/fixtures/phase8/NOTES.md`.
