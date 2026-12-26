@@ -1,5 +1,8 @@
 # BENCH — Phase 6d sky frame CPU build (day / dusk / night)
 
+Wave 5a GPU view-card benchmark (Galaxy Atlas + Milky Way at 1098×828,
+200k–321k points) lives in `BENCH-VIEWS.md`.
+
 Measured 2026-12-25 on the app repo (`~/Projects/skiesabove-blood`) in a fresh
 rsync copy (`--exclude .blood --exclude .git`) built from the committed tree.
 

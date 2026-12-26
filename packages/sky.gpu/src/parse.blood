@@ -1,0 +1,613 @@
+/// JSON parsers for `data/gpu/galaxies.json` and `data/gpu/milkyway_model.json`.
+/// Pure: takes the file text, uses `std.json.Cursor`, decodes display HTML
+/// entities. Field names and defaults follow the committed generated files.
+namespace sky.gpu
+
+priv fn of64(c: std.json.Cursor, key: str, d: f64) -> f64 fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(x) => x.as_f64()?,
+        .None => d
+    }
+}
+
+priv fn ou64(c: std.json.Cursor, key: str, d: u64) -> u64 fails { std.json.Bad } {
+    match c.opt_field(key)? {
+        .Some(x) => x.as_u64()?,
+        .None => d
+    }
+}
+
+priv fn req_f64(c: std.json.Cursor, key: str) -> f64 fails { std.json.Bad } {
+    c.field(key)?.as_f64()?
+}
+priv fn req_u64(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    c.field(key)?.as_u64()?
+}
+priv fn req_str(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    c.field(key)?.as_str()?
+}
+
+priv fn arr2_f64(cur: std.json.Cursor) -> [f64; 2] fails { std.json.Bad } {
+    [cur.index(0)?.as_f64()?, cur.index(1)?.as_f64()?]
+}
+priv fn arr3_f64(cur: std.json.Cursor) -> [f64; 3] fails { std.json.Bad } {
+    [cur.index(0)?.as_f64()?, cur.index(1)?.as_f64()?, cur.index(2)?.as_f64()?]
+}
+priv fn arr4_f64(cur: std.json.Cursor) -> [f64; 4] fails { std.json.Bad } {
+    [cur.index(0)?.as_f64()?, cur.index(1)?.as_f64()?, cur.index(2)?.as_f64()?, cur.index(3)?.as_f64()?]
+}
+
+priv fn parse_colors(c: std.json.Cursor) -> ColorsSpec fails { std.json.Bad } {
+    // colors keys: old, [bar], arm, hii, dust (Milky Way adds bar)
+    let old = arr3_f64(c.field("old")?)?
+    let arm = c.field("arm")?
+    let hii = c.field("hii")?
+    let dust = c.field("dust")?
+    let bar = match c.opt_field("bar")? {
+        .Some(b) => arr3_f64(b)?,
+        .None => [old[0], old[1], old[2]]
+    }
+    ColorsSpec {
+        old: old,
+        bar: bar,
+        arm: arr3_f64(arm)?,
+        hii: arr3_f64(hii)?,
+        dust: arr3_f64(dust)?
+    }
+}
+
+priv fn parse_dust(c: std.json.Cursor) -> DustSpec fails { std.json.Bad } {
+    let ring_r: Option<f64> = match c.opt_field("ringR")? {
+        .Some(x) => .Some(x.as_f64()?),
+        .None => .None
+    }
+    let ring_frac: Option<f64> = match c.opt_field("ringFrac")? {
+        .Some(x) => .Some(x.as_f64()?),
+        .None => .None
+    }
+    let patch: Option<f64> = match c.opt_field("patch")? {
+        .Some(x) => .Some(x.as_f64()?),
+        .None => .None
+    }
+    let disc: Option<f64> = match c.opt_field("disc")? {
+        .Some(x) => .Some(x.as_f64()?),
+        .None => .None
+    }
+    let disc_scale: Option<f64> = match c.opt_field("discScale")? {
+        .Some(x) => .Some(x.as_f64()?),
+        .None => .None
+    }
+    let disc_frac: Option<f64> = match c.opt_field("discFrac")? {
+        .Some(x) => .Some(x.as_f64()?),
+        .None => .None
+    }
+    let disc_z: Option<f64> = match c.opt_field("discZ")? {
+        .Some(x) => .Some(x.as_f64()?),
+        .None => .None
+    }
+    DustSpec {
+        arm: of64(c, "arm", 0.5)?,
+        offset: of64(c, "offset", 0.14)?,
+        ring_r: ring_r,
+        ring_w: of64(c, "ringW", 0.3)?,
+        ring_s: of64(c, "ringS", 0.0)?,
+        ring_frac: ring_frac,
+        nuc: of64(c, "nuc", 0.12)?,
+        patch: patch,
+        disc: disc,
+        disc_scale: disc_scale,
+        disc_frac: disc_frac,
+        disc_z: disc_z
+    }
+}
+
+priv fn parse_bake(c: std.json.Cursor) -> BakeSpec fails { std.json.Bad } {
+    let be: Option<f64> = match c.opt_field("barEmit")? {
+        .Some(x) => .Some(x.as_f64()?),
+        .None => .None
+    }
+    BakeSpec {
+        bulge_r: arr2_f64(c.field("bulgeR")?)?,
+        bulge_exp: of64(c, "bulgeExp", 1.35)?,
+        bulge_slope: of64(c, "bulgeSlope", 1.05)?,
+        disc: arr4_f64(c.field("disc")?)?,
+        edge: arr2_f64(c.field("edge")?)?,
+        bulge_emit: of64(c, "bulgeEmit", 0.2)?,
+        core_emit: of64(c, "coreEmit", 0.012)?,
+        disc_emit: of64(c, "discEmit", 0.5)?,
+        arm_emit: of64(c, "armEmit", 0.5)?,
+        hii_emit: of64(c, "hiiEmit", 0.4)?,
+        clump_mix: of64(c, "clumpMix", 0.5)?,
+        arm_mod: of64(c, "armMod", 1.1)?,
+        bar_emit: be,
+        bulge_clump: of64(c, "bulgeClump", 0.0)?
+    }
+}
+
+priv fn parse_arms(mut cur: std.json.Cursor) -> Vec<ArmSpec> fails { std.json.Bad } {
+    let out = Vec.with_capacity<ArmSpec>(4)
+    while true {
+        let nxt = cur.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(a) {
+            let name = match a.opt_field("name")? {
+                .Some(x) => html_decode(x.as_str()?),
+                .None => "".clone()
+            }
+            out.push(ArmSpec {
+                a_deg: a.field("a")?.as_f64()?,
+                amp: a.field("amp")?.as_f64()?,
+                start: of64(a, "start", 1.0)?,
+                name: name
+            })
+        }
+    }
+    out
+}
+
+priv fn parse_labels(mut cur: std.json.Cursor) -> Vec<LabelDef> fails { std.json.Bad } {
+    let out = Vec.with_capacity<LabelDef>(8)
+    while true {
+        let nxt = cur.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(l) {
+            // Galaxy label shape: { name, p: [x,y,z] }.
+            // Milky Way label shape: { id, name, r, th, h, cls?, pri }.
+            match l.opt_field("p")? {
+                .Some(pcur) => {
+                    out.push(LabelDef {
+                        id: "".clone(),
+                        name: html_decode(req_str(l, "name")?),
+                        p: arr3_f64(pcur)?,
+                        r: 0.0,
+                        th: 0.0,
+                        h: 0.0,
+                        cls: "".clone(),
+                        pri: 0u32
+                    })
+                }
+                .None => {
+                    let cls = match l.opt_field("cls")? {
+                        .Some(x) => x.as_str()?,
+                        .None => "".clone()
+                    }
+                    out.push(LabelDef {
+                        id: req_str(l, "id")?,
+                        name: html_decode(req_str(l, "name")?),
+                        p: [0.0, 0.0, 0.0],
+                        r: req_f64(l, "r")?,
+                        th: req_f64(l, "th")?,
+                        h: req_f64(l, "h")?,
+                        cls: cls,
+                        pri: of64(l, "pri", 0.0)?.to_u32()
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_galaxy_model(c: std.json.Cursor) -> GalaxyModel fails { std.json.Bad } {
+    let counts_c = c.field("counts")?
+    let counts = Counts {
+        bulge: ou64(counts_c, "bulge", 0u64)?,
+        bar: ou64(counts_c, "bar", 0u64)?,
+        thin: ou64(counts_c, "thin", 0u64)?,
+        thick: ou64(counts_c, "thick", 0u64)?,
+        halo: ou64(counts_c, "halo", 0u64)?,
+        young: ou64(counts_c, "young", 0u64)?,
+        open: ou64(counts_c, "open", 0u64)?,
+        glob: ou64(counts_c, "glob", 0u64)?,
+        hii: ou64(counts_c, "hii", 0u64)?,
+        dust: ou64(counts_c, "dust", 0u64)?,
+        companion: ou64(counts_c, "companion", 0u64)?
+    }
+    let bc = c.field("bulge")?
+    let bulge = BulgeSpec {
+        scale: arr3_f64(bc.field("scale")?)?,
+        max: req_f64(bc, "max")?,
+        x: of64(bc, "x", 0.0)?,
+        temp: arr2_f64(bc.field("temp")?)?
+    }
+    let bar: Option<BarSpec> = match c.opt_field("bar")? {
+        .Some(b) => .Some(BarSpec {
+            r: req_f64(b, "R")?,
+            width: req_f64(b, "width")?,
+            height: of64(b, "height", 0.4)?,
+            strength: of64(b, "strength", 1.0)?,
+            angle_deg: of64(b, "angle", 0.0)?,
+            dust_strength: of64(b, "dustStrength", 0.0)?,
+            dust_width: of64(b, "dustWidth", 0.14)?
+        }),
+        .None => .None
+    }
+    let tc = c.field("thin")?
+    let thin = RadialSpec { hr: req_f64(tc, "HR")?, hz: req_f64(tc, "HZ")? }
+    let kc = c.field("thick")?
+    let thick = RadialSpec { hr: req_f64(kc, "HR")?, hz: req_f64(kc, "HZ")? }
+    let hc = c.field("halo")?
+    let halo = HaloSpec { r: req_f64(hc, "R")?, q: of64(hc, "q", 0.75)? }
+    let dust = parse_dust(c.field("dust")?)?
+    let bake = parse_bake(c.field("bake")?)?
+    let colors = parse_colors(c.field("colors")?)?
+    let look_c = c.field("look")?
+    let thin_op = 0.10
+    let thick_op = 0.18
+    let halo_op = 0.12
+    let young_op = 0.62
+    let open_op = 0.55
+    let glob_op = 0.30
+    match look_c.opt_field("opacity")? {
+        .Some(op) => {
+            thin_op = of64(op, "thin", thin_op)?
+            thick_op = of64(op, "thick", thick_op)?
+            halo_op = of64(op, "halo", halo_op)?
+            young_op = of64(op, "young", young_op)?
+            open_op = of64(op, "open", open_op)?
+            glob_op = of64(op, "glob", glob_op)?
+        }
+        .None => ()
+    }
+    let look = LookSpec {
+        exposure: of64(look_c, "exposure", 0.58)?,
+        glow: of64(look_c, "glow", 0.85)?,
+        veil: of64(look_c, "veil", 1.0)?,
+        sat: of64(look_c, "sat", 0.22)?,
+        spheroid: of64(look_c, "spheroid", 0.04)?,
+        spheroid_size: of64(look_c, "spheroidSize", 3.5)?,
+        bulge_opacity: of64(look_c, "bulgeOpacity", 0.032)?,
+        hii_scale: of64(look_c, "hiiScale", 1.0)?,
+        hii_opacity: of64(look_c, "hiiOpacity", 1.0)?,
+        bar_opacity: of64(look_c, "barOpacity", 0.055)?,
+        thin_opacity: thin_op,
+        thick_opacity: thick_op,
+        halo_opacity: halo_op,
+        young_opacity: young_op,
+        open_opacity: open_op,
+        glob_opacity: glob_op,
+        glow_size: 44.0,
+        bulge_glow_size: 3.6,
+        dust_arm: 1.32,
+        dust_bar: 0.72,
+        dust_nuc: 0.18,
+        dust_patch: 0.16,
+        dust_gap: 0.38,
+        bake_bulge: 0.16,
+        bake_core: 0.008,
+        bake_bar: 0.42,
+        bake_disc: 0.42,
+        bake_arm: 0.98,
+        bake_hii: 0.75,
+        c_bar: [1.0, 0.62, 0.32]
+    }
+    let vc = c.field("views")?
+    let views = ViewsSpec { dist: req_f64(vc, "dist")?, close_factor: of64(vc, "closeFactor", 0.55)? }
+    let acur = c.field("arms")?
+    let arms = parse_arms(mut acur)?
+    let lcur = c.field("labels")?
+    let labels = parse_labels(mut lcur)?
+    let companion: Option<CompanionSpec> = match c.opt_field("companion")? {
+        .Some(cc) => .Some(CompanionSpec {
+            x: req_f64(cc, "x")?,
+            z: req_f64(cc, "z")?,
+            r: req_f64(cc, "r")?,
+            n: req_u64(cc, "n")?,
+            halo: of64(cc, "halo", 0.8)?
+        }),
+        .None => .None
+    }
+    GalaxyModel {
+        seed: req_u64(c, "seed")?,
+        rmax: req_f64(c, "Rmax")?,
+        inclination: req_f64(c, "inclination")?,
+        pa: req_f64(c, "pa")?,
+        omega_p: of64(c, "omegaP", 25.0)?,
+        counts: counts,
+        bulge: bulge,
+        bar: bar,
+        thin: thin,
+        thick: thick,
+        halo: halo,
+        lopsided: of64(c, "lopsided", 0.0)?,
+        lopsided_phi: of64(c, "lopsidedPhi", 0.8)?,
+        arm_start: req_f64(c, "armStart")?,
+        arm_pitch: req_f64(c, "armPitch")?,
+        arm_sigma: req_f64(c, "armSigma")?,
+        arm_sigma_y: req_f64(c, "armSigmaY")?,
+        arm_in: arr2_f64(c.field("armIn")?)?,
+        arm_out: arr2_f64(c.field("armOut")?)?,
+        arms: arms,
+        dust: dust,
+        bake: bake,
+        colors: colors,
+        look: look,
+        views: views,
+        labels: labels,
+        companion: companion
+    }
+}
+
+/// Parse the committed `galaxies.json` (10 records + `order`).
+pub fn parse_galaxies_json(text: str) -> GalaxyCatalog fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let order = Vec.with_capacity<str>(10)
+    let ocur = root.field("order")?
+    while true {
+        let nxt = ocur.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(x) { order.push(x.as_str()?) }
+    }
+    let sampled_points = Vec.with_capacity<u64>(10)
+    let spc = root.field("sampled_points")?
+    let oi = 0u64
+    while oi < order.len() {
+        sampled_points.push(spc.field(order[oi])?.as_u64()?)
+        oi += 1u64
+    }
+    let records = Vec.with_capacity<GalaxyRecord>(10)
+    let gcur = root.field("galaxies")?
+    while true {
+        let nxt = gcur.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(entry) {
+            let name = html_decode(req_str(entry, "name")?)
+            let short = match entry.opt_field("short")? {
+                .Some(x) => html_decode(x.as_str()?),
+                .None => name.clone()
+            }
+            let measured = Vec.with_capacity<MeasuredRow>(8)
+            let mcur = entry.field("measured")?
+            while true {
+                let mn = mcur.next_elem()?
+                if mn is .None { break }
+                if mn is .Some(row) {
+                    measured.push(MeasuredRow {
+                        k: html_decode(req_str(row, "k")?),
+                        v: html_decode(req_str(row, "v")?),
+                        src: html_decode(req_str(row, "src")?)
+                    })
+                }
+            }
+            let adopted = Vec.with_capacity<AdoptedRow>(6)
+            let acur = entry.field("adopted")?
+            while true {
+                let an = acur.next_elem()?
+                if an is .None { break }
+                if an is .Some(row) {
+                    adopted.push(AdoptedRow {
+                        label: html_decode(row.index(0)?.as_str()?),
+                        value: html_decode(row.index(1)?.as_str()?),
+                        tag: html_decode(row.index(2)?.as_str()?)
+                    })
+                }
+            }
+            let sources = Vec.with_capacity<str>(4)
+            let scur = entry.field("sources")?
+            while true {
+                let sn = scur.next_elem()?
+                if sn is .None { break }
+                if sn is .Some(s) { sources.push(html_decode(s.as_str()?)) }
+            }
+            records.push(GalaxyRecord {
+                id: req_str(entry, "id")?,
+                name: name,
+                short: short,
+                designation: html_decode(req_str(entry, "designation")?),
+                constellation: html_decode(req_str(entry, "constellation")?),
+                eyebrow: html_decode(req_str(entry, "eyebrow")?),
+                title: html_decode(req_str(entry, "title")?),
+                measured: measured,
+                sources: sources,
+                adopted: adopted,
+                note: html_decode(req_str(entry, "note")?),
+                model: parse_galaxy_model(entry.field("model")?)?
+            })
+        }
+    }
+    GalaxyCatalog { order: order, sampled_points: sampled_points, records: records }
+}
+
+/// Look up a galaxy record by id.
+pub fn GalaxyCatalog.find(cat: GalaxyCatalog, id: str) -> Option<GalaxyRecord> {
+    for r in cat.records {
+        if r.id == id { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// Index of a galaxy id in `order`, or `.None`.
+pub fn GalaxyCatalog.index_of(cat: GalaxyCatalog, id: str) -> Option<u64> {
+    let i = 0u64
+    while i < cat.order.len() {
+        if cat.order[i] == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parse `milkyway_model.json`.
+pub fn parse_milkyway_json(text: str) -> MilkyModel fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let cc = root.field("counts")?
+    let counts = Counts {
+        bulge: req_u64(cc, "bulge")?,
+        bar: req_u64(cc, "bar")?,
+        thin: req_u64(cc, "thin")?,
+        thick: req_u64(cc, "thick")?,
+        halo: req_u64(cc, "halo")?,
+        young: req_u64(cc, "young")?,
+        open: req_u64(cc, "open")?,
+        glob: req_u64(cc, "glob")?,
+        hii: req_u64(cc, "hii")?,
+        dust: req_u64(cc, "dust")?,
+        companion: 0u64
+    }
+    let pc = root.field("params")?
+    let params = MilkyParams {
+        r0: req_f64(pc, "R0")?,
+        v_flat: req_f64(pc, "vFlat")?,
+        r_core: req_f64(pc, "rCore")?,
+        omega_p: req_f64(pc, "omegaP")?,
+        bar_angle: req_f64(pc, "barAngle")?,
+        bar_half: req_f64(pc, "barHalf")?,
+        bar_scale: req_f64(pc, "barScale")?,
+        bar_width: req_f64(pc, "barWidth")?,
+        bar_height: req_f64(pc, "barHeight")?,
+        bulge_scale: arr3_f64(pc.field("bulgeScale")?)?,
+        bulge_max: req_f64(pc, "bulgeMax")?,
+        thin_hr: req_f64(pc, "thinHR")?,
+        thin_hz: req_f64(pc, "thinHZ")?,
+        thick_hr: req_f64(pc, "thickHR")?,
+        thick_hz: req_f64(pc, "thickHZ")?,
+        arm_pitch: req_f64(pc, "armPitch")?,
+        arm_sigma: req_f64(pc, "armSigma")?,
+        arm_sigma_y: req_f64(pc, "armSigmaY")?,
+        r_bar: req_f64(pc, "rBar")?,
+        sun_theta: req_f64(pc, "sunTheta")?,
+        sun_h: req_f64(pc, "sunH")?,
+        rmax: req_f64(pc, "Rmax")?,
+        halo_r: req_f64(pc, "haloR")?,
+        k: req_f64(pc, "K")?
+    }
+    let arms_cur = root.field("arms")?
+    let arms = parse_arms(mut arms_cur)?
+    let lc = root.field("look")?
+    let colors = parse_colors(lc.field("colors")?)?
+    let c_bar = [colors.bar[0], colors.bar[1], colors.bar[2]]
+    let bkc = lc.field("bake")?
+    let dkc = lc.field("dust")?
+    let dust = DustSpec {
+        arm: req_f64(dkc, "arm")?,
+        offset: 0.14,
+        ring_r: .None,
+        ring_w: 0.3,
+        ring_s: 0.0,
+        ring_frac: .None,
+        nuc: req_f64(dkc, "nuc")?,
+        patch: .Some(req_f64(dkc, "patch")?),
+        disc: .None,
+        disc_scale: .None,
+        disc_frac: .None,
+        disc_z: .None
+    }
+    let bake = BakeSpec {
+        bulge_r: [1.90, 0.68],
+        bulge_exp: 1.45,
+        bulge_slope: 1.15,
+        disc: [2.6, 0.46, 6.2, 0.12],
+        edge: [12.5, 17.5],
+        bulge_emit: req_f64(bkc, "bulge")?,
+        core_emit: req_f64(bkc, "core")?,
+        disc_emit: req_f64(bkc, "disc")?,
+        arm_emit: req_f64(bkc, "arm")?,
+        hii_emit: req_f64(bkc, "hii")?,
+        clump_mix: 0.55,
+        arm_mod: 1.20,
+        bar_emit: .Some(req_f64(bkc, "bar")?),
+        bulge_clump: 0.0
+    }
+    let oc = lc.field("opacity")?
+    let look = LookSpec {
+        exposure: req_f64(lc, "exposure")?,
+        glow: req_f64(lc, "glow")?,
+        veil: req_f64(lc, "veil")?,
+        sat: 0.22,
+        spheroid: req_f64(lc, "spheroid")?,
+        spheroid_size: req_f64(lc, "spheroidSize")?,
+        bulge_opacity: of64(oc, "bulge", 0.02)?,
+        hii_scale: req_f64(lc, "hiiScale")?,
+        hii_opacity: req_f64(lc, "hiiOpacity")?,
+        bar_opacity: of64(oc, "bar", 0.034)?,
+        thin_opacity: req_f64(oc, "thin")?,
+        thick_opacity: req_f64(oc, "thick")?,
+        halo_opacity: req_f64(oc, "halo")?,
+        young_opacity: req_f64(oc, "young")?,
+        open_opacity: req_f64(oc, "open")?,
+        glob_opacity: req_f64(oc, "glob")?,
+        glow_size: 44.0,
+        bulge_glow_size: req_f64(lc, "bulgeGlowSize")?,
+        dust_arm: req_f64(dkc, "arm")?,
+        dust_bar: req_f64(dkc, "bar")?,
+        dust_nuc: req_f64(dkc, "nuc")?,
+        dust_patch: req_f64(dkc, "patch")?,
+        dust_gap: req_f64(dkc, "gap")?,
+        bake_bulge: req_f64(bkc, "bulge")?,
+        bake_core: req_f64(bkc, "core")?,
+        bake_bar: req_f64(bkc, "bar")?,
+        bake_disc: req_f64(bkc, "disc")?,
+        bake_arm: req_f64(bkc, "arm")?,
+        bake_hii: req_f64(bkc, "hii")?,
+        c_bar: c_bar
+    }
+    let milky_look = MilkyLook {
+        exposure: look.exposure,
+        glow: look.glow,
+        veil: look.veil,
+        bulge_glow: req_f64(lc, "bulgeGlow")?,
+        bulge_glow_size: req_f64(lc, "bulgeGlowSize")?,
+        spheroid: req_f64(lc, "spheroid")?,
+        spheroid_size: req_f64(lc, "spheroidSize")?,
+        hii_scale: req_f64(lc, "hiiScale")?,
+        hii_opacity: req_f64(lc, "hiiOpacity")?,
+        c_bar: c_bar,
+        colors: colors,
+        bake: bake,
+        dust: dust,
+        look: look
+    }
+    let views = Vec.with_capacity<MilkyView>(4)
+    let vc = root.field("views")?
+    let bcur = root.field("view_buttons")?
+    while true {
+        let nxt = bcur.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(btn) {
+            let id = req_str(btn, "id")?
+            let label = html_decode(req_str(btn, "label")?)
+            let vw = vc.field(id)?
+            views.push(MilkyView {
+                name: id,
+                label: label,
+                p: arr3_f64(vw.field("p")?)?,
+                t: arr3_f64(vw.field("t")?)?
+            })
+        }
+    }
+    let lab_cur = root.field("labels")?
+    let labels = parse_labels(mut lab_cur)?
+    let rows = Vec.with_capacity<ParamRow>(12)
+    let rcur = root.field("param_rows")?
+    while true {
+        let nxt = rcur.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(row) {
+            rows.push(ParamRow {
+                k: html_decode(row.index(0)?.as_str()?),
+                v: html_decode(row.index(1)?.as_str()?),
+                src: html_decode(row.index(2)?.as_str()?)
+            })
+        }
+    }
+    let sources = Vec.with_capacity<str>(7)
+    let scur = root.field("sources")?
+    while true {
+        let nxt = scur.next_elem()?
+        if nxt is .None { break }
+        if nxt is .Some(s) { sources.push(html_decode(s.as_str()?)) }
+    }
+    MilkyModel {
+        seed: req_u64(root, "seed")?,
+        counts: counts,
+        counts_total: req_u64(root, "counts_total")?,
+        params: params,
+        arms: arms,
+        look: milky_look,
+        views: views,
+        labels: labels,
+        param_rows: rows,
+        sources: sources
+    }
+}

@@ -100,7 +100,14 @@ pub struct AppState {
     pub clock_zone: str,
     pub clock_jd_sec: i64,
     pub clock_value: Option<sky.hud.LocalClock>,
-    pub clock_valid: bool
+    pub clock_valid: bool,
+    /// Wave 5a view card state (Galaxy Atlas / Milky Way modal, closed by default).
+    pub views: sky.views.ViewState,
+    /// Wave 5a GPU handles/timings for the view card (owned by app state so the
+    /// runner flush and QA paths pump into the same target).
+    pub view_gpu: sky.views.ViewGpu,
+    /// Root directory of `data/gpu` (set once in `prepare_app`).
+    pub gpu_dir: str
 }
 
 /// Runtime data configuration (store/cache root, optional fixtures dir, and
@@ -155,7 +162,10 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         clock_zone: "".clone(),
         clock_jd_sec: 0i64,
         clock_value: .None,
-        clock_valid: false
+        clock_valid: false,
+        views: sky.views.ViewState.closed(),
+        view_gpu: sky.views.ViewGpu.new(),
+        gpu_dir: "data/gpu".clone()
     }
 }
 
@@ -780,6 +790,9 @@ pub fn open_picker(mut app: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys
     if app.card.open {
         close_card(mut app)
     }
+    if app.views.open {
+        sky.views.ViewState.close(mut app.views)
+    }
     let saved = sky.data.load_saved_places_or_empty(app.cfg.store_dir.clone())
     let obs = app.state.observer.clone()
     let p = sky.hud.PickerState.open_for(obs)
@@ -1034,6 +1047,9 @@ pub fn open_card(mut app: AppState, move name: str) needs { std.sys.Fs, imaging.
     if app.picker.open {
         close_picker(mut app)
     }
+    if app.views.open {
+        sky.views.ViewState.close(mut app.views)
+    }
     if app.card.key.len() > 0u64 {
         app.card_release.push(app.card.key.clone())
     }
@@ -1121,6 +1137,127 @@ pub fn flush_card_uploads(mut app: AppState, mut window: ui.Window) -> bool need
     changed
 }
 
+// ---------------------------------------------------------------- Wave 5a views
+
+/// Root of the Wave 5a GPU view data (`SKY_GPU_DIR`, else `data/gpu` /
+/// `../data/gpu` relative to the cwd, else `data/gpu`).
+pub fn gpu_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var_non_empty("SKY_GPU_DIR") {
+        .Some(d) => d,
+        .None => {
+            if std.sys.Fs.exists("data/gpu".clone()) ?? false {
+                "data/gpu".clone()
+            } else if std.sys.Fs.exists("../data/gpu".clone()) ?? false {
+                "../data/gpu".clone()
+            } else {
+                "data/gpu".clone()
+            }
+        }
+    }
+}
+
+priv fn read_gpu_text(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(dir, name.clone())
+    let raw: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+    match raw {
+        .Some(b) => .Some(std.text.from_utf8_lossy(b.view_of())),
+        .None => .None
+    }
+}
+
+/// Open the Galaxy Atlas modal with the given galaxy id (default `m31` when
+/// empty/unknown). Parses `data/gpu/galaxies.json` lazily when the catalogue is
+/// not cached; one modal at a time (closes picker/card). On a read/parse
+/// failure the view stays closed and `views.error` records the reason.
+pub fn open_galaxy_view(mut app: AppState, id: str) needs { std.sys.Fs } {
+    if app.picker.open { close_picker(mut app) }
+    if app.card.open { close_card(mut app) }
+    app.hud.preset_open = false
+    let mut_vs = app.views.clone()
+    let choose = if id.len() > 0u64 { id.clone() } else { "m31".clone() }
+    match mut_vs.cat.clone() {
+        .Some(cat) => {
+            sky.views.open_galaxy_loaded(mut mut_vs, cat, choose)
+            app.views = mut_vs
+        }
+        .None => {
+            let text_opt = read_gpu_text(app.gpu_dir.clone(), "galaxies.json".clone())
+            match text_opt {
+                .Some(text) => {
+                    let cat_opt: Option<sky.gpu.GalaxyCatalog> = try {
+                        .Some(sky.gpu.parse_galaxies_json(text)?)
+                    } catch {
+                        _ => .None
+                    }
+                    match cat_opt {
+                        .Some(cat) => {
+                            sky.views.open_galaxy_loaded(mut mut_vs, cat, choose)
+                            app.views = mut_vs
+                        }
+                        .None => {
+                            app.views = sky.views.ViewState.closed()
+                            app.views.error = "galaxies.json could not be parsed".clone()
+                        }
+                    }
+                }
+                .None => {
+                    app.views = sky.views.ViewState.closed()
+                    app.views.error = "galaxies.json could not be read".clone()
+                }
+            }
+        }
+    }
+}
+
+/// Open the Milky Way modal; parses `data/gpu/milkyway_model.json` lazily when
+/// not cached. Closes picker/card first.
+pub fn open_milky_view(mut app: AppState) needs { std.sys.Fs } {
+    if app.picker.open { close_picker(mut app) }
+    if app.card.open { close_card(mut app) }
+    app.hud.preset_open = false
+    let mut_vs = app.views.clone()
+    match mut_vs.milky.clone() {
+        .Some(m) => {
+            sky.views.open_milky_loaded(mut mut_vs, m)
+            app.views = mut_vs
+        }
+        .None => {
+            let text_opt = read_gpu_text(app.gpu_dir.clone(), "milkyway_model.json".clone())
+            match text_opt {
+                .Some(text) => {
+                    let m_opt: Option<sky.gpu.MilkyModel> = try {
+                        .Some(sky.gpu.parse_milkyway_json(text)?)
+                    } catch {
+                        _ => .None
+                    }
+                    match m_opt {
+                        .Some(m) => {
+                            sky.views.open_milky_loaded(mut mut_vs, m)
+                            app.views = mut_vs
+                        }
+                        .None => {
+                            app.views = sky.views.ViewState.closed()
+                            app.views.error = "milkyway_model.json could not be parsed".clone()
+                        }
+                    }
+                }
+                .None => {
+                    app.views = sky.views.ViewState.closed()
+                    app.views.error = "milkyway_model.json could not be read".clone()
+                }
+            }
+        }
+    }
+}
+
+/// Pump the live GPU view pipeline into `window` (called from the interactive
+/// runner flush and before every QA/headless capture draw).
+pub fn pump_view(mut app: AppState, mut window: ui.Window) -> bool needs {
+    gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost
+} {
+    sky.views.pump(mut app.view_gpu, mut app.views, mut window)
+}
+
 /// HUD / interaction message update. Pure state transitions plus the Phase-3
 /// synchronous data loads (services `Fs`, `Clock`, `Process`) and the clock
 /// reads for NOW/Tick.
@@ -1170,7 +1307,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
         }
         .SnapHeading(h) => reduce_state(mut app, sky.model.Action.SnapHeading(h))
         .PanKey(dyaw, dpitch) => {
-            if !app.picker.open && !app.card.open {
+            if !app.picker.open && !app.card.open && !app.views.open {
                 reduce_state(mut app, sky.model.Action.PanLook(dyaw, dpitch))
             }
         }
@@ -1193,7 +1330,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
         }
         .PointerRelease => { app.drag_target = 0u8 }
         .SkyDown(x, y, t) => {
-            if !app.picker.open && !app.card.open {
+            if !app.picker.open && !app.card.open && !app.views.open {
                 app.drag_target = 1u8
                 app.sky_down_x = x
                 app.sky_down_y = y
@@ -1203,7 +1340,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             }
         }
         .SkyMove(x, y) => {
-            if app.drag_target == 1u8 && !app.picker.open && !app.card.open {
+            if app.drag_target == 1u8 && !app.picker.open && !app.card.open && !app.views.open {
                 let dx = (x - app.sky_last_x).to_f64()
                 let dy = (y - app.sky_last_y).to_f64()
                 app.sky_last_x = x
@@ -1213,7 +1350,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             }
         }
         .SkyUp(x, y, t) => {
-            if app.drag_target == 1u8 && !app.picker.open && !app.card.open {
+            if app.drag_target == 1u8 && !app.picker.open && !app.card.open && !app.views.open {
                 app.drag_target = 0u8
                 let travel_x = (x - app.sky_down_x).to_f64()
                 let travel_y = (y - app.sky_down_y).to_f64()
@@ -1226,12 +1363,12 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             }
         }
         .SkyCancel => {
-            if !app.picker.open && !app.card.open {
+            if !app.picker.open && !app.card.open && !app.views.open {
                 app.drag_target = 0u8
             }
         }
         .Wheel(dy) => {
-            if !app.picker.open && !app.card.open {
+            if !app.picker.open && !app.card.open && !app.views.open {
                 reduce_state(mut app, sky.model.Action.Zoom(dy.to_f64()))
             }
         }
@@ -1299,6 +1436,24 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
         }
         .OpenCard(name) => open_card(mut app, name)
         .CloseCard => close_card(mut app)
+        .OpenGalaxyAtlas => open_galaxy_view(mut app, "m31".clone())
+        .ViewGalaxy(id) => {
+            if app.views.open && app.views.is_galaxy() && app.views.cat is .Some(_) {
+                app.views.select_galaxy(id)
+            } else {
+                open_galaxy_view(mut app, id)
+            }
+        }
+        .ViewNextGalaxy => { if app.views.open && app.views.is_galaxy() { app.views.next_galaxy() } }
+        .OpenMilkyWay => open_milky_view(mut app)
+        .ViewPreset(n) => { if app.views.open { app.views.select_preset(n) } }
+        .ViewOrbit(dy, dp) => { if app.views.open { app.views.orbit(dy, dp) } }
+        .ViewWheel(dy) => { if app.views.open { app.views.wheel(dy) } }
+        .ViewSetLabels(on) => { if app.views.open { app.views.set_labels(on) } }
+        .ViewDown(x, y) => { if app.views.open { app.views.drag_begin(x, y) } }
+        .ViewMove(x, y) => { if app.views.open { app.views.drag_move(x, y) } }
+        .ViewUp => { if app.views.open { app.views.drag_end() } }
+        .CloseView => { app.views.close() }
         .NextEclipse => next_eclipse(mut app)
         .Tick => {
             let now = std.sys.Clock.now()

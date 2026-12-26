@@ -1,0 +1,387 @@
+/// CPU port of the web diffuse-light bake (`bakeFrag` in galaxies-engine.js
+/// and milky-way.html) into two RGBA8 sRGB textures: an opaque emission plane
+/// (background + ACES-compressed diffuse light) and the straight-alpha dust
+/// veil (transmittance-derived extinction). Pure: no GPU, no services.
+namespace sky.gpu
+
+/// Linear background matching the galaxy/milky backdrop tone (clear colour).
+pub fn bg_linear() -> [f64; 3] {
+    [0.0018, 0.0022, 0.0048]
+}
+
+/// ACES filmic fit (Narkowicz) used to approximate the web renderer's
+/// ACESFilmicToneMapping + exposure for the baked diffuse light.
+pub fn aces_tonemap(x: f64) -> f64 {
+    let a = x * (2.51 * x + 0.03)
+    let b = x * (2.43 * x + 0.59) + 0.14
+    clamp(a / b, 0.0, 1.0)
+}
+
+pub struct BakedTextures {
+    pub size: u32
+    /// RGBA8 sRGB, row-major (row 0 = v=0 = world Z -S side).
+    pub emission: Vec<u8>,
+    /// RGBA8 sRGB colour (linear 0.075,0.045,0.024) + straight alpha.
+    pub veil: Vec<u8>
+}
+
+// methods: see free functions below (Blood methods attach via `Type.name`).
+
+pub fn BakedTextures.emission_bytes(move b: BakedTextures) -> Vec<u8> { b.emission }
+pub fn BakedTextures.veil_bytes(move b: BakedTextures) -> Vec<u8> { b.veil }
+
+// ---------------------------------------------------------------- GLSL noise
+
+priv fn hash21(px: f64, py: f64) -> f64 {
+    let x0 = fract(px * 123.34)
+    let y0 = fract(py * 345.45)
+    let s = x0 * (x0 + 34.345) + y0 * (y0 + 34.345)
+    fract((x0 + s) * (y0 + s))
+}
+
+priv fn vnoise(px: f64, py: f64) -> f64 {
+    let ix = std.f64.floor(px)
+    let iy = std.f64.floor(py)
+    let mut_fx = fract(px)
+    let mut_fy = fract(py)
+    let fx = mut_fx * mut_fx * (3.0 - 2.0 * mut_fx)
+    let fy = mut_fy * mut_fy * (3.0 - 2.0 * mut_fy)
+    let a = hash21(ix, iy)
+    let b = hash21(ix + 1.0, iy)
+    let c = hash21(ix, iy + 1.0)
+    let d = hash21(ix + 1.0, iy + 1.0)
+    lerp(lerp(a, b, fx), lerp(c, d, fx), fy)
+}
+
+pub fn fbm4(px: f64, py: f64) -> f64 {
+    let mut_s = 0.0
+    let mut_a = 0.5
+    let mut_n = 0.0
+    let mut_x = px
+    let mut_y = py
+    let i = 0u64
+    while i < 4u64 {
+        mut_s += mut_a * vnoise(mut_x, mut_y)
+        mut_n += mut_a
+        mut_x = mut_x * 2.03 + 13.7
+        mut_y = mut_y * 2.03 + 7.1
+        mut_a *= 0.5
+        i += 1u64
+    }
+    mut_s / mut_n
+}
+
+pub fn fbm3(px: f64, py: f64) -> f64 {
+    let mut_s = 0.0
+    let mut_a = 0.5
+    let mut_n = 0.0
+    let mut_x = px
+    let mut_y = py
+    let i = 0u64
+    while i < 3u64 {
+        mut_s += mut_a * vnoise(mut_x, mut_y)
+        mut_n += mut_a
+        mut_x = mut_x * 2.07 + 5.3
+        mut_y = mut_y * 2.07 + 11.9
+        mut_a *= 0.5
+        i += 1u64
+    }
+    mut_s / mut_n
+}
+
+priv fn arm_ridge(th: f64, r: f64, a0: f64, r0: f64, sig: f64, tanp: f64) -> f64 {
+    let sweep = std.f64.ln(fmax(r, r0) / r0) / tanp
+    let d = glsl_mod(th - (a0 - sweep) + PI, TAU) - PI
+    std.f64.exp(-(d * d) / (2.0 * sig * sig))
+}
+
+priv fn pack_pixel(mut out: Vec<u8>, r: f64, g: f64, b: f64, a: f64) {
+    let lv: [f64; 3] = [r, g, b]
+    let k = 0u64
+    while k < 3u64 {
+        out.push(gpu3d.srgb8_from_linear(clamp(lv[k], 0.0, 1.0).to_f32()))
+        k += 1u64
+    }
+    out.push(clamp(a * 255.0 + 0.5, 0.0, 255.0).to_u8())
+}
+
+priv fn emit_pixel(mut out: Vec<u8>, lin: [f64; 3], bg: [f64; 3]) {
+    out.push(gpu3d.srgb8_from_linear(clamp(bg[0] + lin[0], 0.0, 1.0).to_f32()))
+    out.push(gpu3d.srgb8_from_linear(clamp(bg[1] + lin[1], 0.0, 1.0).to_f32()))
+    out.push(gpu3d.srgb8_from_linear(clamp(bg[2] + lin[2], 0.0, 1.0).to_f32()))
+    out.push(255u8)
+}
+
+priv fn veil_pixel(mut out: Vec<u8>, ext: f64, strength: f64) {
+    let a = clamp(ext * strength, 0.0, 0.90)
+    // linear colour (0.075, 0.045, 0.024) stored sRGB for gpu3d sampling
+    out.push(gpu3d.srgb8_from_linear(0.075f32))
+    out.push(gpu3d.srgb8_from_linear(0.045f32))
+    out.push(gpu3d.srgb8_from_linear(0.024f32))
+    out.push(clamp(a * 255.0 + 0.5, 0.0, 255.0).to_u8())
+}
+
+// ---------------------------------------------------------------- galaxy bake
+
+/// Bake the Galaxy Atlas diffuse-light + transmittance maps (port of
+/// `bakeFrag` lines 457–553 in galaxies-engine.js).
+pub fn bake_galaxy(rec: GalaxyRecord, size: u32) -> BakedTextures {
+    let M = rec.model
+    let B = M.bake
+    let D = M.dust
+    let C = M.colors
+    let Lk = M.look
+    let s = if size < 8u32 { 8u32 } else { size }
+    let sf = s.to_f64()
+    let half = 1.375 * M.rmax
+    let tanp = std.f64.tan(M.arm_pitch * DEG)
+    let pscale = 16.0 / M.rmax
+    let core_r = if rec.id == "m104" { 0.45 } else { 0.32 * fmin(1.4, M.rmax / 16.0) }
+    let bg = bg_linear()
+    let exposure = Lk.exposure
+    let glow = Lk.glow
+    let veil_strength = Lk.veil
+    let mut_em = Vec.with_capacity<u8>((s * s * 4u32).to_u64())
+    let mut_ve = Vec.with_capacity<u8>((s * s * 4u32).to_u64())
+    let row = 0u32
+    while row < s {
+        let v = (row.to_f64() + 0.5) / sf
+        let py = (v * 2.0 - 1.0) * half
+        let col = 0u32
+        while col < s {
+            let u = (col.to_f64() + 0.5) / sf
+            let px = (u * 2.0 - 1.0) * half
+            let r = hypot2(px, py)
+            let th = std.f64.atan2(py, px)
+            let rb = hypot2(px / B.bulge_r[0], py / B.bulge_r[1])
+            let bulge = std.f64.exp(-std.f64.pow(rb, B.bulge_exp) * B.bulge_slope)
+            let core = std.f64.exp(-r / core_r)
+            let arm_gate = smoothstep(M.arm_in[0], M.arm_in[1], r) * (1.0 - smoothstep(M.arm_out[0], M.arm_out[1], r))
+            let arm_sum = 0.0
+            let dust_sum = 0.0
+            for a in M.arms {
+                let ai = arm_ridge(th, r, a.a_deg * DEG, M.arm_start * a.start, M.arm_sigma, tanp)
+                arm_sum += ai * a.amp
+                let ui = arm_ridge(th, r, a.a_deg * DEG - D.offset, M.arm_start * a.start, M.arm_sigma * 0.37, tanp) * a.amp
+                dust_sum += ui
+            }
+            let arms = arm_sum * arm_gate
+            let S = th + std.f64.ln(fmax(r, 0.5)) / tanp
+            let csx = std.f64.cos(S)
+            let csy = std.f64.sin(S)
+            let lr = std.f64.ln(fmax(r, 0.3))
+            let clump_a = fbm4(csx * 3.2 + lr * 1.6, csy * 3.2 + 2.3)
+            let clump_b = fbm4(px * (1.35 * pscale) + 7.7, py * (1.35 * pscale) - 3.1)
+            let clump = lerp(clump_b, clump_a, B.clump_mix)
+            let arm_sharp = std.f64.pow(fmin(arms, 2.0), 1.35)
+            let arm_light = arm_sharp * (0.42 + B.arm_mod * clump)
+            let lops = 1.0 + M.lopsided * std.f64.cos(th - M.lopsided_phi)
+            let disc = std.f64.exp(-r / B.disc[0]) * B.disc[1] + std.f64.exp(-r / B.disc[2]) * B.disc[3]
+            let disc_edge = 1.0 - smoothstep(B.edge[0], B.edge[1], r)
+            let mott = 0.80 + 0.40 * fbm3(px * (0.55 * pscale) + 3.1, py * (0.55 * pscale) + 9.2)
+            let mut_er = C.old[0] * (B.bulge_emit * bulge + B.core_emit * core)
+            let mut_eg = C.old[1] * (B.bulge_emit * bulge + B.core_emit * core)
+            let mut_eb = C.old[2] * (B.bulge_emit * bulge + B.core_emit * core)
+            let de = B.disc_emit * disc * mott * lops
+            mut_er += C.old[0] * de
+            mut_eg += C.old[1] * de
+            mut_eb += C.old[2] * de
+            // optional bar emission
+            let mut_dbar = 0.0
+            let mut_bar_on = false
+            let mut_bar_shape = 0.0
+            let mut_bar_strength = 1.0
+            match M.bar {
+                .Some(bar) => {
+                    let bar_a = bar.angle_deg * DEG
+                    let bca = std.f64.cos(bar_a)
+                    let bsa = std.f64.sin(bar_a)
+                    let bar_u = px * bca + py * bsa
+                    let bar_v = -px * bsa + py * bca
+                    let bar_x = std.f64.abs(bar_u) / bar.r
+                    let bar_w = bar.width * (0.62 + 0.38 * (1.0 - clamp(bar_x, 0.0, 1.0)))
+                    let bar_shape = std.f64.exp(-std.f64.pow(bar_x, 3.2)) * std.f64.exp(-std.f64.pow(bar_v / bar_w, 2.0))
+                    let lane_w = bar.dust_width
+                    let bar_lane = (std.f64.exp(-std.f64.pow((bar_v - bar_w * 0.62) / lane_w, 2.0))
+                        + std.f64.exp(-std.f64.pow((bar_v + bar_w * 0.62) / lane_w, 2.0)))
+                        * smoothstep(1.08, 0.84, bar_x) * smoothstep(0.04, 0.20, bar_x)
+                    if bar.dust_strength > 0.0 {
+                        mut_dbar = bar_lane * bar.dust_strength
+                    }
+                    mut_bar_on = true
+                    mut_bar_shape = bar_shape
+                    mut_bar_strength = bar.strength
+                    let bar_emit_val = match B.bar_emit { .Some(v) => v, .None => 0.60 } * bar.strength
+                    mut_er += C.old[0] * bar_emit_val * bar_shape
+                    mut_eg += C.old[1] * bar_emit_val * bar_shape
+                    mut_eb += C.old[2] * bar_emit_val * bar_shape
+                }
+                .None => ()
+            }
+            let arm_gate_s = smoothstep(M.arm_start * 0.6, M.arm_start * 1.8, r)
+            let arm_e = arm_light * (0.55 + 0.45 * arm_gate_s) * B.arm_emit
+            mut_er += C.arm[0] * arm_e
+            mut_eg += C.arm[1] * arm_e
+            mut_eb += C.arm[2] * arm_e
+            let hn = fbm3(csx * 6.0 + lr * 2.2, csy * 6.0 + 1.3)
+            let hii = smoothstep(0.62, 0.82, hn) * smoothstep(0.25, 0.8, arm_sharp)
+                * smoothstep(M.arm_in[0], M.arm_in[1], r) * (1.0 - smoothstep(M.arm_out[0] * 0.96, M.arm_out[1], r))
+            mut_er += C.hii[0] * hii * B.hii_emit
+            mut_eg += C.hii[1] * hii * B.hii_emit
+            mut_eb += C.hii[2] * hii * B.hii_emit
+            let de2 = disc_edge * 1.08
+            mut_er *= de2
+            mut_eg *= de2
+            mut_eb *= de2
+            // dust optical depth
+            let d_arm = dust_sum * arm_gate
+            let dpn = fbm3(csx * 5.0 + lr * 2.6, csy * 5.0 + 4.1)
+            let dp2 = fbm3(csx * 9.0 + lr * 3.4, csy * 9.0 + 1.7)
+            let d_patch = smoothstep(0.40, 0.72, dpn) * (0.55 + 0.55 * dp2)
+            let d_nuc = std.f64.exp(-std.f64.pow((r - 0.58 * M.rmax / 16.0) / (0.22 * M.rmax / 16.0), 2.0)) * D.nuc
+            let mut_dring = 0.0
+            match D.ring_r {
+                .Some(rr0) => if rr0 > 0.0 {
+                    mut_dring = std.f64.exp(-std.f64.pow((r - rr0) / D.ring_w, 2.0)) * D.ring_s
+                },
+                .None => ()
+            }
+            let mut_ddisc = 0.0
+            match D.disc {
+                .Some(dv) => if dv > 0.0 {
+                    let dsc = match D.disc_scale { .Some(x) => x, .None => M.thin.hr }
+                    mut_ddisc = std.f64.exp(-r / dsc) * dv
+                },
+                .None => ()
+            }
+            let mut_tau = (d_arm * D.arm + mut_dring + d_nuc + mut_dbar + mut_ddisc) * disc_edge
+            let pmix = match D.patch { .Some(v) => v, .None => 0.16 }
+            mut_tau += d_patch * pmix * disc_edge
+            let tr = std.f64.exp(-mut_tau * C.dust[0])
+            let tg = std.f64.exp(-mut_tau * C.dust[1])
+            let tb = std.f64.exp(-mut_tau * C.dust[2])
+            // emission * transmittance, exposure + ACES fit, plus background
+            let er = aces_tonemap(mut_er * tr * glow * exposure)
+            let eg = aces_tonemap(mut_eg * tg * glow * exposure)
+            let eb = aces_tonemap(mut_eb * tb * glow * exposure)
+            emit_pixel(mut mut_em, [er, eg, eb], bg)
+            let ext = 1.0 - (tr + tg + tb) / 3.0
+            veil_pixel(mut mut_ve, ext, veil_strength)
+            col += 1u32
+        }
+        row += 1u32
+    }
+    BakedTextures { size: s, emission: mut_em, veil: mut_ve }
+}
+
+// ---------------------------------------------------------------- milky bake
+
+/// Bake the Milky Way diffuse-light + transmittance maps (port of the fixed
+/// `bakeFrag(LOOK)` constants in milky-way.html lines 735–839).
+pub fn bake_milky(model: MilkyModel, size: u32) -> BakedTextures {
+    let L = model.look
+    let c = L.colors
+    let bk = L.bake
+    let dk = L.dust
+    let s = if size < 8u32 { 8u32 } else { size }
+    let sf = s.to_f64()
+    let half = 22.0
+    let tanp = 0.24008
+    let bg = bg_linear()
+    let mut_em = Vec.with_capacity<u8>((s * s * 4u32).to_u64())
+    let mut_ve = Vec.with_capacity<u8>((s * s * 4u32).to_u64())
+    let row = 0u32
+    while row < s {
+        let v = (row.to_f64() + 0.5) / sf
+        let py = (v * 2.0 - 1.0) * half
+        let col = 0u32
+        while col < s {
+            let u = (col.to_f64() + 0.5) / sf
+            let px = (u * 2.0 - 1.0) * half
+            let r = hypot2(px, py)
+            let th = std.f64.atan2(py, px)
+            let bca = 0.89101
+            let bsa = 0.45399
+            let bx = px * bca + py * bsa
+            let bz = -px * bsa + py * bca
+            let rb = hypot2(bx / 1.90, bz / 0.68)
+            let bulge = std.f64.exp(-std.f64.pow(rb, 1.45) * 1.15)
+            let bar = std.f64.exp(-std.f64.abs(bx) / 2.20) * std.f64.exp(-(bz * bz) / (0.30 * 0.30)) * smoothstep(6.2, 4.6, std.f64.abs(bx))
+            let core = std.f64.exp(-r / 0.32)
+            let sig = 0.20
+            let a1 = arm_ridge(th, r, 0.47124, 5.00, sig, tanp)
+            let a2 = arm_ridge(th, r, 0.47124 + PI, 4.60, sig, tanp)
+            let a3 = arm_ridge(th, r, 2.0420, 5.60, sig * 1.35, tanp) * 0.34
+            let a4 = arm_ridge(th, r, 5.1836, 5.40, sig * 1.35, tanp) * 0.34
+            let arm_gate = smoothstep(1.8, 5.2, r) * (1.0 - smoothstep(12.5, 16.5, r))
+            let arms = (a1 + a2 + a3 + a4) * arm_gate
+            let S = th + std.f64.ln(fmax(r, 0.5)) / tanp
+            let csx = std.f64.cos(S)
+            let csy = std.f64.sin(S)
+            let lr = std.f64.ln(fmax(r, 0.3))
+            let clump_a = fbm4(csx * 3.2 + lr * 1.6, csy * 3.2 + 2.3)
+            let clump_b = fbm4(px * 1.35 + 7.7, py * 1.35 - 3.1)
+            let clump = lerp(clump_b, clump_a, 0.55)
+            let arm_sharp = std.f64.pow(fmin(arms, 2.0), 1.35)
+            let arm_light = arm_sharp * (0.42 + 1.20 * clump)
+            let disc = std.f64.exp(-r / 2.6) * 0.46 + std.f64.exp(-r / 6.2) * 0.12
+            let disc_edge = 1.0 - smoothstep(12.5, 17.5, r)
+            let mott = 0.80 + 0.40 * fbm3(px * 0.55 + 3.1, py * 0.55 + 9.2)
+            let mut_er = c.old[0] * (bk.bulge_emit * bulge + bk.core_emit * core)
+            let mut_eg = c.old[1] * (bk.bulge_emit * bulge + bk.core_emit * core)
+            let mut_eb = c.old[2] * (bk.bulge_emit * bulge + bk.core_emit * core)
+            let be = match bk.bar_emit { .Some(v) => v, .None => 0.42 }
+            mut_er += L.c_bar[0] * be * bar
+            mut_eg += L.c_bar[1] * be * bar
+            mut_eb += L.c_bar[2] * be * bar
+            let dve = bk.disc_emit * disc * mott
+            mut_er += c.old[0] * dve
+            mut_eg += c.old[1] * dve
+            mut_eb += c.old[2] * dve
+            let ae = arm_light * (0.60 + 0.40 * smoothstep(3.0, 8.0, r)) * bk.arm_emit
+            mut_er += c.arm[0] * ae
+            mut_eg += c.arm[1] * ae
+            mut_eb += c.arm[2] * ae
+            let hn = fbm3(csx * 6.0 + lr * 2.2, csy * 6.0 + 1.3)
+            let hii = smoothstep(0.62, 0.82, hn) * smoothstep(0.25, 0.8, arm_sharp)
+                * smoothstep(2.5, 4.5, r) * (1.0 - smoothstep(12.0, 15.0, r))
+            mut_er += c.hii[0] * hii * bk.hii_emit
+            mut_eg += c.hii[1] * hii * bk.hii_emit
+            mut_eb += c.hii[2] * hii * bk.hii_emit
+            let de2 = disc_edge * 1.10
+            mut_er *= de2
+            mut_eg *= de2
+            mut_eb *= de2
+            let d_off = 0.14
+            let du1 = arm_ridge(th, r, 0.47124 - d_off, 5.00, 0.075, tanp)
+            let du2 = arm_ridge(th, r, 0.47124 + PI - d_off, 4.60, 0.075, tanp)
+            let du3 = arm_ridge(th, r, 2.0420 - d_off, 5.60, 0.095, tanp) * 0.45
+            let du4 = arm_ridge(th, r, 5.1836 - d_off, 5.40, 0.095, tanp) * 0.45
+            let mut_darm = (du1 + du2 + du3 + du4) * arm_gate
+            let dpn = fbm3(csx * 5.0 + lr * 2.6, csy * 5.0 + 4.1)
+            let dp2 = fbm3(csx * 9.0 + lr * 3.4, csy * 9.0 + 1.7)
+            let d_patch = smoothstep(0.40, 0.72, dpn) * (0.55 + 0.55 * dp2)
+            let mut_dbar = std.f64.exp(-std.f64.pow((bz - 0.20) / 0.12, 2.0)) + std.f64.exp(-std.f64.pow((bz + 0.20) / 0.12, 2.0))
+            mut_dbar *= std.f64.exp(-std.f64.abs(bx) / 2.1) * smoothstep(5.4, 3.4, std.f64.abs(bx)) * smoothstep(0.35, 1.2, std.f64.abs(bx))
+            let d_nuc = std.f64.exp(-std.f64.pow((r - 0.58) / 0.22, 2.0))
+            let gap = lerp(L.look.dust_gap, 1.0, clamp(d_patch, 0.0, 1.0))
+            mut_darm *= gap
+            mut_dbar *= lerp(0.42, 1.0, clamp(d_patch, 0.0, 1.0))
+            let mut_tau = (mut_darm * L.look.dust_arm + mut_dbar * L.look.dust_bar + d_nuc * L.look.dust_nuc) * disc_edge
+            let dp3 = fbm3(px * 0.75 - 2.0, py * 0.75 + 4.4)
+            mut_tau += L.look.dust_patch * smoothstep(0.50, 0.88, dp3) * smoothstep(2.0, 5.0, r) * disc_edge
+            let tr = std.f64.exp(-mut_tau * c.dust[0])
+            let tg = std.f64.exp(-mut_tau * c.dust[1])
+            let tb = std.f64.exp(-mut_tau * c.dust[2])
+            let er = aces_tonemap(mut_er * tr * L.glow * L.exposure)
+            let eg = aces_tonemap(mut_eg * tg * L.glow * L.exposure)
+            let eb = aces_tonemap(mut_eb * tb * L.glow * L.exposure)
+            emit_pixel(mut mut_em, [er, eg, eb], bg)
+            let ext = 1.0 - (tr + tg + tb) / 3.0
+            veil_pixel(mut mut_ve, ext, L.veil)
+            col += 1u32
+        }
+        row += 1u32
+    }
+    BakedTextures { size: s, emission: mut_em, veil: mut_ve }
+}

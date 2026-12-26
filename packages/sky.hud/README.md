@@ -179,9 +179,10 @@ lives in `sky.app`.
   line (empty until a click; ok gold style for success, warn `c_warn` for
   failures). The actions row is `APPLY` + `USE MY LOCATION`
   (`Msg.UseMyLocation`), with `PICK ON MAP` on the following row (web order;
-  legacy `map picker arrives in Phase 5` caption still shown when
-  `picker_ready == false`). The status line renders as a wrapped text box
-  under the buttons only when non-empty.
+  when `picker_ready == false` the button is rendered disabled and the stale
+  legacy `map picker arrives in Phase 5` caption is gone — Wave 5a removes it
+  so HUD captures show no placeholder copy). The status line renders as a
+  wrapped text box under the buttons only when non-empty.
 - **Locale truth / fixture.** `tests/fixtures/phase6/local_stamp_cases.json`
   (Node `Intl`, `scripts/gen_time_fixtures.mjs`) supplies 168 zone cases + 50
   LMT cases. Offsets and wall clocks match Intl 168/168; when JS Intl's en-US
@@ -192,6 +193,14 @@ lives in `sky.app`.
 - **Evidence:** `tests/fixtures/phase6/qa_locate.script` (18/18 with
   `SKY_IPLOC_FIXTURE`) and `located.png`; all HUD/matrix captures were
   regenerated and their NOTES hashes updated.
+
+## Wave 5a — right-column view entries
+
+The top-right cluster shows `SKY`, `LAYERS`, `GALAXIES` (`Msg.OpenGalaxyAtlas`)
+and `MILKY WAY` (`Msg.OpenMilkyWay`) in web order beside the existing panel
+toggles; both open the live GPU view cards hosted by `sky.views` (Solar System
+entry arrives with Wave 5b). The buttons are always available (not part of
+the `SKY_HUD_PICKER` gate).
 
 ## Related tests / evidence
 

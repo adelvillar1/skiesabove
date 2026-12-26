@@ -1,0 +1,228 @@
+/// Live gpu3d renderer for the view cards: builds the selected scene lazily
+/// (sampling + CPU bake + GPU upload), renders each dirty revision into the
+/// 1098×828 sRGB target, and presents it through the external Metal texture
+/// slot. Releases scene/target/context on close.
+namespace sky.views
+
+pub struct ViewGpu {
+    pub ctx: Option<gpu3d.GpuContext>
+    pub target: Option<gpu3d.RenderTarget>
+    pub scene: Option<sky.gpu.SceneHandles>
+    pub bound: bool
+    pub built_key: str
+    pub rendered_rev: u64
+    pub image_ready: bool
+    pub failed: bool
+    /// Last frame timings (ms): build (sampling+bake+upload), render wall, GPU.
+    pub build_ms: f64
+    pub wall_ms: f64
+    pub gpu_ms: f64
+    pub built_points: u64
+}
+
+pub fn ViewGpu.new() -> ViewGpu {
+    ViewGpu {
+        ctx: .None,
+        target: .None,
+        scene: .None,
+        bound: false,
+        built_key: "".clone(),
+        rendered_rev: 0u64,
+        image_ready: false,
+        failed: false,
+        build_ms: 0.0,
+        wall_ms: 0.0,
+        gpu_ms: 0.0,
+        built_points: 0u64
+    }
+}
+
+pub fn ViewGpu.slot() -> ui.ExternalSlot {
+    ui.ExternalSlot { raw: VIEW_SLOT_RAW }
+}
+
+priv fn label_blocked_by_chrome(l: sky.gpu.ScreenLabel, kind: u8) -> bool {
+    let title_h = if kind == VIEW_KIND_MILKY { 138.0 } else { 235.0 }
+    if l.x < 530.0 && l.y < title_h { return true }
+    if l.x > 1018.0 && l.y < 52.0 { return true }
+    if l.x > 684.0 && l.y >= 48.0 && l.y < 660.0 { return true }
+    if l.x < 280.0 && l.y > 704.0 { return true }
+    if l.x > 792.0 && l.y > 712.0 { return true }
+    if l.y > 812.0 { return true }
+    false
+}
+
+/// Pump the view card GPU pipeline for the current state. Returns true when
+/// the texture binding, rendered image or labels changed (caller invalidates
+/// the scene / redraws). Safe to call every turn: no-ops when closed or when
+/// `vs.rev == gpu.rendered_rev`.
+pub fn pump(
+    mut gpu: ViewGpu,
+    mut vs: ViewState,
+    mut window: ui.Window
+) -> bool needs { gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost } {
+    if !vs.open {
+        let changed = gpu.image_ready || gpu.bound || gpu.scene is .Some(_) || gpu.target is .Some(_) || gpu.ctx is .Some(_)
+        if gpu.bound {
+            gpu3d.unbind_window(mut window, ViewGpu.slot())
+            gpu.bound = false
+        }
+        match gpu.scene {
+            .Some(sc) => {
+                match gpu.ctx {
+                    .Some(c) => sky.gpu.free_scene(c, sc),
+                    .None => ()
+                }
+                gpu.scene = .None
+            }
+            .None => ()
+        }
+        match gpu.target {
+            .Some(rt) => {
+                let _ = try { rt.release()?; true } catch { _ => false }
+                gpu.target = .None
+            }
+            .None => ()
+        }
+        match gpu.ctx {
+            .Some(c) => {
+                let c0 = c
+                c0.drop()
+                gpu.ctx = .None
+            }
+            .None => ()
+        }
+        gpu.built_key = "".clone()
+        gpu.image_ready = false
+        gpu.failed = false
+        return changed
+    }
+    // Open: ensure context + target.
+    match gpu.ctx {
+        .Some(_) => (),
+        .None => {
+            let created_ctx: Option<gpu3d.GpuContext> = try { .Some(gpu3d.GpuContext.new()?) } catch { _ => .None }
+            match created_ctx {
+                .Some(c0) => gpu.ctx = .Some(c0),
+                .None => {
+                    gpu.failed = true
+                    return false
+                }
+            }
+        }
+    }
+    match gpu.target {
+        .Some(_) => (),
+        .None => {
+            let created: Option<gpu3d.RenderTarget> = match gpu.ctx {
+                .Some(c) => try { .Some(c.target(VIEW_W.to_u64(), VIEW_H.to_u64())?) } catch { _ => .None },
+                .None => .None
+            }
+            match created {
+                .Some(rt) => gpu.target = .Some(rt),
+                .None => {
+                    gpu.failed = true
+                    return false
+                }
+            }
+        }
+    }
+    let key = vs.scene_key()
+    let need_scene = gpu.scene is .None || gpu.built_key != key
+    if need_scene {
+        let ctx = match gpu.ctx { .Some(c) => c, .None => return false }
+        // free the previous scene first
+        match gpu.scene {
+            .Some(old) => {
+                sky.gpu.free_scene(ctx, old)
+                gpu.scene = .None
+            }
+            .None => ()
+        }
+        gpu.built_key = key.clone()
+        let t0 = std.perf.now_ns()
+        let built: Option<sky.gpu.SceneHandles> = if vs.kind == VIEW_KIND_MILKY {
+            match vs.active_milky.clone() {
+                .Some(m) => {
+                    let pts = sky.gpu.build_milky_points(m.clone())
+                    let baked = sky.gpu.bake_milky(m.clone(), BAKE_SIZE)
+                    let labs = pts.labels.clone()
+                    let label_copy = Vec.with_capacity<sky.gpu.LabelWorld>(labs.len())
+                    for l in labs { label_copy.push(l.clone()) }
+                    vs.world_labels = label_copy
+                    try {
+                        .Some(sky.gpu.upload_scene(ctx, pts, baked, 22.0, 46.0f32)?)
+                    } catch { _ => .None }
+                }
+                .None => .None
+            }
+        } else {
+            match vs.active_gal.clone() {
+                .Some(rec) => {
+                    let pts = sky.gpu.build_galaxy_points(rec.clone())
+                    let baked = sky.gpu.bake_galaxy(rec.clone(), BAKE_SIZE)
+                    let labels = Vec.with_capacity<sky.gpu.LabelWorld>(pts.labels.len())
+                    for l in pts.labels { labels.push(l.clone()) }
+                    vs.world_labels = labels
+                    let plane_half = 1.375 * rec.model.rmax
+                    try {
+                        .Some(sky.gpu.upload_scene(ctx, pts, baked, plane_half, 42.0f32)?)
+                    } catch { _ => .None }
+                }
+                .None => .None
+            }
+        }
+        let t1 = std.perf.now_ns()
+        match built {
+            .Some(sc) => {
+                gpu.build_ms = (t1 - t0).to_f64() / 1_000_000.0
+                gpu.built_points = sc.total
+                gpu.scene = .Some(sc)
+                gpu.failed = false
+            }
+            .None => {
+                gpu.failed = true
+                gpu.image_ready = false
+                return false
+            }
+        }
+        // a rebuilt scene needs the slot rebound to the target texture after presentation
+    }
+    if gpu.rendered_rev == vs.rev && gpu.image_ready && gpu.bound {
+        return false
+    }
+    let rt = match gpu.target { .Some(r) => r, .None => return false }
+    let sc = match gpu.scene { .Some(s) => s, .None => return false }
+    let ctx = match gpu.ctx { .Some(c) => c, .None => return false }
+    let pose = vs.pose()
+    let tw = std.perf.now_ns()
+    let drew = try {
+        sky.gpu.draw_scene(rt, sc, pose)?
+        true
+    } catch { _ => false }
+    let tw1 = std.perf.now_ns()
+    if !drew {
+        gpu.failed = true
+        gpu.image_ready = false
+        return false
+    }
+    gpu.wall_ms = (tw1 - tw).to_f64() / 1_000_000.0
+    gpu.gpu_ms = rt.gpu_ms_last()
+    if !gpu.bound {
+        let ok = try { gpu3d.present_to_window(ctx, mut window, rt, ViewGpu.slot(), false)? } catch { _ => false }
+        gpu.bound = ok
+    }
+    // labels
+    let labels = Vec.with_capacity<sky.gpu.ScreenLabel>(vs.world_labels.len())
+    if vs.labels_on {
+        let cam = sky.gpu.camera_for_pose(pose, VIEW_W.to_f32() / VIEW_H.to_f32())
+        let projected = sky.gpu.project_labels(vs.world_labels.clone(), cam, VIEW_W.to_f32(), VIEW_H.to_f32(), vs.kind == VIEW_KIND_MILKY)
+        for l in projected {
+            if !label_blocked_by_chrome(l, vs.kind) { labels.push(l.clone()) }
+        }
+    }
+    vs.labels = labels
+    gpu.rendered_rev = vs.rev
+    gpu.image_ready = true
+    true
+}

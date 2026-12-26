@@ -407,10 +407,17 @@ was skipped to avoid layout churn.
 `SKY_ART_DIR=<dir>`, `SKY_IPLOC_FIXTURE=<file>` (Phase 6c, recorded ipwho.is
 body, no network), `SKY_CAPTURE_PNG=<path>` (+ `SKY_CAPTURE_JD`,
 `SKY_CAPTURE_SIZE`), `SKY_BENCH=1` (+ `SKY_BENCH_ITERS`), `SKY_JD`,
-`SKY_ASSETS_DIR`.
+`SKY_ASSETS_DIR`, `SKY_GPU_DIR=<dir>` (Wave 5a `data/gpu` root),
+`SKY_VIEW_BENCH=1` (Wave 5a per-view GPU bench). View QA verbs:
+`galaxy_open <id>`, `galaxy_next`, `galaxy_close`, `galaxy_observed|face|edge|closeup`,
+`galaxy_preset N`, `galaxy_orbit dy dp`, `galaxy_wheel dy`,
+`galaxy_labels on|off`, `milky_open`, `milky_oblique|face|edge|sun`,
+`milky_close`; expectations `view_open`, `view_kind`, `view_galaxy`,
+`view_preset`, `view_yaw/pitch/dist`, `view_points`, `view_labels`,
+`view_label_count`.
 Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
-`tests/fixtures/phase4/matrix/NOTES.md`, `tests/fixtures/phase5/NOTES.md` and
-`tests/fixtures/phase6/NOTES.md`.
+`tests/fixtures/phase4/matrix/NOTES.md`, `tests/fixtures/phase5/NOTES.md`,
+`tests/fixtures/phase6/NOTES.md` and `tests/fixtures/phase7/NOTES.md`.
 
 ## Phase 5 — map picker, search, saved places
 
@@ -525,7 +532,7 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   `tests/fixtures/phase6/constellation_card.png` (1280×880, night JD
   2461395.75, `SKY_HUD=1 SKY_HUD_PANELS=sky,layers SKY_CARD=Orion`;
   Phase-6b sha256 `7d997477…`, 507,604 B, byte-reproducible; Phase 6d
-  recapture `25ab3c3f…`, 563,081 B — see below) with command + hashes in
+  recapture `b0343773…`, 564,179 B — see below) with command + hashes in
   `tests/fixtures/phase6/NOTES.md`; prior PNGs unchanged (card only opens on
   demand; matrix resets `card` closed).
 - **Selftest isolation fix.** `run_selftest` now derives a run-unique
@@ -588,7 +595,7 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   with `SKY_IPLOC_FIXTURE=plasma/geocode/tests/fixtures/ip_locate_sample.json`
   (`SKY_HUD_PICKER=1 SKY_HUD_PANELS=sky,layers`) and writes the new committed
   capture `tests/fixtures/phase6/located.png` (1280×880, Phase-6c sha256 `f3f67f1d…`,
-  196,535 B; Phase 6d recapture `74aee4cc…`, 735,760 B — see below). QA scripts default `allow_network = false`; `SKY_ALLOW_NETWORK=1`
+  196,535 B; Phase 6d recapture `b0f80248…`, 737,439 B — see below). QA scripts default `allow_network = false`; `SKY_ALLOW_NETWORK=1`
   opts into the live path for smoke only.
 - **Parity fixture + tests.** `scripts/gen_time_fixtures.mjs` (Node Intl)
   writes `tests/fixtures/phase6/local_stamp_cases.json` (168 zone cases = 8
@@ -654,3 +661,40 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   (PASS vs 16 ms). Accepted limits updated: dome banding fixed; remaining
   stylization is the 48×32 silhouette, flat untextured ridge/ground and seeded
   Milky Way approximation.
+
+## Wave 5a — GPU view cards (Galaxy Atlas + Milky Way)
+
+- **State/services**: `AppState` gains `views: sky.views.ViewState`,
+  `view_gpu: sky.views.ViewGpu`, `gpu_dir: str` (`prepare_app` resolves
+  `SKY_GPU_DIR` else `data/gpu`/`../data/gpu`). `on_msg` arms:
+  `OpenGalaxyAtlas` (default `m31`), `OpenMilkyWay`, `ViewGalaxy(id)` (switch
+  when open with a cached catalogue, else open/load), `ViewNextGalaxy`,
+  `ViewPreset(0..3)`, `ViewOrbit(dy,dp)`, `ViewWheel(dy)`, `ViewSetLabels`,
+  `ViewDown/Move/Up`, `CloseView`. `open_galaxy_view`/`open_milky_view` lazy
+  parse `galaxies.json`/`milkyway_model.json` via `read_gpu_text` and close
+  the picker/card first (one modal at a time); opening a picker/card closes
+  the view. Sky click/drag/wheel/PanKey are gated while `views.open`.
+- **Runner + capture**: `pump_view` (`sky.views.pump`) is called from
+  `flush_runner`, `capture_once` and QA-script capture steps before drawing;
+  `scene.invalidate()` is called before every GPU-driven frame in the
+  interactive runner/capture/QA paths. Main roots for interactive, capture,
+  QA script and matrix provide `ui.WindowHost`, `ui.MacUnsafeHost`,
+  `gpu3d.GpuMetal`, `imaging.ImageIO` (FFI symbols `gpu3d_*` +
+  `plasma_decode_*`). `draw_card` overlays the HUD/plain app when
+  `views.open`.
+- **QA**: `src/qa.blood` adds the view verbs/expects (see env reference
+  above) plus `QaAction.GalaxyOpen(id)` (runs `OpenGalaxyAtlas` then
+  `ViewGalaxy(id)`); committed `tests/fixtures/phase7/qa_views.script`
+  covers all six captures and passes **60/60**.
+- **Selftest/bench**: `run_selftest` adds 5 view checks (`st_views`) →
+  **87/87**, covering model counts, galaxy/Milky Way sampling determinism,
+  card state/presets/selector/close/reopen and input gating; `SKY_VIEW_BENCH=1`
+  runs `run_view_bench` (per-view build/wall/GPU ms + fps, recorded in
+  `BENCH-VIEWS.md`).
+- **Evidence**: `tests/fixtures/phase7/NOTES.md` (six 1280×880 captures,
+  commands, sha256, bench, regenerated HUD capture hashes); tests **128**
+  (`tests/p7_views_tests.blood` 11 tests: JSON shape, sampling/bake
+  determinism, pose/orbit/camera math, label projection/declutter, QA verbs,
+  GPU Atlas/Milky Way readback + ≥30 fps gate, ViewGpu pump/present/labels/
+  release, committed capture/NOTES hash audit); QA 50/50, 16/16, 18/18,
+  18/18, 60/60; matrix 6/6 byte-identical; fresh-copy sweep green.

@@ -1887,6 +1887,210 @@ priv fn st_dome_gradient(mut out: Vec<CheckResult>, assets: sky.data.Assets) {
         "dusk checksum=${tri_checksum(fb1.tris)} == ${tri_checksum(fb2.tris)}; dome_faces=${dusk_geom.dome.faces.len()} mesh_corners_same=${bool_s(same_mesh)}")
 }
 
+// ---------------------------------------------------------------- Wave 5a views
+
+priv fn st_sum_counts(c: sky.gpu.Counts) -> u64 {
+    c.bulge + c.bar + c.thin + c.thick + c.halo + c.young + c.open + c.glob + c.hii + c.dust + c.companion
+}
+
+/// Wave 5a view checks: JSON model counts, deterministic sampling for the
+/// Galaxy Atlas and Milky Way, card state/preset transitions and input gating
+/// while the modal is open. GPU rendering is covered by `tests/p7_views_tests`.
+priv fn st_views(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
+} {
+    let gdir = match resolve_first([
+        "data/gpu".clone(),
+        "../data/gpu".clone(),
+        "../../data/gpu".clone()
+    ]) {
+        .Some(d) => d,
+        .None => "data/gpu".clone()
+    }
+    let gt = try { std.sys.Fs.read_text(std.path.join(gdir.clone(), "galaxies.json".clone()))? } catch { _ => "".clone() }
+    let mt = try { std.sys.Fs.read_text(std.path.join(gdir.clone(), "milkyway_model.json".clone()))? } catch { _ => "".clone() }
+    let cat_opt: Option<sky.gpu.GalaxyCatalog> = try { .Some(sky.gpu.parse_galaxies_json(gt)?) } catch { _ => .None }
+    let milky_opt: Option<sky.gpu.MilkyModel> = try { .Some(sky.gpu.parse_milkyway_json(mt)?) } catch { _ => .None }
+
+    let mut_counts_ok = false
+    let mut_counts_detail = "gpu model JSON parse failed".clone()
+    let mut_gal_samp_ok = false
+    let mut_gal_samp_detail = "gpu model JSON parse failed".clone()
+    let mut_milky_samp_ok = false
+    let mut_milky_samp_detail = "gpu model JSON parse failed".clone()
+    let mut_state_ok = false
+    let mut_state_detail = "gpu model JSON parse failed".clone()
+    let mut_gate_ok = false
+    let mut_gate_detail = "gpu model JSON parse failed".clone()
+
+    match cat_opt {
+        .Some(cat) => {
+            match milky_opt {
+                .Some(milky) => {
+                    // 1. Model counts / shapes vs committed JSON.
+                    let order_ok = cat.order.len() == 10u64
+                        && cat.order[0u64] == "m31" && cat.order[9u64] == "m64"
+                        && cat.sampled_points.len() == 10u64
+                    let sum_ok = cat.order.len() == 10u64
+                    let sum_bad = "".clone()
+                    if sum_ok {
+                        let i = 0u64
+                        while i < 10u64 {
+                            match cat.find(cat.order[i].clone()) {
+                                .Some(rec) => {
+                                    if st_sum_counts(rec.model.counts) != cat.sampled_points[i] { sum_ok = false }
+                                }
+                                .None => { sum_ok = false }
+                            }
+                            i += 1u64
+                        }
+                    }
+                    let mut_gal_rec = match cat.find("m31".clone()) {
+                        .Some(r) => r,
+                        .None => cat.records[0u64].clone()
+                    }
+                    let m31_ok = mut_gal_rec.title == "Andromeda"
+                        && mut_gal_rec.model.counts.dust == 16000u64
+                        && mut_gal_rec.measured.len() > 5u64
+                        && mut_gal_rec.adopted.len() > 4u64
+                        && mut_gal_rec.sources.len() >= 3u64
+                    mut_counts_ok = order_ok && sum_ok && m31_ok
+                        && milky.counts_total == 320900u64
+                        && st_sum_counts(milky.counts) == 320900u64
+                        && milky.param_rows.len() == 12u64
+                        && milky.labels.len() == 8u64
+                        && milky.sources.len() == 7u64
+                        && milky.views.len() == 4u64
+                        && milky.seed == 20260817u64
+                        && near(milky.params.r0, 8.178, 1.0e-9)
+                    mut_counts_detail = "order=${order_ok} sums=${sum_ok} m31=${m31_ok} milky_total=${milky.counts_total} sum=${st_sum_counts(milky.counts)} rows=${milky.param_rows.len()} labels=${milky.labels.len()} sources=${milky.sources.len()} views=${milky.views.len()} seed=${milky.seed} r0=${milky.params.r0}"
+
+                    // 2. Galaxy sampling determinism + differences.
+                    let p1 = sky.gpu.build_galaxy_points(mut_gal_rec.clone())
+                    let p2 = sky.gpu.build_galaxy_points(mut_gal_rec.clone())
+                    let m51_opt = cat.find("m51".clone())
+                    let mut_m51_sum = 0u64
+                    let mut_m51_ck = 0u64
+                    match m51_opt {
+                        .Some(rec51) => {
+                            let p51 = sky.gpu.build_galaxy_points(rec51.clone())
+                            mut_m51_sum = p51.total
+                            mut_m51_ck = p51.checksum
+                        }
+                        .None => ()
+                    }
+                    mut_gal_samp_ok = p1.total == 207900u64
+                        && p1.stars.count == 191900u64
+                        && p1.dust.count == 16000u64
+                        && p1.extras.count == 0u64
+                        && p2.total == p1.total
+                        && p2.checksum == p1.checksum
+                        && p1.stars.positions.len() + p1.dust.positions.len() + p1.extras.positions.len() == p1.total * 3u64
+                        && p1.stars.colors.len() + p1.dust.colors.len() + p1.extras.colors.len() == p1.total * 4u64
+                        && p1.stars.alphas.len() + p1.dust.alphas.len() + p1.extras.alphas.len() == p1.total
+                        && p1.stars.sizes.len() + p1.dust.sizes.len() + p1.extras.sizes.len() == p1.total
+                        && mut_m51_sum == 280350u64
+                        && mut_m51_ck != p1.checksum
+                    mut_gal_samp_detail = "m31 total=${p1.total} stars=${p1.stars.count} dust=${p1.dust.count} ck=${p1.checksum}=${p2.checksum} m51 total=${mut_m51_sum} ck=${mut_m51_ck}"
+
+                    // 3. Milky Way sampling determinism.
+                    let w1 = sky.gpu.build_milky_points(milky.clone())
+                    let w2 = sky.gpu.build_milky_points(milky.clone())
+                    mut_milky_samp_ok = w1.total == 320900u64
+                        && w1.dust.count == 24000u64
+                        && w1.stars.count == 296900u64
+                        && w2.total == w1.total
+                        && w2.checksum == w1.checksum
+                        && w1.labels.len() == 8u64
+                        && w1.checksum != p1.checksum
+                    mut_milky_samp_detail = "total=${w1.total} stars=${w1.stars.count} dust=${w1.dust.count} ck=${w1.checksum}=${w2.checksum} labels=${w1.labels.len()}"
+
+                    // 4. Card state, presets, orbit/zoom, selector, close/reopen.
+                    let app = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+                    app.gpu_dir = gdir.clone()
+                    st_send(mut app, sky.hud.Msg.OpenGalaxyAtlas)
+                    let o1 = app.views.open && app.views.is_galaxy() && app.views.galaxy_id == "m31"
+                        && app.views.total == 207900u64 && app.views.preset == 0u8
+                        && near(app.views.yaw_deg, 0.0, 1.0e-9)
+                        && near(app.views.pitch_deg, 13.0, 0.01)
+                        && near(app.views.dist, 60.0, 1.0e-9)
+                    st_send(mut app, sky.hud.Msg.ViewOrbit(20.0, 5.0))
+                    let o2 = near(app.views.yaw_deg, 20.0, 1.0e-9) && near(app.views.pitch_deg, 18.0, 0.01)
+                    st_send(mut app, sky.hud.Msg.ViewWheel(100.0f32))
+                    let o3 = near(app.views.dist, 67.6498, 0.001)
+                    st_send(mut app, sky.hud.Msg.ViewPreset(1u8))
+                    let o4 = app.views.preset == 1u8 && near(app.views.yaw_deg, 0.0, 1.0e-9)
+                        && near(app.views.pitch_deg, 89.99, 0.01) && near(app.views.dist, 60.0, 1.0e-9)
+                    st_send(mut app, sky.hud.Msg.ViewPreset(2u8))
+                    let o5 = near(app.views.pitch_deg, 1.5, 0.01)
+                    st_send(mut app, sky.hud.Msg.ViewPreset(3u8))
+                    let o6 = near(app.views.dist, 33.0, 0.01)
+                    st_send(mut app, sky.hud.Msg.ViewSetLabels(false))
+                    let o7 = !app.views.labels_on
+                    st_send(mut app, sky.hud.Msg.ViewNextGalaxy)
+                    let o8 = app.views.galaxy_id == "m33" && app.views.total == 188000u64
+                        && app.views.preset == 0u8 && app.views.labels_on
+                    st_send(mut app, sky.hud.Msg.ViewGalaxy("ngc4565".clone()))
+                    let o9 = app.views.galaxy_id == "ngc4565" && app.views.total == 203750u64
+                    st_send(mut app, sky.hud.Msg.ViewGalaxy("nope".clone()))
+                    let o10 = app.views.galaxy_id == "ngc4565"
+                    st_send(mut app, sky.hud.Msg.CloseView)
+                    let o11 = !app.views.open && app.views.total == 0u64 && app.views.cat is .None && app.views.labels.len() == 0u64
+                    st_send(mut app, sky.hud.Msg.OpenMilkyWay)
+                    let m1 = app.views.open && app.views.is_milky() && app.views.total == 320900u64
+                        && near(app.views.dist, 34.6915, 0.01) && app.views.preset == 0u8
+                    st_send(mut app, sky.hud.Msg.ViewPreset(1u8))
+                    let m2 = near(app.views.dist, 40.0, 0.01) && near(app.views.yaw_deg, 45.0, 0.01)
+                    st_send(mut app, sky.hud.Msg.ViewPreset(2u8))
+                    let m3 = near(app.views.dist, 25.0128, 0.01) && near(app.views.pitch_deg, 1.8325, 0.01)
+                    st_send(mut app, sky.hud.Msg.ViewPreset(3u8))
+                    let m4 = near(app.views.dist, 8.1781, 0.01) && near(app.views.yaw_deg, -90.0, 0.05)
+                    st_send(mut app, sky.hud.Msg.ViewOrbit(0.0, 200.0))
+                    let m5 = near(app.views.pitch_deg, 90.0, 1.0e-9)
+                    st_send(mut app, sky.hud.Msg.CloseView)
+                    st_send(mut app, sky.hud.Msg.OpenGalaxyAtlas)
+                    let reload_ok = app.views.open && app.views.galaxy_id == "m31" && app.views.total == 207900u64
+                    mut_state_ok = o1 && o2 && o3 && o4 && o5 && o6 && o7 && o8 && o9 && o10 && o11
+                        && m1 && m2 && m3 && m4 && m5 && reload_ok
+                    mut_state_detail = "gal=${o1}${o2}${o3}${o4}${o5}${o6}${o7}${o8}${o9}${o10}${o11} milky=${m1}${m2}${m3}${m4}${m5} reload=${reload_ok}"
+
+                    // 5. Input gating: sky messages do not move the look while a
+                    // view modal is open; they work again after close.
+                    let y0 = app.state.look.yaw_deg
+                    let p0 = app.state.look.pitch_deg
+                    let f0 = app.state.look.fov_deg
+                    let g0 = app.drag_target
+                    st_send(mut app, sky.hud.Msg.SkyDown(100.0f32, 100.0f32, 0u64))
+                    st_send(mut app, sky.hud.Msg.SkyMove(140.0f32, 110.0f32))
+                    st_send(mut app, sky.hud.Msg.SkyUp(140.0f32, 110.0f32, 50_000_000u64))
+                    st_send(mut app, sky.hud.Msg.Wheel(200.0f32))
+                    st_send(mut app, sky.hud.Msg.PanKey(5.0, 5.0))
+                    let gated = app.state.look.yaw_deg == y0 && app.state.look.pitch_deg == p0
+                        && app.state.look.fov_deg == f0 && app.drag_target == g0
+                    // Opening a card while a view is open closes the view (one modal
+                    // at a time); test through on_msg's OpenCard path with Orion.
+                    st_send(mut app, sky.hud.Msg.OpenCard("Orion".clone()))
+                    let card_closed_view = !app.views.open && app.card.open
+                    st_send(mut app, sky.hud.Msg.CloseCard)
+                    // After close, the same wheel input moves the sky look again.
+                    st_send(mut app, sky.hud.Msg.Wheel(200.0f32))
+                    let after = app.state.look.fov_deg != f0
+                    mut_gate_ok = gated && card_closed_view && after
+                    mut_gate_detail = "gated=${gated} card_closes_view=${card_closed_view} wheel_after_close=${after}"
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+
+    add_check(mut out, "view model counts", mut_counts_ok, mut_counts_detail)
+    add_check(mut out, "view galaxy sampling determinism", mut_gal_samp_ok, mut_gal_samp_detail)
+    add_check(mut out, "view milky sampling determinism", mut_milky_samp_ok, mut_milky_samp_detail)
+    add_check(mut out, "view card state and presets", mut_state_ok, mut_state_detail)
+    add_check(mut out, "view input gating", mut_gate_ok, mut_gate_detail)
+}
+
 // ---------------------------------------------------------------- entry point
 
 /// Run every selftest check. Pure with respect to the UI (no window); needs
@@ -1989,6 +2193,7 @@ pub fn run_selftest(
     st_cards(mut out, assets.clone(), cfg.clone(), art_root)
     st_clock_locate(mut out, assets.clone(), cfg.clone())
     st_dome_gradient(mut out, assets.clone())
+    st_views(mut out, assets.clone(), cfg.clone())
 
     // Fixture-seeding summary as a check: proves the fixture cache was
     // populated (OSM body + 9 tiles) when run with fixtures.

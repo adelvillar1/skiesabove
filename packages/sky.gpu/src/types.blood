@@ -1,0 +1,422 @@
+/// Model types for the Galaxy Atlas (`data/gpu/galaxies.json`) and Milky Way
+/// (`data/gpu/milkyway_model.json`), plus small shared math/colour helpers.
+/// Pure: no services, no I/O.
+namespace sky.gpu
+
+pub const TAU: f64 = 6.283185307179586
+pub const PI: f64 = 3.141592653589793
+pub const DEG: f64 = 0.017453292519943295
+pub const K_ROT: f64 = 0.0010227
+
+/// Clamp `x` into `[a, b]`.
+pub fn clamp(x: f64, a: f64, b: f64) -> f64 {
+    if x < a { a } else if x > b { b } else { x }
+}
+pub fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+pub fn smoothstep(a: f64, b: f64, x: f64) -> f64 {
+    let t = clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+pub fn fmin(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+pub fn fmax(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+pub fn hypot2(a: f64, b: f64) -> f64 { std.f64.sqrt(a * a + b * b) }
+
+/// Deterministic JS-style `Math.sign` (`0` for zero, never NaN for finite).
+pub fn js_sign(x: f64) -> f64 {
+    if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+}
+
+/// GLSL `mod` (result sign follows the divisor) for positive modulus.
+pub fn glsl_mod(a: f64, m: f64) -> f64 {
+    let r = a % m
+    if r < 0.0 { r + m } else { r }
+}
+/// GLSL `fract`.
+pub fn fract(x: f64) -> f64 { x - std.f64.floor(x) }
+
+/// Decode the small set of HTML entities used by the reference data copy.
+pub fn html_decode(s: str) -> str {
+    let out = std.text.replace(s, "&amp;", "&")
+    out = std.text.replace(out, "&lt;", "<")
+    out = std.text.replace(out, "&gt;", ">")
+    out = std.text.replace(out, "&quot;", "\"")
+    out = std.text.replace(out, "&#39;", "'")
+    out = std.text.replace(out, "&nbsp;", " ")
+    out
+}
+
+/// `mulberry32(seed)` state matching the JS implementation bit-for-bit.
+pub struct Rng {
+    pub a: u32
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    Rng { a: (seed & 0xffffffffu64).to_u32() }
+}
+
+/// Next uniform f64 in `[0, 1)`, exact mulberry32 arithmetic.
+pub fn Rng.next(mut r: Rng) -> f64 {
+    r.a = std.u32.wrapping_add(r.a, 0x6d2b79f5u32)
+    let t0 = std.u32.wrapping_mul(r.a ^ (r.a >> 15u32), 1u32 | r.a)
+    let t1 = std.u32.wrapping_add(t0, std.u32.wrapping_mul(t0 ^ (t0 >> 7u32), 61u32 | t0))
+    let t2 = t1 ^ t0
+    (t2 ^ (t2 >> 14u32)).to_f64() / 4294967296.0
+}
+
+/// Standard normal sample (Box-Muller, one value per call like web `gauss`).
+pub fn gauss(mut r: Rng) -> f64 {
+    let u = r.next()
+    while u == 0.0 { u = r.next() }
+    let v = r.next()
+    while v == 0.0 { v = r.next() }
+    std.f64.sqrt(-2.0 * std.f64.ln(u)) * std.f64.cos(TAU * v)
+}
+
+/// Uniform direction on the unit sphere.
+pub fn sphere_dir(mut r: Rng) -> (f64, f64, f64) {
+    let z = r.next() * 2.0 - 1.0
+    let p = r.next() * TAU
+    let s = std.f64.sqrt(1.0 - z * z)
+    (s * std.f64.cos(p), z, s * std.f64.sin(p))
+}
+
+/// Truncated exponential radius on `[a, b]` (web `expR`).
+pub fn exp_r(mut r: Rng, scale: f64, a: f64, b: f64) -> f64 {
+    let ea = std.f64.exp(-a / scale)
+    let eb = std.f64.exp(-b / scale)
+    let val = ea - r.next() * (ea - eb)
+    -scale * std.f64.ln(fmax(val, 1.0e-9))
+}
+
+/// `rho ~ r^-3.5` halo radius on `[a, b]` (web `haloR`).
+pub fn halo_r(mut r: Rng, a: f64, b: f64) -> f64 {
+    let aa = std.f64.pow(a, -2.5)
+    let bb = std.f64.pow(b, -2.5)
+    std.f64.pow(aa - r.next() * (aa - bb), -1.0 / 2.5)
+}
+
+/// Scheme angle difference in `[-PI, PI]` (web `angDiff`).
+pub fn ang_diff(a: f64, b: f64) -> f64 {
+    let d = (a - b) % TAU
+    return_fix(d)
+}
+
+priv fn return_fix(d: f64) -> f64 {
+    let x = d
+    if x > PI { x -= TAU }
+    if x < -PI { x += TAU }
+    x
+}
+
+/// Planckian locus fit (Tanner Helland, web `kelvinRGB`), sRGB-ish 0..1.
+pub fn kelvin_rgb(k: f64) -> [f64; 3] {
+    let t = clamp(k, 1000.0, 40000.0) / 100.0
+    let r = if t <= 66.0 {
+        255.0
+    } else {
+        329.698727446 * std.f64.pow(t - 60.0, -0.1332047592)
+    }
+    let g = if t <= 66.0 {
+        99.4708025861 * std.f64.ln(t) - 161.1195681661
+    } else {
+        288.1221695283 * std.f64.pow(t - 60.0, -0.0755148492)
+    }
+    let b = if t >= 66.0 {
+        255.0
+    } else if t <= 19.0 {
+        0.0
+    } else {
+        138.5177312231 * std.f64.ln(t - 10.0) - 305.0447927307
+    }
+    [clamp(r, 0.0, 255.0) / 255.0, clamp(g, 0.0, 255.0) / 255.0, clamp(b, 0.0, 255.0) / 255.0]
+}
+
+pub fn star_color(k: f64, desat: f64) -> [f64; 3] {
+    let c = kelvin_rgb(k)
+    let m = (c[0] + c[1] + c[2]) / 3.0
+    [lerp(c[0], m, desat), lerp(c[1], m, desat), lerp(c[2], m, desat)]
+}
+
+// ---------------------------------------------------------------- galaxy types
+
+pub struct MeasuredRow {
+    pub k: str
+    pub v: str
+    pub src: str
+}
+
+pub struct AdoptedRow {
+    pub label: str
+    pub value: str
+    pub tag: str
+}
+
+pub struct ArmSpec {
+    pub a_deg: f64
+    pub amp: f64
+    pub start: f64
+    /// Optional arm name (Milky Way ARMS has names).
+    pub name: str
+}
+
+pub struct BulgeSpec {
+    pub scale: [f64; 3]
+    pub max: f64
+    pub x: f64
+    pub temp: [f64; 2]
+}
+
+pub struct RadialSpec {
+    pub hr: f64
+    pub hz: f64
+}
+
+pub struct HaloSpec {
+    pub r: f64
+    pub q: f64
+}
+
+pub struct BarSpec {
+    pub r: f64
+    pub width: f64
+    pub height: f64
+    pub strength: f64
+    pub angle_deg: f64
+    pub dust_strength: f64
+    pub dust_width: f64
+}
+
+pub struct DustSpec {
+    pub arm: f64
+    pub offset: f64
+    pub ring_r: Option<f64>
+    pub ring_w: f64
+    pub ring_s: f64
+    pub ring_frac: Option<f64>
+    pub nuc: f64
+    pub patch: Option<f64>
+    pub disc: Option<f64>
+    pub disc_scale: Option<f64>
+    pub disc_frac: Option<f64>
+    pub disc_z: Option<f64>
+}
+
+pub struct BakeSpec {
+    pub bulge_r: [f64; 2]
+    pub bulge_exp: f64
+    pub bulge_slope: f64
+    pub disc: [f64; 4]
+    pub edge: [f64; 2]
+    pub bulge_emit: f64
+    pub core_emit: f64
+    pub disc_emit: f64
+    pub arm_emit: f64
+    pub hii_emit: f64
+    pub clump_mix: f64
+    pub arm_mod: f64
+    pub bar_emit: Option<f64>
+    pub bulge_clump: f64
+}
+
+pub struct ColorsSpec {
+    pub old: [f64; 3]
+    pub bar: [f64; 3]
+    pub arm: [f64; 3]
+    pub hii: [f64; 3]
+    pub dust: [f64; 3]
+}
+
+pub struct LookSpec {
+    pub exposure: f64
+    pub glow: f64
+    pub veil: f64
+    pub sat: f64
+    pub spheroid: f64
+    pub spheroid_size: f64
+    pub bulge_opacity: f64
+    pub hii_scale: f64
+    pub hii_opacity: f64
+    pub bar_opacity: f64
+    pub thin_opacity: f64
+    pub thick_opacity: f64
+    pub halo_opacity: f64
+    pub young_opacity: f64
+    pub open_opacity: f64
+    pub glob_opacity: f64
+    // Milky Way LOOK keys
+    pub glow_size: f64
+    pub bulge_glow_size: f64
+    pub dust_arm: f64
+    pub dust_bar: f64
+    pub dust_nuc: f64
+    pub dust_patch: f64
+    pub dust_gap: f64
+    pub bake_bulge: f64
+    pub bake_core: f64
+    pub bake_bar: f64
+    pub bake_disc: f64
+    pub bake_arm: f64
+    pub bake_hii: f64
+    pub c_bar: [f64; 3]
+}
+
+pub struct ViewsSpec {
+    pub dist: f64
+    pub close_factor: f64
+}
+
+pub struct LabelDef {
+    pub id: str
+    pub name: str
+    pub p: [f64; 3]
+    pub r: f64
+    pub th: f64
+    pub h: f64
+    pub cls: str
+    pub pri: u32
+}
+
+pub struct CompanionSpec {
+    pub x: f64
+    pub z: f64
+    pub r: f64
+    pub n: u64
+    pub halo: f64
+}
+
+pub struct Counts {
+    pub bulge: u64
+    pub bar: u64
+    pub thin: u64
+    pub thick: u64
+    pub halo: u64
+    pub young: u64
+    pub open: u64
+    pub glob: u64
+    pub hii: u64
+    pub dust: u64
+    pub companion: u64
+}
+
+pub struct GalaxyModel {
+    pub seed: u64
+    pub rmax: f64
+    pub inclination: f64
+    pub pa: f64
+    pub omega_p: f64
+    pub counts: Counts
+    pub bulge: BulgeSpec
+    pub bar: Option<BarSpec>
+    pub thin: RadialSpec
+    pub thick: RadialSpec
+    pub halo: HaloSpec
+    pub lopsided: f64
+    pub lopsided_phi: f64
+    pub arm_start: f64
+    pub arm_pitch: f64
+    pub arm_sigma: f64
+    pub arm_sigma_y: f64
+    pub arm_in: [f64; 2]
+    pub arm_out: [f64; 2]
+    pub arms: Vec<ArmSpec>
+    pub dust: DustSpec
+    pub bake: BakeSpec
+    pub colors: ColorsSpec
+    pub look: LookSpec
+    pub views: ViewsSpec
+    pub labels: Vec<LabelDef>
+    pub companion: Option<CompanionSpec>
+}
+
+pub struct GalaxyRecord {
+    pub id: str
+    pub name: str
+    pub short: str
+    pub designation: str
+    pub constellation: str
+    pub eyebrow: str
+    pub title: str
+    pub measured: Vec<MeasuredRow>
+    pub sources: Vec<str>
+    pub adopted: Vec<AdoptedRow>
+    pub note: str
+    pub model: GalaxyModel
+}
+
+pub struct GalaxyCatalog {
+    pub order: Vec<str>
+    pub sampled_points: Vec<u64>
+    pub records: Vec<GalaxyRecord>
+}
+
+// ---------------------------------------------------------------- Milky Way types
+
+pub struct MilkyParams {
+    pub r0: f64
+    pub v_flat: f64
+    pub r_core: f64
+    pub omega_p: f64
+    pub bar_angle: f64
+    pub bar_half: f64
+    pub bar_scale: f64
+    pub bar_width: f64
+    pub bar_height: f64
+    pub bulge_scale: [f64; 3]
+    pub bulge_max: f64
+    pub thin_hr: f64
+    pub thin_hz: f64
+    pub thick_hr: f64
+    pub thick_hz: f64
+    pub arm_pitch: f64
+    pub arm_sigma: f64
+    pub arm_sigma_y: f64
+    pub r_bar: f64
+    pub sun_theta: f64
+    pub sun_h: f64
+    pub rmax: f64
+    pub halo_r: f64
+    pub k: f64
+}
+
+pub struct MilkyLook {
+    pub exposure: f64
+    pub glow: f64
+    pub veil: f64
+    pub bulge_glow: f64
+    pub bulge_glow_size: f64
+    pub spheroid: f64
+    pub spheroid_size: f64
+    pub hii_scale: f64
+    pub hii_opacity: f64
+    pub c_bar: [f64; 3]
+    pub colors: ColorsSpec
+    pub bake: BakeSpec
+    pub dust: DustSpec
+    pub look: LookSpec
+}
+
+pub struct MilkyView {
+    pub name: str
+    pub label: str
+    pub p: [f64; 3]
+    pub t: [f64; 3]
+}
+
+pub struct ParamRow {
+    pub k: str
+    pub v: str
+    pub src: str
+}
+
+pub struct MilkyModel {
+    pub seed: u64
+    pub counts: Counts
+    pub counts_total: u64
+    pub params: MilkyParams
+    pub arms: Vec<ArmSpec>
+    pub look: MilkyLook
+    pub views: Vec<MilkyView>
+    pub labels: Vec<LabelDef>
+    pub param_rows: Vec<ParamRow>
+    pub sources: Vec<str>
+}

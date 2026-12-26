@@ -1,0 +1,909 @@
+/// Deterministic point-cloud sampling for the Galaxy Atlas and Milky Way.
+///
+/// Ports the reference sampling code in `galaxies-engine.js` (mulberry32,
+/// density laws, component builders) and `milky-way.html` (COUNTS builders).
+/// All positions are world space (XZ galactic plane, +Y north, 1 unit = 1 kpc)
+/// with the galaxy/star colours as linear shader inputs matching the web
+/// additive point shader inputs; sizes/alphas fold each layer's web material
+/// size/opacity into gpu3d's flat additive quads.
+namespace sky.gpu
+
+/// Point-cloud arrays in the layout `gpu3d.GpuContext.point_cloud` takes.
+pub struct CloudData {
+    pub positions: Vec<f32>,
+    pub colors: Vec<f32>,
+    pub sizes: Vec<f32>,
+    pub alphas: Vec<f32>,
+    pub count: u64
+}
+
+pub struct LabelWorld {
+    pub name: str
+    pub cls: str
+    pub x: f64
+    pub y: f64
+    pub z: f64
+    pub pri: u32
+}
+
+/// Complete sampled view scene: stars (additive), dust (dark over blend),
+/// extras (Sun/orbit ring points for the Milky Way) and labels.
+pub struct PointSet {
+    pub stars: CloudData,
+    pub dust: CloudData,
+    pub extras: CloudData,
+    pub total: u64,
+    pub checksum: u64,
+    pub labels: Vec<LabelWorld>
+}
+
+/// Default star alpha gain: matches the web soft Gaussian sprite profile's
+/// integrated light with gpu3d's flat square additive quads (calibrated
+/// against captures: the square covers the same diameter but is uniform, so
+/// the per-point alpha is a fraction of the web vB).
+pub const STAR_GAIN: f64 = 0.30
+/// Dust alpha gain for the dark normal-over approximation (one dust point
+/// dims like the web multiplicative min-blend without compounding to black).
+pub const DUST_GAIN: f64 = 0.12
+
+priv struct Sink {
+    positions: Vec<f32>,
+    colors: Vec<f32>,
+    sizes: Vec<f32>,
+    alphas: Vec<f32>,
+    n: u64
+}
+
+priv fn Sink.new() -> Sink {
+    Sink {
+        positions: Vec.new<f32>(),
+        colors: Vec.new<f32>(),
+        sizes: Vec.new<f32>(),
+        alphas: Vec.new<f32>(),
+        n: 0u64
+    }
+}
+
+priv fn put_star(
+    mut s: Sink,
+    r: f64,
+    th: f64,
+    h: f64,
+    c: [f64; 3],
+    raw_size: f64,
+    raw_bright: f64,
+    size_scale: f64,
+    max_px: f64,
+    opacity: f64
+) {
+    let sz = clamp(raw_size * size_scale, 1.0, max_px)
+    let a = clamp(raw_bright * opacity * STAR_GAIN, 0.0, 1.0)
+    s.positions.push((std.f64.cos(th) * r).to_f32())
+    s.positions.push(h.to_f32())
+    s.positions.push((std.f64.sin(th) * r).to_f32())
+    s.colors.push(c[0].to_f32())
+    s.colors.push(c[1].to_f32())
+    s.colors.push(c[2].to_f32())
+    s.colors.push(a.to_f32())
+    s.sizes.push(sz.to_f32())
+    s.alphas.push(a.to_f32())
+    s.n += 1u64
+}
+
+priv fn put_star_xyz(mut s: Sink, x: f64, y: f64, z: f64, c: [f64; 3], sz: f64, a: f64) {
+    let aa = clamp(a, 0.0, 1.0)
+    s.positions.push(x.to_f32())
+    s.positions.push(y.to_f32())
+    s.positions.push(z.to_f32())
+    s.colors.push(c[0].to_f32())
+    s.colors.push(c[1].to_f32())
+    s.colors.push(c[2].to_f32())
+    s.colors.push(aa.to_f32())
+    s.sizes.push(sz.to_f32())
+    s.alphas.push(aa.to_f32())
+    s.n += 1u64
+}
+
+/// Dust point: kept as raw diameter (drawn with perspective attenuation like
+/// the web dust vertex shader) and dark straight-alpha colour.
+priv fn put_dust(mut s: Sink, r: f64, th: f64, h: f64, raw_size: f64, raw_bright: f64) {
+    let aa = clamp(raw_bright * DUST_GAIN, 0.0, 0.32)
+    s.positions.push((std.f64.cos(th) * r).to_f32())
+    s.positions.push(h.to_f32())
+    s.positions.push((std.f64.sin(th) * r).to_f32())
+    s.colors.push(0.030f32)
+    s.colors.push(0.015f32)
+    s.colors.push(0.006f32)
+    s.colors.push(aa.to_f32())
+    s.sizes.push(raw_size.to_f32())
+    s.alphas.push(aa.to_f32())
+    s.n += 1u64
+}
+
+priv fn sink_to_cloud(move s: Sink) -> CloudData {
+    CloudData {
+        positions: s.positions,
+        colors: s.colors,
+        sizes: s.sizes,
+        alphas: s.alphas,
+        count: s.n
+    }
+}
+
+priv fn append_sink(mut dst: Sink, src: Sink) {
+    for v in src.positions { dst.positions.push(v) }
+    for v in src.colors { dst.colors.push(v) }
+    for v in src.sizes { dst.sizes.push(v) }
+    for v in src.alphas { dst.alphas.push(v) }
+    dst.n += src.n
+}
+
+priv fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v).wrapping_mul(0x100000001b3u64)
+}
+
+priv fn cloud_hash(h0: u64, c: CloudData) -> u64 {
+    let h = h0
+    for v in c.positions { h = fnv_mix(h, std.f32.to_bits(v).to_u64()) }
+    for v in c.colors { h = fnv_mix(h, std.f32.to_bits(v).to_u64()) }
+    for v in c.sizes { h = fnv_mix(h, std.f32.to_bits(v).to_u64()) }
+    for v in c.alphas { h = fnv_mix(h, std.f32.to_bits(v).to_u64()) }
+    h
+}
+
+// ---------------------------------------------------------------- colour
+
+priv fn young_star(mut rng: Rng, desat: f64) -> ([f64; 3], f64, f64) {
+    let t = 8500.0 + std.f64.pow(rng.next(), 1.5) * 21000.0
+    let b0 = 0.55 + 0.45 * rng.next()
+    let s0 = 1.0 + 1.4 * std.f64.pow(rng.next(), 1.4)
+    (star_color(t, desat), b0, s0)
+}
+
+priv fn old_star(mut rng: Rng, rmin: f64, rmax: f64, desat: f64) -> ([f64; 3], f64, f64) {
+    let t = rmin + std.f64.pow(rng.next(), 0.85) * (rmax - rmin)
+    let b0 = 0.16 + 0.52 * std.f64.pow(rng.next(), 2.2)
+    let s0 = 0.60 + 0.90 * rng.next()
+    (star_color(t, desat), b0, s0)
+}
+
+// ---------------------------------------------------------------- galaxy arms
+
+priv fn galaxy_arm_theta(M: GalaxyModel, k: u64, r: f64) -> f64 {
+    let a = M.arms[k]
+    let r0 = M.arm_start * a.start
+    a.a_deg * DEG - std.f64.ln(fmax(r, r0) / r0) / std.f64.tan(M.arm_pitch * DEG)
+}
+
+priv fn galaxy_arm_weight(M: GalaxyModel, r: f64, th: f64, sigma: f64) -> f64 {
+    let mut_w = 0.0
+    let k = 0u64
+    while k < M.arms.len() {
+        let aw = M.arms[k]
+        let d = ang_diff(th, galaxy_arm_theta(M, k, r))
+        mut_w += aw.amp * std.f64.exp(-(d * d) / (2.0 * sigma * sigma))
+        k += 1u64
+    }
+    let gate = smoothstep(M.arm_in[0], M.arm_in[1], r) * (1.0 - smoothstep(M.arm_out[0], M.arm_out[1], r))
+    fmin(1.35, mut_w) * gate
+}
+
+priv fn galaxy_pick_arm(M: GalaxyModel, mut rng: Rng) -> u64 {
+    let tot = 0.0
+    for a in M.arms { tot += a.amp }
+    let u = rng.next() * tot
+    let k = 0u64
+    while k < M.arms.len() {
+        u -= M.arms[k].amp
+        if u <= 0.0 { return k }
+        k += 1u64
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------- galaxy builders
+
+priv fn g_bulge(M: GalaxyModel, mut rng: Rng) -> Sink {
+    let B = M.bulge
+    let cap = M.counts.bulge
+    let s = Sink.new()
+    let sx = B.scale[0]
+    let sy = B.scale[1]
+    let sz = B.scale[2]
+    let mmax = B.max / sx
+    let guard = 0u64
+    while s.n < cap && guard < cap * 60u64 {
+        guard += 1u64
+        let m = -(std.f64.ln(1.0 - rng.next()) + std.f64.ln(1.0 - rng.next()) + std.f64.ln(1.0 - rng.next()))
+        if m > mmax { continue }
+        let (dx, dy, dz) = sphere_dir(mut rng)
+        let mut_x = m * sx * dx
+        let y = m * sy * dy
+        let mut_z = m * sz * dz
+        if B.x > 0.0 && std.f64.abs(mut_z) > 0.35 {
+            mut_x += js_sign(mut_z) * B.x * (std.f64.abs(mut_z) - 0.35)
+        }
+        let r = hypot2(mut_x, mut_z)
+        if r < 0.02 { continue }
+        let core = std.f64.exp(-m / 1.6)
+        let (c, b0, sz0) = old_star(mut rng, B.temp[0], B.temp[1], M.look.sat)
+        put_star(mut s, r, std.f64.atan2(mut_z, mut_x), y, c, sz0 * (1.0 + 0.35 * core), b0 * (0.85 + 0.5 * core), 1.78, 4.4, M.look.bulge_opacity)
+    }
+    s
+}
+
+priv fn g_bar(M: GalaxyModel, mut rng: Rng) -> Sink {
+    let s = Sink.new()
+    match M.bar {
+        .Some(b) => {
+            let cap = M.counts.bar
+            let ai = b.angle_deg * DEG
+            let ca = std.f64.cos(ai)
+            let sa = std.f64.sin(ai)
+            let i = 0u64
+            while i < cap {
+                let sgn = if rng.next() < 0.5 { -1.0 } else { 1.0 }
+                let u = sgn * b.r * std.f64.pow(rng.next(), 1.65)
+                let xr = fmin(1.0, std.f64.abs(u) / b.r)
+                let width = b.width * (0.58 + 0.42 * (1.0 - xr * xr))
+                let v = gauss(mut rng) * width * 0.75
+                let h = gauss(mut rng) * b.height * (0.75 + 0.25 * (1.0 - xr))
+                let xx = u * ca - v * sa
+                let zz = u * sa + v * ca
+                let r = fmax(0.02, hypot2(xx, zz))
+                let core = std.f64.exp(-xr * 2.2)
+                let (c, b0, sz0) = if rng.next() < 0.18 {
+                    young_star(mut rng, M.look.sat)
+                } else {
+                    old_star(mut rng, 3800.0, 5400.0, M.look.sat)
+                }
+                let sc = 0.90 + 0.35 * core
+                put_star(mut s, r, std.f64.atan2(zz, xx), h, c, sz0 * sc, b0 * (0.80 + 0.55 * core), 1.68, 4.2, M.look.bar_opacity)
+                i += 1u64
+            }
+        }
+        .None => ()
+    }
+    s
+}
+
+priv fn g_thin(M: GalaxyModel, mut rng: Rng) -> Sink {
+    let cap = M.counts.thin
+    let s = Sink.new()
+    let guard = 0u64
+    while s.n < cap && guard < cap * 10u64 {
+        guard += 1u64
+        let r = exp_r(mut rng, M.thin.hr, 0.15, M.rmax)
+        let th = rng.next() * TAU
+        let aw = galaxy_arm_weight(M, r, th, M.arm_sigma)
+        let lops = if M.lopsided != 0.0 { 1.0 + M.lopsided * std.f64.cos(th - M.lopsided_phi) } else { 1.0 }
+        if rng.next() > (0.36 + 0.64 * fmin(1.0, aw)) * lops { continue }
+        let h = (if rng.next() < 0.5 { -1.0 } else { 1.0 }) * exp_r(mut rng, M.thin.hz * 0.62, 0.0, M.thin.hz * 3.2)
+        let young = rng.next() < 0.06 + 0.26 * aw
+        let (c, b0, sz0) = if young {
+            young_star(mut rng, M.look.sat)
+        } else {
+            old_star(mut rng, 3900.0, 6900.0, M.look.sat)
+        }
+        let dim = clamp(1.24 - 0.55 * r / M.rmax, 0.45, 1.2)
+        put_star(mut s, r, th, h, c, sz0 * dim, b0 * dim, 1.55, 4.0, M.look.thin_opacity)
+    }
+    s
+}
+
+priv fn g_thick(M: GalaxyModel, mut rng: Rng) -> Sink {
+    let cap = M.counts.thick
+    let s = Sink.new()
+    let guard = 0u64
+    while s.n < cap && guard < cap * 8u64 {
+        guard += 1u64
+        let r = exp_r(mut rng, M.thick.hr, 0.30, M.rmax * 0.92)
+        let th = rng.next() * TAU
+        let h = (if rng.next() < 0.5 { -1.0 } else { 1.0 }) * exp_r(mut rng, M.thick.hz * 0.62, 0.0, M.thick.hz * 3.0)
+        let (c, b0, sz0) = old_star(mut rng, 3700.0, 5200.0, M.look.sat)
+        put_star(mut s, r, th, h, c, sz0 * 0.95, b0 * 0.72, 1.50, 3.6, M.look.thick_opacity)
+    }
+    s
+}
+
+priv fn g_halo(M: GalaxyModel, mut rng: Rng) -> Sink {
+    let cap = M.counts.halo
+    let s = Sink.new()
+    let guard = 0u64
+    while s.n < cap && guard < cap * 10u64 {
+        guard += 1u64
+        let r = halo_r(mut rng, fmax(0.8, M.rmax * 0.055), M.halo.r)
+        let (dx, dy, dz) = sphere_dir(mut rng)
+        let xx = r * dx
+        let yy = r * dy * M.halo.q
+        let zz = r * dz
+        let rr = hypot2(xx, zz)
+        if rr < 0.01 { continue }
+        let (c, b0, sz0) = old_star(mut rng, 3700.0, 5000.0, M.look.sat)
+        put_star(mut s, rr, std.f64.atan2(zz, xx), yy, c, sz0 * 0.9, b0 * 0.55, 1.35, 3.2, M.look.halo_opacity)
+    }
+    s
+}
+
+priv fn g_young(M: GalaxyModel, mut rng: Rng) -> Sink {
+    let cap = M.counts.young
+    let s = Sink.new()
+    let i = 0u64
+    while i < cap {
+        let r = exp_r(mut rng, M.thin.hr * 0.95, fmax(0.4, M.arm_start * 0.55), M.rmax * 0.96)
+        let k = galaxy_pick_arm(M, mut rng)
+        let th = galaxy_arm_theta(M, k, r) + gauss(mut rng) * M.arm_sigma_y
+        let h = gauss(mut rng) * 0.05
+        let (c, b0, sz0) = young_star(mut rng, M.look.sat)
+        put_star(mut s, r, th, h, c, sz0, b0, 1.90, 4.5, M.look.young_opacity)
+        i += 1u64
+    }
+    s
+}
+
+priv fn g_open(M: GalaxyModel, mut rng: Rng) -> Sink {
+    let cap = M.counts.open
+    let s = Sink.new()
+    let nc = (cap + 11u64) / 12u64
+    let c = 0u64
+    while c < nc && s.n < cap {
+        let r = exp_r(mut rng, M.thin.hr * 1.15, fmax(0.5, M.arm_start * 0.8), M.rmax * 0.94)
+        let k = galaxy_pick_arm(M, mut rng)
+        let th0 = galaxy_arm_theta(M, k, r) + gauss(mut rng) * 0.05
+        let h0 = gauss(mut rng) * 0.04
+        let bright = 0.55 + 0.45 * rng.next()
+        let m = 0u64
+        while m < 12u64 && s.n < cap {
+            let (col, b0, sz0) = young_star(mut rng, M.look.sat)
+            put_star(mut s, r + gauss(mut rng) * 0.05, th0 + gauss(mut rng) * 0.012, h0 + gauss(mut rng) * 0.035, col, sz0 * 0.9, b0 * bright, 1.90, 4.5, M.look.open_opacity)
+            m += 1u64
+        }
+        c += 1u64
+    }
+    s
+}
+
+priv fn g_glob(M: GalaxyModel, mut rng: Rng) -> Sink {
+    let cap = M.counts.glob
+    let s = Sink.new()
+    let per = 48u64
+    let ncs = (cap + per - 1u64) / per
+    let nc = if ncs < 8u64 { 8u64 } else { ncs }
+    let c = 0u64
+    while c < nc && s.n < cap {
+        let r = halo_r(mut rng, fmax(1.0, M.rmax * 0.09), M.halo.r * 0.90)
+        let (dx, dy, dz) = sphere_dir(mut rng)
+        let xx = r * dx
+        let yy = r * dy * 0.8
+        let zz = r * dz
+        let rr = hypot2(xx, zz)
+        let th0 = std.f64.atan2(zz, xx)
+        let lum = 0.5 + 0.5 * rng.next()
+        let m = 0u64
+        while m < per && s.n < cap {
+            let (col, b0, sz0) = old_star(mut rng, 3800.0, 5000.0, M.look.sat)
+            put_star(mut s, fmax(0.02, rr + gauss(mut rng) * 0.03), th0 + gauss(mut rng) * 0.03, yy + gauss(mut rng) * 0.03, col, sz0 * 0.85, b0 * lum * 1.4, 1.60, 3.6, M.look.glob_opacity)
+            m += 1u64
+        }
+        c += 1u64
+    }
+    s
+}
+
+priv fn g_hii(M: GalaxyModel, mut rng: Rng) -> Sink {
+    let cap = M.counts.hii
+    let s = Sink.new()
+    let i = 0u64
+    while i < cap {
+        let r = exp_r(mut rng, M.thin.hr, fmax(0.4, M.arm_start * 0.7), M.rmax * 0.95)
+        let k = galaxy_pick_arm(M, mut rng)
+        let th = galaxy_arm_theta(M, k, r) + gauss(mut rng) * M.arm_sigma_y * 0.85
+        let h = gauss(mut rng) * 0.032
+        let big = rng.next() < 0.12
+        let t = rng.next()
+        let col: [f64; 3] = [1.0, lerp(0.36, 0.55, t), lerp(0.48, 0.62, t)]
+        let sz0 = if big { 2.2 + 1.6 * rng.next() } else { 1.1 + 1.0 * rng.next() }
+        let b0 = if big { 0.75 } else { 0.36 + 0.34 * rng.next() }
+        let hs = M.look.hii_scale
+        put_star(mut s, r, th, h, col, sz0, b0, 3.0 * hs, 10.0 * hs, M.look.hii_opacity)
+        i += 1u64
+    }
+    s
+}
+
+priv fn g_dust(M: GalaxyModel, id: str, mut rng: Rng) -> Sink {
+    let cap = M.counts.dust
+    let s = Sink.new()
+    let D = M.dust
+    let disc_n = match D.disc {
+        .Some(dv) => if dv > 0.0 {
+            let frac = match D.disc_frac { .Some(f) => f, .None => 0.50 }
+            round_f64(cap.to_f64() * frac)
+        } else { 0u64 },
+        .None => 0u64
+    }
+    let ring_n = match D.ring_r {
+        .Some(rr) => if rr > 0.0 {
+            let frac = match D.ring_frac {
+                .Some(f) => f,
+                .None => if id == "m104" { 0.50 } else if id == "m31" { 0.28 } else { 0.10 }
+            }
+            round_f64(cap.to_f64() * frac)
+        } else { 0u64 },
+        .None => 0u64
+    }
+    let arm_n = cap - ring_n - disc_n
+    let i = 0u64
+    while i < arm_n {
+        let r = exp_r(mut rng, M.thin.hr * 0.95, fmax(0.5, M.arm_start * 0.7), M.rmax * 0.95)
+        let k = galaxy_pick_arm(M, mut rng)
+        let th = galaxy_arm_theta(M, k, r) - D.offset + gauss(mut rng) * M.arm_sigma_y * 0.70
+        let h = gauss(mut rng) * 0.05
+        let dens = 0.35 + 0.65 * std.f64.exp(-std.f64.pow(gauss(mut rng) * 0.5, 2.0))
+        put_dust(mut s, r, th, h, 2.4 + 4.6 * rng.next(), clamp(0.55 + 0.45 * dens, 0.35, 1.0))
+        i += 1u64
+    }
+    match D.ring_r {
+        .Some(rr) => if rr > 0.0 {
+            let i2 = 0u64
+            while i2 < ring_n {
+                let r = rr + gauss(mut rng) * D.ring_w
+                let th = rng.next() * TAU
+                let h = gauss(mut rng) * 0.045
+                put_dust(mut s, fmax(0.1, r), th, h, 2.2 + 4.2 * rng.next(), clamp(0.45 + 0.55 * rng.next(), 0.3, 1.0))
+                i2 += 1u64
+            }
+        },
+        .None => ()
+    }
+    match D.disc {
+        .Some(dv) => if dv > 0.0 {
+            let i3 = 0u64
+            while i3 < disc_n {
+                let sc = match D.disc_scale { .Some(v) => v, .None => M.thin.hr }
+                let r = exp_r(mut rng, sc, 0.1, M.rmax * 0.96)
+                let th = rng.next() * TAU
+                let dz = match D.disc_z { .Some(v) => v, .None => 0.035 }
+                let h = gauss(mut rng) * dz
+                put_dust(mut s, r, th, h, 2.6 + 4.8 * rng.next(), clamp(0.50 + 0.50 * rng.next(), 0.40, 1.0))
+                i3 += 1u64
+            }
+        },
+        .None => ()
+    }
+    s
+}
+
+priv fn round_f64(x: f64) -> u64 {
+    if x <= 0.0 { 0u64 } else { std.f64.round(x).to_u64() }
+}
+
+priv fn g_companion(M: GalaxyModel, C: CompanionSpec, mut rng: Rng) -> Sink {
+    let cap = C.n
+    let s = Sink.new()
+    let n_bridge = cap * 28u64 / 100u64
+    let main_n = cap - n_bridge
+    let i = 0u64
+    while i < main_n {
+        let dx = gauss(mut rng) * C.r
+        let dz = gauss(mut rng) * C.r * 0.78
+        let y = gauss(mut rng) * C.r * 0.62
+        let xx = C.x + dx
+        let zz = C.z + dz
+        let rr = hypot2(xx, zz)
+        let (c, b0, sz0) = old_star(mut rng, 4300.0, 5800.0, M.look.sat)
+        put_star(mut s, rr, std.f64.atan2(zz, xx), y, c, sz0 * 0.95, b0 * 1.15, 2.0, 4.8, 0.66)
+        i += 1u64
+    }
+    let ang = std.f64.atan2(C.z, C.x)
+    let r_arm = 0.80 * M.rmax
+    let ax = std.f64.cos(ang) * r_arm
+    let az = std.f64.sin(ang) * r_arm
+    let nx = -std.f64.sin(ang)
+    let nz = std.f64.cos(ang)
+    let j = 0u64
+    while j < n_bridge {
+        let t = rng.next()
+        let bend = std.f64.sin(t * PI) * 0.15 * M.rmax * (0.6 + 0.5 * rng.next())
+        let xx = ax * (1.0 - t) + C.x * t + nx * bend + gauss(mut rng) * 0.35
+        let zz = az * (1.0 - t) + C.z * t + nz * bend + gauss(mut rng) * 0.35
+        let yy = gauss(mut rng) * 0.28
+        let (c, b0, sz0) = young_star(mut rng, M.look.sat)
+        put_star(mut s, hypot2(xx, zz), std.f64.atan2(zz, xx), yy, c, sz0 * 0.75, b0 * 0.55, 2.0, 4.8, 0.66)
+        j += 1u64
+    }
+    s
+}
+
+/// Sample a Galaxy Atlas galaxy record. Deterministic for a given record.
+pub fn build_galaxy_points(rec: GalaxyRecord) -> PointSet {
+    let M = rec.model
+    let mut_rng = Rng.new(M.seed)
+    let rng = mut_rng
+    let stars = Sink.new()
+    let dust = Sink.new()
+    append_sink(mut stars, g_bulge(M, mut rng))
+    if M.bar is .Some(_) {
+        append_sink(mut stars, g_bar(M, mut rng))
+    }
+    append_sink(mut stars, g_thin(M, mut rng))
+    append_sink(mut stars, g_thick(M, mut rng))
+    append_sink(mut stars, g_halo(M, mut rng))
+    append_sink(mut stars, g_young(M, mut rng))
+    append_sink(mut stars, g_open(M, mut rng))
+    append_sink(mut stars, g_glob(M, mut rng))
+    append_sink(mut stars, g_hii(M, mut rng))
+    append_sink(mut dust, g_dust(M, rec.id.clone(), mut rng))
+    match M.companion {
+        .Some(comp) => append_sink(mut stars, g_companion(M, comp, mut rng)),
+        .None => ()
+    }
+    let total = stars.n + dust.n
+    let sc = sink_to_cloud(move stars)
+    let dc = sink_to_cloud(move dust)
+    let ec = sink_to_cloud(Sink.new())
+    let labels = Vec.with_capacity<LabelWorld>(4)
+    for d in M.labels {
+        labels.push(LabelWorld {
+            name: d.name.clone(),
+            cls: d.cls.clone(),
+            x: d.p[0],
+            y: d.p[1],
+            z: d.p[2],
+            pri: d.pri
+        })
+    }
+    let h0 = 0xcbf29ce484222325u64
+    let h1 = cloud_hash(h0, sc)
+    let h2 = cloud_hash(h1, dc)
+    let h3 = cloud_hash(h2, ec)
+    PointSet { stars: sc, dust: dc, extras: ec, total: total, checksum: h3, labels: labels }
+}
+
+// ================================================================ Milky Way
+
+priv fn mw_arm_theta(model: MilkyModel, k: u64, r: f64) -> f64 {
+    let a = model.arms[k]
+    let r0 = model.params.r_bar * a.start
+    a.a_deg * DEG - std.f64.ln(fmax(r, r0) / r0) / std.f64.tan(model.params.arm_pitch)
+}
+
+priv fn mw_arm_weight(model: MilkyModel, r: f64, th: f64, sigma: f64) -> f64 {
+    let P = model.params
+    let tp = std.f64.tan(P.arm_pitch)
+    let mut_w = 0.0
+    let i = 0u64
+    while i < model.arms.len() {
+        let a = model.arms[i]
+        let r0 = P.r_bar * a.start
+        let sweep = std.f64.ln(fmax(r, r0) / r0) / tp
+        let c = a.a_deg * DEG - sweep
+        let d = ang_diff(th, c)
+        mut_w += a.amp * std.f64.exp(-(d * d) / (2.0 * sigma * sigma))
+        i += 1u64
+    }
+    let gate = clamp((r - 2.5) / 4.5, 0.0, 1.0) * clamp((P.rmax - r) / 2.5, 0.0, 1.0)
+    fmin(1.3, mut_w) * gate
+}
+
+/// Circular speed / angular speed from the Milky Way rotation curve.
+pub fn mw_vcirc(model: MilkyModel, r: f64) -> f64 {
+    let P = model.params
+    P.v_flat * r / std.f64.sqrt(r * r + P.r_core * P.r_core)
+}
+pub fn mw_omega(model: MilkyModel, r: f64) -> f64 {
+    mw_vcirc(model, r) / fmax(r, 0.08)
+}
+
+priv fn mw_pick_arm(model: MilkyModel, mut rng: Rng) -> u64 {
+    let tot = 0.0
+    for a in model.arms { tot += a.amp }
+    let u = rng.next() * tot
+    let k = 0u64
+    while k < model.arms.len() {
+        u -= model.arms[k].amp
+        if u <= 0.0 { return k }
+        k += 1u64
+    }
+    0u64
+}
+
+priv fn m_bulge(model: MilkyModel, mut rng: Rng) -> Sink {
+    let P = model.params
+    let cap = model.counts.bulge
+    let s = Sink.new()
+    let sx = P.bulge_scale[0]
+    let sy = P.bulge_scale[1]
+    let sz = P.bulge_scale[2]
+    let mmax = P.bulge_max / sx
+    let ca = std.f64.cos(P.bar_angle)
+    let sa = std.f64.sin(P.bar_angle)
+    let guard = 0u64
+    while s.n < cap && guard < cap * 60u64 {
+        guard += 1u64
+        let m = -(std.f64.ln(1.0 - rng.next()) + std.f64.ln(1.0 - rng.next()) + std.f64.ln(1.0 - rng.next()))
+        if m > mmax { continue }
+        let (dx, dy, dz) = sphere_dir(mut rng)
+        let mut_x = m * sx * dx
+        let y = m * sy * dy
+        let mut_z = m * sz * dz
+        let az = std.f64.abs(mut_z)
+        if az > 0.35 { mut_x += js_sign(mut_z) * 0.62 * (az - 0.35) }
+        let xx = mut_x * ca - mut_z * sa
+        let zz = mut_x * sa + mut_z * ca
+        let r = hypot2(xx, zz)
+        if r < 0.02 { continue }
+        let core = std.f64.exp(-m / 1.6)
+        let (c, b0, sz0) = old_star(mut rng, 3700.0, 5100.0, 0.22)
+        let op = model.look.look.bulge_opacity
+        put_star(mut s, r, std.f64.atan2(zz, xx), y, c, sz0 * (1.0 + 0.35 * core), b0 * (0.85 + 0.5 * core), 1.70, 4.0, op)
+    }
+    s
+}
+
+priv fn m_bar(model: MilkyModel, mut rng: Rng) -> Sink {
+    let P = model.params
+    let cap = model.counts.bar
+    let s = Sink.new()
+    let ca = std.f64.cos(P.bar_angle)
+    let sa = std.f64.sin(P.bar_angle)
+    let guard = 0u64
+    while s.n < cap && guard < cap * 40u64 {
+        guard += 1u64
+        let u = rng.next()
+        let ax = exp_r(mut rng, P.bar_scale, 0.15, P.bar_half)
+        let x = if u < 0.5 { -ax } else { ax }
+        let z = gauss(mut rng) * P.bar_width
+        let y = gauss(mut rng) * P.bar_height * (0.55 + 0.45 * std.f64.exp(-std.f64.abs(x) / P.bar_scale))
+        let xx = x * ca - z * sa
+        let zz = x * sa + z * ca
+        let r = hypot2(xx, zz)
+        if r < 0.05 { continue }
+        let (c, b0, sz0) = old_star(mut rng, 3600.0, 5000.0, 0.22)
+        let edge = std.f64.exp(-std.f64.abs(x) / P.bar_scale)
+        let op = model.look.look.bar_opacity
+        put_star(mut s, r, std.f64.atan2(zz, xx), y, c, sz0 * (1.0 + 0.3 * edge), b0 * (0.7 + 0.6 * edge), 1.70, 4.0, op)
+    }
+    s
+}
+
+priv fn m_thin(model: MilkyModel, mut rng: Rng) -> Sink {
+    let P = model.params
+    let cap = model.counts.thin
+    let s = Sink.new()
+    let guard = 0u64
+    while s.n < cap && guard < cap * 8u64 {
+        guard += 1u64
+        let r = exp_r(mut rng, P.thin_hr, 0.30, P.rmax)
+        let th = rng.next() * TAU
+        let aw = mw_arm_weight(model, r, th, P.arm_sigma)
+        if rng.next() > 0.40 + 0.60 * fmin(1.0, aw) { continue }
+        let h = (if rng.next() < 0.5 { -1.0 } else { 1.0 }) * exp_r(mut rng, P.thin_hz * 0.62, 0.0, P.thin_hz * 3.2)
+        let young = rng.next() < 0.07 + 0.28 * aw
+        let (c, b0, sz0) = if young {
+            young_star(mut rng, 0.22)
+        } else {
+            old_star(mut rng, 4000.0, 7000.0, 0.22)
+        }
+        let dim = clamp(1.25 - r / 22.0, 0.45, 1.2)
+        let op = model.look.look.thin_opacity
+        put_star(mut s, r, th, h, c, sz0 * dim, b0 * dim, 1.55, 4.0, op)
+    }
+    s
+}
+
+priv fn m_thick(model: MilkyModel, mut rng: Rng) -> Sink {
+    let P = model.params
+    let cap = model.counts.thick
+    let s = Sink.new()
+    let guard = 0u64
+    while s.n < cap && guard < cap * 6u64 {
+        guard += 1u64
+        let r = exp_r(mut rng, P.thick_hr, 0.45, P.rmax * 0.9)
+        let th = rng.next() * TAU
+        let h = (if rng.next() < 0.5 { -1.0 } else { 1.0 }) * exp_r(mut rng, P.thick_hz * 0.62, 0.0, P.thick_hz * 3.0)
+        let (c, b0, sz0) = old_star(mut rng, 3700.0, 5200.0, 0.22)
+        let op = model.look.look.thick_opacity
+        put_star(mut s, r, th, h, c, sz0 * 0.95, b0 * 0.72, 1.50, 3.6, op)
+    }
+    s
+}
+
+priv fn m_halo(model: MilkyModel, mut rng: Rng) -> Sink {
+    let P = model.params
+    let cap = model.counts.halo
+    let s = Sink.new()
+    let guard = 0u64
+    while s.n < cap && guard < cap * 10u64 {
+        guard += 1u64
+        let r = halo_r(mut rng, 2.0, P.halo_r)
+        let (dx, dy, dz) = sphere_dir(mut rng)
+        let xx = r * dx
+        let yy = r * dy * 0.75
+        let zz = r * dz
+        let rr = hypot2(xx, zz)
+        if rr < 0.01 { continue }
+        let (c, b0, sz0) = old_star(mut rng, 3700.0, 5000.0, 0.22)
+        let op = model.look.look.halo_opacity
+        put_star(mut s, rr, std.f64.atan2(zz, xx), yy, c, sz0 * 0.9, b0 * 0.55, 1.35, 3.2, op)
+    }
+    s
+}
+
+priv fn m_young(model: MilkyModel, mut rng: Rng) -> Sink {
+    let P = model.params
+    let cap = model.counts.young
+    let s = Sink.new()
+    let i = 0u64
+    while i < cap {
+        let r = exp_r(mut rng, 3.3, 3.4, 15.2)
+        let k = mw_pick_arm(model, mut rng)
+        let th = mw_arm_theta(model, k, r) + gauss(mut rng) * P.arm_sigma_y
+        let h = gauss(mut rng) * 0.055
+        let (c, b0, sz0) = young_star(mut rng, 0.22)
+        let op = model.look.look.young_opacity
+        put_star(mut s, r, th, h, c, sz0, b0, 1.90, 4.5, op)
+        i += 1u64
+    }
+    s
+}
+
+priv fn m_open(model: MilkyModel, mut rng: Rng) -> Sink {
+    let P = model.params
+    let s = Sink.new()
+    let op = model.look.look.open_opacity
+    let c = 0u64
+    while c < 700u64 {
+        let r = exp_r(mut rng, 3.6, 4.0, 14.5)
+        let k = mw_pick_arm(model, mut rng)
+        let th0 = mw_arm_theta(model, k, r) + gauss(mut rng) * 0.05
+        let h0 = gauss(mut rng) * 0.04
+        let bright = 0.55 + 0.45 * rng.next()
+        let m = 0u64
+        while m < 14u64 {
+            let dth = gauss(mut rng) * 0.012
+            let dr = gauss(mut rng) * 0.05
+            let (col, b0, sz0) = young_star(mut rng, 0.22)
+            put_star(mut s, r + dr, th0 + dth, h0 + gauss(mut rng) * 0.035, col, sz0 * 0.9, b0 * bright, 1.90, 4.5, op)
+            m += 1u64
+        }
+        c += 1u64
+    }
+    s
+}
+
+priv fn m_glob(model: MilkyModel, mut rng: Rng) -> Sink {
+    let P = model.params
+    let s = Sink.new()
+    let op = model.look.look.glob_opacity
+    let c = 0u64
+    while c < 160u64 {
+        let r = halo_r(mut rng, 2.5, 28.0)
+        let (dx, dy, dz) = sphere_dir(mut rng)
+        let xx = r * dx
+        let yy = r * dy * 0.8
+        let zz = r * dz
+        let rr = hypot2(xx, zz)
+        let th0 = std.f64.atan2(zz, xx)
+        let lum = 0.5 + 0.5 * rng.next()
+        let m = 0u64
+        while m < 60u64 {
+            let (col, b0, sz0) = old_star(mut rng, 3800.0, 5000.0, 0.22)
+            put_star(mut s, rr + gauss(mut rng) * 0.03, th0 + gauss(mut rng) * 0.03, yy + gauss(mut rng) * 0.03, col, sz0 * 0.85, b0 * lum * 1.4, 1.60, 3.6, op)
+            m += 1u64
+        }
+        c += 1u64
+    }
+    s
+}
+
+priv fn m_hii(model: MilkyModel, mut rng: Rng) -> Sink {
+    let P = model.params
+    let cap = model.counts.hii
+    let s = Sink.new()
+    let hs = model.look.hii_scale
+    let op = model.look.hii_opacity
+    let i = 0u64
+    while i < cap {
+        let r = exp_r(mut rng, 3.4, 3.2, 15.0)
+        let k = mw_pick_arm(model, mut rng)
+        let th = mw_arm_theta(model, k, r) + gauss(mut rng) * P.arm_sigma_y * 0.85
+        let h = gauss(mut rng) * 0.032
+        let big = rng.next() < 0.12
+        let t = rng.next()
+        let col: [f64; 3] = [1.0, lerp(0.36, 0.55, t), lerp(0.48, 0.62, t)]
+        let sz0 = if big { 3.0 + 2.5 * rng.next() } else { 1.4 + 1.4 * rng.next() }
+        let b0 = if big { 0.9 } else { 0.42 + 0.4 * rng.next() }
+        put_star(mut s, r, th, h, col, sz0, b0, 4.2 * hs, 14.0 * hs, op)
+        i += 1u64
+    }
+    s
+}
+
+priv fn m_dust(model: MilkyModel, mut rng: Rng) -> Sink {
+    let P = model.params
+    let cap = model.counts.dust
+    let s = Sink.new()
+    let i = 0u64
+    while i < cap {
+        let r = exp_r(mut rng, 3.1, 2.8, 15.0)
+        let k = mw_pick_arm(model, mut rng)
+        let th = mw_arm_theta(model, k, r) - 0.13 + gauss(mut rng) * P.arm_sigma_y * 0.70
+        let h = gauss(mut rng) * 0.05
+        let dens = 0.35 + 0.65 * std.f64.exp(-std.f64.pow(gauss(mut rng) * 0.5, 2.0))
+        put_dust(mut s, r, th, h, 2.4 + 4.6 * rng.next(), clamp(0.55 + 0.45 * dens, 0.35, 1.0))
+        i += 1u64
+    }
+    s
+}
+
+/// Sun position at epoch T=0 (Myr).
+pub fn mw_sun_world(model: MilkyModel) -> [f64; 3] {
+    let P = model.params
+    [std.f64.cos(P.sun_theta) * P.r0, P.sun_h, std.f64.sin(P.sun_theta) * P.r0]
+}
+
+/// Sample the Milky Way structural model. Deterministic for a given model.
+pub fn build_milky_points(model: MilkyModel) -> PointSet {
+    let rng = Rng.new(model.seed)
+    let stars = Sink.new()
+    let dust = Sink.new()
+    append_sink(mut stars, m_bulge(model, mut rng))
+    append_sink(mut stars, m_bar(model, mut rng))
+    append_sink(mut stars, m_thin(model, mut rng))
+    append_sink(mut stars, m_thick(model, mut rng))
+    append_sink(mut stars, m_halo(model, mut rng))
+    append_sink(mut stars, m_young(model, mut rng))
+    append_sink(mut stars, m_open(model, mut rng))
+    append_sink(mut stars, m_glob(model, mut rng))
+    append_sink(mut stars, m_hii(model, mut rng))
+    append_sink(mut dust, m_dust(model, mut rng))
+    // extras: Sun orbit ring + spoke + Sun core/glow (web buildScene lines).
+    let P = model.params
+    let extras = Sink.new()
+    let ring_n = 256u64
+    let ri = 0u64
+    while ri <= ring_n {
+        let a = ri.to_f64() / ring_n.to_f64() * TAU
+        put_star_xyz(mut extras, std.f64.cos(a) * P.r0, 0.0, std.f64.sin(a) * P.r0, [0.36, 0.50, 0.66], 1.4, 0.22)
+        ri += 1u64
+    }
+    let si = 0u64
+    while si < 24u64 {
+        let t = si.to_f64() / 23.0
+        put_star_xyz(mut extras, std.f64.cos(P.sun_theta) * P.r0 * t, 0.0, std.f64.sin(P.sun_theta) * P.r0 * t, [0.36, 0.50, 0.66], 1.3, 0.14)
+        si += 1u64
+    }
+    let sw = mw_sun_world(model)
+    put_star_xyz(mut extras, sw[0], sw[1], sw[2], [1.0, 0.98, 0.95], 3.0, 1.0)
+    // soft halo points around the Sun approximating its radial glow sprite
+    let offs: [f64; 4] = [0.16, -0.16, 0.10, -0.10]
+    let gi = 0u64
+    while gi < 4u64 {
+        let o = offs[gi]
+        put_star_xyz(mut extras, sw[0] + o * 0.5, sw[1], sw[2] + o, [0.75, 0.87, 1.0], 6.0, 0.10)
+        gi += 1u64
+    }
+    let total = stars.n + dust.n
+    let sc = sink_to_cloud(move stars)
+    let dc = sink_to_cloud(move dust)
+    let ec = sink_to_cloud(move extras)
+    let labels = Vec.with_capacity<LabelWorld>(8)
+    for d in model.labels {
+        let x = if d.id == "sun" { sw[0] } else { std.f64.cos(d.th) * d.r }
+        let z = if d.id == "sun" { sw[2] } else { std.f64.sin(d.th) * d.r }
+        labels.push(LabelWorld {
+            name: d.name.clone(),
+            cls: d.cls.clone(),
+            x: x,
+            y: d.h,
+            z: z,
+            pri: d.pri
+        })
+    }
+    let h0 = 0xcbf29ce484222325u64
+    let h1 = cloud_hash(h0, sc)
+    let h2 = cloud_hash(h1, dc)
+    let h3 = cloud_hash(h2, ec)
+    PointSet { stars: sc, dust: dc, extras: ec, total: total, checksum: h3, labels: labels }
+}

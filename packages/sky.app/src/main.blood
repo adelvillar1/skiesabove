@@ -64,7 +64,7 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
     let bg = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
     let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.zero() })
     let has_status = s.status_osm.len() > 0u64 || s.status_horizon.len() > 0u64
-    if !has_status {
+    if !has_status && !s.views.open {
         v.col("sky", ui.Box { style: st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
             ui3d.submit_tris(mut v, fb.tris.view_of())
         }
@@ -82,6 +82,9 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
         v.col("status_layer", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.End, align: ui.Align.Start }) { mut v =>
             v.text("status_osm", s.status_osm, status_st)
             v.text("status_horizon", s.status_horizon, status_st)
+        }
+        if s.views.open {
+            sky.views.draw_card(mut v, s.views.clone(), s.view_gpu.image_ready)
         }
     }
 }
@@ -185,6 +188,9 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
                 card: s.card.clone()
             }
             sky.hud.draw_hud(mut v, hud_data, vp.w, vp.h)
+            if s.views.open {
+                sky.views.draw_card(mut v, s.views.clone(), s.view_gpu.image_ready)
+            }
         }
         // Arrow keys pan the look (5° / 3° steps); window shortcuts bound in
         // the root scope.
@@ -269,6 +275,7 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     app.hud_on = hud_on
     app.cfg = cfg.clone()
     app.art_dir = art_dir()
+    app.gpu_dir = gpu_dir()
     app.ip_loc_fixture = std.sys.Env.var_non_empty("SKY_IPLOC_FIXTURE")
     if std.sys.Env.var_non_empty("SKY_HUD_PICKER") is .Some(_) {
         app.picker_ready = true
@@ -308,7 +315,9 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
 /// Opens a headless `Scale1x` surface (backing pixels == logical points ==
 /// capture PNG pixels), renders one frame through the standard Scene/Window
 /// path, and saves it with `golden.capture_png`.
-priv fn capture_once(path: str, mut app: AppState) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
+    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Stdio
+} {
     if app.status_osm.len() > 0u64 {
         print_out("sky.app: status_osm=${app.status_osm}\n")
     }
@@ -323,8 +332,12 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs { ui.WindowHost, 
     defer sh.close()
     let _ = flush_picker_uploads(mut app, mut sh)
     let _ = flush_card_uploads(mut app, mut sh)
+    let _ = pump_view(mut app, mut sh)
     let scene = ui.Scene.open<sky.hud.Msg>(64u64, app.width, app.height)
     scene.prefer(ui.MotionPref.Instant)
+    if app.views.open {
+        scene.invalidate()
+    }
     // HUD captures step through the host text metrics (`step_host_with`) so
     // measured label/panel boxes match the rendered glyphs; plain sky captures
     // keep the deterministic OutlineText path that produced Phase-2/3 PNGs.
@@ -348,15 +361,18 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs { ui.WindowHost, 
 /// Flushes pending picker tile image uploads/releases into the runner's main
 /// window (called each interactive turn; returns true when anything changed
 /// so the caller can invalidate and redraw).
-priv fn flush_runner(mut state: AppState, mut runner: ui.app.Runner<ui.app.Main, sky.hud.Msg>) -> bool needs { ui.WindowHost } {
+priv fn flush_runner(mut state: AppState, mut runner: ui.app.Runner<ui.app.Main, sky.hud.Msg>) -> bool needs {
+    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal
+} {
     match runner.find_slot(ui.app.MAIN) {
         .Some(ix) => {
             match runner.take_slot(ix) {
                 .Some(lw) => {
                     let picker_changed = flush_picker_uploads(mut state, mut lw.sh)
                     let card_changed = flush_card_uploads(mut state, mut lw.sh)
+                    let view_changed = pump_view(mut state, mut lw.sh)
                     runner.restore_slot(ix, move lw)
-                    picker_changed || card_changed
+                    picker_changed || card_changed || view_changed
                 }
                 .None => false
             }
@@ -366,7 +382,7 @@ priv fn flush_runner(mut state: AppState, mut runner: ui.app.Runner<ui.app.Main,
 }
 
 priv fn run_interactive(move app: AppState) -> u8 needs {
-    ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
+    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let runner = ui.app.Runner.open<ui.app.Main, sky.hud.Msg>()
     defer runner.close()
@@ -474,6 +490,107 @@ priv fn bench_case(label: str, jd: f64, assets: sky.data.Assets, iters: u64) nee
     }
 }
 
+// ---------------------------------------------------------------- view bench
+
+priv fn median_f64_ms(xs: Vec<u64>) -> f64 {
+    let v = xs.clone()
+    if v.len() == 0u64 { return 0.0 }
+    median_ns(mut v) / 1_000_000.0
+}
+
+/// `SKY_VIEW_BENCH=1`: measure the Wave 5a GPU view frames (1098×828) for
+/// three Galaxy Atlas scenes and the four Milky Way presets; prints build ms,
+/// median wall ms, median GPU ms and fps per view (30 frames each).
+priv fn run_view_bench(assets: sky.data.Assets) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, gpu3d.GpuMetal
+} {
+    let _ = assets
+    let dir = gpu_dir()
+    let text_g = try { std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(dir.clone(), "galaxies.json".clone()))?.view_of()) } catch { _ => return 1u8 }
+    let text_m = try { std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(dir.clone(), "milkyway_model.json".clone()))?.view_of()) } catch { _ => return 1u8 }
+    let cat_opt: Option<sky.gpu.GalaxyCatalog> = try { .Some(sky.gpu.parse_galaxies_json(text_g)?) } catch { _ => .None }
+    let milky_opt: Option<sky.gpu.MilkyModel> = try { .Some(sky.gpu.parse_milkyway_json(text_m)?) } catch { _ => .None }
+    let cat = match cat_opt { .Some(c) => c, .None => { print_out("view bench: galaxies.json parse failed\n"); return 1u8 } }
+    let milky = match milky_opt { .Some(m) => m, .None => { print_out("view bench: milkyway_model.json parse failed\n"); return 1u8 } }
+    let ctx_opt: Option<gpu3d.GpuContext> = try { .Some(gpu3d.GpuContext.new()?) } catch { _ => .None }
+    let ctx = match ctx_opt { .Some(c) => c, .None => return 1u8 }
+    let rt_opt: Option<gpu3d.RenderTarget> = try { .Some(ctx.target(sky.views.VIEW_W.to_u64(), sky.views.VIEW_H.to_u64())?) } catch { _ => .None }
+    let rt = match rt_opt { .Some(r) => r, .None => { ctx.drop(); return 1u8 } }
+    let nframes = 30u64
+    // Galaxy Atlas scenes: m31 observed, m51 face, ngc1300 edge.
+    let gids = ["m31", "m51", "ngc1300"]
+    let gpresets: [u8; 3] = [0u8, 1u8, 2u8]
+    let gi = 0u64
+    while gi < 3u64 {
+        let id = gids[gi]
+        let rec = match cat.find(id) { .Some(r) => r, .None => { gi += 1u64; continue } }
+        let t0 = std.perf.now_ns()
+        let pts = sky.gpu.build_galaxy_points(rec.clone())
+        let baked = sky.gpu.bake_galaxy(rec.clone(), sky.views.BAKE_SIZE)
+        let sc_opt: Option<sky.gpu.SceneHandles> = try { .Some(sky.gpu.upload_scene(ctx, pts, baked, 1.375 * rec.model.rmax, 42.0f32)?) } catch { _ => .None }
+        let t1 = std.perf.now_ns()
+        match sc_opt {
+            .Some(sc) => {
+                let pose = sky.gpu.pose_for_galaxy(rec, gpresets[gi])
+                let walls = Vec.with_capacity<u64>(nframes)
+                let gpus = Vec.with_capacity<u64>(nframes)
+                let f = 0u64
+                while f < nframes {
+                    let w0 = std.perf.now_ns()
+                    let drew = try { sky.gpu.draw_scene(rt, sc, pose)?; true } catch { _ => false }
+                    let w1 = std.perf.now_ns()
+                    if !drew { break }
+                    walls.push(w1 - w0)
+                    gpus.push((rt.gpu_ms_last() * 1_000_000.0).to_u64())
+                    f += 1u64
+                }
+                let wall_ms = median_f64_ms(walls)
+                let gpu_ms = median_f64_ms(gpus)
+                let fps = if wall_ms > 0.0 { 1000.0 / wall_ms } else { 0.0 }
+                print_out("view bench galaxy ${id} preset=${gpresets[gi]} points=${sc.total} build_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} median_wall_ms=${sky.gpu.fixed1(wall_ms)} median_gpu_ms=${sky.gpu.fixed1(gpu_ms)} fps=${sky.gpu.fixed1(fps)}\n")
+                sky.gpu.free_scene(ctx, sc)
+            }
+            .None => print_out("view bench galaxy ${id}: build failed\n")
+        }
+        gi += 1u64
+    }
+    // Milky Way presets 0..3.
+    let presets = [0u8, 1u8, 2u8, 3u8]
+    let t2 = std.perf.now_ns()
+    let mpts = sky.gpu.build_milky_points(milky.clone())
+    let mbaked = sky.gpu.bake_milky(milky.clone(), sky.views.BAKE_SIZE)
+    let msc_opt: Option<sky.gpu.SceneHandles> = try { .Some(sky.gpu.upload_scene(ctx, mpts, mbaked, 22.0, 46.0f32)?) } catch { _ => .None }
+    let t3 = std.perf.now_ns()
+    match msc_opt {
+        .Some(msc) => {
+            for pr in presets {
+                let pose = sky.gpu.pose_for_milky(milky, pr)
+                let walls = Vec.with_capacity<u64>(nframes)
+                let gpus = Vec.with_capacity<u64>(nframes)
+                let f = 0u64
+                while f < nframes {
+                    let w0 = std.perf.now_ns()
+                    let drew = try { sky.gpu.draw_scene(rt, msc, pose)?; true } catch { _ => false }
+                    let w1 = std.perf.now_ns()
+                    if !drew { break }
+                    walls.push(w1 - w0)
+                    gpus.push((rt.gpu_ms_last() * 1_000_000.0).to_u64())
+                    f += 1u64
+                }
+                let wall_ms = median_f64_ms(walls)
+                let gpu_ms = median_f64_ms(gpus)
+                let fps = if wall_ms > 0.0 { 1000.0 / wall_ms } else { 0.0 }
+                print_out("view bench milky preset=${pr} points=${msc.total} build_ms=${sky.gpu.fixed1((t3 - t2).to_f64() / 1_000_000.0)} median_wall_ms=${sky.gpu.fixed1(wall_ms)} median_gpu_ms=${sky.gpu.fixed1(gpu_ms)} fps=${sky.gpu.fixed1(fps)}\n")
+            }
+            sky.gpu.free_scene(ctx, msc)
+        }
+        .None => print_out("view bench milky: build failed\n")
+    }
+    rt.release() ?? ()
+    ctx.drop()
+    0u8
+}
+
 priv fn run_bench(assets: sky.data.Assets, iters: u64) needs { std.sys.Stdio } {
     let n = if iters == 0u64 { DEFAULT_BENCH_ITERS } else { iters }
     bench_case("day", DEFAULT_JD, assets.clone(), n)
@@ -553,7 +670,7 @@ priv fn qa_selftest(assets: sky.data.Assets) -> u8 needs {
 /// `on_msg` + headless capture. Refused unless `SKY_STORE_DIR` or
 /// `SKY_DATA_FIXTURES` is set (so QA scripts never touch the real app store).
 priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
-    ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, imaging.ImageIO
+    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let path = match std.sys.Env.var_non_empty("SKY_QA_SCRIPT") {
         .Some(p) => p,
@@ -610,6 +727,10 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
             .Capture { path: cap_path } => {
                 let _ = flush_picker_uploads(mut qs.app, mut sh)
                 let _ = flush_card_uploads(mut qs.app, mut sh)
+                let _ = pump_view(mut qs.app, mut sh)
+                if qs.app.views.open {
+                    scene.invalidate()
+                }
                 let kind = scene.step_host_with(qs.app.clone(), mut sh, draw_app)
                 let _ = ui.Window.present(mut sh, mut scene, kind, true)
                 let ok = golden.capture_png(sh, cap_path.clone())
@@ -643,7 +764,7 @@ priv fn matrix_decode(bytes: [u8]) -> Option<png.Image> {
 /// and write `report.json` with `golden.write_report`. `SKY_MATRIX_OUT=<dir>`
 /// writes fresh captures + report there instead (baselines untouched).
 priv fn qa_matrix(assets: sky.data.Assets) -> u8 needs {
-    ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, imaging.ImageIO
+    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let base_env = env_or("SKY_MATRIX_DIR", "tests/fixtures/phase4/matrix")
     let base = if dir_exists(base_env.clone()) {
@@ -750,11 +871,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 return rc
             }
             if mode == "matrix" {
-                let rc = provide { ui.WindowHost, imaging.ImageIO } { qa_matrix(assets.clone()) }
+                let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } { qa_matrix(assets.clone()) }
                 return rc
             }
             if mode == "script" {
-                let rc = provide { ui.WindowHost, imaging.ImageIO } { qa_script(assets.clone()) }
+                let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } { qa_script(assets.clone()) }
                 return rc
             }
             print_out("sky.app: unknown SKY_QA mode \"${mode}\" (selftest|script|matrix)\n")
@@ -763,11 +884,15 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         .None => ()
     }
     if std.sys.Env.var_non_empty("SKY_QA_SCRIPT") is .Some(_) {
-        let rc = provide { ui.WindowHost, imaging.ImageIO } { qa_script(assets.clone()) }
+        let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } { qa_script(assets.clone()) }
         return rc
     }
     if std.sys.Env.var_non_empty("SKY_QA_MATRIX") is .Some(_) {
-        let rc = provide { ui.WindowHost, imaging.ImageIO } { qa_matrix(assets.clone()) }
+        let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } { qa_matrix(assets.clone()) }
+        return rc
+    }
+    if std.sys.Env.var_non_empty("SKY_VIEW_BENCH") is .Some(_) {
+        let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } { run_view_bench(assets.clone()) }
         return rc
     }
     if std.sys.Env.var_non_empty("SKY_BENCH") is .Some(_) {
@@ -779,14 +904,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let jd = parse_f64_or(env_or("SKY_CAPTURE_JD", "2461213.25"), DEFAULT_JD)
         let (w, h) = parse_size(env_or("SKY_CAPTURE_SIZE", "1280x880"))
         let hud_on = std.sys.Env.var_non_empty("SKY_HUD") is .Some(_)
-        let rc = provide { ui.WindowHost, imaging.ImageIO } {
+        let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
             let app = prepare_app(jd, move assets, w, h, cfg, hud_on)
             capture_once(path, mut app)
         }
         return rc
     }
     let jd = parse_f64_or(env_or("SKY_JD", "2461213.25"), DEFAULT_JD)
-    let rc = provide { ui.WindowHost, imaging.ImageIO } {
+    let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
         let app = prepare_app(jd, move assets, DEFAULT_WIDTH, DEFAULT_HEIGHT, cfg, true)
         app.picker_ready = true
         run_interactive(move app)

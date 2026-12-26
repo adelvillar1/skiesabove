@@ -100,6 +100,8 @@ pub enum QaAction {
     PickerDrag(f32, f32, f32, f32)
     PickerWheel(f32, f32, f32)
     PickerSearch(str)
+    // Wave 5a view cards:
+    GalaxyOpen(str)
 }
 
 /// Text-valued `expect` fields (exact string compare).
@@ -177,6 +179,17 @@ pub enum QaExpect {
     CardImageW(u64),
     CardImageH(u64),
     LocOk(bool),
+    // Wave 5a view card expectations:
+    ViewOpen(bool),
+    ViewKind(str),
+    ViewGalaxy(str),
+    ViewPreset(u64),
+    ViewYaw(f64, f64),
+    ViewPitch(f64, f64),
+    ViewDist(f64, f64),
+    ViewPoints(u64),
+    ViewLabels(bool),
+    ViewLabelCount(u64),
     Text(QaTextField, str)
 }
 
@@ -526,6 +539,69 @@ priv fn parse_msg(ws: [str]) -> Option<QaAction> {
         if ws.len() != 2u64 { return .None }
         return .Some(QaAction.Msg(sky.hud.Msg.CloseCard))
     }
+    // Wave 5a view card verbs:
+    if verb == "galaxy_open" {
+        if ws.len() != 3u64 { return .None }
+        return .Some(QaAction.GalaxyOpen(ws[2u64].clone()))
+    }
+    if verb == "galaxy_next" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewNextGalaxy))
+    }
+    if verb == "galaxy_close" || verb == "milky_close" || verb == "view_close" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.CloseView))
+    }
+    if verb == "galaxy_observed" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewPreset(0u8)))
+    }
+    if verb == "galaxy_face" || verb == "milky_face" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewPreset(1u8)))
+    }
+    if verb == "galaxy_edge" || verb == "milky_edge" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewPreset(2u8)))
+    }
+    if verb == "galaxy_closeup" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewPreset(3u8)))
+    }
+    if verb == "galaxy_preset" || verb == "milky_preset" || verb == "view_preset" {
+        if ws.len() != 3u64 { return .None }
+        let i = parse_u64(ws[2u64]) ?? return .None
+        if i > 3u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewPreset(i.to_u8())))
+    }
+    if verb == "galaxy_orbit" || verb == "milky_orbit" || verb == "view_orbit" {
+        if ws.len() != 4u64 { return .None }
+        let a = parse_f64(ws[2u64]) ?? return .None
+        let b = parse_f64(ws[3u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewOrbit(a, b)))
+    }
+    if verb == "galaxy_wheel" || verb == "milky_wheel" || verb == "view_wheel" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewWheel(v.to_f32())))
+    }
+    if verb == "galaxy_labels" || verb == "milky_labels" || verb == "view_labels" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewSetLabels(b)))
+    }
+    if verb == "milky_open" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.OpenMilkyWay))
+    }
+    if verb == "milky_oblique" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewPreset(0u8)))
+    }
+    if verb == "milky_sun" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewPreset(3u8)))
+    }
     .None
 }
 
@@ -662,6 +738,48 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         if ws.len() != 3u64 { return .None }
         let b = parse_bool(ws[2u64]) ?? return .None
         return .Some(QaExpect.LocOk(b))
+    }
+    if f == "view_open" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ViewOpen(b))
+    }
+    if f == "view_kind" {
+        if ws.len() != 3u64 { return .None }
+        return .Some(QaExpect.ViewKind(ws[2u64].clone()))
+    }
+    if f == "view_galaxy" {
+        if ws.len() != 3u64 { return .None }
+        return .Some(QaExpect.ViewGalaxy(ws[2u64].clone()))
+    }
+    if f == "view_preset" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ViewPreset(v))
+    }
+    if f == "view_yaw" {
+        match expect_num(ws, 1.0e-3) { .Some((v, t)) => return .Some(QaExpect.ViewYaw(v, t)), .None => return .None }
+    }
+    if f == "view_pitch" {
+        match expect_num(ws, 1.0e-3) { .Some((v, t)) => return .Some(QaExpect.ViewPitch(v, t)), .None => return .None }
+    }
+    if f == "view_dist" {
+        match expect_num(ws, 1.0e-3) { .Some((v, t)) => return .Some(QaExpect.ViewDist(v, t)), .None => return .None }
+    }
+    if f == "view_points" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ViewPoints(v))
+    }
+    if f == "view_labels" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ViewLabels(b))
+    }
+    if f == "view_label_count" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ViewLabelCount(v))
     }
     // Text fields compare the rest of the line (may be empty).
     let expected = rest_from(ws, 2u64)
@@ -884,6 +1002,19 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .CardImageW(v) => count_result(line, "card_image_w", r.app.card.img_w, v),
         .CardImageH(v) => count_result(line, "card_image_h", r.app.card.img_h, v),
         .LocOk(b) => bool_result(line, "loc_ok", r.app.hud.loc_status_ok, b),
+        .ViewOpen(b) => bool_result(line, "view_open", r.app.views.open, b),
+        .ViewKind(want) => {
+            let got = if r.app.views.kind == sky.views.VIEW_KIND_MILKY { "milky".clone() } else { "galaxy".clone() }
+            text_result(line, "view_kind", got, want)
+        }
+        .ViewGalaxy(want) => text_result(line, "view_galaxy", r.app.views.galaxy_id.clone(), want),
+        .ViewPreset(v) => count_result(line, "view_preset", r.app.views.preset.to_u64(), v),
+        .ViewYaw(v, t) => num_result(line, "view_yaw", r.app.views.yaw_deg, v, t),
+        .ViewPitch(v, t) => num_result(line, "view_pitch", r.app.views.pitch_deg, v, t),
+        .ViewDist(v, t) => num_result(line, "view_dist", r.app.views.dist, v, t),
+        .ViewPoints(v) => count_result(line, "view_points", r.app.views.total, v),
+        .ViewLabels(b) => bool_result(line, "view_labels", r.app.views.labels_on, b),
+        .ViewLabelCount(v) => count_result(line, "view_label_count", r.app.views.labels.len(), v),
         .Text(field, want) => {
             let rd = readout_of(r.app)
             match field {
@@ -990,6 +1121,10 @@ priv fn apply_action(mut r: QaRunner, move a: QaAction) needs { std.sys.Fs, std.
         .PickerSearch(q) => {
             on_msg(mut r.app, sky.hud.Msg.PickerQueryInput(q), ui.Cmds.new<sky.hud.Msg>())
             on_msg(mut r.app, sky.hud.Msg.PickerSearch, ui.Cmds.new<sky.hud.Msg>())
+        }
+        .GalaxyOpen(id) => {
+            on_msg(mut r.app, sky.hud.Msg.OpenGalaxyAtlas, ui.Cmds.new<sky.hud.Msg>())
+            on_msg(mut r.app, sky.hud.Msg.ViewGalaxy(id), ui.Cmds.new<sky.hud.Msg>())
         }
     }
     refresh_clock(mut r.app)

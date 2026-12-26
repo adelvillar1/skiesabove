@@ -1,0 +1,164 @@
+/// GPU scene resources for a Wave 5a view: uploads sampled point clouds, a
+/// baked emission texture, a veil texture and one XZ plane mesh; draws in the
+/// web render order (emission plane -> additive stars -> veil -> dust points).
+/// Requires `gpu3d.GpuMetal`; no window state.
+namespace sky.gpu
+
+@derive(Copy)
+pub struct SceneHandles {
+    pub stars: gpu3d.PointCloud
+    pub dust: gpu3d.PointCloud
+    pub extras: Option<gpu3d.PointCloud>
+    pub plane: gpu3d.Mesh
+    pub emission: gpu3d.Texture
+    pub veil: gpu3d.Texture
+    pub dust_scale: f32
+    pub star_count: u64
+    pub dust_count: u64
+    pub extra_count: u64
+    pub total: u64
+}
+
+pub fn upload_scene(
+    ctx: gpu3d.GpuContext,
+    pts: PointSet,
+    baked: BakedTextures,
+    plane_half: f64,
+    dust_scale: f32
+) -> SceneHandles needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let stars = gpu3d.GpuContext.point_cloud(
+        ctx,
+        pts.stars.positions.view_of(),
+        pts.stars.colors.view_of(),
+        pts.stars.sizes.view_of(),
+        pts.stars.alphas.view_of()
+    )?
+    let dust = gpu3d.GpuContext.point_cloud(
+        ctx,
+        pts.dust.positions.view_of(),
+        pts.dust.colors.view_of(),
+        pts.dust.sizes.view_of(),
+        pts.dust.alphas.view_of()
+    )?
+    let extras: Option<gpu3d.PointCloud> = if pts.extras.count > 0u64 {
+        .Some(gpu3d.GpuContext.point_cloud(
+            ctx,
+            pts.extras.positions.view_of(),
+            pts.extras.colors.view_of(),
+            pts.extras.sizes.view_of(),
+            pts.extras.alphas.view_of()
+        )?)
+    } else {
+        .None
+    }
+    let hs = plane_half.to_f32()
+    let positions: [f32] = [
+        -hs, 0.0f32, -hs,
+        hs, 0.0f32, -hs,
+        hs, 0.0f32, hs,
+        -hs, 0.0f32, hs
+    ]
+    let normals: [f32] = [
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32
+    ]
+    let uvs: [f32] = [
+        0.0f32, 0.0f32,
+        1.0f32, 0.0f32,
+        1.0f32, 1.0f32,
+        0.0f32, 1.0f32
+    ]
+    let indices: [u32] = [0u32, 1u32, 2u32, 0u32, 2u32, 3u32]
+    let plane = gpu3d.GpuContext.mesh(ctx, positions, normals, uvs, indices)?
+    let emission = gpu3d.GpuContext.texture(ctx, baked.emission.view_of(), baked.size.to_u64(), baked.size.to_u64(), true)?
+    let veil = gpu3d.GpuContext.texture(ctx, baked.veil.view_of(), baked.size.to_u64(), baked.size.to_u64(), true)?
+    SceneHandles {
+        stars: stars,
+        dust: dust,
+        extras: extras,
+        plane: plane,
+        emission: emission,
+        veil: veil,
+        dust_scale: dust_scale,
+        star_count: pts.stars.count,
+        dust_count: pts.dust.count,
+        extra_count: pts.extras.count,
+        total: pts.total
+    }
+}
+
+/// Release all GPU resources held by a scene (best-effort; ignores release
+/// errors on already-freed handles).
+pub fn free_scene(ctx: gpu3d.GpuContext, sc: SceneHandles) needs { gpu3d.GpuMetal } {
+    let _ = (sc.stars.release(ctx) ?? ())
+    let _ = (sc.dust.release(ctx) ?? ())
+    match sc.extras {
+        .Some(e) => { let _ = (e.release(ctx) ?? ()) },
+        .None => ()
+    }
+    let _ = (sc.plane.release(ctx) ?? ())
+    let _ = (sc.emission.release(ctx) ?? ())
+    let _ = (sc.veil.release(ctx) ?? ())
+}
+
+pub fn scene_bg() -> [f32; 4] {
+    let bg = bg_linear()
+    [bg[0].to_f32(), bg[1].to_f32(), bg[2].to_f32(), 1.0f32]
+}
+
+/// Render one frame of the scene for a pose into the target (which must be
+/// Rgba8 sRGB and at least the view size). Caller reads GPU time after this.
+pub fn draw_scene(
+    rt: gpu3d.RenderTarget,
+    sc: SceneHandles,
+    pose: Pose
+) -> () needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let aspect = rt.w.to_f32() / rt.h.to_f32()
+    let cam = camera_for_pose(pose, aspect)
+    let bg = scene_bg()
+    rt.begin_frame(bg, 1.0)?
+    // 1. baked diffuse emission plane (opaque, background included)
+    let mo = gpu3d.MeshOpts.default()
+    mo.model = geom.Mat4.identity()
+    mo.albedo = .Some(sc.emission)
+    mo.sun_color = [0.0f32, 0.0f32, 0.0f32]
+    mo.ambient = [1.0f32, 1.0f32, 1.0f32]
+    mo.cull_back = false
+    mo.depth_test = false
+    mo.blend_alpha = false
+    rt.draw_mesh(sc.plane, cam, mo)?
+    // 2. additive point stars
+    let po = gpu3d.PointOpts.default()
+    po.additive = true
+    po.size_scale = 1.0f32
+    po.fade = 1.0f32
+    po.attenuate = false
+    rt.draw_points(sc.stars, cam, po)?
+    match sc.extras {
+        .Some(e) => { rt.draw_points(e, cam, po)? },
+        .None => ()
+    }
+    // 3. dust veil (transmittance straight-alpha plane after stars)
+    let vo = gpu3d.MeshOpts.default()
+    vo.model = geom.Mat4.identity()
+    vo.albedo = .Some(sc.veil)
+    vo.sun_color = [0.0f32, 0.0f32, 0.0f32]
+    vo.ambient = [1.0f32, 1.0f32, 1.0f32]
+    vo.cull_back = false
+    vo.depth_test = false
+    vo.blend_alpha = true
+    vo.alpha = 1.0f32
+    rt.draw_mesh(sc.plane, cam, vo)?
+    // 4. dust point cloud (dark straight-alpha over, distance attenuated)
+    let dop = gpu3d.PointOpts.default()
+    dop.additive = false
+    dop.size_scale = sc.dust_scale
+    dop.fade = 1.0f32
+    dop.attenuate = true
+    dop.ref_dist = 1.0f32
+    rt.draw_points(sc.dust, cam, dop)?
+    rt.end_frame()?
+    ()
+}

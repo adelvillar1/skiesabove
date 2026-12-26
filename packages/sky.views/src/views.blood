@@ -1,0 +1,300 @@
+/// Pure modal state for the Wave 5a view cards (Galaxy Atlas + Milky Way):
+/// open/close, galaxy selection, preset/orbit/wheel/labels state and the
+/// selected model caches. GPU handles live in `ViewGpu` (view_gpu.blood);
+/// drawing lives in views_draw.blood. No services here.
+namespace sky.views
+
+/// Target pixel size of the live gpu3d image (inside the 1 px panel border).
+pub const VIEW_W: u32 = 1098u32
+pub const VIEW_H: u32 = 828u32
+/// CPU bake resolution for the diffuse emission / veil textures.
+pub const BAKE_SIZE: u32 = 512u32
+/// External Metal texture slot raw id (matches the gpu3d bridge convention).
+pub const VIEW_SLOT_RAW: u32 = 1u32
+
+pub const VIEW_PANEL_W: f32 = 1100.0
+pub const VIEW_PANEL_H: f32 = 830.0
+pub const VIEW_SCRIM_A: f32 = 0.66
+
+pub const VIEW_KIND_GALAXY: u8 = 0u8
+pub const VIEW_KIND_MILKY: u8 = 1u8
+
+pub const GALAXY_KICKER: str = "GALAXY ATLAS — TEN GALAXIES ON MEASURED STRUCTURE"
+pub const MILKY_KICKER: str = "THE MILKY WAY — A PHYSICAL RECONSTRUCTION"
+pub const MILKY_TITLE: str = "The Milky Way"
+pub const MILKY_EYEBROW: str = "Barred spiral · type SBbc"
+pub const MILKY_SUB: str = "A physical reconstruction — 320,900 stars sampled from measured structural parameters, on a flat 229 km/s rotation curve. Every number is sourced."
+pub const MILKY_METHOD: str = "Stellar positions are rejection-sampled from each component's measured density law. Arms are logarithmic spirals of pitch 13.5° (within the measured 10–14° range), modulated onto an exponential disc. Rotation uses ω(R) = v(R)/R with v(R) = v₀·R/√(R²+1.5²), so the curve is solid-body inside 1.5 kpc and flat outside. The bar-bulge is triaxial at 27° with the measured axis ratios and an X-shaped vertical structure."
+
+pub const GALAXY_PRESETS: str = "As observed,Face-on,Edge-on,Close-up"
+pub const MILKY_PRESETS: str = "Oblique,Face-on,Edge-on,From the Sun"
+
+/// Full view-card state held in `sky.app.AppState`.
+pub struct ViewState {
+    pub open: bool
+    /// VIEW_KIND_GALAXY or VIEW_KIND_MILKY.
+    pub kind: u8
+    pub galaxy_id: str
+    pub preset: u8
+    pub yaw_deg: f64
+    pub pitch_deg: f64
+    pub dist: f64
+    pub roll_rad: f64
+    pub labels_on: bool
+    pub dragging: bool
+    pub last_x: f32
+    pub last_y: f32
+    /// Incremented on every change that needs a new GPU frame / label pass.
+    pub rev: u64
+    pub cat: Option<sky.gpu.GalaxyCatalog>
+    pub milky: Option<sky.gpu.MilkyModel>
+    pub active_gal: Option<sky.gpu.GalaxyRecord>
+    pub active_milky: Option<sky.gpu.MilkyModel>
+    pub world_labels: Vec<sky.gpu.LabelWorld>
+    pub labels: Vec<sky.gpu.ScreenLabel>
+    pub total: u64
+    pub error: str
+}
+
+pub fn ViewState.closed() -> ViewState {
+    ViewState {
+        open: false,
+        kind: VIEW_KIND_GALAXY,
+        galaxy_id: "".clone(),
+        preset: 0u8,
+        yaw_deg: 0.0,
+        pitch_deg: 0.0,
+        dist: 60.0,
+        roll_rad: 0.0,
+        labels_on: true,
+        dragging: false,
+        last_x: 0.0,
+        last_y: 0.0,
+        rev: 0u64,
+        cat: .None,
+        milky: .None,
+        active_gal: .None,
+        active_milky: .None,
+        world_labels: Vec.new<sky.gpu.LabelWorld>(),
+        labels: Vec.new<sky.gpu.ScreenLabel>(),
+        total: 0u64,
+        error: "".clone()
+    }
+}
+
+/// Key identifying the GPU scene to build ("g:<id>" / "m").
+pub fn ViewState.scene_key(vs: ViewState) -> str {
+    if vs.kind == VIEW_KIND_MILKY { "m".clone() } else { "g:${vs.galaxy_id}" }
+}
+
+pub fn ViewState.is_galaxy(vs: ViewState) -> bool { vs.kind == VIEW_KIND_GALAXY }
+pub fn ViewState.is_milky(vs: ViewState) -> bool { vs.kind == VIEW_KIND_MILKY }
+
+/// Current pose from the orbit state.
+pub fn ViewState.pose(vs: ViewState) -> sky.gpu.Pose {
+    sky.gpu.Pose {
+        yaw_deg: vs.yaw_deg,
+        pitch_deg: vs.pitch_deg,
+        dist: vs.dist,
+        roll_rad: vs.roll_rad,
+        fov_deg: sky.gpu.VIEW_FOV_DEG
+    }
+}
+
+priv fn set_pose(mut vs: ViewState, p: sky.gpu.Pose) {
+    vs.yaw_deg = p.yaw_deg
+    vs.pitch_deg = p.pitch_deg
+    vs.dist = p.dist
+    vs.roll_rad = p.roll_rad
+}
+
+/// Reset the orbit to the preset pose for the active galaxy/model.
+pub fn ViewState.reset_pose(mut vs: ViewState) {
+    if vs.kind == VIEW_KIND_GALAXY {
+        match vs.active_gal.clone() {
+            .Some(rec) => set_pose(mut vs, sky.gpu.pose_for_galaxy(rec, vs.preset)),
+            .None => ()
+        }
+    } else {
+        match vs.active_milky.clone() {
+            .Some(m) => set_pose(mut vs, sky.gpu.pose_for_milky(m, vs.preset)),
+            .None => ()
+        }
+    }
+}
+
+/// Open the Galaxy Atlas with a loaded catalogue. `id` falls back to the first
+/// galaxy when unknown. Preset resets to As observed; labels on.
+pub fn open_galaxy_loaded(mut vs: ViewState, cat: sky.gpu.GalaxyCatalog, id: str) {
+    let choose = if cat.index_of(id) is .Some(_) {
+        id.clone()
+    } else if cat.order.len() > 0u64 {
+        cat.order[0u64].clone()
+    } else {
+        "m31".clone()
+    }
+    let rec = cat.find(choose.clone())
+    let total = match cat.index_of(choose.clone()) {
+        .Some(i) => cat.sampled_points[i],
+        .None => 0u64
+    }
+    vs.open = true
+    vs.kind = VIEW_KIND_GALAXY
+    vs.galaxy_id = choose
+    vs.preset = 0u8
+    vs.cat = .Some(cat.clone())
+    vs.milky = .None
+    vs.active_gal = rec
+    vs.active_milky = .None
+    vs.total = total
+    vs.labels_on = true
+    vs.world_labels = Vec.new<sky.gpu.LabelWorld>()
+    vs.labels = Vec.new<sky.gpu.ScreenLabel>()
+    vs.error = "".clone()
+    vs.rev += 1u64
+    vs.reset_pose()
+}
+
+/// Open the Milky Way card with a loaded model. Preset resets to Oblique.
+pub fn open_milky_loaded(mut vs: ViewState, m: sky.gpu.MilkyModel) {
+    let total = m.counts_total
+    vs.open = true
+    vs.kind = VIEW_KIND_MILKY
+    vs.galaxy_id = "".clone()
+    vs.preset = 0u8
+    vs.cat = .None
+    vs.active_gal = .None
+    vs.active_milky = .Some(m.clone())
+    vs.milky = .Some(m.clone())
+    vs.total = total
+    vs.labels_on = true
+    vs.world_labels = Vec.new<sky.gpu.LabelWorld>()
+    vs.labels = Vec.new<sky.gpu.ScreenLabel>()
+    vs.error = "".clone()
+    vs.rev += 1u64
+    vs.reset_pose()
+}
+
+/// Switch the active galaxy while the atlas is open (resets preset/orbit).
+pub fn ViewState.select_galaxy(mut vs: ViewState, id: str) {
+    if !vs.is_galaxy() { return }
+    let cat = match vs.cat.clone() {
+        .Some(c) => c,
+        .None => return
+    }
+    match cat.index_of(id) {
+        .Some(i) => {
+            vs.galaxy_id = id.clone()
+            vs.active_gal = cat.find(id)
+            vs.total = cat.sampled_points[i]
+            vs.preset = 0u8
+            vs.labels_on = true
+            vs.world_labels = Vec.new<sky.gpu.LabelWorld>()
+            vs.labels = Vec.new<sky.gpu.ScreenLabel>()
+            vs.rev += 1u64
+            vs.reset_pose()
+        }
+        .None => ()
+    }
+}
+
+/// Select the next galaxy in the catalogue order (wraps).
+pub fn ViewState.next_galaxy(mut vs: ViewState) {
+    if !vs.is_galaxy() { return }
+    let cat = match vs.cat.clone() {
+        .Some(c) => c,
+        .None => return
+    }
+    if cat.order.len() == 0u64 { return }
+    let cur = match cat.index_of(vs.galaxy_id.clone()) {
+        .Some(i) => i,
+        .None => 0u64
+    }
+    let nxt = (cur + 1u64) % cat.order.len()
+    vs.select_galaxy(cat.order[nxt].clone())
+}
+
+/// Select a preset 0..3 (observed/face/edge/close or oblique/face/edge/sun)
+/// and reset the orbit to it.
+pub fn ViewState.select_preset(mut vs: ViewState, preset: u8) {
+    if preset > 3u8 { return }
+    vs.preset = preset
+    vs.reset_pose()
+    vs.rev += 1u64
+}
+
+/// Apply an orbit drag delta in degrees.
+pub fn ViewState.orbit(mut vs: ViewState, dyaw_deg: f64, dpitch_deg: f64) {
+    let p = sky.gpu.orbit_apply(vs.pose(), dyaw_deg, dpitch_deg)
+    vs.yaw_deg = p.yaw_deg
+    vs.pitch_deg = p.pitch_deg
+    vs.rev += 1u64
+}
+
+/// Apply a wheel delta (positive = zoom out), clamped per view.
+pub fn ViewState.wheel(mut vs: ViewState, dy: f32) {
+    let p = sky.gpu.wheel_apply(vs.pose(), dy.to_f64(), vs.is_milky())
+    vs.dist = p.dist
+    vs.rev += 1u64
+}
+
+/// Toggle or set the labels overlay.
+pub fn ViewState.set_labels(mut vs: ViewState, on: bool) {
+    if vs.labels_on != on {
+        vs.labels_on = on
+        vs.rev += 1u64
+    }
+}
+
+/// Pointer drag helpers (drag delta in pixels converted to degrees).
+pub fn ViewState.drag_begin(mut vs: ViewState, x: f32, y: f32) {
+    vs.dragging = true
+    vs.last_x = x
+    vs.last_y = y
+}
+
+pub fn ViewState.drag_move(mut vs: ViewState, x: f32, y: f32) {
+    if !vs.dragging { return }
+    let dx = (x - vs.last_x).to_f64()
+    let dy = (y - vs.last_y).to_f64()
+    vs.last_x = x
+    vs.last_y = y
+    if dx != 0.0 || dy != 0.0 {
+        vs.orbit(dx * 0.25, dy * 0.25)
+    }
+}
+
+pub fn ViewState.drag_end(mut vs: ViewState) {
+    vs.dragging = false
+}
+
+/// Close the view card and drop the parsed model caches (released on next
+/// pump; the GPU scene/target are freed there too).
+pub fn ViewState.close(mut vs: ViewState) {
+    vs.open = false
+    vs.dragging = false
+    vs.cat = .None
+    vs.milky = .None
+    vs.active_gal = .None
+    vs.active_milky = .None
+    vs.world_labels = Vec.new<sky.gpu.LabelWorld>()
+    vs.labels = Vec.new<sky.gpu.ScreenLabel>()
+    vs.total = 0u64
+    vs.rev += 1u64
+}
+
+/// Preset labels for the active view kind.
+pub fn presets_for(kind: u8) -> Vec<str> {
+    let raw = if kind == VIEW_KIND_MILKY { MILKY_PRESETS } else { GALAXY_PRESETS }
+    let out = Vec.with_capacity<str>(4)
+    for p in raw.split(",") { out.push(p.trim().clone()) }
+    out
+}
+
+/// Track or field label for the active view kind.
+pub fn readout_total_label(kind: u8) -> str {
+    if kind == VIEW_KIND_MILKY { "STARS".clone() } else { "POINTS (SAMPLED)".clone() }
+}
+pub fn readout_epoch_label(kind: u8) -> str {
+    if kind == VIEW_KIND_MILKY { "EPOCH".clone() } else { "MODEL EPOCH".clone() }
+}

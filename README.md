@@ -1,16 +1,19 @@
-# Skies Above — Blood app (Wave 4)
+# Skies Above — Blood app (Wave 5a)
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, with OSM
-buildings and the real horizon. Consumes the 17 pinned Plasma libraries as git
-submodules under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`).
+buildings, the real horizon, and live `gpu3d` modal view cards for the Galaxy
+Atlas and Milky Way. Consumes the pinned Plasma libraries as git submodules
+under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`).
 
 ## Layout
 
 - `packages/sky.model` — pure state, observer presets, time controls, saved places schema
 - `packages/sky.scene` — pure micro3d scene builders (stars, Milky Way band, lines, bodies, ground, horizon, OSM)
 - `packages/sky.data` — OSM/terrain/geocode clients, local clock (`tz`) lookups, cache, settings store, assets
-- `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting
-- `packages/sky.app` — entry, runner loop, input, render pipeline, IP locate glue, QA hooks
+- `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting, top-right `GALAXIES`/`MILKY WAY` view entries
+- `packages/sky.gpu` — Wave 5a `gpu3d` scene builders: JSON model parsing, deterministic Galaxy Atlas/Milky Way sampling, CPU diffuse bake, camera/pose/projection/scale math, upload/draw/free
+- `packages/sky.views` — Wave 5a modal view-card host: `ViewState`, 1098×828 GPU target presented through external texture slot 1, orbit/zoom/presets/labels/chrome, info panels
+- `packages/sky.app` — entry, runner loop, input, render pipeline, IP locate glue, view pump/QA hooks
 - `tests` — golden captures, fixtures, state/selftest tests
 - `data/gpu/` — Wave 5 GPU data assets (`scripts/gen_gpu_assets.py`): `textures/` (17 Solar System Scope maps + `manifest.json`, 18 files / 8,747,786 bytes, verbatim), `galaxies.json` (10 Galaxy Atlas records from `galaxies-data.js`), `milkyway_model.json` (COUNTS/P/ARMS/rotation/LOOK/VIEWS/labels/HUD rows + line ranges), `solar_system_model.json` (8 planets + Pluto + Sun + 6 moons, belts, constants, prebake inventory), `NOTES.md` (provenance sha256 tables, engine/sampling/prebake inventories, Wave 5a/5b/5c port notes)
 - `data/art/` — `cards/` (Phase 6b 89 `card.webp`), `art.json` (W5c: 89 `CONSTELLATION_ART` records from `src/constellation-art.ts` + 89 sky-plate entries), `sky/` (89 `<slug>.sky.webp` plates, 9,537,064 bytes), `NOTES.md` (sha256 tables + layer convention notes)
@@ -269,11 +272,11 @@ horizon → osm`; committed synthetic fixtures + fixture-driven capture
 - **All captures regenerated** (every sky pixel changed): phase2
   `chicago_day.png` `d61d6262…` (545,174 B), `chicago_night.png` `4297fb05…`,
   phase3 `chicago_osm_horizon.png` `3a58b070…`, phase4 `hud_day.png`
-  `68db285b…`, `hud_night.png` `49f6b1cc…`, all six matrix baselines refilled
+  `8cff8c0c…`, `hud_night.png` `13dde633…`, all six matrix baselines refilled
   from an empty dir (`report.json` unchanged `fa9081d8…`) then 6/6 PASS
-  byte-identical, `qa_script_capture.png` `2a1d7fef…`, phase5 `picker_open.png`
-  `ed0951e9…`, phase6 `constellation_card.png` `25ab3c3f…`,
-  `located.png` `74aee4cc…`. Every NOTES sha256 table and hash-asserting test
+  byte-identical, `qa_script_capture.png` `66b4b235…`, phase5 `picker_open.png`
+  `dc7b4bd1…`, phase6 `constellation_card.png` `b0343773…`,
+  `located.png` `b0f80248…`. Every NOTES sha256 table and hash-asserting test
   updated; PNG byte sizes grew (e.g. day 76 KB → 545 KB) because smooth
   per-pixel gradient quantization compresses worse in zlib — frames remain
   byte-deterministic. QA `50/50`, `16/16`, `18/18`, `18/18`.
@@ -320,16 +323,64 @@ prep only; no UI/render code changes yet):
   notes/inventories and docs/generator guards. All offline, committed files
   only; generators re-run byte-identical in scratch copies.
 
+**Wave 5a is done** (Galaxy Atlas + Milky Way live GPU view cards, 2026-12-25):
+
+- `packages/sky.gpu` (v0.1.0) ports `galaxies-engine.js` and
+  `milky-way.html`: deterministic point sampling (ten galaxies 184,100–280,350
+  points with full record counts; Milky Way 296,900 stars + 24,000 dust =
+  320,900 + 286 guide extras; m51 companion 5,200 in stars), CPU port of the
+  web `bakeFrag`/`bakeGlow` into 512² RGBA8 emission + veil textures, PA-roll
+  pose/presets (`observed/face/edge/close`, `oblique/face/edge/sun`), orbit
+  and wheel math with clamps, camera, label projection/declutter/scale bar.
+- `packages/sky.views` (v0.1.0) hosts the live card: 1098×828 `gpu3d` target
+  presented through `gpu3d.present_to_window` + `ui.ExternalSlot` raw 1 inside
+  a 1100×830 modal panel (scrim, title block, 10-galaxy switcher, measured/
+  adopted rows + method + sources, close ✕/Esc, labels pills, readout +
+  NICE scale bar, preset segmented control, `LABELS` chip, footer credits).
+  Orbit drag + wheel zoom; lazy build/cache per open or galaxy switch; scene
+  released on close. One modal at a time; sky input gated while open.
+- `sky.hud` top-right cluster gains `GALAXIES` and `MILKY WAY` beside `SKY` /
+  `LAYERS`; the stale `map picker arrives in Phase 5` caption is removed.
+- QA/env: `msg galaxy_open <id>`, `galaxy_next`, `galaxy_close`,
+  `galaxy_observed|face|edge|closeup`, `galaxy_preset N`, `galaxy_orbit dy dp`,
+  `galaxy_wheel dy`, `galaxy_labels on|off`, `msg milky_open`,
+  `milky_oblique|face|edge|sun`, `milky_close`; expectations `view_open`,
+  `view_kind`, `view_galaxy`, `view_preset`, `view_yaw/pitch/dist`,
+  `view_points`, `view_labels`, `view_label_count`. `SKY_GPU_DIR` overrides
+  `data/gpu`; `SKY_VIEW_BENCH=1` prints per-view build/wall/GPU ms + fps.
+- Evidence: `tests/fixtures/phase7/NOTES.md` — six 1280×880 captures
+  (`galaxy_m31_observed.png` `23ecf2da…`, `galaxy_m31_face.png` `517a688e…`,
+  `galaxy_ngc4565_edge.png` `b264c5b2…`, `milkyway_oblique.png` `0f3e2d51…`,
+  `milkyway_face.png` `7425664d…`, `milkyway_sun.png` `95685b42…`), commands,
+  QA `qa_views.script` 60/60, bench `BENCH-VIEWS.md` (all views 2.5–3.5 ms
+  wall / 286–399 fps at 207,900–320,900 points). HUD-on captures were
+  regenerated for the new buttons/caption (`phase4/hud_day.png` `8cff8c0c…`,
+  `hud_night.png` `13dde633…`, `qa_script_capture.png` `66b4b235…`, matrix
+  6/6 byte-identical `report.json` `fa9081d8…`, `picker_open.png` unchanged
+  `dc7b4bd1…`, `constellation_card.png` `b0343773…`, `located.png` unchanged
+  `b0f80248…`); phase2/3 sky-only captures unchanged.
+- Counts: `blood check` ok; tests **128** (`p7_views_tests.blood` 11 tests
+  incl. GPU readback/determinism/timing and pump contract); selftest **87/87**
+  (5 new view checks, repeat-safe without `SKY_STORE_DIR`); QA 50/50, 16/16,
+  18/18, 18/18, 60/60; golden matrix 6/6 PASS byte-identical after baseline
+  regeneration; fresh-copy verification green.
+- Limits: gpu3d v0.1 square additive points (no Gaussian/HDR/bloom/mipmaps),
+  CPU-baked LDR glow, dark normal-over dust approximation, T=0 snapshot (no
+  rotation animation). Documented in `packages/sky.gpu/README.md` /
+  `packages/sky.views/README.md`.
+
 ## QA / env hooks (all in `sky.app.main`)
 
 | Env | Purpose |
 | --- | --- |
-| `SKY_QA=selftest` | headless HUD render + 82 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
-| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*` verbs); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
+| `SKY_QA=selftest` | headless HUD render + 87 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
+| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, and Wave-5a `galaxy_*`/`milky_*`/`view_*` verbs); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
 | `SKY_QA_MATRIX=1` | capture/compare the 6-frame golden matrix (`golden` thresholds + `report.json`); optional `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>` |
+| `SKY_VIEW_BENCH=1` | Wave 5a per-view bench (galaxy m31/m51/ngc1300 + Milky Way 4 presets): build, median wall/GPU ms and fps at 1098×828 (`BENCH-VIEWS.md`) |
+| `SKY_GPU_DIR=<dir>` | root of `data/gpu` (default `data/gpu` or `../data/gpu`) |
 | `SKY_HUD=1` | enable the HUD overlay on captures (interactive runs default on; captures default off) |
 | `SKY_HUD_PANELS=sky,layers` | open right-column panels on captures (`sky`, `layers`, `all`, `none`) |
-| `SKY_HUD_PICKER=1` | Phase-5 HUD look for captures: enabled `PICK ON MAP` button without the Phase-4 caption (default off keeps Phase-4 captures byte-identical) |
+| `SKY_HUD_PICKER=1` | Phase-5 HUD look for captures: enabled `PICK ON MAP` button (the legacy caption is removed for all HUD captures in Wave 5a; default off keeps disabled look only) |
 | `SKY_TILE_FIXTURES=<dir>` | seed synthetic picker tiles from `<dir>/tiles/<z>/<x>/<y>.png` into the store cache (forces offline) |
 | `SKY_SEARCH_FIXTURE=<file>` | seed a recorded Nominatim jsonv2 search body under `geocode.cache_key("Chicago", 5)` (forces offline) |
 | `SKY_ALLOW_NETWORK=1` | live-smoke opt-in for `SKY_QA_SCRIPT` only (ignored when `SKY_OFFLINE`/fixture env is set); never used by committed captures/tests |

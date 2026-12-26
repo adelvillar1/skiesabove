@@ -1,0 +1,612 @@
+// Wave 5a tests: Galaxy Atlas + Milky Way view cards (gpu3d).
+// Unit coverage: JSON model shape / HUD rows, deterministic sampling, bake,
+// pose/orbit/projection/label math, pure ViewState via QA verbs. GPU coverage:
+// headless sRGB readback of the Atlas and Milky Way scenes (brightness, center
+// vs corner, determinism, preset changes, frame gate) and the ViewGpu pump
+// contract (lazy build, external-slot present via ui.ExternalSlot raw 1,
+// labels, release on close). Committed captures are checked by p7 script
+// parsing + the fresh-copy QA script run (tests/fixtures/phase7/qa_views.script).
+
+priv fn p7_text(rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read(rel)?
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn p7_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn p7_hex(d: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for x in d {
+        let hi = (x >> 4u8).to_u64()
+        let lo = (x & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    out.to_str() ?? "".clone()
+}
+
+priv fn p7_sha(bytes: [u8]) -> str {
+    p7_hex(std.crypto.sha256(bytes))
+}
+
+priv fn p7_sum_counts(c: sky.gpu.Counts) -> u64 {
+    c.bulge + c.bar + c.thin + c.thick + c.halo + c.young + c.open + c.glob + c.hii + c.dust + c.companion
+}
+
+/// (fnv1a checksum, corner 120x120 RGB sum, centre 120x120 RGB sum, bright px)
+priv fn p7_img_stats(img: png.Image) -> (u64, u64, u64, u64) {
+    let ck = std.hash.fnv1a(img.rgba.view_of())
+    let w = img.w
+    let h = img.h
+    let mut_corner = 0u64
+    let mut_center = 0u64
+    let mut_bright = 0u64
+    let cx = w / 2u64
+    let cy = h / 2u64
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let o = (y * w + x) * 4u64
+            let s = img.rgba[o].to_u64() + img.rgba[o + 1u64].to_u64() + img.rgba[o + 2u64].to_u64()
+            if x < 120u64 && y < 120u64 { mut_corner += s }
+            if x >= cx - 60u64 && x < cx + 60u64 && y >= cy - 60u64 && y < cy + 60u64 { mut_center += s }
+            if s > 90u64 { mut_bright += 1u64 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    (ck, mut_corner, mut_center, mut_bright)
+}
+
+priv fn p7_bench_draw(
+    rt: gpu3d.RenderTarget, sc: sky.gpu.SceneHandles, pose: sky.gpu.Pose, frames: u64
+) -> (f64, f64) needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let t0 = std.perf.now_ns()
+    let i = 0u64
+    while i < frames {
+        sky.gpu.draw_scene(rt, sc, pose)?
+        i += 1u64
+    }
+    let t1 = std.perf.now_ns()
+    let avg_wall = (t1 - t0).to_f64() / frames.to_f64() / 1_000_000.0
+    (avg_wall, rt.gpu_ms_last())
+}
+
+// ---------------------------------------------------------------- model JSON
+
+test "p7 galaxy catalogue and Milky Way model parse with expected shape" {
+    provide { std.sys.Host, imaging.ImageIO } {
+    let gt = std.sys.Fs.read_text("../data/gpu/galaxies.json")?
+    let mt = std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?
+    let cat = sky.gpu.parse_galaxies_json(gt)?
+    assert cat.order.len() == 10u64 && cat.records.len() == 10u64 && cat.sampled_points.len() == 10u64
+    let ids: [str; 10] = ["m31", "m33", "m51", "m104", "m81", "m101", "ngc1300", "ngc4565", "m83", "m64"]
+    let counts: [u64; 10] = [207900, 188000, 280350, 233420, 211500, 184100, 229300, 203750, 211400, 196550]
+    let i = 0u64
+    while i < 10u64 {
+        assert cat.order[i] == ids[i]
+        assert cat.sampled_points[i] == counts[i]
+        let rec = cat.find(ids[i].clone()) ?? cat.records[i].clone()
+        assert rec.id == ids[i]
+        assert p7_sum_counts(rec.model.counts) == counts[i]
+        assert rec.title.len() > 0u64 && rec.designation.len() > 0u64 && rec.eyebrow.len() > 0u64
+        assert rec.measured.len() >= 6u64 && rec.adopted.len() == 5u64
+        assert rec.sources.len() >= 2u64 && rec.note.len() > 40u64
+        assert rec.model.labels.len() >= 1u64
+        assert rec.model.views.dist > 1.0 && rec.model.views.close_factor > 0.0
+        i += 1u64
+    }
+    let m31 = cat.find("m31".clone()) ?? cat.records[0].clone()
+    assert m31.title == "Andromeda" && m31.designation == "M31 · NGC 224"
+    assert m31.model.inclination == 77.0 && m31.model.pa == 35.0 && m31.model.seed == 310131u64
+    assert m31.measured[0u64].k == "Morphology" && m31.measured[0u64].v == "SA(s)b" && m31.measured[0u64].src == "NED / RC3"
+    assert m31.measured[1u64].k == "Distance" && m31.measured[1u64].v == "785 ± 25 kpc"
+    assert m31.adopted[0u64].label == "Bulge" && m31.adopted[0u64].tag == "adopted"
+    assert m31.sources[1u64].contains("Chemin, Carignan & Foster 2009")
+    assert m31.model.counts.bulge == 42000u64 && m31.model.counts.dust == 16000u64
+    // M51 is the interacting pair (companion points included in the sampled total).
+    let m51 = cat.find("m51".clone()) ?? cat.records[2].clone()
+    assert m51.model.companion is .Some(_)
+    assert m51.model.counts.companion > 0u64
+    // Short switcher label is present only for the wrapped record.
+    let m83 = cat.find("m83".clone()) ?? cat.records[8].clone()
+    assert m83.short == "M83" && m83.title == "Southern Pinwheel"
+
+    let mw = sky.gpu.parse_milkyway_json(mt)?
+    assert mw.seed == 20260817u64 && mw.counts_total == 320900u64 && p7_sum_counts(mw.counts) == 320900u64
+    assert mw.counts.bulge == 34000u64 && mw.counts.bar == 26000u64 && mw.counts.thin == 145000u64
+    assert mw.counts.dust == 24000u64 && mw.counts.hii == 1500u64
+    assert mw.params.r0 == 8.178 && mw.params.v_flat == 229.0 && mw.params.omega_p == 25.0
+    assert p7_close(mw.params.arm_pitch, 13.5 * sky.gpu.DEG, 1.0e-9)
+    assert mw.arms.len() == 4u64
+    assert mw.arms[0u64].name == "Scutum–Centaurus"
+    assert mw.views.len() == 4u64
+    assert mw.views[0u64].label == "Oblique" && mw.views[1u64].label == "Face-on"
+    assert mw.views[2u64].label == "Edge-on" && mw.views[3u64].label == "From the Sun"
+    assert mw.views[0u64].p[0u64] == 21.0 && mw.views[0u64].p[1u64] == 14.5 && mw.views[0u64].p[2u64] == 23.5
+    assert mw.labels.len() == 8u64 && mw.labels[0u64].name == "Galactic Centre"
+    assert mw.param_rows.len() == 12u64
+    assert mw.param_rows[0u64].k == "R₀  Sun–centre" && mw.param_rows[0u64].v == "8.178 kpc" && mw.param_rows[0u64].src == "GRAVITY 2019"
+    assert mw.param_rows[11u64].k == "Pattern speed Ω_p" && mw.param_rows[11u64].v == "25 km/s/kpc" && mw.param_rows[11u64].src == "adopted"
+    // HTML entities in sources are decoded (web parity).
+    assert mw.param_rows[2u64].src == "Wegg & Gerhard 2013"
+    assert mw.sources.len() == 7u64 && mw.sources[0u64].contains("GRAVITY")
+    }
+}
+// ---------------------------------------------------------------- sampling
+
+test "p7 galaxy sampling is deterministic per seed and distinct across records" {
+    provide { std.sys.Host, imaging.ImageIO } {
+    let cat = sky.gpu.parse_galaxies_json(std.sys.Fs.read_text("../data/gpu/galaxies.json")?)?
+    let i = 0u64
+    let mut_ck_prev = 0u64
+    while i < 10u64 {
+        let rec = cat.find(cat.order[i].clone()) ?? cat.records[i].clone()
+        let pts = sky.gpu.build_galaxy_points(rec.clone())
+        assert pts.total == cat.sampled_points[i]
+        assert pts.stars.count + pts.dust.count + pts.extras.count == pts.total
+        assert pts.stars.positions.len() == pts.stars.count * 3u64
+        assert pts.stars.colors.len() == pts.stars.count * 4u64
+        assert pts.stars.alphas.len() == pts.stars.count && pts.stars.sizes.len() == pts.stars.count
+        assert pts.total >= 184100u64 && pts.total <= 280350u64
+        if i > 0u64 {
+            // distinct galaxies must not share a point checksum
+            assert pts.checksum != mut_ck_prev
+        }
+        mut_ck_prev = pts.checksum
+        let pts2 = sky.gpu.build_galaxy_points(rec)
+        assert pts2.total == pts.total && pts2.checksum == pts.checksum
+        i += 1u64
+    }
+    let m31 = cat.find("m31".clone()) ?? cat.records[0].clone()
+    let a = sky.gpu.build_galaxy_points(m31.clone())
+    let b = sky.gpu.build_galaxy_points(m31)
+    assert a.total == 207900u64 && a.stars.count == 191900u64 && a.dust.count == 16000u64 && a.extras.count == 0u64
+    assert a.checksum == b.checksum && a.stars.positions.view_of() == b.stars.positions.view_of()
+    assert a.labels.len() == 2u64 && a.labels[0u64].name == "Nucleus"
+    let m51 = cat.find("m51".clone()) ?? cat.records[2].clone()
+    let c = sky.gpu.build_galaxy_points(m51)
+    assert c.total == 280350u64 && c.stars.count == 262350u64 && c.dust.count == 18000u64 && c.extras.count == 0u64
+    // stars.count includes the 5,200 companion points (counts sum without dust = 257,150)
+    assert c.checksum != a.checksum
+    }
+}
+test "p7 Milky Way sampling: 320,900 points, deterministic, component counts" {
+    provide { std.sys.Host, imaging.ImageIO } {
+    let mw = sky.gpu.parse_milkyway_json(std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?)?
+    let a = sky.gpu.build_milky_points(mw.clone())
+    let b = sky.gpu.build_milky_points(mw)
+    assert a.total == 320900u64
+    assert a.stars.count == 296900u64 && a.dust.count == 24000u64 && a.extras.count == 286u64
+    // extras = Sun orbit ring (257) + spoke (24) + Sun core (1) + 4 glow points
+    assert a.total == a.stars.count + a.dust.count
+    assert a.checksum == b.checksum
+    assert a.stars.positions.len() == a.stars.count * 3u64
+    assert a.dust.colors.len() == a.dust.count * 4u64
+    assert a.labels.len() == 8u64 && a.labels[0u64].name == "Galactic Centre"
+    // Sun position matches R0 at theta=pi with sun height, +Y is north.
+    let sun = a.labels[1u64]
+    assert sun.name == "Sun" && p7_close(sun.x, -8.178, 1.0e-9) && p7_close(sun.y, 0.0055, 1.0e-12)
+    let cat = sky.gpu.parse_galaxies_json(std.sys.Fs.read_text("../data/gpu/galaxies.json")?)?
+    let m31 = sky.gpu.build_galaxy_points(cat.find("m31".clone()) ?? cat.records[0].clone())
+    assert a.checksum != m31.checksum
+    }
+}
+test "p7 CPU bake is deterministic and non-trivial for galaxies and Milky Way" {
+    provide { std.sys.Host, imaging.ImageIO } {
+    let cat = sky.gpu.parse_galaxies_json(std.sys.Fs.read_text("../data/gpu/galaxies.json")?)?
+    let mw = sky.gpu.parse_milkyway_json(std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?)?
+    let m31 = cat.find("m31".clone()) ?? cat.records[0].clone()
+    let ba = sky.gpu.bake_galaxy(m31.clone(), 32u32)
+    let bb = sky.gpu.bake_galaxy(m31.clone(), 32u32)
+    assert ba.size == 32u32
+    assert ba.emission.len() == 32u64 * 32u64 * 4u64 && ba.veil.len() == ba.emission.len()
+    assert ba.emission.view_of() == bb.emission.view_of() && ba.veil.view_of() == bb.veil.view_of()
+    // Non-trivial: the emission map has bright pixels and a non-zero veil alpha.
+    let mut_bright = 0u64
+    let mut_veil = 0u64
+    let n = ba.emission.len()
+    let i = 0u64
+    while i < n {
+        if ba.emission[i].to_u64() + ba.emission[i + 1u64].to_u64() + ba.emission[i + 2u64].to_u64() > 180u64 { mut_bright += 1u64 }
+        if ba.veil[i + 3u64] > 8u8 { mut_veil += 1u64 }
+        i += 4u64
+    }
+    assert mut_bright > 20u64 && mut_veil > 20u64
+    let m51 = cat.find("m51".clone()) ?? cat.records[2].clone()
+    let bc = sky.gpu.bake_galaxy(m51, 32u32)
+    assert bc.emission.view_of() != ba.emission.view_of()
+    let bm = sky.gpu.bake_milky(mw.clone(), 32u32)
+    let bn = sky.gpu.bake_milky(mw, 32u32)
+    assert bm.emission.view_of() == bn.emission.view_of()
+    assert bm.emission.view_of() != ba.emission.view_of()
+    }
+}
+// ---------------------------------------------------------------- pose / camera
+
+test "p7 pose presets match web poseFor equivalents" {
+    provide { std.sys.Host, imaging.ImageIO } {
+    let cat = sky.gpu.parse_galaxies_json(std.sys.Fs.read_text("../data/gpu/galaxies.json")?)?
+    let mw = sky.gpu.parse_milkyway_json(std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?)?
+    let m31 = cat.find("m31".clone()) ?? cat.records[0].clone()
+    let obs = sky.gpu.pose_for_galaxy(m31.clone(), 0u8)
+    assert p7_close(obs.pitch_deg, 13.0, 1.0e-9)
+    assert p7_close(obs.dist, 60.0, 1.0e-9)
+    assert p7_close(obs.yaw_deg, 0.0, 1.0e-9)
+    assert p7_close(obs.fov_deg, 42.0, 1.0e-9)
+    let face = sky.gpu.pose_for_galaxy(m31.clone(), 1u8)
+    assert p7_close(face.pitch_deg, 89.99, 1.0e-9) && p7_close(face.dist, 60.0, 1.0e-9)
+    let edge = sky.gpu.pose_for_galaxy(m31.clone(), 2u8)
+    assert p7_close(edge.pitch_deg, 1.5, 1.0e-9)
+    let close = sky.gpu.pose_for_galaxy(m31.clone(), 3u8)
+    assert p7_close(close.pitch_deg, 13.0, 1.0e-9) && p7_close(close.dist, 33.0, 1.0e-9)
+    // Different PA/inc records get distinct roll/orientation.
+    let ngc = cat.find("ngc4565".clone()) ?? cat.records[7].clone()
+    let e2 = sky.gpu.pose_for_galaxy(ngc, 0u8)
+    assert p7_close(e2.pitch_deg, 90.0 - ngc.model.inclination, 1.0e-9)
+    assert p7_close(e2.dist, ngc.model.views.dist, 1.0e-9)
+
+    let o = sky.gpu.pose_for_milky(mw.clone(), 0u8)
+    assert p7_close(o.dist, 34.6915, 0.001) && p7_close(o.pitch_deg, 24.69, 0.02)
+    assert p7_close(o.yaw_deg, 41.79, 0.02)
+    let f = sky.gpu.pose_for_milky(mw.clone(), 1u8)
+    assert p7_close(f.dist, 40.00001, 0.001) && p7_close(f.yaw_deg, 45.0, 0.001)
+    assert p7_close(f.pitch_deg, 89.9595, 0.01)
+    let e = sky.gpu.pose_for_milky(mw.clone(), 2u8)
+    assert p7_close(e.dist, 25.0128, 0.001) && p7_close(e.pitch_deg, 1.8325, 0.01)
+    assert p7_close(e.yaw_deg, 0.0, 1.0e-9)
+    let s = sky.gpu.pose_for_milky(mw.clone(), 3u8)
+    assert p7_close(s.dist, 8.1781, 0.001) && p7_close(s.yaw_deg, -90.0, 0.001)
+    assert p7_close(s.pitch_deg, 0.2452, 0.01)
+
+    // Orbit / wheel clamps and ranges.
+    let o1 = sky.gpu.orbit_apply(obs, 20.0, 5.0)
+    assert p7_close(o1.yaw_deg, 20.0, 1.0e-9) && p7_close(o1.pitch_deg, 18.0, 1.0e-9)
+    let o2 = sky.gpu.orbit_apply(o1, 350.0, 200.0)
+    assert p7_close(o2.yaw_deg, 10.0, 1.0e-9) && p7_close(o2.pitch_deg, 90.0, 1.0e-9)
+    let o3 = sky.gpu.orbit_apply(o1, 0.0, -300.0)
+    assert p7_close(o3.pitch_deg, -87.3, 1.0e-9)
+    let w1 = sky.gpu.wheel_apply(obs, 100.0, false)
+    assert p7_close(w1.dist, 67.6498, 0.001)
+    let wstep = sky.gpu.wheel_apply(obs, -100000.0, false)
+    assert p7_close(wstep.dist, 60.0 * std.f64.exp(-2400.0 * 0.0012), 0.001)
+    let mut_wmin = obs
+    let wi = 0u64
+    while wi < 10u64 {
+        mut_wmin = sky.gpu.wheel_apply(mut_wmin, -100000.0, false)
+        wi += 1u64
+    }
+    assert p7_close(mut_wmin.dist, 0.8, 1.0e-9)
+    let wmax = sky.gpu.wheel_apply(obs, 100000.0, false)
+    assert p7_close(wmax.dist, 220.0, 1.0e-9)
+    let mut_mm = o
+    let mi = 0u64
+    while mi < 12u64 {
+        mut_mm = sky.gpu.wheel_apply(mut_mm, -100000.0, true)
+        mi += 1u64
+    }
+    let mx = sky.gpu.wheel_apply(o, 100000.0, true)
+    assert p7_close(mut_mm.dist, 1.6, 1.0e-9) && p7_close(mx.dist, 135.0, 1.0e-9)
+
+    // Camera: distance/fov/target; roll rotates up while keeping eye/target.
+    let cam = sky.gpu.camera_for_pose(obs, 1098.0 / 828.0)
+    let eye = geom.Vec3.sub(cam.eye, cam.target)
+    assert p7_close(geom.Vec3.length(eye), 60.0, 1.0e-6)
+    assert p7_close(cam.fov_y_rad.to_f64(), 42.0 * sky.gpu.DEG, 1.0e-6)
+    let mut_p = obs
+    mut_p.roll_rad = obs.roll_rad + 0.6
+    let cam2 = sky.gpu.camera_for_pose(mut_p, 1098.0 / 828.0)
+    let up_dot = geom.Vec3.dot(cam.up, cam2.up)
+    assert up_dot < 0.9999
+    assert p7_close(geom.Vec3.length(geom.Vec3.sub(cam2.eye, cam2.target)), 60.0, 1.0e-6)
+
+    let sb = sky.gpu.scale_bar(60.0, 828.0)
+    assert p7_close(sb.best_kpc, 10.0, 1.0e-9)
+    assert p7_close(sb.width_px, 179.752, 0.05)
+    assert sb.ly == 32616u64
+    let sm = sky.gpu.scale_bar(34.6915, 828.0)
+    assert p7_close(sm.best_kpc, 5.0, 1.0e-9) && p7_close(sm.width_px, 155.47, 0.1) && sm.ly == 16308u64
+    assert sky.gpu.group_digits(207900u64) == "207,900"
+    assert sky.gpu.group_digits(320900u64) == "320,900"
+    assert sky.gpu.fixed1(13.0) == "13.0" && sky.gpu.fixed1(-1.25) == "-1.2" || sky.gpu.fixed1(-1.25) == "-1.3"
+    }
+}
+test "p7 label projection, culling and declutter" {
+    provide { std.sys.Host, imaging.ImageIO } {
+    let cat = sky.gpu.parse_galaxies_json(std.sys.Fs.read_text("../data/gpu/galaxies.json")?)?
+    let mw = sky.gpu.parse_milkyway_json(std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?)?
+    let m31 = cat.find("m31".clone()) ?? cat.records[0].clone()
+    let pts = sky.gpu.build_galaxy_points(m31.clone())
+    let cam = sky.gpu.camera_for_pose(sky.gpu.pose_for_galaxy(m31, 0u8), 1098.0 / 828.0)
+    let pr = sky.gpu.project_labels(pts.labels.clone(), cam, 1098.0, 828.0, false)
+    assert pr.len() == 2u64
+    assert pr[0u64].name == "Nucleus"
+    assert p7_close(pr[0u64].x.to_f64(), 549.0, 0.05) && p7_close(pr[0u64].y.to_f64(), 414.0, 0.05)
+    assert pr[1u64].name == "10.5 kpc dust ring"
+    // Behind the camera and out of the margin are hidden.
+    let extras: Vec<sky.gpu.LabelWorld> = [
+        sky.gpu.LabelWorld { name: "Behind".clone(), cls: "".clone(), x: 0.0, y: 0.0, z: 10000.0, pri: 9u32 },
+        sky.gpu.LabelWorld { name: "Margin".clone(), cls: "".clone(), x: 1000.0, y: 0.0, z: 0.0, pri: 9u32 }
+    ]
+    let both = Vec.with_capacity<sky.gpu.LabelWorld>(4)
+    for l in pts.labels.clone() { both.push(l.clone()) }
+    for l in extras.clone() { both.push(l.clone()) }
+    let pr2 = sky.gpu.project_labels(both, cam, 1098.0, 828.0, false)
+    assert pr2.len() == 2u64
+    let mut_has_behind = false
+    for l in pr2 { if l.name == "Behind" || l.name == "Margin" { mut_has_behind = true } }
+    assert !mut_has_behind
+
+    // Declutter drops the lower-priority label at the same projection.
+    let closer: Vec<sky.gpu.LabelWorld> = [
+        sky.gpu.LabelWorld { name: "Low".clone(), cls: "".clone(), x: 0.0, y: 0.0, z: 0.0, pri: 5u32 },
+        sky.gpu.LabelWorld { name: "High".clone(), cls: "".clone(), x: 0.0, y: 0.0, z: 0.0, pri: 1u32 }
+    ]
+    let dec = sky.gpu.project_labels(closer.clone(), cam, 1098.0, 828.0, true)
+    assert dec.len() == 1u64 && dec[0u64].name == "High"
+    let raw = sky.gpu.project_labels(closer, cam, 1098.0, 828.0, false)
+    assert raw.len() == 2u64
+
+    // Milky Way oblique shows named labels; the Sun is hidden in the sun preset.
+    let mwpts = sky.gpu.build_milky_points(mw.clone())
+    let ocam = sky.gpu.camera_for_pose(sky.gpu.pose_for_milky(mw.clone(), 0u8), 1098.0 / 828.0)
+    let opr = sky.gpu.project_labels(mwpts.labels.clone(), ocam, 1098.0, 828.0, true)
+    let mut_has_gc = false
+    let mut_has_sun = false
+    for l in opr {
+        if l.name == "Galactic Centre" { mut_has_gc = true }
+        if l.name == "Sun" { mut_has_sun = true }
+        assert l.x >= -60.0 && l.x <= 1158.0 && l.y >= -40.0 && l.y <= 868.0
+    }
+    assert mut_has_gc && mut_has_sun && opr.len() >= 4u64
+    let scam = sky.gpu.camera_for_pose(sky.gpu.pose_for_milky(mw, 3u8), 1098.0 / 828.0)
+    let spr = sky.gpu.project_labels(mwpts.labels.clone(), scam, 1098.0, 828.0, true)
+    let mut_sun_at_cam = false
+    for l in spr { if l.name == "Sun" { mut_sun_at_cam = true } }
+    assert !mut_sun_at_cam && spr.len() >= 3u64
+    }
+}
+// ---------------------------------------------------------------- QA verbs
+
+test "p7 view QA script parses and QA view verbs/expectations execute" {
+    provide { std.sys.Host, imaging.ImageIO } {
+    let text = std.sys.Fs.read_text("fixtures/phase7/qa_views.script")?
+    let script = sky.app.parse_script(text)
+    assert script.errors.len() == 0u64
+    assert script.steps.len() == 78u64
+    let mut_expects = 0u64
+    let mut_captures = 0u64
+    for st in script.steps {
+        match st.kind {
+            .Expect(_) => { mut_expects += 1u64 }
+            .Capture(p) => { let _ = p; mut_captures += 1u64 }
+            .Action(_) => ()
+        }
+    }
+    assert mut_expects == 54u64 && mut_captures == 6u64
+
+    // Every committed phase7 capture name appears in the script.
+    assert text.contains("galaxy_m31_observed.png") && text.contains("galaxy_m31_face.png")
+    assert text.contains("galaxy_ngc4565_edge.png") && text.contains("milkyway_oblique.png")
+    assert text.contains("milkyway_face.png") && text.contains("milkyway_sun.png")
+
+    // Malformed view verbs / expectations are reported, not silently accepted.
+    let bad = sky.app.parse_script("msg galaxy_orbit 1\nmsg galaxy_wheel x\nmsg galaxy_preset maybe\nmsg milky_face extra\nexpect view_preset maybe\nexpect view_kind\nexpect view_yaw nope\n")
+    assert bad.errors.len() == 7u64
+
+    // Execute non-capture view verbs through qa_apply -> on_msg -> ViewState.
+        let assets = sky.data.load_assets("../data/assets")?
+        let app0 = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
+        app0.hud_on = true
+        app0.cfg = sky.app.DataConfig { store_dir: "".clone(), fixtures_dir: .None, allow_network: false }
+        app0.gpu_dir = "../data/gpu".clone()
+        let src = "msg galaxy_open m31\nexpect view_open on\nexpect view_kind galaxy\nexpect view_galaxy m31\nexpect view_preset 0\nexpect view_points 207900\nexpect view_pitch 13.0 0.01\nexpect view_dist 60.0 0.001\nexpect view_labels on\nmsg galaxy_orbit 20 5\nexpect view_yaw 20.0 0.01\nexpect view_pitch 18.0 0.01\nmsg galaxy_wheel 100\nexpect view_dist 67.65 0.05\nmsg galaxy_face\nexpect view_preset 1\nexpect view_pitch 89.99 0.01\nmsg galaxy_next\nexpect view_galaxy m33\nexpect view_points 188000\nmsg galaxy_open ngc4565\nexpect view_galaxy ngc4565\nexpect view_points 203750\nmsg galaxy_edge\nexpect view_preset 2\nexpect view_pitch 1.5 0.01\nmsg galaxy_labels off\nexpect view_labels off\nmsg galaxy_labels on\nexpect view_labels on\nmsg galaxy_close\nexpect view_open off\nexpect view_points 0\nmsg milky_open\nexpect view_open on\nexpect view_kind milky\nexpect view_points 320900\nexpect view_preset 0\nmsg milky_face\nexpect view_preset 1\nexpect view_dist 40.0 0.05\nmsg milky_edge\nexpect view_preset 2\nexpect view_pitch 1.83 0.02\nmsg milky_sun\nexpect view_preset 3\nexpect view_yaw -90.0 0.05\nexpect view_dist 8.18 0.02\nmsg milky_close\nexpect view_open off\n"
+        let s2 = sky.app.parse_script(src)
+        assert s2.errors.len() == 0u64
+        let mut_expect_n = 0u64
+        for st in s2.steps {
+            match st.kind {
+                .Expect(_) => { mut_expect_n += 1u64 }
+                _ => ()
+            }
+        }
+        let qs = sky.app.qa_new(app0)
+        for st in s2.steps {
+            match sky.app.qa_apply(mut qs, st) {
+                .Done => ()
+                .Capture { path: _ } => assert false
+            }
+        }
+        assert qs.failed == 0u64
+        assert qs.passed == mut_expect_n
+    }
+}
+// ---------------------------------------------------------------- GPU headless
+
+test "p7 GPU Galaxy Atlas: non-empty, centre bright, deterministic, presets differ, >=30 fps" {
+    provide { std.sys.Host, gpu3d.GpuMetal, imaging.ImageIO } {
+        let cat = sky.gpu.parse_galaxies_json(std.sys.Fs.read_text("../data/gpu/galaxies.json")?)?
+        let m31 = cat.find("m31".clone()) ?? cat.records[0].clone()
+        let pts = sky.gpu.build_galaxy_points(m31.clone())
+        let baked = sky.gpu.bake_galaxy(m31.clone(), 512u32)
+        let ctx = gpu3d.GpuContext.new()?
+        let rt = ctx.target(1098u64, 828u64)?
+        let sc = sky.gpu.upload_scene(ctx, pts, baked, 1.375 * m31.model.rmax, 42.0f32)?
+        let observed = sky.gpu.pose_for_galaxy(m31.clone(), 0u8)
+        sky.gpu.draw_scene(rt, sc, observed)?
+        let img = rt.readback_rgba8()?
+        assert img.w == 1098u64 && img.h == 828u64 && img.rgba.len() == 1098u64 * 828u64 * 4u64
+        let (ck1, corner, center, bright) = p7_img_stats(img)
+        assert bright > 500u64
+        assert center > corner * 2u64
+        assert corner / (120u64 * 120u64) < 120u64  // background ~ (6,7,15)
+        // same pose twice -> byte-identical checksum
+        sky.gpu.draw_scene(rt, sc, observed)?
+        let (ck2, c2, m2, b2) = p7_img_stats(rt.readback_rgba8()?)
+        assert ck2 == ck1 && c2 == corner && m2 == center && b2 == bright
+        // face-on preset changes the camera and the image
+        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_galaxy(m31.clone(), 1u8))?
+        let (ck3, _, m3, _) = p7_img_stats(rt.readback_rgba8()?)
+        assert ck3 != ck1 && m3 > 0u64
+        // edge-on and close-up also differ
+        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_galaxy(m31.clone(), 2u8))?
+        let (ck4, _, _, _) = p7_img_stats(rt.readback_rgba8()?)
+        assert ck4 != ck1 && ck4 != ck3
+        // timing gate: median-ish average over 12 frames under 33.3 ms (>=30 fps)
+        let (wall_ms, gpu_ms) = p7_bench_draw(rt, sc, observed, 12u64)?
+        assert wall_ms < 33.3
+        assert gpu_ms < 33.3
+        assert rt.gpu_ms_last() < 33.3
+        // PNG readback carries the PNG signature
+        let png_bytes = gpu3d.readback_png(rt)?
+        assert png_bytes.len() > 1000u64
+        assert png_bytes[0u64] == 137u8 && png_bytes[1u64] == 80u8 && png_bytes[2u64] == 78u8 && png_bytes[3u64] == 71u8
+        sky.gpu.free_scene(ctx, sc)
+
+        // Galaxy switch: a different record produces a different image.
+        let ngc = cat.find("ngc4565".clone()) ?? cat.records[7].clone()
+        let npts = sky.gpu.build_galaxy_points(ngc.clone())
+        let nbaked = sky.gpu.bake_galaxy(ngc.clone(), 512u32)
+        let nsc = sky.gpu.upload_scene(ctx, npts, nbaked, 1.375 * ngc.model.rmax, 42.0f32)?
+        sky.gpu.draw_scene(rt, nsc, sky.gpu.pose_for_galaxy(ngc, 0u8))?
+        let (ck5, _, _, _) = p7_img_stats(rt.readback_rgba8()?)
+        assert ck5 != ck1
+        sky.gpu.free_scene(ctx, nsc)
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "p7 GPU Milky Way: 320,900 points non-empty, deterministic presets differ, >=30 fps" {
+    provide { std.sys.Host, gpu3d.GpuMetal, imaging.ImageIO } {
+        let mw = sky.gpu.parse_milkyway_json(std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?)?
+        let pts = sky.gpu.build_milky_points(mw.clone())
+        let baked = sky.gpu.bake_milky(mw.clone(), 512u32)
+        let ctx = gpu3d.GpuContext.new()?
+        let rt = ctx.target(1098u64, 828u64)?
+        let sc = sky.gpu.upload_scene(ctx, pts, baked, 22.0, 46.0f32)?
+        let oblique = sky.gpu.pose_for_milky(mw.clone(), 0u8)
+        sky.gpu.draw_scene(rt, sc, oblique)?
+        let img = rt.readback_rgba8()?
+        let (ck1, corner, center, bright) = p7_img_stats(img)
+        assert bright > 500u64
+        assert center > corner * 2u64
+        sky.gpu.draw_scene(rt, sc, oblique)?
+        let (ck2, c2, m2, b2) = p7_img_stats(rt.readback_rgba8()?)
+        assert ck2 == ck1 && c2 == corner && m2 == center && b2 == bright
+        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_milky(mw.clone(), 1u8))?
+        let (ck3, _, _, _) = p7_img_stats(rt.readback_rgba8()?)
+        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_milky(mw.clone(), 2u8))?
+        let (ck4, _, _, _) = p7_img_stats(rt.readback_rgba8()?)
+        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_milky(mw.clone(), 3u8))?
+        let (ck5, _, _, _) = p7_img_stats(rt.readback_rgba8()?)
+        assert ck3 != ck1 && ck4 != ck1 && ck5 != ck1 && ck3 != ck4
+        let (wall_ms, gpu_ms) = p7_bench_draw(rt, sc, oblique, 12u64)?
+        assert wall_ms < 33.3 && gpu_ms < 33.3
+        sky.gpu.free_scene(ctx, sc)
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "p7 committed view captures decode 1280x880, NOTES shas match, untouched sky captures unchanged" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("fixtures/phase7/NOTES.md")?
+        assert notes.contains("SKY_QA_SCRIPT=tests/fixtures/phase7/qa_views.script")
+        assert notes.contains("SKY_VIEW_BENCH=1")
+        assert notes.contains("qa script: 60/60 passed")
+        let files: [str; 6] = [
+            "fixtures/phase7/galaxy_m31_observed.png",
+            "fixtures/phase7/galaxy_m31_face.png",
+            "fixtures/phase7/galaxy_ngc4565_edge.png",
+            "fixtures/phase7/milkyway_oblique.png",
+            "fixtures/phase7/milkyway_face.png",
+            "fixtures/phase7/milkyway_sun.png"
+        ]
+        let shas: [str; 6] = [
+            "23ecf2da8125c93d686b98f155f2bb279a9b1685c0828ab0276902498a7b27a3",
+            "517a688eb3819d144035e3785f836cee58050e295ace357a1ba01176af871fcf",
+            "b264c5b25fb890a70d7becc27fe6cc0b5020fb9d0ef8e1a2a7960039922587cf",
+            "0f3e2d51449cf9a2f53ed3db27af681e1cc8cb0619cadd927eeb480d4bf0aa38",
+            "7425664d5f0b0e995244d483d8748101cc8dc38a9816c36015ade4a3a00a3743",
+            "95685b421c6747aa6a6e00f79440c2c172cd0e8383c552e8acd8673a6e01ab70"
+        ]
+        let sizes: [u64; 6] = [555251, 1046106, 405377, 869647, 1136461, 674132]
+        let i = 0u64
+        while i < 6u64 {
+            let bytes = std.sys.Fs.read(files[i].clone())?
+            assert bytes.len() == sizes[i]
+            let sha = p7_sha(bytes.view_of())
+            assert sha == shas[i]
+            assert notes.contains(shas[i])
+            let img = png.decode(bytes)?
+            assert img.w == 1280u64 && img.h == 880u64 && img.rgba.len() == 1280u64 * 880u64 * 4u64
+            i += 1u64
+        }
+        // Regenerated HUD capture hashes recorded in phase7 NOTES.
+        let hud: [str; 6] = [
+            "8cff8c0c9fc5278ff392de1b4ccce141200f63ad988dec2940a4ba17bebc1894",
+            "13dde633dc083cb06779892902498f7efa77da3867fae08706c4919df0121d28",
+            "c5e135240d3105ddc8b178a511a30642f66642a56099a33dfbf17959986c958a",
+            "dc7b4bd108e853bba8e04111a762463e07357f86c29525b9e0ae845a1fffa019",
+            "b03437736b31d566aab82a692ec6346a3e9e9fe3240dbfb923f209f971e827b1",
+            "b0f80248237bcb29ffccc24efe68916a99c16046be2020db7374d1302c991151"
+        ]
+        for h in hud { assert notes.contains(h) }
+        // Phase 2/3 sky-only captures remain byte-identical.
+        assert p7_sha(std.sys.Fs.read("fixtures/phase2/chicago_day.png")?.view_of()) == "d61d62621f92893df9757ca5fcfb6c916599e6a048c9bc16aecf445b334a053f"
+        assert p7_sha(std.sys.Fs.read("fixtures/phase2/chicago_night.png")?.view_of()) == "4297fb05641694c12b984eb45387b65dd6de0043a0a4751f41cc33d2e5bb2d85"
+        assert p7_sha(std.sys.Fs.read("fixtures/phase3/chicago_osm_horizon.png")?.view_of()) == "3a58b0701db1f86b0576c0bdae81c6cadd912dd37f9ef65c4d8253e527de1f0f"
+    }
+}
+
+test "p7 ViewGpu pump builds lazily, presents via external slot, projects labels, releases on close" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let cat = sky.gpu.parse_galaxies_json(std.sys.Fs.read_text("../data/gpu/galaxies.json")?)?
+        let mut_vs = sky.views.ViewState.closed()
+        sky.views.open_galaxy_loaded(mut mut_vs, cat, "m31".clone())
+        assert mut_vs.open && mut_vs.total == 207900u64 && mut_vs.labels.len() == 0u64
+        let mut_gpu = sky.views.ViewGpu.new()
+        assert !mut_gpu.image_ready && mut_gpu.ctx is .None && mut_gpu.scene is .None
+        assert sky.views.ViewGpu.slot().raw == 1u32
+        let sh = ui.Window.open(1280.0, 880.0, "p7 view pump", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        assert sh.is_open()
+        let mut_sh = sh
+        // first pump: lazy build + bake + upload + render + present + labels
+        let c1 = sky.views.pump(mut mut_gpu, mut mut_vs, mut mut_sh)
+        assert c1
+        assert mut_gpu.image_ready && !mut_gpu.failed
+        assert mut_gpu.built_key == "g:m31" && mut_gpu.built_points == 207900u64
+        assert mut_gpu.bound && mut_gpu.scene is .Some(_) && mut_gpu.target is .Some(_) && mut_gpu.ctx is .Some(_)
+        assert mut_gpu.rendered_rev == mut_vs.rev
+        assert mut_vs.labels.len() == 2u64
+        assert mut_vs.labels[0u64].name == "Nucleus"
+        assert mut_gpu.build_ms > 0.0 && mut_gpu.wall_ms > 0.0 && mut_gpu.gpu_ms >= 0.0
+        // no change -> pump is a no-op
+        let c2 = sky.views.pump(mut mut_gpu, mut mut_vs, mut mut_sh)
+        assert !c2
+        // orbit changes rev -> re-render, labels re-projected
+        sky.views.ViewState.orbit(mut mut_vs, 20.0, 5.0)
+        let c3 = sky.views.pump(mut mut_gpu, mut mut_vs, mut mut_sh)
+        assert c3 && mut_gpu.rendered_rev == mut_vs.rev
+        assert mut_vs.labels.len() == 2u64
+        // labels off
+        sky.views.ViewState.set_labels(mut mut_vs, false)
+        let _ = sky.views.pump(mut mut_gpu, mut mut_vs, mut mut_sh)
+        assert mut_vs.labels.len() == 0u64
+        // close -> release scene/target/context, unbind external texture
+        sky.views.ViewState.close(mut mut_vs)
+        let c4 = sky.views.pump(mut mut_gpu, mut mut_vs, mut mut_sh)
+        assert c4 && !mut_gpu.image_ready && !mut_gpu.bound
+        assert mut_gpu.scene is .None && mut_gpu.target is .None && mut_gpu.ctx is .None
+        assert mut_gpu.built_key == ""
+        // closed pump stays a no-op
+        let c5 = sky.views.pump(mut mut_gpu, mut mut_vs, mut mut_sh)
+        assert !c5
+    }
+}
