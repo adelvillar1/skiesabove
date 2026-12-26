@@ -1,4 +1,4 @@
-# BENCH — Phase 6a sky frame CPU build (day / dusk / night)
+# BENCH — Phase 6d sky frame CPU build (day / dusk / night)
 
 Measured 2026-12-25 on the app repo (`~/Projects/skiesabove-blood`) in a fresh
 rsync copy (`--exclude .blood --exclude .git`) built from the committed tree.
@@ -24,7 +24,9 @@ SKY_BENCH=1 SKY_BENCH_ITERS=41 blood run --release sky.app.main
 - Scope: CPU-side pure frame build = `sky.scene` calls (`scene`; includes the
   web daylight fades, the single-pass `body_field` astro call, and the Milky
   Way generation from the seeded splitmix64 stream) + unlit mesh tessellation
-  (`geometry`: 48×32 dome, ground disc, ridge curtains, raw palette ink) +
+  (`geometry`: 48×32 dome **gradient faces** — 49×33 = 1,617 vertex palette
+  samples through `dome_vertex_ink` → `ink_from_rgb`, `Face.with_gradient`
+  corners — plus ground disc, ridge curtains, flat palette ink) +
   `micro3d.Frame` projection/clip/sort on three unlit mesh frames plus
   sprite/line frames (`project`) + `ui3d` `convert_mesh_tris` /
   `convert_sprites` / `convert_lines` to `ui.engine.TriInst` (`convert`).
@@ -36,9 +38,9 @@ SKY_BENCH=1 SKY_BENCH_ITERS=41 blood run --release sky.app.main
 
 | Scene | Median total | Mean total | Budget share (median) | vs 16 ms |
 | --- | ---: | ---: | ---: | --- |
-| Day (Chicago 2026-06-21T18:00Z) | **0.497 ms** | 0.501 ms | 3.11 % | **PASS** |
-| Dusk (Chicago 2026-06-22T01:50Z) | **2.057 ms** | 2.059 ms | 12.86 % | **PASS** |
-| Night (Chicago 2026-12-21T06:00Z) | **2.019 ms** | 2.023 ms | 12.62 % | **PASS** |
+| Day (Chicago 2026-06-21T18:00Z) | **0.665 ms** | 0.671 ms | 4.16 % | **PASS** |
+| Dusk (Chicago 2026-06-22T01:50Z) | **2.112 ms** | 2.115 ms | 13.20 % | **PASS** |
+| Night (Chicago 2026-12-21T06:00Z) | **2.063 ms** | 2.062 ms | 12.89 % | **PASS** |
 
 Recorded run fades: day `coverage=0.0 day_fade=0.0 planet_fade=0.05
 line_alpha=0.021`; dusk `coverage=0.0 day_fade=0.2487204442468769
@@ -49,21 +51,23 @@ planet_fade=0.7589763553975015 line_alpha=0.25146258658368825`; night
 
 | Stage | Day median | Day mean | Dusk median | Dusk mean | Night median | Night mean |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `scene` (`sky.scene` records + fades + Milky Way) | 0.165 | 0.167 | 1.388 | 1.391 | 1.393 | 1.402 |
-| `geometry` (unlit 48×32 dome/ground/ridge meshes) | 0.210 | 0.213 | 0.163 | 0.164 | 0.158 | 0.160 |
-| `project` (3 unlit mesh frames + sprite/line frames) | 0.099 | 0.101 | 0.323 | 0.326 | 0.298 | 0.300 |
-| `convert` (`ui3d` mesh/sprites/lines → `TriInst`) | 0.019 | 0.020 | 0.176 | 0.178 | 0.161 | 0.162 |
-| **total** | **0.497** | **0.501** | **2.057** | **2.059** | **2.019** | **2.023** |
+| `scene` (`sky.scene` records + fades + Milky Way) | 0.196 | 0.200 | 1.388 | 1.392 | 1.399 | 1.402 |
+| `geometry` (unlit 48×32 gradient dome/ground/ridge meshes) | 0.303 | 0.307 | 0.194 | 0.195 | 0.174 | 0.177 |
+| `project` (3 unlit mesh frames + sprite/line frames) | 0.134 | 0.138 | 0.347 | 0.350 | 0.320 | 0.321 |
+| `convert` (`ui3d` mesh/sprites/lines → `TriInst`) | 0.024 | 0.025 | 0.177 | 0.179 | 0.161 | 0.162 |
+| **total** | **0.665** | **0.671** | **2.112** | **2.115** | **2.063** | **2.062** |
 
-Hot spot (dusk/night): the `scene` stage is ~68 % of the frame — the Milky Way
-pass generates 3,600 seeded points, precesses/projects the visible subset and
-builds ~1,000–1,400 sprite records (plus the existing star field). Day is much
-cheaper because `dayFade = 0` skips stars and the Milky Way entirely. Geometry
-cost rose for the finer 48×32 dome (3,072 faces vs 1,152); project/convert rose
-with the extra ~3.5–4.2k sprite triangles. No stage is near the 16 ms budget
-(~7.8–32× headroom overall). The three scenes in one run measured day 0.497 /
-dusk 2.057 / night 2.019 ms; repeat runs on this machine stayed in the same
-range (day 0.47–0.56 ms, dusk/night ~2.0–2.15 ms).
+Hot spot (dusk/night): the `scene` stage is ~66–68 % of the frame — the Milky
+Way pass generates 3,600 seeded points, precesses/projects the visible subset
+and builds ~1,000–1,400 sprite records (plus the existing star field). Day is
+much cheaper because `dayFade = 0` skips stars and the Milky Way entirely.
+Geometry cost rose vs Phase 6a (day 0.210 → 0.303, dusk 0.163 → 0.194, night
+0.158 → 0.174 ms): the Phase-6d dome samples the continuous palette
+(`dome_vertex_ink`: sin/pow/exp) once per grid vertex (1,617) and builds
+`Face.with_gradient` corner triples (3,072 gradient faces), replacing one
+palette evaluation per flat face; project/convert are essentially unchanged
+(same triangle counts). No stage is near the 16 ms budget (~7.6–24× headroom
+overall). Repeat runs on this machine stayed in the same range.
 
 ### Counts
 
@@ -79,16 +83,21 @@ range (day 0.47–0.56 ms, dusk/night ~2.0–2.15 ms).
 | `body_sprites` / `body_tris` (12-seg fans) | 8 / 96 | 5 / 60 | 4 / 48 |
 | `line_segments` / `line_tris` (2 tris per segment) | 202 / 404 | 211 / 422 | 202 / 404 |
 
-Changes vs Phase 2.1 (`BENCH.md` at commit `319283f`: 0.324 ms day / 0.644 ms
-night; 1,625 / 5,957 `TriInst`s): the dome went 1,152 → **3,072 faces**
-(48 az × 32 alt bands; in-view tris 891 → 2,303), and the default-on seeded
-Milky Way adds 1,167 night / 1,405 dusk 3-segment sprites (3,501 / 4,215 tris)
-with day hidden (`dayFade = 0`). Dusk is the worst-case frame because civil
-twilight keeps 899 star sprites and a 0.249 day fade leaves 1,405 Milky Way
-points visible. Triangle budget `TRI_BUDGET = 12_000` (documented in
-`packages/sky.app/README.md`): **3,037 / 11,729 / 10,870 ≤ 12,000**. Tests
-assert `total_tris <= TRI_BUDGET` and the exact counts/formulas (`p2`, `p3`,
-`p6`); the bench prints no verdict of its own.
+Changes vs Phase 6a (`BENCH.md` at commit `c7913d7`: day 0.497 ms / dusk 2.057
+ms / night 2.019 ms; same counts 3,037 / 11,729 / 10,870): counts are
+unchanged — the dome gradient is per-corner ink data on the same 48×32 meshes
+(49×33 = 1,617 dome vertices), not extra triangles. The Phase-6d geometry
+stage pays the extra vertex palette computation (see above); totals rose by
+~0.17 ms day / ~0.06 ms dusk/night and remain far under the 16 ms budget.
+Dusk is still the worst-case frame because civil twilight keeps 899 star
+sprites and a 0.249 day fade leaves 1,405 Milky Way points visible. Committed
+PNG byte sizes grew in Phase 6d (e.g. `chicago_day.png` 76,316 → 545,174 B)
+because smooth per-pixel gradient quantization compresses worse in zlib;
+frames remain byte-deterministic. Triangle budget `TRI_BUDGET = 12_000`
+(documented in `packages/sky.app/README.md`): **3,037 / 11,729 / 10,870 ≤
+12,000**. Tests assert `total_tris <= TRI_BUDGET` and the exact
+counts/formulas (`p2`, `p3`, `p6`, `p6d`); the bench prints no verdict of its
+own.
 
 Documented deviation: the web's `N = 8000` Milky Way GL points are generated as
 3,600 seeded points here because every visible point costs 3 `TriInst`s in the

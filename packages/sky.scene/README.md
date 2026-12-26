@@ -148,7 +148,11 @@ Sizing/colour rules (ported constants):
 | --- | --- |
 | `dome_color_at(sun_alt_deg, h) -> Rgb` | `day = smoothstep(-0.10, 0.20, sunAltRad)` (in radians in the shader), mix night/day zenith and horizon pairs, `mix(hor, zen, h^0.55)`. |
 | `dome_stops(sun_alt_deg) -> Vec<GradientStop { t, rgb }>` | Five stops at `t = 0, 0.25, 0.5, 0.75, 1`. |
-| `dusk_glow(sun_alt_deg, sun_az_deg, dir_az_deg, h) -> Rgb` | Additive azimuth-dependent sunset term: `(0.62, 0.26, 0.07)·dusk·facing·exp(-7h)·1.9`. |
+| `sun_relative_az(sun_az_deg, dir_az_deg) -> f64` | Smallest signed `dir − sun` difference in degrees, wrapped to `[-180, 180)` (Phase 6d). |
+| `dusk_glow_rel(sun_alt_deg, dir_az_rel_deg, h) -> Rgb` | Dusk glow over a direction already given relative to the Sun's azimuth (the shared formula). |
+| `dusk_glow(sun_alt_deg, sun_az_deg, dir_az_deg, h) -> Rgb` | Additive azimuth-dependent sunset term: `(0.62, 0.26, 0.07)·dusk·facing·exp(-7h)·1.9` via `dusk_glow_rel(sun_alt, sun_relative_az(sun_az, dir_az), h)`. |
+| `dome_rgb(sun_alt_deg, sun_az_deg, dir_az_deg, h) -> Rgb` | Single composition `dome_color_at(sun_alt, h) + dusk_glow(sun_alt, sun_az, dir_az, h)` (Phase 6d; used by flat and vertex paths). |
+| `dome_vertex_ink(alt_deg, az_rel_sun_deg, render_sun_alt_deg) -> Rgb` | Continuous dome vertex palette: `h = clamp(sin(alt), 0, 1)` and `dome_rgb(render_sun_alt, 0, az_rel_sun, h)`; the app's dome mesh samples this per vertex (Phase 6d). |
 | `ground_spec(sun_alt_deg, coverage) -> GroundSpec` | `day_amt = clamp((sunAltDeg+8)/20, 0, 1)`, `dim = 1 - 0.9·coverage`; horizon RGB, ground RGB, far ridge `ridge_low/high`, near ridge `near_low/high`, real-horizon `horizon_low/high`, `ground_y = -1.6`, `eye_height_m = 1.6`. |
 | `ridge_at(a, scale, seed) -> f64` | Reference `ridgeAt`: 3-octave value noise (weights 0.58/0.26/0.16 at 1×/2.3×/5.1×), deterministic. |
 | `illustrative_ridge(az_count, seed) -> Vec<RidgePoint { az_deg, elev_deg }>` | Far ring: `R=1180`, `h = 22 + 62·ridge_at(a, 1.9, seed)`, `a = az − π/2`, `elev = atan2(h, R)` in degrees. Pass `ILLUSTRATIVE_SEED = 3.1` for reference parity; `az_count == 0` → empty. |
@@ -224,4 +228,8 @@ and 4×200-star parity, 16 observer×instant body rows, constellation lines and
 labels, dome/ground/ridge parity, body rules, mesh adapters and the
 layer-flag-independence invariant. `tests/p6_scene_tests.blood` adds
 `gal_to_eq` values, Milky Way counts/determinism/cull/projection/fade, layer
-gating, and dome 48×32 facet counts.
+gating, and dome 48×32 facet counts. `tests/p6d_dome_gradient_tests.blood`
+(Phase 6d) covers the continuous vertex palette (`dome_vertex_ink`/`dome_rgb`/
+`sun_relative_az`/`dusk_glow_rel` semantics, altitude continuity and
+sun-relative dusk asymmetry) and the app dome's `Face.with_gradient` corner
+inks → `ui3d` `TriInst.ink_a/b/c` mapping.

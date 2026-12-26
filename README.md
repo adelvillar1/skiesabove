@@ -236,11 +236,63 @@ horizon → osm`; committed synthetic fixtures + fixture-driven capture
   `phase4/matrix` NOTES, `phase5` NOTES, `phase6` NOTES); phase-2/3 sky-only
   captures stayed byte-identical (`1b5486d4…`, `901518e8…`, `67072f32…`).
 
+**Phase 6d is done** (smooth sky dome via per-vertex gradient inks; Plasma `micro3d`/`ui3d` v0.3.0):
+
+- **v0.3.0 adaptation**: submodules bumped to `micro3d` v0.3.0 (`Corners`,
+  `Face.with_gradient`, `ScreenTri.ink_a/ink_b/ink_c`, `Ink.lerp`,
+  `near_clip_corners`) and `ui3d` v0.3.0 (corner inks → `TriInst`
+  `ink_a`/`ink_b`/`ink_c`); commit `8972499`. App code needed no `ScreenTri.ink`
+  reads; flat layers (ground, ridge, OSM, horizon) still use `Face.with_ink`
+  and stay flat.
+- **Continuous dome palette (`sky.scene/dome.blood`)**: `sun_relative_az`
+  (wrapped `dir − sun` in `[-180, 180)`), `dusk_glow_rel`, `dome_rgb`
+  (composes `dome_color_at` + `dusk_glow` in one place used by both paths) and
+  `dome_vertex_ink(alt_deg, az_rel_sun_deg, render_sun_alt_deg)` (height
+  fraction `h = clamp(sin(alt), 0, 1)`). Phase-1 entry points and fixture
+  parity values unchanged.
+- **Gradient dome mesh (`sky.app/render.blood`)**: the 48 az × 32 alt dome
+  (3,072 faces, 49×33 = 1,617 vertices) samples the continuous palette once per
+  vertex (`ink_from_rgb` sRGB→linear; azimuth relative to the Sun) and builds
+  `Face.with_gradient(a, b, c, ink_a, ink_b, ink_c)`; pkg/ui Gouraud-interpolates
+  the corner inks per fragment → smooth altitude gradient + smooth dusk glow,
+  flat banding fixed. 48×32 is kept (7.5° az segments are adequate for the
+  0.85 rad dusk-glow lobe); counts unchanged: **3,037 day / 11,729 dusk /
+  10,870 night** `TriInst`s, 2,303 dome tris in view.
+- **Smoothness evidence** (dusk matrix capture, x = 640, rows 470..540 clear
+  sky): old flat capture had 6 band steps up to 15 bytes and 7 non-zero
+  adjacent-row deltas; new capture max adjacent channel delta **1** (62/70
+  transitions non-zero, 20 distinct colours); day rows 500..640 max delta 1.
+  Details in `tests/fixtures/phase2/NOTES.md` "What changed in Phase 6d".
+- **All captures regenerated** (every sky pixel changed): phase2
+  `chicago_day.png` `d61d6262…` (545,174 B), `chicago_night.png` `4297fb05…`,
+  phase3 `chicago_osm_horizon.png` `3a58b070…`, phase4 `hud_day.png`
+  `68db285b…`, `hud_night.png` `49f6b1cc…`, all six matrix baselines refilled
+  from an empty dir (`report.json` unchanged `fa9081d8…`) then 6/6 PASS
+  byte-identical, `qa_script_capture.png` `2a1d7fef…`, phase5 `picker_open.png`
+  `ed0951e9…`, phase6 `constellation_card.png` `25ab3c3f…`,
+  `located.png` `74aee4cc…`. Every NOTES sha256 table and hash-asserting test
+  updated; PNG byte sizes grew (e.g. day 76 KB → 545 KB) because smooth
+  per-pixel gradient quantization compresses worse in zlib — frames remain
+  byte-deterministic. QA `50/50`, `16/16`, `18/18`, `18/18`.
+- **Tests/selftest/bench**: new `tests/p6d_dome_gradient_tests.blood` (6
+  tests: palette continuity + sun-relative asymmetry, `Face.with_gradient`
+  emission via micro3d/ui3d, dome vertex corner inks vs palette, counts,
+  dusk/day scanline smoothness, regenerated NOTES hashes) → tests **107**;
+  selftest **82/82** (4 new checks: dome gradient faces/flat layers, palette
+  corners + seam, emission through ui3d, determinism); `BENCH.md` re-measured
+  day 0.665 / dusk 2.112 / night 2.063 ms median (all PASS vs 16 ms; geometry
+  stage pays the 1,617 vertex palette samples). Fresh-copy sweep: `blood
+  check` ok, 107/107 tests, selftest 82/82 twice without `SKY_STORE_DIR`, QA
+  scripts green, matrix 6/6 byte-identical, captures byte-reproducible.
+- **Accepted limits refreshed**: dome banding is fixed; what remains is
+  faceted dome silhouette (48×32), untextured flat ridge curtains/ground, and
+  the seeded Milky Way approximation (see phase2 NOTES accepted stylization).
+
 ## QA / env hooks (all in `sky.app.main`)
 
 | Env | Purpose |
 | --- | --- |
-| `SKY_QA=selftest` | headless HUD render + 78 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
+| `SKY_QA=selftest` | headless HUD render + 82 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
 | `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*` verbs); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
 | `SKY_QA_MATRIX=1` | capture/compare the 6-frame golden matrix (`golden` thresholds + `report.json`); optional `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>` |
 | `SKY_HUD=1` | enable the HUD overlay on captures (interactive runs default on; captures default off) |

@@ -10,7 +10,8 @@
 ///                    lines, illustrative ridge profiles, ground spec, web
 ///                    daylight fades)
 ///   `build_geometry` tessellates the sky dome, ground disc and ridge curtains
-///                    into `micro3d.Mesh`es with per-face linear ink
+///                    into `micro3d.Mesh`es with linear inks (dome faces carry
+///                    per-corner gradient inks from `sky.scene.dome_vertex_ink`)
 ///   `project_frame`  pushes meshes / point sprites through `micro3d.Frame`s
 ///                    (unlit mesh mode, near clip, winding cull, painter sort)
 ///   `convert_frame`  converts screen records to `ui.engine.TriInst` with
@@ -337,12 +338,24 @@ pub fn build_scene(state: sky.model.State, view: sky.scene.View, assets: sky.dat
     }
 }
 
+/// Dome gradient mesh (48 az × 32 alt bands, v0.3.0 per-corner inks): every
+/// grid vertex is sampled once from the continuous palette
+/// `sky.scene.dome_vertex_ink(alt, sun_relative_az(sun_az, az), sun_alt)`
+/// (sRGB → linear via `ink_from_rgb`), then each face is built with
+/// `micro3d.Face.with_gradient(a, b, c, ink_a, ink_b, ink_c)` pointing at its
+/// three vertices' inks. pkg/ui's `TriInst` interpolates the corner inks across
+/// the triangle (Gouraud), so the altitude gradient and azimuth-relative dusk
+/// glow are smooth instead of flat-shaded bands. The seam column (az 360°)
+/// duplicates az 0° and samples the same palette value, so shared-edge corners
+/// agree across the wrap; triangles still meet with independent corners (each
+/// face owns its three inks — `micro3d` has no shared vertex-ink array).
 priv fn build_dome_mesh(sun_alt_deg: f64, sun_az_deg: f64) -> micro3d.Mesh {
     let rows = DOME_ALT_BANDS + 1u64
     let cols = DOME_AZ_SEGMENTS + 1u64
     let vert_count = rows * cols
     let face_count = DOME_ALT_BANDS * DOME_AZ_SEGMENTS * 2u64
     let mesh = micro3d.Mesh.with_capacity(vert_count, face_count)
+    let inks = Vec.with_capacity<micro3d.Ink>(vert_count)
     let r: u64 = 0u64
     while r < rows {
         let alt_deg = DOME_ALT_MIN_DEG + (r.to_f64() / DOME_ALT_BANDS.to_f64()) * (90.0 - DOME_ALT_MIN_DEG)
@@ -353,33 +366,29 @@ priv fn build_dome_mesh(sun_alt_deg: f64, sun_az_deg: f64) -> micro3d.Mesh {
             let dir = sky.scene.dir_from_alt_az(alt_deg, az_deg)
             let rr = DOME_RADIUS.to_f32()
             mesh.verts.push(micro3d.V3.new(dir.x * rr, dir.y * rr, dir.z * rr))
+            let az_rel = sky.scene.sun_relative_az(sun_az_deg, az_deg)
+            let rgb = sky.scene.dome_vertex_ink(alt_deg, az_rel, sun_alt_deg)
+            inks.push(ink_from_rgb(rgb, 1.0))
             c += 1u64
         }
         r += 1u64
     }
     let band: u64 = 0u64
     while band < DOME_ALT_BANDS {
-        let alt0 = DOME_ALT_MIN_DEG + (band.to_f64() / DOME_ALT_BANDS.to_f64()) * (90.0 - DOME_ALT_MIN_DEG)
-        let alt1 = DOME_ALT_MIN_DEG + ((band + 1u64).to_f64() / DOME_ALT_BANDS.to_f64()) * (90.0 - DOME_ALT_MIN_DEG)
-        let mid_alt = (alt0 + alt1) * 0.5
-        let h = geom.clamp(std.f64.sin(mid_alt * sky.scene.DEG), 0.0, 1.0)
-        let base = sky.scene.dome_color_at(sun_alt_deg, h)
         let i0 = band * cols
         let i1 = (band + 1u64) * cols
         let col: u64 = 0u64
         while col < DOME_AZ_SEGMENTS {
-            let az0 = (col.to_f64() / DOME_AZ_SEGMENTS.to_f64()) * 360.0
-            let az1 = ((col + 1u64).to_f64() / DOME_AZ_SEGMENTS.to_f64()) * 360.0
-            let mid_az = (az0 + az1) * 0.5
-            let glow = sky.scene.dusk_glow(sun_alt_deg, sun_az_deg, mid_az, h)
-            let rgb = sky.scene.Rgb.new(base.r + glow.r, base.g + glow.g, base.b + glow.b)
             let a = i0 + col
             let b = i0 + col + 1u64
             let c = i1 + col + 1u64
             let d = i1 + col
-            let ink = ink_from_rgb(rgb, 1.0)
-            mesh.faces.push(micro3d.Face.with_ink(a.to_u32(), b.to_u32(), c.to_u32(), ink))
-            mesh.faces.push(micro3d.Face.with_ink(a.to_u32(), c.to_u32(), d.to_u32(), ink))
+            let ia = inks[a]
+            let ib = inks[b]
+            let ic = inks[c]
+            let id = inks[d]
+            mesh.faces.push(micro3d.Face.with_gradient(a.to_u32(), b.to_u32(), c.to_u32(), ia, ib, ic))
+            mesh.faces.push(micro3d.Face.with_gradient(a.to_u32(), c.to_u32(), d.to_u32(), ia, ic, id))
             col += 1u64
         }
         band += 1u64
@@ -484,9 +493,11 @@ priv fn empty_mesh() -> micro3d.Mesh {
 /// Stage 2: tessellate all sky meshes for `inputs` (dome/ground always, ridge
 /// only when the terrain profiles are present). Every mesh is emissive: its
 /// face ink is the raw display palette converted to linear sRGB by
-/// `ink_from_rgb`, and the mesh is pushed unlit in `project_frame`. The dome
-/// colour includes the additive azimuth-relative `sky.scene.dusk_glow` term
-/// per face (cheap: one exp per face, only meaningful near sun altitude 0).
+/// `ink_from_rgb`, and the mesh is pushed unlit in `project_frame`. Dome faces
+/// are gradient faces: their corner inks are continuous palette samples
+/// (`sky.scene.dome_vertex_ink`, including the additive azimuth-relative
+/// `sky.scene.dusk_glow` term) at each of their three vertices, so the GPU
+/// interpolates a smooth altitude gradient and dusk glow across them.
 /// Phase-2 entry point without data meshes (horizon/OSM empty).
 pub fn build_geometry(view: sky.scene.View, inputs: SceneInputs) -> Geometry {
     build_geometry_data(view, inputs, .None)

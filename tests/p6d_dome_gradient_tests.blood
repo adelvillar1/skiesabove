@@ -1,0 +1,390 @@
+/// Phase 6d tests: smooth sky dome via micro3d/ui3d v0.3.0 per-corner inks —
+/// continuous dome palette composition (dome_color_at + dusk_glow), sun-
+/// relative azimuth asymmetry, Face.with_gradient emission through ui3d
+/// (TriInst ink_a/b/c at dome vertices), dome counts with gradients, dusk/day
+/// scanline smoothness on the committed captures, and the regenerated NOTES
+/// sha256 tables.
+namespace sky.tests
+
+priv fn p6d_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn p6d_hex(d: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for x in d {
+        let hi = (x >> 4u8).to_u64()
+        let lo = (x & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    let s = out.to_str() ?? "".clone()
+    s
+}
+
+priv fn p6d_sha(bytes: [u8]) -> str {
+    p6d_hex(std.crypto.sha256(bytes))
+}
+
+priv fn p6d_pixel(img: png.Image, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * img.w + x) * 4u64
+    (img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64])
+}
+
+priv fn p6d_max_diff(a: (u8, u8, u8), b: (u8, u8, u8)) -> i64 {
+    let d0 = a.0.to_i64() - b.0.to_i64()
+    let d1 = a.1.to_i64() - b.1.to_i64()
+    let d2 = a.2.to_i64() - b.2.to_i64()
+    let m = if d0 < 0 { 0 - d0 } else { d0 }
+    let m1 = if d1 < 0 { 0 - d1 } else { d1 }
+    let m2 = if d2 < 0 { 0 - d2 } else { d2 }
+    let r = if m1 > m { m1 } else { m }
+    if m2 > r { m2 } else { r }
+}
+
+/// Scan a clear-sky vertical run at column `x` rows `y0..y1`: returns
+/// (max adjacent-row channel delta, number of non-zero transitions, number of
+/// distinct colours).
+priv fn p6d_scan(img: png.Image, x: u64, y0: u64, y1: u64) -> (i64, u64, u64) {
+    let prev = p6d_pixel(img, x, y0)
+    let colors = Vec.with_capacity<(u8, u8, u8)>(128u64)
+    colors.push(prev)
+    let maxd: i64 = 0i64
+    let nonzero: u64 = 0u64
+    let y: u64 = y0 + 1u64
+    while y < y1 {
+        let c = p6d_pixel(img, x, y)
+        let d = p6d_max_diff(c, prev)
+        if d > maxd { maxd = d }
+        if d > 0i64 { nonzero += 1u64 }
+        let seen = false
+        for k in colors {
+            if k.0 == c.0 && k.1 == c.1 && k.2 == c.2 { seen = true }
+        }
+        if !seen { colors.push(c) }
+        prev = c
+        y += 1u64
+    }
+    (maxd, nonzero, colors.len())
+}
+
+priv fn p6d_f16_arrays(t: ui.engine.TriInst) -> ([f16; 4], [f16; 4], [f16; 4]) {
+    (
+        std.simd.f16x4.to_array(t.ink_a),
+        std.simd.f16x4.to_array(t.ink_b),
+        std.simd.f16x4.to_array(t.ink_c)
+    )
+}
+
+priv fn p6d_f16_diff(a: [f16; 4], b: [f16; 4]) -> bool {
+    std.f16.to_bits(a[0u64]) != std.f16.to_bits(b[0u64])
+        || std.f16.to_bits(a[1u64]) != std.f16.to_bits(b[1u64])
+        || std.f16.to_bits(a[2u64]) != std.f16.to_bits(b[2u64])
+        || std.f16.to_bits(a[3u64]) != std.f16.to_bits(b[3u64])
+}
+
+priv fn p6d_ink_close(a: micro3d.Ink, b: micro3d.Ink, tol: f64) -> bool {
+    p6d_close(a.r.to_f64(), b.r.to_f64(), tol)
+        && p6d_close(a.g.to_f64(), b.g.to_f64(), tol)
+        && p6d_close(a.b.to_f64(), b.b.to_f64(), tol)
+        && p6d_close(a.a.to_f64(), b.a.to_f64(), tol)
+}
+
+test "p6d dome palette is continuous with sun-relative dusk asymmetry" {
+    // Sun-relative azimuth wraps to [-180, 180) in degrees.
+    assert p6d_close(sky.scene.sun_relative_az(300.0, 300.0), 0.0, 1.0e-12)
+    assert p6d_close(sky.scene.sun_relative_az(10.0, 350.0), -20.0, 1.0e-12)
+    assert p6d_close(sky.scene.sun_relative_az(350.0, 10.0), 20.0, 1.0e-12)
+    assert p6d_close(sky.scene.sun_relative_az(200.0, 20.0), -180.0, 1.0e-9)
+
+    // dusk_glow is the same formula via the relative helper.
+    let deg = 180.0 / std.f64.PI
+    let sun_alt = -4.0
+    let h = 0.1
+    let dusk = std.f64.exp(-std.f64.pow((sun_alt / deg + 0.04) / 0.13, 2.0))
+    let facing = std.f64.exp(-std.f64.pow(0.0 / 0.85, 2.0))
+    let k = dusk * facing * std.f64.exp(-h * 7.0) * 1.9
+    let g = sky.scene.dusk_glow(sun_alt, 306.7, 306.7, h)
+    assert p6d_close(g.r, 0.62 * k, 1.0e-12)
+    assert p6d_close(g.g, 0.26 * k, 1.0e-12)
+    assert p6d_close(g.b, 0.07 * k, 1.0e-12)
+    // dome_rgb composes dome_color_at + dusk_glow in one place.
+    let base = sky.scene.dome_color_at(sun_alt, h)
+    let dir = 306.7
+    let comp = sky.scene.dome_rgb(sun_alt, 306.7, dir, h)
+    let gl = sky.scene.dusk_glow(sun_alt, 306.7, dir, h)
+    assert p6d_close(comp.r, base.r + gl.r, 1.0e-15)
+    assert p6d_close(comp.g, base.g + gl.g, 1.0e-15)
+    assert p6d_close(comp.b, base.b + gl.b, 1.0e-15)
+    // dome_vertex_ink equals dome_rgb at h = clamp(sin(alt), 0, 1).
+    let alt = 26.17
+    let vh = geom.clamp(std.f64.sin(alt * sky.scene.DEG), 0.0, 1.0)
+    let vi = sky.scene.dome_vertex_ink(alt, 15.0, sun_alt)
+    let vr = sky.scene.dome_rgb(sun_alt, 0.0, 15.0, vh)
+    assert p6d_close(vi.r, vr.r, 1.0e-15) && p6d_close(vi.g, vr.g, 1.0e-15) && p6d_close(vi.b, vr.b, 1.0e-15)
+
+    // Continuity: a midpoint altitude between two grid vertices has a colour
+    // distinct from (and strictly between) the adjacent vertex samples — not a
+    // flat band colour.
+    let band_h = (90.0 - sky.app.DOME_ALT_MIN_DEG) / sky.app.DOME_ALT_BANDS.to_f64()
+    let low_alt = sky.app.DOME_ALT_MIN_DEG + 10.0 * band_h
+    let high_alt = low_alt + band_h
+    let mid_alt = (low_alt + high_alt) * 0.5
+    let sun0 = 0.0
+    let low = sky.scene.dome_vertex_ink(low_alt, 0.0, sun0)
+    let mid = sky.scene.dome_vertex_ink(mid_alt, 0.0, sun0)
+    let high = sky.scene.dome_vertex_ink(high_alt, 0.0, sun0)
+    assert mid.g < low.g - 1.0e-7 && mid.g > high.g + 1.0e-7
+    assert mid.b < low.b - 1.0e-7 && mid.b > high.b + 1.0e-7
+    // The old flat path sampled one colour per band; the continuous vertex at
+    // mid_alt differs from both band-edge vertex samples (so the GPU has real
+    // variation to interpolate).
+    assert low.b != mid.b && high.b != mid.b
+    assert low.g != mid.g && high.g != mid.g
+
+    // Azimuth relative to the Sun: dusk glow is brightest toward the Sun's
+    // azimuth and negligible on the opposite side; flat day has no glow.
+    let toward = sky.scene.dome_vertex_ink(2.0, 0.0, -4.0)
+    let away = sky.scene.dome_vertex_ink(2.0, 180.0, -4.0)
+    let side = sky.scene.dome_vertex_ink(2.0, 90.0, -4.0)
+    assert toward.r > away.r + 0.01
+    assert toward.r > side.r + 0.005
+    assert toward.g > away.g + 0.01
+    assert toward.b > away.b + 0.001
+    let day_toward = sky.scene.dome_vertex_ink(2.0, 0.0, 71.48889630191226)
+    let day_away = sky.scene.dome_vertex_ink(2.0, 180.0, 71.48889630191226)
+    assert p6d_close(day_toward.r, day_away.r, 1.0e-6)
+    assert p6d_close(day_toward.b, day_away.b, 1.0e-6)
+    // dome_rgb with explicit sun azimuth agrees with the relative form.
+    let d1 = sky.scene.dome_rgb(-4.0, 306.7, 306.7, 0.2)
+    let d3 = sky.scene.dome_rgb(-4.0, 306.7, 126.7, 0.2)
+    assert d1.r > d3.r + 0.01
+}
+
+test "p6d face gradient emission through micro3d and ui3d preserves corner inks" {
+    // Controlled gradient face: unlit emission is byte-exact per corner and
+    // ui3d maps a/b/c to TriInst ink_a/ink_b/ink_c.
+    let mesh = micro3d.Mesh.with_capacity(3u64, 1u64)
+    mesh.verts.push(micro3d.V3.new(-1.0, 0.0, -6.0))
+    mesh.verts.push(micro3d.V3.new(1.0, 0.0, -6.0))
+    mesh.verts.push(micro3d.V3.new(0.0, 1.2, -6.0))
+    let inka = micro3d.Ink.rgb(0.1, 0.2, 0.3)
+    let inkb = micro3d.Ink.rgb(0.4, 0.5, 0.6)
+    let inkc = micro3d.Ink.rgb(0.7, 0.8, 0.9)
+    mesh.faces.push(micro3d.Face.with_gradient(0u32, 1u32, 2u32, inka, inkb, inkc))
+    let cam = micro3d.Camera.new(0.0, 0.0, std.f32.PI * 0.5, 0.1)
+    let frame = micro3d.Frame.new(cam, geom.Rect.new(0.0, 0.0, 800.0, 600.0))
+    frame.set_unlit(true)
+    frame.push_mesh(mesh)
+    let tris = Vec.with_capacity<micro3d.ScreenTri>(1u64)
+    let sprites = Vec.with_capacity<micro3d.ScreenSprite>(0u64)
+    let lines = Vec.with_capacity<micro3d.ScreenLine>(0u64)
+    let st = frame.finish(mut tris, mut sprites, mut lines)
+    assert st.tris_out == 1u64 && tris.len() == 1u64
+    let t = tris[0u64]
+    assert t.ink_a.r == inka.r && t.ink_a.g == inka.g && t.ink_a.b == inka.b && t.ink_a.a == 1.0
+    assert t.ink_b.r == inkb.r && t.ink_b.g == inkb.g && t.ink_b.b == inkb.b
+    assert t.ink_c.r == inkc.r && t.ink_c.g == inkc.g && t.ink_c.b == inkc.b
+    let inst = ui3d.tri_to_inst(t)
+    let (ia, ib, ic) = p6d_f16_arrays(inst)
+    assert p6d_f16_diff(ia, ib) && p6d_f16_diff(ia, ic) && p6d_f16_diff(ib, ic)
+    // Flat faces still emit three equal corners and stay flat-converted.
+    let flat_mesh = micro3d.Mesh.with_capacity(3u64, 1u64)
+    flat_mesh.verts.push(micro3d.V3.new(-1.0, 0.0, -6.0))
+    flat_mesh.verts.push(micro3d.V3.new(1.0, 0.0, -6.0))
+    flat_mesh.verts.push(micro3d.V3.new(0.0, 1.2, -6.0))
+    let fine = micro3d.Ink.rgb(0.2, 0.4, 0.6)
+    flat_mesh.faces.push(micro3d.Face.with_ink(0u32, 1u32, 2u32, fine))
+    let fframe = micro3d.Frame.new(cam, geom.Rect.new(0.0, 0.0, 800.0, 600.0))
+    fframe.set_unlit(true)
+    fframe.push_mesh(flat_mesh)
+    let ftris = Vec.with_capacity<micro3d.ScreenTri>(1u64)
+    let fsprites = Vec.with_capacity<micro3d.ScreenSprite>(0u64)
+    let flines = Vec.with_capacity<micro3d.ScreenLine>(0u64)
+    let _ = fframe.finish(mut ftris, mut fsprites, mut flines)
+    assert ftris.len() == 1u64
+    let ft = ftris[0u64]
+    assert ft.ink_a.r == ft.ink_b.r && ft.ink_b.r == ft.ink_c.r
+    assert ft.ink_a.b == fine.b
+    let finst = ui3d.tri_to_inst(ft)
+    let (fa, fb, fc) = p6d_f16_arrays(finst)
+    assert !p6d_f16_diff(fa, fb) && !p6d_f16_diff(fa, fc)
+}
+
+test "p6d dome mesh gradient corners match the continuous palette at vertices" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let dusk = sky.model.State.default(sky.app.DUSK_JD)
+        let view = sky.app.view_for(dusk, 1280.0, 880.0)
+        let inputs = sky.app.build_scene(dusk, view, assets, dusk.layers)
+        let geom = sky.app.build_geometry(view, inputs)
+        assert geom.dome.faces.len() == 3072u64
+        assert geom.dome.verts.len() == 33u64 * 49u64
+        // Vertex grid: 33 rows × 49 cols (duplicated seam column 48 at az 0).
+        let az1 = 360.0 / sky.app.DOME_AZ_SEGMENTS.to_f64()
+        let row1 = sky.app.DOME_ALT_MIN_DEG + (90.0 - sky.app.DOME_ALT_MIN_DEG) / sky.app.DOME_ALT_BANDS.to_f64()
+        let exp_a = sky.app.ink_from_rgb(sky.scene.dome_vertex_ink(sky.app.DOME_ALT_MIN_DEG, sky.scene.sun_relative_az(inputs.sun_az_deg, 0.0), inputs.render_sun_alt_deg), 1.0)
+        let exp_b = sky.app.ink_from_rgb(sky.scene.dome_vertex_ink(sky.app.DOME_ALT_MIN_DEG, sky.scene.sun_relative_az(inputs.sun_az_deg, az1), inputs.render_sun_alt_deg), 1.0)
+        let exp_c = sky.app.ink_from_rgb(sky.scene.dome_vertex_ink(row1, sky.scene.sun_relative_az(inputs.sun_az_deg, az1), inputs.render_sun_alt_deg), 1.0)
+        match geom.dome.faces[0u64].corners {
+            .Some(c) => {
+                assert p6d_ink_close(c.a, exp_a, 1.0e-6)
+                assert p6d_ink_close(c.b, exp_b, 1.0e-6)
+                assert p6d_ink_close(c.c, exp_c, 1.0e-6)
+                // Dusk azimuth gradient: corner a and b differ (sun-relative glow).
+                assert c.a.r != c.b.r || c.a.b != c.b.b
+            }
+            .None => assert false
+        }
+        // Every dome face has gradient corners; ground and ridge stay flat.
+        let all_dome = true
+        let i: u64 = 0u64
+        while i < geom.dome.faces.len() {
+            if geom.dome.faces[i].corners is .None { all_dome = false }
+            if geom.dome.faces[i].ink is .Some(_) { all_dome = false }
+            i += 1u64
+        }
+        assert all_dome
+        let flat = true
+        let gi: u64 = 0u64
+        while gi < geom.ground.faces.len() {
+            if geom.ground.faces[gi].corners is .Some(_) { flat = false }
+            if geom.ground.faces[gi].ink is .None { flat = false }
+            gi += 1u64
+        }
+        let ri: u64 = 0u64
+        while ri < geom.ridge.faces.len() {
+            if geom.ridge.faces[ri].corners is .Some(_) { flat = false }
+            if geom.ridge.faces[ri].ink is .None { flat = false }
+            ri += 1u64
+        }
+        assert flat
+
+        // Emission through project_frame + ui3d: dome ScreenTris carry
+        // per-corner inks and converted TriInsts keep distinct corners.
+        let screen = sky.app.project_frame(view, inputs, geom)
+        let conv = ui3d.convert_mesh_tris(screen.dome_tris)
+        assert conv.len() == screen.dome_tris.len()
+        let alt_diff = false
+        let az_diff = false
+        let k: u64 = 0u64
+        while k < conv.len() {
+            let (ia, ib, ic) = p6d_f16_arrays(conv[k])
+            if p6d_f16_diff(ia, ic) { alt_diff = true }
+            if p6d_f16_diff(ia, ib) { az_diff = true }
+            k += 1u64
+        }
+        assert alt_diff && az_diff && conv.len() > 100u64
+    }
+}
+
+test "p6d dome counts with gradient faces match Phase 6a and stay under budget" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let day = sky.model.State.default(sky.app.DEFAULT_JD)
+        let dv = sky.app.view_for(day, 1280.0, 880.0)
+        let fb = sky.app.build_frame(day, dv, assets.clone(), day.layers)
+        assert fb.stats.dome_faces == 3072u64
+        assert fb.stats.dome_screen_tris == 2303u64
+        assert fb.stats.dome_screen_tris == 2303u64
+        assert fb.stats.mesh_verts == 2038u64
+        assert fb.stats.mesh_tris_in == 3488u64
+        assert fb.stats.total_tris == 3037u64
+        assert fb.stats.total_tris <= sky.app.TRI_BUDGET
+        let dusk = sky.model.State.default(sky.app.DUSK_JD)
+        let uv = sky.app.view_for(dusk, 1280.0, 880.0)
+        let fd = sky.app.build_frame(dusk, uv, assets.clone(), dusk.layers)
+        assert fd.stats.dome_faces == 3072u64
+        assert fd.stats.dome_screen_tris == 2303u64
+        assert fd.stats.total_tris == 11729u64
+        assert fd.stats.total_tris <= sky.app.TRI_BUDGET
+        let night = sky.model.State.default(sky.app.NIGHT_JD)
+        let nv = sky.app.view_for(night, 1280.0, 880.0)
+        let fnb = sky.app.build_frame(night, nv, assets, night.layers)
+        assert fnb.stats.dome_faces == 3072u64
+        assert fnb.stats.dome_screen_tris == 2303u64
+        assert fnb.stats.total_tris == 10870u64
+        assert fnb.stats.total_tris <= sky.app.TRI_BUDGET
+    }
+}
+
+test "p6d dusk/day captures scanline smoothness across a former band boundary" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let dusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase4/matrix/dusk_1280x880.png")?)?;
+        assert dusk.w == 1280u64 && dusk.h == 880u64
+        // Clear-sky vertical run at x=640, rows 470..541: before Phase 6d the
+        // flat dome had 6 band steps (up to 15 bytes) and only 7 non-zero
+        // adjacent deltas; now every adjacent-row delta is <= 1 while the
+        // colour drifts smoothly (>= 30 non-zero transitions, >= 12 colours).
+        let (dmax, dnonzero, dcolors) = p6d_scan(dusk, 640u64, 470u64, 541u64)
+        assert dmax <= 1i64
+        assert dnonzero >= 30u64
+        assert dcolors >= 12u64
+        // Day capture clear-sky run at x=640, rows 500..640: also smooth.
+        let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase2/chicago_day.png")?)?;
+        assert day.w == 1280u64 && day.h == 880u64
+        let (dmax2, dnonzero2, dcolors2) = p6d_scan(day, 640u64, 500u64, 640u64)
+        assert dmax2 <= 1i64
+        assert dnonzero2 >= 60u64
+        assert dcolors2 >= 30u64
+        // Ground and ridge rows stay flat (palette exact) on the day capture.
+        let g0 = p6d_pixel(day, 640u64, 860u64)
+        assert g0.0 == 219u8 && g0.1 == 235u8 && g0.2 == 199u8
+    }
+}
+
+test "p6d committed captures regenerated: NOTES sha256 tables match" {
+    provide { std.sys.Host } {
+        let p2notes = std.sys.Fs.read_text("../tests/fixtures/phase2/NOTES.md")?
+        let day = p6d_sha(std.sys.Fs.read("../tests/fixtures/phase2/chicago_day.png")?.view_of())
+        let night = p6d_sha(std.sys.Fs.read("../tests/fixtures/phase2/chicago_night.png")?.view_of())
+        assert day == "d61d62621f92893df9757ca5fcfb6c916599e6a048c9bc16aecf445b334a053f"
+        assert night == "4297fb05641694c12b984eb45387b65dd6de0043a0a4751f41cc33d2e5bb2d85"
+        assert p2notes.contains(day) && p2notes.contains(night)
+        assert p2notes.contains("Phase 6d") && p2notes.contains("dome_vertex_ink")
+
+        let p3notes = std.sys.Fs.read_text("../tests/fixtures/phase3/NOTES.md")?
+        let p3 = p6d_sha(std.sys.Fs.read("../tests/fixtures/phase3/chicago_osm_horizon.png")?.view_of())
+        assert p3 == "3a58b0701db1f86b0576c0bdae81c6cadd912dd37f9ef65c4d8253e527de1f0f"
+        assert p3notes.contains(p3)
+
+        let p4notes = std.sys.Fs.read_text("../tests/fixtures/phase4/NOTES.md")?
+        let hd = p6d_sha(std.sys.Fs.read("../tests/fixtures/phase4/hud_day.png")?.view_of())
+        let hn = p6d_sha(std.sys.Fs.read("../tests/fixtures/phase4/hud_night.png")?.view_of())
+        assert hd == "68db285bc17b152dc3b60e754c608cf4d8c2bd58de7db25a679b8db33a69d42a"
+        assert hn == "49f6b1ccfe03a7af246a7eecf946958001ab2bf07ff1dd11d4540dea083eb668"
+        assert p4notes.contains(hd) && p4notes.contains(hn)
+        let mfiles: [str; 6] = [
+            "day_1280x880.png", "dusk_1280x880.png", "night_1280x880.png",
+            "day_1024x768.png", "dusk_1024x768.png", "night_1024x768.png"
+        ]
+        for f in mfiles {
+            let sha = p6d_sha(std.sys.Fs.read("../tests/fixtures/phase4/matrix/${f}")?.view_of())
+            assert p4notes.contains(sha)
+            let mnotes = std.sys.Fs.read_text("../tests/fixtures/phase4/matrix/NOTES.md")?
+            assert mnotes.contains(sha)
+            assert mnotes.contains("Phase 6d")
+        }
+        // report.json and QA scripts bytes unchanged.
+        assert p6d_sha(std.sys.Fs.read("../tests/fixtures/phase4/matrix/report.json")?.view_of()) == "fa9081d8a299e27b6c4a599febdfad068c180df6defdd5f9d67f3dc95e92bf85"
+        assert p6d_sha(std.sys.Fs.read("../tests/fixtures/phase4/qa/qa_day_night.script")?.view_of()) == "81422ab74a388424c6ea212df127141dd596a4f2b9c74cb02e967faa7ecbd025"
+        let qa = p6d_sha(std.sys.Fs.read("../tests/fixtures/phase4/qa/qa_script_capture.png")?.view_of())
+        assert qa == "2a1d7fefafc20b3b88021562e2d1bdc9d9193b16c8d861d3edb8bea3f46e3bdf"
+        assert p4notes.contains(qa)
+
+        let p5notes = std.sys.Fs.read_text("../tests/fixtures/phase5/NOTES.md")?
+        let picker = p6d_sha(std.sys.Fs.read("../tests/fixtures/phase5/picker_open.png")?.view_of())
+        assert picker == "ed0951e9346842284bb51e871529b38355e0d0154e1f4be926068631089354c3"
+        assert p5notes.contains(picker) && p5notes.contains("Phase 6d")
+
+        let p6notes = std.sys.Fs.read_text("../tests/fixtures/phase6/NOTES.md")?
+        let card = p6d_sha(std.sys.Fs.read("../tests/fixtures/phase6/constellation_card.png")?.view_of())
+        let located = p6d_sha(std.sys.Fs.read("../tests/fixtures/phase6/located.png")?.view_of())
+        assert card == "25ab3c3f53c78bfcb46efe327bc110ce934cef2e82503622107dfc49982f739a"
+        assert located == "74aee4ccdabc4f4f17ff1d14519f230f8b7509ebf7e40419ddc96f2870672e7b"
+        assert p6notes.contains(card) && p6notes.contains(located)
+        assert p6notes.contains("Phase 6d")
+        assert p6d_sha(std.sys.Fs.read("../tests/fixtures/phase6/qa_locate.script")?.view_of()) == "fd0841bdf1ff09dc7f89fdec8bf206ec1fe75ed8c7524e512aa10f951406c95c"
+    }
+}

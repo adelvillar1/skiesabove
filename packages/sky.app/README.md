@@ -94,14 +94,20 @@ Stages (also individually timed by the bench):
    false` feeds `-18°` into the palette and fades while keeping the true
    `sun_alt_deg`.
 2. **`build_geometry`** — tessellates unlit `micro3d.Mesh`es: dome **48 az ×
-   32 alt bands** (−5°..90°, radius 1400, **3,072 faces**, Phase 6a), ground
+   32 alt bands** (−5°..90°, radius 1400, **3,072 gradient faces**, 49×33 =
+   1,617 vertices, Phase 6d), ground
    32-segment disc at y = −1.6 (radius 1400), illustrative ridge curtains far
    at radius 1180 and near at radius 540 (96 az samples each, 384 faces; bases
    sit on the ground plane y = −1.6 so the ridge meets the ground with no
    horizon sliver). Face inks are raw `sky.scene` palette colours passed
-   through `ink_from_rgb` (display sRGB → linear); dome faces include the
-   additive `sky.scene.dusk_glow` term per face (mid altitude/mid azimuth).
-   No lighting pre-compensation exists: meshes are pushed unlit in stage 3.
+   through `ink_from_rgb` (display sRGB → linear). Each dome vertex is sampled
+   once from the continuous palette `sky.scene.dome_vertex_ink(alt,
+   sun_relative_az(sun_az, az), render_sun_alt)` (= `dome_color_at` +
+   `dusk_glow` via `dome_rgb`) and faces are built with
+   `micro3d.Face.with_gradient(a, b, c, ink_a, ink_b, ink_c)` so pkg/ui
+   interpolates the corner inks (smooth gradient + dusk glow); ground/ridge
+   faces stay flat (`Face.with_ink`). No lighting pre-compensation exists:
+   meshes are pushed unlit in stage 3.
 3. **`project_frame`** — each mesh (dome, ground, ridge) goes through its own
    `micro3d.Frame` with `set_unlit(true)` and `set_cull(Back)`: byte-exact
    face ink (no Lambert factor), near clip, back-face cull, painter sort. A
@@ -234,8 +240,8 @@ JD 2461213.25, Chicago Sun +71.49°) and `chicago_night.png`
 (yaw 0 north, pitch 26.356°, FOV 78°) and default layers. Reproduction and
 sha256 table are in `tests/fixtures/phase2/NOTES.md`. Phase 3 adds
 `tests/fixtures/phase3/chicago_osm_horizon.png` (same day instant, `SKY_LAYERS=
-osm,horizon`, fixture-seeded cache, Phase 6a recapture 83,203 B, sha256
-`67072f32c2cb54da48a1b2869d0c44dc4554f246c94e9412cd30ff6ffd4ae533`) with its
+osm,horizon`, fixture-seeded cache, Phase 6d recapture 515,696 B, sha256
+`3a58b0701db1f86b0576c0bdae81c6cadd912dd37f9ef65c4d8253e527de1f0f`) with its
 provenance, exact reproduction command, and network-denied QA run in
 `tests/fixtures/phase3/NOTES.md`. There is no randomness or clock in the render
 path: fixed assets, fixed JD, `ui.Scene.prefer(Instant)`, spectral-independent
@@ -257,7 +263,14 @@ and dome-top pixels, flat ridge rows (no star/line overlay), and sha256 table
 vs actual files. `tests/p6_scene_tests.blood` (Phase 6a): `gal_to_eq` reference
 values, Milky Way counts/determinism/cull/projection/fade/layer gating, exact
 day/dusk/night frame counts under budget, and dome 48×32 facets (3,072 faces /
-2,303 in view).
+2,303 in view). `tests/p6d_dome_gradient_tests.blood` (Phase 6d): dome
+palette continuity (`dome_vertex_ink`/`dome_rgb`/`sun_relative_az`,
+altitude midpoints + sun-relative dusk asymmetry), `Face.with_gradient`
+emission through `micro3d`/`ui3d` (TriInst `ink_a/b/c`), dome vertex corner
+inks matching the palette (and flat layers staying flat), counts with gradient
+faces, dusk/day scanline smoothness on the committed captures (max adjacent
+channel delta 1 on the clear-sky runs), and the regenerated NOTES sha256
+tables.
 
 `tests/p3_data_tests.blood` (Phase 3): OSM client pure builders + fixture
 parse/extrude/cache-first + typed failure mapping; terrain fixture-seeded
@@ -510,8 +523,9 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   for captures. Example script `tests/fixtures/phase6/qa_card.script`
   (18/18, offline). Committed capture
   `tests/fixtures/phase6/constellation_card.png` (1280×880, night JD
-  2461395.75, `SKY_HUD=1 SKY_HUD_PANELS=sky,layers SKY_CARD=Orion`,
-  sha256 `7d997477…`, 507,604 B, byte-reproducible) with command + hashes in
+  2461395.75, `SKY_HUD=1 SKY_HUD_PANELS=sky,layers SKY_CARD=Orion`;
+  Phase-6b sha256 `7d997477…`, 507,604 B, byte-reproducible; Phase 6d
+  recapture `25ab3c3f…`, 563,081 B — see below) with command + hashes in
   `tests/fixtures/phase6/NOTES.md`; prior PNGs unchanged (card only opens on
   demand; matrix resets `card` closed).
 - **Selftest isolation fix.** `run_selftest` now derives a run-unique
@@ -573,8 +587,8 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   observer/lat/lon/zone/loc_status/loc_ok/when/drafts, `capture`) runs 18/18
   with `SKY_IPLOC_FIXTURE=plasma/geocode/tests/fixtures/ip_locate_sample.json`
   (`SKY_HUD_PICKER=1 SKY_HUD_PANELS=sky,layers`) and writes the new committed
-  capture `tests/fixtures/phase6/located.png` (1280×880, sha256 `f3f67f1d…`,
-  196,535 B). QA scripts default `allow_network = false`; `SKY_ALLOW_NETWORK=1`
+  capture `tests/fixtures/phase6/located.png` (1280×880, Phase-6c sha256 `f3f67f1d…`,
+  196,535 B; Phase 6d recapture `74aee4cc…`, 735,760 B — see below). QA scripts default `allow_network = false`; `SKY_ALLOW_NETWORK=1`
   opts into the live path for smoke only.
 - **Parity fixture + tests.** `scripts/gen_time_fixtures.mjs` (Node Intl)
   writes `tests/fixtures/phase6/local_stamp_cases.json` (168 zone cases = 8
@@ -596,3 +610,47 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   not touched (byte-identical hashes verified). One documented live smoke of
   `msg locate` with `SKY_ALLOW_NETWORK=1` passed 6/6 (scratch, uncommitted;
   recorded in `tests/fixtures/phase6/NOTES.md`).
+
+## Phase 6d — smooth dome via per-vertex gradient inks (micro3d/ui3d v0.3.0)
+
+- **Adaptation**: submodule pins `micro3d` v0.3.0 and `ui3d` v0.3.0 replace
+  `ScreenTri.ink` with per-corner `ScreenTri.ink_a/ink_b/ink_c`
+  (`Face.corners: Option<Corners>`, `Face.with_gradient`); the app had no
+  `ScreenTri.ink` reads and its flat layers (ground, ridge, OSM, horizon) keep
+  emitting `Face.with_ink` (three equal corner inks).
+- **Continuous palette (`sky.scene/dome.blood`)**: `sun_relative_az(sun_az,
+  dir_az)` (wrapped degrees in `[-180, 180)`), `dusk_glow_rel(sun_alt,
+  dir_az_rel, h)` (the existing dusk-glow formula over the relative azimuth),
+  `dome_rgb(sun_alt, sun_az, dir_az, h)` (the single composition of
+  `dome_color_at` + `dusk_glow`), and `dome_vertex_ink(alt_deg, az_rel_sun_deg,
+  render_sun_alt_deg)` (`h = clamp(sin(alt), 0, 1)`, `dome_rgb` with Sun at
+  azimuth 0). `dome_color_at`/`dome_stops`/`dusk_glow` semantics unchanged
+  (Phase-1 parity fixtures pass).
+- **Gradient mesh (`render.blood build_dome_mesh`)**: the 48 az × 32 alt dome
+  (49×33 = 1,617 vertices, 3,072 faces) samples `dome_vertex_ink` once per
+  vertex, converts sRGB → linear with `ink_from_rgb`, and emits
+  `Face.with_gradient(a, b, c, ink_a, ink_b, ink_c)`; the seam column samples
+  az 0°, so shared-edge corners agree across the wrap. Pushed unlit in the same
+  48×32 frames, `micro3d` emits byte-exact corner inks and `ui3d` copies them
+  to `TriInst.ink_a/b/c`; pkg/ui's Gouraud interpolation makes the altitude
+  gradient and azimuth-relative dusk glow smooth (no bands). Tessellation kept
+  (7.5° az segments are adequate for the 0.85 rad dusk-glow width); counts
+  unchanged (3,037 day / 11,729 dusk / 10,870 night `TriInst`s; 2,303 dome
+  tris in view).
+- **Smoothness evidence** (`tests/p6d_dome_gradient_tests.blood` + probe):
+  dusk matrix capture x = 640 rows 470..540 (clear sky) — old flat capture had
+  6 band steps up to 15 bytes / 7 non-zero adjacent deltas; new capture max
+  adjacent channel delta 1 (62/70 transitions non-zero, 20 distinct colours);
+  day capture x = 640 rows 500..640 also max delta 1. All committed sky
+  captures were regenerated (new hashes in each phase `NOTES.md`): matrix
+  baselines refilled from an empty dir then 6/6 PASS byte-identical
+  (`report.json` unchanged); QA scripts 50/50, 16/16, 18/18, 18/18.
+- **Tests/bench**: tests **107** (`p6d_dome_gradient_tests.blood`: palette
+  continuity/relative-azimuth asymmetry, `Face.with_gradient` → ui3d emission,
+  dome vertex corner inks vs palette, counts, scanline smoothness, NOTES
+  sha256); selftest **82/82** (`dome gradient faces`, `dome gradient palette
+  corners`, `dome gradient emission through ui3d`, `dome gradient
+  determinism`); `BENCH.md` day 0.665 / dusk 2.112 / night 2.063 ms median
+  (PASS vs 16 ms). Accepted limits updated: dome banding fixed; remaining
+  stylization is the 48×32 silhouette, flat untextured ridge/ground and seeded
+  Milky Way approximation.

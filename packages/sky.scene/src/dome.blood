@@ -43,19 +43,54 @@ pub fn dome_stops(sun_alt_deg: f64) -> Vec<GradientStop> {
     out
 }
 
+/// Smallest signed angular difference `dir_az_deg - sun_az_deg` in degrees,
+/// wrapped to `[-180, 180)`. 0 points toward the Sun's azimuth; +90 is 90°
+/// clockwise (eastward) from it.
+pub fn sun_relative_az(sun_az_deg: f64, dir_az_deg: f64) -> f64 {
+    ((dir_az_deg - sun_az_deg + 180.0) % 360.0 + 360.0) % 360.0 - 180.0
+}
+
+/// Additive dusk glow for a direction given relative to the Sun's azimuth
+/// (`dir_az_rel_deg = sun_relative_az(sun_az_deg, dir_az_deg)`):
+/// `dusk = exp(-((sunAltRad + 0.04) / 0.13)^2)`,
+/// `facing = exp(-((dir_az_rel) / 0.85)^2)` (radians),
+/// `rgb = (0.62, 0.26, 0.07) * dusk * facing * exp(-7 h) * 1.9`.
+pub fn dusk_glow_rel(sun_alt_deg: f64, dir_az_rel_deg: f64, h: f64) -> Rgb {
+    let sun_alt = sun_alt_deg * DEG
+    let dusk = std.f64.exp(-std.f64.pow((sun_alt + 0.04) / 0.13, 2.0))
+    let rel = dir_az_rel_deg * DEG
+    let facing = std.f64.exp(-std.f64.pow(rel / 0.85, 2.0))
+    let k = dusk * facing * std.f64.exp(-h * 7.0) * 1.9
+    Rgb.new(0.62 * k, 0.26 * k, 0.07 * k)
+}
+
 /// Additive dusk glow term from the reference shader:
 /// `dusk = exp(-((sunAltRad + 0.04) / 0.13)^2)`,
 /// `facing = exp(-((wrapped dirAz - sunAz) / 0.85)^2)`,
 /// `rgb = (0.62, 0.26, 0.07) * dusk * facing * exp(-7 h) * 1.9`.
 pub fn dusk_glow(sun_alt_deg: f64, sun_az_deg: f64, dir_az_deg: f64, h: f64) -> Rgb {
-    let sun_alt = sun_alt_deg * DEG
-    let dusk = std.f64.exp(-std.f64.pow((sun_alt + 0.04) / 0.13, 2.0))
-    let sun_az = sun_az_deg * DEG
-    let dir_az = dir_az_deg * DEG
-    let d_az = std.f64.abs(((dir_az - sun_az + std.f64.PI) % TAU + TAU) % TAU - std.f64.PI)
-    let facing = std.f64.exp(-std.f64.pow(d_az / 0.85, 2.0))
-    let k = dusk * facing * std.f64.exp(-h * 7.0) * 1.9
-    Rgb.new(0.62 * k, 0.26 * k, 0.07 * k)
+    dusk_glow_rel(sun_alt_deg, sun_relative_az(sun_az_deg, dir_az_deg), h)
+}
+
+/// Full dome colour for a direction at height fraction `h`:
+/// `dome_color_at(sun_alt_deg, h) + dusk_glow(sun_alt_deg, sun_az_deg,
+/// dir_az_deg, h)` (the single composition both the flat-face path and the
+/// per-vertex gradient path use; sRGB display-referred floats, unclamped).
+pub fn dome_rgb(sun_alt_deg: f64, sun_az_deg: f64, dir_az_deg: f64, h: f64) -> Rgb {
+    let base = dome_color_at(sun_alt_deg, h)
+    let glow = dusk_glow(sun_alt_deg, sun_az_deg, dir_az_deg, h)
+    Rgb.new(base.r + glow.r, base.g + glow.g, base.b + glow.b)
+}
+
+/// Continuous dome vertex palette: colour at altitude `alt_deg` and azimuth
+/// `az_rel_sun_deg` relative to the Sun's azimuth (`sun_relative_az`) for a
+/// Sun altitude `render_sun_alt_deg` in degrees. Height fraction is
+/// `h = clamp(sin(alt_deg), 0, 1)`; composed via `dome_rgb` with the Sun at
+/// azimuth 0, so the flat per-face path and per-vertex sampling share one
+/// formula. Below the horizon `h` clamps to 0 (horizon colour + dusk term).
+pub fn dome_vertex_ink(alt_deg: f64, az_rel_sun_deg: f64, render_sun_alt_deg: f64) -> Rgb {
+    let h = geom.clamp(std.f64.sin(alt_deg * DEG), 0.0, 1.0)
+    dome_rgb(render_sun_alt_deg, 0.0, az_rel_sun_deg, h)
 }
 
 /// Ground, ridge and horizon colour data for the Phase-2 renderer, ported

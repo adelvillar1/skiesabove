@@ -1722,6 +1722,171 @@ priv fn st_clock_locate(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg:
         "offline no-fixture allowed=${bool_s(cfg.allow_network)}; provider failure status \"${off_app.hud.loc_status}\"; observer ${off_app.state.observer.name}/${off_app.state.observer.zone}")
 }
 
+// ------------------------------------------------------------ Phase 6d dome
+
+priv fn sg_ink_close(a: micro3d.Ink, b: micro3d.Ink, tol: f64) -> bool {
+    near(a.r.to_f64(), b.r.to_f64(), tol) && near(a.g.to_f64(), b.g.to_f64(), tol)
+        && near(a.b.to_f64(), b.b.to_f64(), tol) && near(a.a.to_f64(), b.a.to_f64(), tol)
+}
+
+priv fn sg_ink_same(a: micro3d.Ink, b: micro3d.Ink) -> bool {
+    a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a
+}
+
+priv fn sg_tri_ink_deltas(t: ui.engine.TriInst) -> (bool, bool) {
+    let aa = std.simd.f16x4.to_array(t.ink_a)
+    let bb = std.simd.f16x4.to_array(t.ink_b)
+    let cc = std.simd.f16x4.to_array(t.ink_c)
+    let ab = std.f16.to_bits(aa[0u64]) != std.f16.to_bits(bb[0u64])
+        || std.f16.to_bits(aa[1u64]) != std.f16.to_bits(bb[1u64])
+        || std.f16.to_bits(aa[2u64]) != std.f16.to_bits(bb[2u64])
+        || std.f16.to_bits(aa[3u64]) != std.f16.to_bits(bb[3u64])
+    let ac = std.f16.to_bits(aa[0u64]) != std.f16.to_bits(cc[0u64])
+        || std.f16.to_bits(aa[1u64]) != std.f16.to_bits(cc[1u64])
+        || std.f16.to_bits(aa[2u64]) != std.f16.to_bits(cc[2u64])
+        || std.f16.to_bits(aa[3u64]) != std.f16.to_bits(cc[3u64])
+    (ac, ab)
+}
+
+priv fn st_dome_gradient(mut out: Vec<CheckResult>, assets: sky.data.Assets) {
+    let day_state = sky.model.State.default(DEFAULT_JD)
+    let day_view = view_for(day_state, 1280.0, 880.0)
+    let day_in = build_scene(day_state, day_view, assets.clone(), day_state.layers)
+    let day_geom = build_geometry(day_view, day_in)
+    let dusk_state = sky.model.State.default(DUSK_JD)
+    let dusk_view = view_for(dusk_state, 1280.0, 880.0)
+    let dusk_in = build_scene(dusk_state, dusk_view, assets.clone(), dusk_state.layers)
+    let dusk_geom = build_geometry(dusk_view, dusk_in)
+
+    // Every dome face carries three corner inks; altitude (day) and azimuth
+    // (dusk, toward vs away from the Sun) both produce distinct corners while
+    // the ground/ridge faces stay flat (no corners, one flat ink).
+    let all_corners = true
+    let day_alt_diff = false
+    let dusk_az_diff = false
+    let fi: u64 = 0u64
+    while fi < day_geom.dome.faces.len() {
+        let f = day_geom.dome.faces[fi]
+        match f.corners {
+            .Some(c) => {
+                if !sg_ink_same(c.a, c.c) { day_alt_diff = true }
+            }
+            .None => all_corners = false
+        }
+        let fd = dusk_geom.dome.faces[fi]
+        match fd.corners {
+            .Some(c) => {
+                if !sg_ink_same(c.a, c.b) { dusk_az_diff = true }
+            }
+            .None => all_corners = false
+        }
+        fi += 1u64
+    }
+    let flat_ok = true
+    let gfi: u64 = 0u64
+    while gfi < day_geom.ground.faces.len() {
+        if day_geom.ground.faces[gfi].corners is .Some(_) { flat_ok = false }
+        if day_geom.ground.faces[gfi].ink is .None { flat_ok = false }
+        gfi += 1u64
+    }
+    let rfi: u64 = 0u64
+    while rfi < day_geom.ridge.faces.len() {
+        if day_geom.ridge.faces[rfi].corners is .Some(_) { flat_ok = false }
+        if day_geom.ridge.faces[rfi].ink is .None { flat_ok = false }
+        rfi += 1u64
+    }
+    add_check(mut out, "dome gradient faces",
+        all_corners && day_alt_diff && dusk_az_diff && flat_ok,
+        "dome faces=${day_geom.dome.faces.len()} corners=${bool_s(all_corners)} alt_differ=${bool_s(day_alt_diff)} az_differ=${bool_s(dusk_az_diff)} flat_layers=${bool_s(flat_ok)}")
+
+    // Corner inks equal the continuous palette at their grid vertices
+    // (dome_vertex_ink -> ink_from_rgb): face 0 = (row0 az0, row0 az1,
+    // row1 az1); seam column samples az 0°.
+    let az1 = 360.0 / DOME_AZ_SEGMENTS.to_f64()
+    let row1_alt = DOME_ALT_MIN_DEG + (90.0 - DOME_ALT_MIN_DEG) / DOME_ALT_BANDS.to_f64()
+    let ea = ink_from_rgb(sky.scene.dome_vertex_ink(DOME_ALT_MIN_DEG, sky.scene.sun_relative_az(dusk_in.sun_az_deg, 0.0), dusk_in.render_sun_alt_deg), 1.0)
+    let eb = ink_from_rgb(sky.scene.dome_vertex_ink(DOME_ALT_MIN_DEG, sky.scene.sun_relative_az(dusk_in.sun_az_deg, az1), dusk_in.render_sun_alt_deg), 1.0)
+    let ec = ink_from_rgb(sky.scene.dome_vertex_ink(row1_alt, sky.scene.sun_relative_az(dusk_in.sun_az_deg, az1), dusk_in.render_sun_alt_deg), 1.0)
+    let palette_ok = false
+    match dusk_geom.dome.faces[0u64].corners {
+        .Some(c) => {
+            palette_ok = sg_ink_close(c.a, ea, 1.0e-6) && sg_ink_close(c.b, eb, 1.0e-6) && sg_ink_close(c.c, ec, 1.0e-6)
+        }
+        .None => palette_ok = false
+    }
+    // The seam vertex (grid column 48, sampled at az 0°) is corner b of the
+    // last-azimuth face in band 0 (face index 94), with the row-1 seam as c.
+    let seam_c = ink_from_rgb(sky.scene.dome_vertex_ink(row1_alt, sky.scene.sun_relative_az(dusk_in.sun_az_deg, 0.0), dusk_in.render_sun_alt_deg), 1.0)
+    let seam_ok = false
+    match dusk_geom.dome.faces[94u64].corners {
+        .Some(c) => {
+            seam_ok = sg_ink_close(c.b, ea, 1.0e-6) && sg_ink_close(c.c, seam_c, 1.0e-6)
+        }
+        .None => seam_ok = false
+    }
+    add_check(mut out, "dome gradient palette corners",
+        palette_ok && seam_ok,
+        "face0 corners match dome_vertex_ink (${bool_s(palette_ok)}); seam vertex az0 inks (${bool_s(seam_ok)})")
+
+    // Emission through micro3d unlit + ui3d: corner inks survive as
+    // ScreenTri ink_a/b/c and distinct TriInst ink_a/ink_b/ink_c; a controlled
+    // gradient face is byte-exact.
+    let dscreen = project_frame(dusk_view, dusk_in, dusk_geom)
+    let dinsts = ui3d.convert_mesh_tris(dscreen.dome_tris)
+    let tint_alt = false
+    let tint_az = false
+    let mi: u64 = 0u64
+    while mi < dinsts.len() {
+        let (ac_d, ab_d) = sg_tri_ink_deltas(dinsts[mi])
+        if ac_d { tint_alt = true }
+        if ab_d { tint_az = true }
+        mi += 1u64
+    }
+    let gmesh = micro3d.Mesh.with_capacity(3u64, 1u64)
+    gmesh.verts.push(micro3d.V3.new(-1.0, 0.0, -6.0))
+    gmesh.verts.push(micro3d.V3.new(1.0, 0.0, -6.0))
+    gmesh.verts.push(micro3d.V3.new(0.0, 1.2, -6.0))
+    let ga = micro3d.Ink.rgb(0.1, 0.2, 0.3)
+    let gb = micro3d.Ink.rgb(0.4, 0.5, 0.6)
+    let gc = micro3d.Ink.rgb(0.7, 0.8, 0.9)
+    gmesh.faces.push(micro3d.Face.with_gradient(0u32, 1u32, 2u32, ga, gb, gc))
+    let gcam = micro3d.Camera.new(0.0, 0.0, std.f32.PI * 0.5, 0.1)
+    let gframe = micro3d.Frame.new(gcam, geom.Rect.new(0.0, 0.0, 800.0, 600.0))
+    gframe.set_unlit(true)
+    gframe.push_mesh(gmesh)
+    let gtris = Vec.with_capacity<micro3d.ScreenTri>(1u64)
+    let gsprites = Vec.with_capacity<micro3d.ScreenSprite>(0u64)
+    let glines = Vec.with_capacity<micro3d.ScreenLine>(0u64)
+    let _ = gframe.finish(mut gtris, mut gsprites, mut glines)
+    let exact = gsprites.len() == 0u64 && gtris.len() == 1u64
+    if exact {
+        exact = sg_ink_same(gtris[0u64].ink_a, ga) && sg_ink_same(gtris[0u64].ink_b, gb) && sg_ink_same(gtris[0u64].ink_c, gc)
+    }
+    add_check(mut out, "dome gradient emission through ui3d",
+        tint_alt && tint_az && exact,
+        "TriInst corner deltas alt=${bool_s(tint_alt)} az=${bool_s(tint_az)}; Face.with_gradient byte-exact=${bool_s(exact)}")
+
+    // Determinism: rebuilding the dusk frame repeats the checksum and the
+    // dome mesh corner inks exactly.
+    let fb1 = build_frame(dusk_state, dusk_view, assets.clone(), dusk_state.layers)
+    let fb2 = build_frame(dusk_state, dusk_view, assets, dusk_state.layers)
+    let dusk_geom2 = build_geometry(dusk_view, dusk_in)
+    let same_mesh = false
+    match dusk_geom.dome.faces[0u64].corners {
+        .Some(c1) => match dusk_geom2.dome.faces[0u64].corners {
+            .Some(c2) => {
+                same_mesh = sg_ink_same(c1.a, c2.a) && sg_ink_same(c1.b, c2.b) && sg_ink_same(c1.c, c2.c)
+            }
+            .None => ()
+        }
+        .None => ()
+    }
+    let det_ok = fb1.stats == fb2.stats && tri_checksum(fb1.tris) == tri_checksum(fb2.tris) && same_mesh
+    add_check(mut out, "dome gradient determinism",
+        det_ok,
+        "dusk checksum=${tri_checksum(fb1.tris)} == ${tri_checksum(fb2.tris)}; dome_faces=${dusk_geom.dome.faces.len()} mesh_corners_same=${bool_s(same_mesh)}")
+}
+
 // ---------------------------------------------------------------- entry point
 
 /// Run every selftest check. Pure with respect to the UI (no window); needs
@@ -1823,6 +1988,7 @@ pub fn run_selftest(
     }
     st_cards(mut out, assets.clone(), cfg.clone(), art_root)
     st_clock_locate(mut out, assets.clone(), cfg.clone())
+    st_dome_gradient(mut out, assets.clone())
 
     // Fixture-seeding summary as a check: proves the fixture cache was
     // populated (OSM body + 9 tiles) when run with fixtures.
