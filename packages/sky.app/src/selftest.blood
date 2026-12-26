@@ -65,9 +65,16 @@ priv fn st_total(app: AppState) -> u64 {
     st_frame(app).stats.total_tris
 }
 
-priv fn st_readout(app: AppState) -> sky.hud.SkyReadout {
+priv fn st_clock(app: AppState) -> Option<sky.hud.LocalClock> needs { std.sys.Fs, std.sys.Process } {
+    match sky.data.zone_clock(app.state.time.jd, app.state.observer.zone.clone()) {
+        .Some(c) => .Some(sky.hud.LocalClock { offset_min: c.0, abbr: c.1.clone() }),
+        .None => .None
+    }
+}
+
+priv fn st_readout(app: AppState) -> sky.hud.SkyReadout needs { std.sys.Fs, std.sys.Process } {
     let up = constellation_up_count(app.state.observer.lat_lon(), app.state.time.jd, app.assets.constellations)
-    sky.hud.readout(app.state, up)
+    sky.hud.readout(app.state, up, st_clock(app))
 }
 
 priv fn st_body_info(field: sky.scene.BodyField, name: str) -> Option<(f64, f64, f64, f64)> {
@@ -807,7 +814,7 @@ priv fn st_readout_checks(mut out: Vec<CheckResult>, assets: sky.data.Assets, cf
     let daobs = astro.Observer { lat_deg: day.state.observer.lat_deg, lon_deg: day.state.observer.lon_deg }
     let dsky = astro.sky_state(daobs, day.state.time.jd)
     let d_up = constellation_up_count(day.state.observer.lat_lon(), day.state.time.jd, assets.constellations)
-    let rd = sky.hud.readout(day.state, d_up)
+    let rd = sky.hud.readout(day.state, d_up, st_clock(day))
     let day_ok = near(rd.sun_alt_deg, dsky.sun.alt_rad / astro.DEG, 1.0e-9)
         && near(rd.sun_az_deg, dsky.sun.az_rad / astro.DEG, 1.0e-9)
         && near(rd.moon_alt_deg, dsky.moon.alt_rad / astro.DEG, 1.0e-9)
@@ -818,7 +825,7 @@ priv fn st_readout_checks(mut out: Vec<CheckResult>, assets: sky.data.Assets, cf
         && rd.planets_text == "Mercury · Venus · Mars · Jupiter · Saturn · Uranus · Neptune"
         && d_up == 29u64 && rd.constellation_text == "29 / 89"
         && rd.eclipse_status == "none" && rd.eclipse_badge == "" && rd.coverage == 0.0
-        && rd.when_text == "2026-06-21 18:00 UTC" && rd.jd_text == sky.model.jd_label(DEFAULT_JD)
+        && rd.when_text == "2026-06-21 13:00 CDT" && rd.jd_text == sky.model.jd_label(DEFAULT_JD)
         && rd.moon_illum_text == "49%" && rd.moon_elong_text == "88.9°"
     add_check(mut out, "readout day vs astro", day_ok,
         "Sun ${rd.sun_alt_text} ${rd.sun_az_text}, Moon ${rd.moon_alt_text}, phase ${rd.sun_phase}, ${rd.constellation_text}, planets 7")
@@ -827,7 +834,7 @@ priv fn st_readout_checks(mut out: Vec<CheckResult>, assets: sky.data.Assets, cf
     let naobs = astro.Observer { lat_deg: night.state.observer.lat_deg, lon_deg: night.state.observer.lon_deg }
     let nsky = astro.sky_state(naobs, night.state.time.jd)
     let n_up = constellation_up_count(night.state.observer.lat_lon(), night.state.time.jd, assets.constellations)
-    let rn = sky.hud.readout(night.state, n_up)
+    let rn = sky.hud.readout(night.state, n_up, st_clock(night))
     let night_ok = near(rn.sun_alt_deg, nsky.sun.alt_rad / astro.DEG, 1.0e-9)
         && near(rn.sun_az_deg, nsky.sun.az_rad / astro.DEG, 1.0e-9)
         && near(rn.moon_alt_deg, nsky.moon.alt_rad / astro.DEG, 1.0e-9)
@@ -836,7 +843,7 @@ priv fn st_readout_checks(mut out: Vec<CheckResult>, assets: sky.data.Assets, cf
         && rn.planets_text == "Mars · Jupiter · Saturn · Uranus"
         && rn.moon_illum_text == "88%" && rn.moon_elong_text == "139.6°"
         && rn.eclipse_status == "none" && rn.eclipse_badge == ""
-        && rn.when_text == "2026-12-21 06:00 UTC" && rn.constellation_text == "29 / 89"
+        && rn.when_text == "2026-12-21 00:00 CST" && rn.constellation_text == "29 / 89"
     add_check(mut out, "readout night vs astro", night_ok,
         "Sun ${rn.sun_alt_text} ${rn.sun_az_text}, phase ${rn.sun_phase}, planets \"${rn.planets_text}\", illum ${rn.moon_illum_text}, elong ${rn.moon_elong_text}")
 
@@ -869,7 +876,7 @@ priv fn st_eclipses(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: Dat
     let ds = sky.model.State.default(apr)
     ds.observer = sky.model.Observer { name: "Dallas", lat_deg: 32.7767, lon_deg: -96.7970, zone: "" }
     ds.time = sky.model.SkyTime { jd: apr, playing: false, speed: 1.0 }
-    let rd = sky.hud.readout(ds, 29u64)
+    let rd = sky.hud.readout(ds, 29u64, .None)
     let dallas_ok = rd.eclipse_status == "total solar" && rd.sun_phase == "totality"
         && rd.eclipse_badge == "TOTAL SOLAR ECLIPSE — Totality in progress at this location."
         && rd.coverage > 0.9
@@ -879,7 +886,7 @@ priv fn st_eclipses(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: Dat
     // Same instant at Chicago: deep partial.
     let cs = sky.model.State.default(apr)
     cs.time = sky.model.SkyTime { jd: apr, playing: false, speed: 1.0 }
-    let rc = sky.hud.readout(cs, 29u64)
+    let rc = sky.hud.readout(cs, 29u64, .None)
     let chi_ok = rc.eclipse_status == "partial solar" && rc.sun_phase == "eclipse"
         && rc.eclipse_badge.starts_with("PARTIAL SOLAR ECLIPSE — ")
         && rc.eclipse_badge.ends_with("% of the Sun's disc covered.")
@@ -1582,6 +1589,139 @@ priv fn st_cards(
         "Orion 736x1100 → ${f4v(f1.w.to_f64())}x${f4v(f1.h.to_f64())} @ ${f4v(f1.x.to_f64())},${f4v(f1.y.to_f64())}; Andromeda 1100x877 → ${f4v(f2.w.to_f64())}x${f4v(f2.h.to_f64())} @ ${f4v(f2.y.to_f64())}; square 440x440; panel 820x640")
 }
 
+// ---------------------------------------------------------------- local clock / locate (Phase 6c)
+
+priv fn st_lc(jd: f64, zone: str) -> Option<sky.hud.LocalClock> needs { std.sys.Fs, std.sys.Process } {
+    match sky.data.zone_clock(jd, zone) {
+        .Some(c) => .Some(sky.hud.LocalClock { offset_min: c.0, abbr: c.1.clone() }),
+        .None => .None
+    }
+}
+
+priv fn st_stamp(jd: f64, zone: str, lon: f64) -> str needs { std.sys.Fs, std.sys.Process } {
+    sky.hud.local_stamp(jd, zone.clone(), lon, st_lc(jd, zone))
+}
+
+/// Phase-6c checks: local civil clock for preset zones vs UTC, DST boundary
+/// instants (US/EU/AU/NZ), LMT from longitude + abbreviation normalisation,
+/// fixture USE MY LOCATION applying observer/zone/stamp (and preset match),
+/// offline locate failure copy + provider failure handling.
+priv fn st_clock_locate(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
+} {
+    let day_stamp = st_stamp(DEFAULT_JD, "America/Chicago".clone(), -87.6298)
+    let night_stamp = st_stamp(NIGHT_JD, "America/Chicago".clone(), -87.6298)
+    let c1_ok = day_stamp == "2026-06-21 13:00 CDT"
+        && night_stamp == "2026-12-21 00:00 CST"
+        && sky.model.when_utc(DEFAULT_JD) == "2026-06-21 18:00 UTC"
+        && sky.model.when_utc(NIGHT_JD) == "2026-12-21 06:00 UTC"
+        && sky.hud.local_stamp(DEFAULT_JD, "America/Chicago".clone(), -87.6298, .None) == "2026-06-21 12:09 LMT"
+    add_check(mut out, "local clock preset zone vs UTC", c1_ok,
+        "Chicago day=${day_stamp} (UTC 2026-06-21 18:00 UTC), night=${night_stamp}, failed lookup -> LMT")
+
+    let us_spr_pre = st_stamp(astro.jd_from_unix_s(1772955000.0), "America/Chicago".clone(), -87.6298)
+    let us_spr_post = st_stamp(astro.jd_from_unix_s(1772958600.0), "America/Chicago".clone(), -87.6298)
+    let us_fall_pre = st_stamp(astro.jd_from_unix_s(1793514600.0), "America/Chicago".clone(), -87.6298)
+    let us_fall_post = st_stamp(astro.jd_from_unix_s(1793518200.0), "America/Chicago".clone(), -87.6298)
+    let london_summer = st_stamp(astro.jd_from_unix_s(1784116800.0), "Europe/London".clone(), -0.1278)
+    let london_winter = st_stamp(astro.jd_from_unix_s(1768478400.0), "Europe/London".clone(), -0.1278)
+    let sydney_spring = st_stamp(astro.jd_from_unix_s(1791045000.0), "Australia/Sydney".clone(), 151.2093)
+    let sydney_fall = st_stamp(astro.jd_from_unix_s(1791041400.0), "Australia/Sydney".clone(), 151.2093)
+    let auckland_spring = st_stamp(astro.jd_from_unix_s(1790433000.0), "Pacific/Auckland".clone(), 174.7633)
+    let auckland_fall = st_stamp(astro.jd_from_unix_s(1775313000.0), "Pacific/Auckland".clone(), 174.7633)
+    let c2_ok = us_spr_pre == "2026-03-08 01:30 CST" && us_spr_post == "2026-03-08 03:30 CDT"
+        && us_fall_pre == "2026-11-01 01:30 CDT" && us_fall_post == "2026-11-01 01:30 CST"
+        && london_summer == "2026-07-15 13:00 BST" && london_winter == "2026-01-15 12:00 UTC"
+        && sydney_spring == "2026-10-04 03:30 AEDT" && sydney_fall == "2026-10-04 01:30 AEST"
+        && auckland_spring == "2026-09-27 03:30 NZDT" && auckland_fall == "2026-04-05 02:30 NZST"
+    add_check(mut out, "local clock DST boundaries", c2_ok,
+        "US spring ${us_spr_pre} → ${us_spr_post}; US fall ${us_fall_pre} → ${us_fall_post}; LON ${london_summer}/${london_winter}; SYD ${sydney_spring}/${sydney_fall}; AKL ${auckland_spring}/${auckland_fall}")
+
+    let lmt_ok = sky.hud.lmt_stamp(2461213.25, -87.6298) == "2026-06-21 12:09 LMT"
+        && sky.hud.lmt_stamp(2461213.25, 0.0) == "2026-06-21 18:00 LMT"
+        && sky.hud.lmt_stamp(2461395.75, 151.2093) == "2026-12-21 16:05 LMT"
+        && sky.hud.lmt_stamp(2461213.25, 179.9) == "2026-06-22 06:00 LMT"
+        && sky.hud.lmt_stamp(2461213.25, -179.9) == "2026-06-21 06:00 LMT"
+        && sky.hud.local_stamp(2461213.25, "".clone(), -87.6298, .None) == "2026-06-21 12:09 LMT"
+        && sky.hud.normalize_abbr("GMT".clone()) == "UTC"
+        && sky.hud.normalize_abbr("GMT+1".clone()) == "UTC+1"
+        && sky.hud.normalize_abbr("GMT-5:30".clone()) == "UTC-5:30"
+        && sky.hud.normalize_abbr("+1245".clone()) == "UTC+12:45"
+        && sky.hud.normalize_abbr("-0330".clone()) == "UTC-3:30"
+        && sky.hud.normalize_abbr("+0900".clone()) == "UTC+9"
+        && sky.hud.normalize_abbr("CST".clone()) == "CST"
+        && sky.hud.normalize_abbr("".clone()) == "local"
+    add_check(mut out, "local clock LMT from longitude", lmt_ok,
+        "Chicago -87.6298 → ${sky.hud.lmt_stamp(2461213.25, -87.6298)}; lon 0 → 18:00 LMT; Sydney 151.2093 → 16:05 LMT; GMT→UTC/UTC+1, +1245→UTC+12:45")
+
+    // Fixture locate: start at Tokyo preset, click USE MY LOCATION with the
+    // recorded ipwho.is body -> observer/zone/drafts/status + stamp switch.
+    let fixture_opt = resolve_first([
+        "plasma/geocode/tests/fixtures/ip_locate_sample.json".clone(),
+        "../plasma/geocode/tests/fixtures/ip_locate_sample.json".clone(),
+        "../../plasma/geocode/tests/fixtures/ip_locate_sample.json".clone()
+    ])
+    let loc_app = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    loc_app.ip_loc_fixture = fixture_opt.clone()
+    st_send(mut loc_app, sky.hud.Msg.SetPreset(3u64))
+    let before = st_readout(loc_app)
+    st_send(mut loc_app, sky.hud.Msg.UseMyLocation)
+    let after = st_readout(loc_app)
+    let near_loc = geocode.IpLocation {
+        ok: true,
+        city: "Paddington".clone(),
+        region_name: "England".clone(),
+        country: "United Kingdom".clone(),
+        lat_deg: 51.5075,
+        lon_deg: -0.1279,
+        zone: "Europe/London".clone(),
+        message: .None
+    }
+    let mut_matched_ok = false
+    match located_observer(near_loc, .None) {
+        .Some(o) => { mut_matched_ok = o.name == "London" && o.zone == "Europe/London" },
+        .None => ()
+    }
+    let c4_ok = fixture_opt.is_some()
+        && before.when_text == "2026-06-22 03:00 JST"
+        && loc_app.state.observer.name == "Fulshear-Simonton, Texas"
+        && near(loc_app.state.observer.lat_deg, 29.6944126, 1.0e-9)
+        && near(loc_app.state.observer.lon_deg, -95.9010141, 1.0e-9)
+        && loc_app.state.observer.zone == "America/Chicago"
+        && near(loc_app.hud.lat_draft, 29.6944126, 1.0e-9)
+        && near(loc_app.hud.lon_draft, -95.9010141, 1.0e-9)
+        && loc_app.hud.loc_status == LOCATE_OK_TEXT && loc_app.hud.loc_status_ok
+        && after.when_text == "2026-06-21 13:00 CDT"
+        && mut_matched_ok
+    add_check(mut out, "locate fixture applies observer zone stamp", c4_ok,
+        "Tokyo ${before.when_text} → ${loc_app.state.observer.name} (${loc_app.state.observer.zone}) ${after.when_text}; status \"${loc_app.hud.loc_status}\"; preset match keeps London/Europe/London")
+
+    // Offline: no fixture + allow_network=false -> warn copy, observer intact.
+    let off_app = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    off_app.ip_loc_fixture = .None
+    st_send(mut off_app, sky.hud.Msg.SetPreset(3u64))
+    st_send(mut off_app, sky.hud.Msg.UseMyLocation)
+    let prov_fail = geocode.IpLocation {
+        ok: false,
+        city: "".clone(),
+        region_name: "".clone(),
+        country: "".clone(),
+        lat_deg: 0.0,
+        lon_deg: 0.0,
+        zone: "".clone(),
+        message: .Some("Reserved range".clone())
+    }
+    apply_ip_location(mut off_app, prov_fail, .None)
+    let c5_ok = off_app.state.observer.name == "Tokyo"
+        && off_app.state.observer.zone == "Asia/Tokyo"
+        && !off_app.hud.loc_status_ok
+        && off_app.hud.loc_status == "network location: Reserved range — try again, or pick a city"
+        && locate_error_text(geocode.Error.Transport).starts_with("network location: could not reach the locator")
+        && locate_error_text(geocode.Error.HttpStatus { status: 429u32 }).contains("HTTP 429")
+    add_check(mut out, "locate offline and failure copy", c5_ok,
+        "offline no-fixture allowed=${bool_s(cfg.allow_network)}; provider failure status \"${off_app.hud.loc_status}\"; observer ${off_app.state.observer.name}/${off_app.state.observer.zone}")
+}
+
 // ---------------------------------------------------------------- entry point
 
 /// Run every selftest check. Pure with respect to the UI (no window); needs
@@ -1682,6 +1822,7 @@ pub fn run_selftest(
         .None => "data/art".clone()
     }
     st_cards(mut out, assets.clone(), cfg.clone(), art_root)
+    st_clock_locate(mut out, assets.clone(), cfg.clone())
 
     // Fixture-seeding summary as a check: proves the fixture cache was
     // populated (OSM body + 9 tiles) when run with fixtures.

@@ -21,6 +21,7 @@
 ///   nudge_lat <d>          lat draft stepper (+-1 / +-0.1)
 ///   nudge_lon <d>          lon draft stepper
 ///   apply                  APPLY observer drafts (creates a Custom observer)
+///   locate                 USE MY LOCATION (Phase 6c; fixture/network IP fix)
 ///   toggle_playing         PAUSE/PLAY
 ///   speed <x>             1 / 60 / 600 (other values ignored by the model)
 ///   tod <minutes>         time-of-day slider UTC minutes (0..1439)
@@ -73,6 +74,9 @@
 ///   card_image_w|card_image_h <pixels>
 ///   card_name|card_slug|card_meaning|card_class|card_abbr|card_caption|
 ///   card_note|card_source <rest of line>
+///
+/// Phase-6c local clock / locate expect fields:
+///   zone|loc_status <rest of line>; loc_ok on|off
 ///
 /// Stateful `msg` verbs honour the same update function as the interactive
 /// Runner; main refuses `SKY_QA_SCRIPT` unless `SKY_STORE_DIR` or
@@ -133,7 +137,10 @@ pub enum QaTextField {
     CardAbbr,
     CardCaption,
     CardNote,
-    CardSource
+    CardSource,
+    // Phase 6c local clock / locate fields
+    Zone,
+    LocStatus
 }
 
 /// One scripted assertion.
@@ -169,6 +176,7 @@ pub enum QaExpect {
     CardOpen(bool),
     CardImageW(u64),
     CardImageH(u64),
+    LocOk(bool),
     Text(QaTextField, str)
 }
 
@@ -358,6 +366,10 @@ priv fn parse_msg(ws: [str]) -> Option<QaAction> {
     if verb == "apply" {
         if ws.len() != 2u64 { return .None }
         return .Some(QaAction.Msg(sky.hud.Msg.ApplyObserver))
+    }
+    if verb == "locate" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.UseMyLocation))
     }
     if verb == "toggle_playing" {
         if ws.len() != 2u64 { return .None }
@@ -646,6 +658,11 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         let v = parse_u64(ws[2u64]) ?? return .None
         return .Some(QaExpect.CardImageH(v))
     }
+    if f == "loc_ok" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.LocOk(b))
+    }
     // Text fields compare the rest of the line (may be empty).
     let expected = rest_from(ws, 2u64)
     if f == "observer" { return .Some(QaExpect.Text(.Observer, expected.clone())) }
@@ -679,6 +696,8 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     if f == "card_caption" { return .Some(QaExpect.Text(.CardCaption, expected.clone())) }
     if f == "card_note" { return .Some(QaExpect.Text(.CardNote, expected.clone())) }
     if f == "card_source" { return .Some(QaExpect.Text(.CardSource, expected.clone())) }
+    if f == "zone" { return .Some(QaExpect.Text(.Zone, expected.clone())) }
+    if f == "loc_status" { return .Some(QaExpect.Text(.LocStatus, expected.clone())) }
     .None
 }
 
@@ -803,12 +822,12 @@ priv fn qa_picker_lon(app: AppState) -> f64 {
     }
 }
 
-priv fn readout_of(app: AppState) -> sky.hud.SkyReadout {
+priv fn readout_of(app: AppState) -> sky.hud.SkyReadout needs { std.sys.Fs, std.sys.Process } {
     let up = constellation_up_count(app.state.observer.lat_lon(), app.state.time.jd, app.assets.constellations)
-    sky.hud.readout(app.state, up)
+    sky.hud.readout(app.state, up, app.clock_value.clone())
 }
 
-priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult {
+priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std.sys.Fs, std.sys.Process } {
     match e {
         .Yaw(v, t) => num_result(line, "yaw", r.app.state.look.yaw_deg, v, t),
         .Pitch(v, t) => num_result(line, "pitch", r.app.state.look.pitch_deg, v, t),
@@ -864,6 +883,7 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult {
         .CardOpen(b) => bool_result(line, "card_open", r.app.card.open, b),
         .CardImageW(v) => count_result(line, "card_image_w", r.app.card.img_w, v),
         .CardImageH(v) => count_result(line, "card_image_h", r.app.card.img_h, v),
+        .LocOk(b) => bool_result(line, "loc_ok", r.app.hud.loc_status_ok, b),
         .Text(field, want) => {
             let rd = readout_of(r.app)
             match field {
@@ -911,7 +931,9 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult {
                 .CardAbbr => text_result(line, "card_abbr", r.app.card.abbr.clone(), want),
                 .CardCaption => text_result(line, "card_caption", r.app.card.caption.clone(), want),
                 .CardNote => text_result(line, "card_note", r.app.card.note.clone(), want),
-                .CardSource => text_result(line, "card_source", r.app.card.source.clone(), want)
+                .CardSource => text_result(line, "card_source", r.app.card.source.clone(), want),
+                .Zone => text_result(line, "zone", r.app.state.observer.zone.clone(), want),
+                .LocStatus => text_result(line, "loc_status", r.app.hud.loc_status.clone(), want)
             }
         }
     }
@@ -970,6 +992,7 @@ priv fn apply_action(mut r: QaRunner, move a: QaAction) needs { std.sys.Fs, std.
             on_msg(mut r.app, sky.hud.Msg.PickerSearch, ui.Cmds.new<sky.hud.Msg>())
         }
     }
+    refresh_clock(mut r.app)
 }
 
 priv fn record(mut r: QaRunner, res: QaResult) {

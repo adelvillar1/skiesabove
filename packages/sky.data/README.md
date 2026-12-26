@@ -2,12 +2,13 @@
 
 `sky.data` is the only package besides `sky.app` that performs I/O. It turns
 the app's observer + radius into cached OpenStreetMap geometry, real-horizon
-terrain meshes, saved-places JSON, Nominatim place results and the committed
+terrain meshes, saved-places JSON, Nominatim place results, the local civil
+clock (zone offset/abbreviation via Plasma `tz`) and the committed
 star/constellation/comet assets. Everything below is offline-testable: the OSM
 transport is an injected closure, terrain transport is gated by a boolean, and
 the QA path seeds the byte cache from committed fixtures.
 
-Namespace: `sky.data` (files `src/{sky.data,osm,terrain,settings,places,assets,fixtures}.blood`).
+Namespace: `sky.data` (files `src/{sky.data,osm,terrain,settings,places,clock,assets,fixtures}.blood`).
 Manifest deps: `geom`, `geodesy`, `cache`, `net`, `png`, `tiles`, `osmgeo`,
 `dem`, `maptile`, `tz`, `astro`, `starcat`, `geocode` + workspace `sky.model`,
 `sky.scene` (the moved `Assets` loader types).
@@ -126,6 +127,25 @@ Thin wrapper over plasma `geocode` (trims the query; delegates to
 Nominatim etiquette (identifying UA, <= 1 request/second) is owned by
 `geocode`; callers should prefer `search_places` (cache-first) and pacing.
 
+### Local clock (`src/clock.blood`, Phase 6c)
+
+```blood
+pub fn zone_clock(jd: f64, zone: str) -> Option<(i64, str)> needs { std.sys.Fs, std.sys.Process }
+pub fn device_zone() -> Option<str> needs { std.sys.Process }
+```
+
+`zone_clock` converts `jd` to the nearest whole epoch second (matching the
+reference `jdToMs` rounding) and calls Plasma `tz` v0.2.0 `moment(epoch_s,
+zone)` once, returning `(offset_minutes_east, abbr)` (`-300, "CDT"` for
+America/Chicago at the 2026-06-21 solstice; `.None` for empty/unknown/unsafe
+zones or lookup failure). It performs one `/bin/date` spawn per call; callers
+cache by `(zone, epoch second)` (`sky.app.refresh_clock` in `AppState` does,
+so redraws and ticks within a second never spawn again). `device_zone` returns
+the machine's IANA zone from `/etc/localtime` (`tz.device_zone`) and is the
+fallback when an IP-location provider omits `timezone.id`. Pure stamp
+formatting lives in `sky.hud` (`local_stamp*`, `lmt_stamp`, `normalize_abbr`),
+not here.
+
 ### Assets loader (`src/assets.blood`)
 
 ```blood
@@ -168,6 +188,13 @@ files are skipped (never fails/panics). With the cache seeded, clients run with
 - App wiring: `SKY_OFFLINE=1` sets `allow_network = false`; `SKY_DATA_FIXTURES`
   seeds fixtures and forces offline; default layers are off so boot does no
   data I/O.
+- Local clock: `zone_clock` spawns `/bin/date` via `tz.moment` when queried;
+  no network. `sky.app` caches the result per `(zone, epoch second)` and reads
+  it only from the update path (`refresh_clock`), never from render. Unknown
+  zones return `.None` and the HUD falls back to LMT.
+- IP location (`USE MY LOCATION`) is not duplicated here: `sky.app` calls
+  Plasma `geocode` v0.2.0 (`ip_locate`/`parse_ip_locate`) directly (added as a
+  `sky.app` dep) and reads the recorded fixture under `SKY_IPLOC_FIXTURE`.
 
 ## Files / fixtures provenance
 
@@ -192,6 +219,10 @@ files are skipped (never fails/panics). With the cache seeded, clients run with
   refraction (owned by `dem`).
 - Shared cache has `ttl_ms = 0` (no expiry) in this app; LRU byte budget only.
 - `write_atomic` gives rename atomicity without fsync; single-process store.
+- `zone_clock` results are not cached inside `sky.data` (the app-level
+  `AppState` cache keys on `(zone, epoch second)`); `tz`'s system database is
+  this macOS host's tzdata, so abbreviations track OS updates. IP-location is
+  city-level and follows the egress IP, documented in `plasma/geocode`.
 - `app_support_dir` is an app-level helper in `sky.*`; a generic settings store
   / app-support dir helper / cache seeding harness are worth extracting to a
   Plasma library (reported for extraction rather than generalising `sky.data`).

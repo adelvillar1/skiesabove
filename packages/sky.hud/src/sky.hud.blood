@@ -46,6 +46,11 @@ pub struct HudUi {
     pub lat_draft: f64
     pub lon_draft: f64
     pub next_eclipse_note: str
+    /// Phase 6c Observer panel status line for USE MY LOCATION (empty when
+    /// never clicked): success `Network location · city-level` or a warn copy.
+    pub loc_status: str
+    /// True when `loc_status` is a success (ok style), false for warn/failure.
+    pub loc_status_ok: bool
 }
 
 /// HUD state for an observer: panels closed except the layers drawer (open on
@@ -57,7 +62,9 @@ pub fn HudUi.new(obs: sky.model.Observer) -> HudUi {
         preset_open: false,
         lat_draft: obs.lat_deg,
         lon_draft: obs.lon_deg,
-        next_eclipse_note: "".clone()
+        next_eclipse_note: "".clone(),
+        loc_status: "".clone(),
+        loc_status_ok: false
     }
 }
 
@@ -77,6 +84,9 @@ pub enum Msg {
     NudgeLon(f64),
     ApplyObserver,
     PickOnMap,
+    /// Phase 6c: USE MY LOCATION (network IP fix via Plasma geocode, or the
+    /// `SKY_IPLOC_FIXTURE` recorded body; never on boot).
+    UseMyLocation,
     TogglePlaying,
     Now,
     SetSpeed(f64),
@@ -339,6 +349,110 @@ pub fn shift_day_jd(jd: f64, days: i64) -> f64 {
     jd + days.to_f64()
 }
 
+// ---------------------------------------------------------------- local civil clock (Phase 6c)
+
+/// Offset minutes east of UTC and the zone abbreviation at one instant.
+/// Supplied by `sky.data.zone_clock` (Plasma `tz`); pure formatting below.
+pub struct LocalClock {
+    pub offset_min: i64
+    pub abbr: str
+}
+
+/// JavaScript `Math.round` semantics (nearest integer, half toward +∞), so
+/// longitude quarter-degree rounding matches the web `Math.round(lon * 4)`.
+priv fn js_round(x: f64) -> f64 {
+    std.f64.floor(x + 0.5)
+}
+
+/// Unix epoch milliseconds at `jd` rounded to the nearest whole second, the
+/// reference `jdToMs` (`Math.round((jd - 2440587.5) * 86400) * 1000`).
+priv fn epoch_ms_rounded_s(jd: f64) -> f64 {
+    js_round((jd - 2440587.5) * 86400.0) * 1000.0
+}
+
+/// Normalize a zone abbreviation the way the web `tzAbbr` normalizes JS Intl
+/// short names: `GMT` -> `UTC`, `GMT+1` -> `UTC+1`, `GMT-5:30` -> `UTC-5:30`;
+/// numeric system abbreviations `+1245`/`+0530` -> `UTC+12:45`/`UTC+5:30`;
+/// empty -> `local`. Letter abbreviations (`CST`, `CDT`, `BST`, `JST`, ...)
+/// pass through unchanged.
+pub fn normalize_abbr(abbr: str) -> str {
+    let a = std.text.trim(abbr)
+    let n = a.len()
+    if n == 0u64 { return "local".clone() }
+    if a == "GMT" { return "UTC".clone() }
+    if a.starts_with("GMT") {
+        return "UTC${a[3..n].clone()}"
+    }
+    if n == 5u64 {
+        let sign = a.byte(0u64)
+        if sign == '+' || sign == '-' {
+            let ok0 = a.byte(1u64) >= '0' && a.byte(1u64) <= '9'
+            let ok1 = a.byte(2u64) >= '0' && a.byte(2u64) <= '9'
+            let ok2 = a.byte(3u64) >= '0' && a.byte(3u64) <= '9'
+            let ok3 = a.byte(4u64) >= '0' && a.byte(4u64) <= '9'
+            if ok0 && ok1 && ok2 && ok3 {
+                let hh = if a.byte(1u64) == '0' { a[2..3].clone() } else { a[1..3].clone() }
+                let mm = a[3..5].clone()
+                let sg = if sign == '+' { "+" } else { "-" }
+                if mm == "00" {
+                    return "UTC${sg}${hh}"
+                }
+                return "UTC${sg}${hh}:${mm}"
+            }
+        }
+    }
+    a.clone()
+}
+
+/// Format Unix epoch `ms` plus a minute shift as `YYYY-MM-DD HH:MM <label>`
+/// (minute floor, matching `Date#toISOString().slice(0, 16)` on the shifted
+/// instant).
+priv fn stamp_from_shifted_ms(ms: f64, label: str) -> str {
+    let total_min = std.f64.floor(ms / 60000.0).to_i64()
+    let days = if total_min >= 0i64 {
+        total_min / 1440
+    } else {
+        (total_min - 1439i64) / 1440
+    }
+    let rem = total_min - days * 1440
+    let hh = rem / 60
+    let mm = rem % 60
+    let (y, mo, d) = civil_from_days(days)
+    "${y}-${padded_u(mo.to_u64(), 2u64)}-${padded_u(d.to_u64(), 2u64)} ${padded_u(hh.to_u64(), 2u64)}:${padded_u(mm.to_u64(), 2u64)} ${label}"
+}
+
+/// Local civil stamp for `jd` at a zone offset: `2026-06-21 13:00 CDT`
+/// (reference `localStamp` with a zone: wall clock at the instant plus the
+/// normalized short abbreviation).
+pub fn local_stamp_from_offset(jd: f64, offset_min: i64, abbr: str) -> str {
+    let ms = epoch_ms_rounded_s(jd)
+    let shifted = ms + offset_min.to_f64() * 60000.0
+    stamp_from_shifted_ms(shifted, normalize_abbr(abbr))
+}
+
+/// Local mean solar time stamp from longitude when there is no zone:
+/// `ms + round(lon * 4) min`, formatted `YYYY-MM-DD HH:MM LMT` (reference
+/// `localStamp` no-zone path).
+pub fn lmt_stamp(jd: f64, lon_deg: f64) -> str {
+    let ms = epoch_ms_rounded_s(jd)
+    let shift_min = js_round(lon_deg * 4.0)
+    let shifted = ms + shift_min * 60000.0
+    stamp_from_shifted_ms(shifted, "LMT".clone())
+}
+
+/// The reference `localStamp`: with a non-empty zone and a looked-up
+/// `LocalClock` -> wall clock at the instant + abbreviation; without a zone
+/// (or when the lookup failed) -> LMT from longitude.
+pub fn local_stamp(jd: f64, zone: str, lon_deg: f64, clock: Option<LocalClock>) -> str {
+    if zone.len() > 0u64 {
+        match clock {
+            .Some(c) => return local_stamp_from_offset(jd, c.offset_min, c.abbr.clone()),
+            .None => ()
+        }
+    }
+    lmt_stamp(jd, lon_deg)
+}
+
 // ---------------------------------------------------------------- readout
 
 /// Computed HUD sky-state rows for one observer and instant (web
@@ -368,7 +482,10 @@ pub struct SkyReadout {
 /// Compute every sky-state row from `astro.sky_state` for the model state.
 /// `constellation_count` is the number of constellations above the panel
 /// threshold (0.17 rad) supplied by the app from the label pass.
-pub fn readout(state: sky.model.State, constellation_count: u64) -> SkyReadout {
+/// `clock` is the looked-up zone clock for `state.observer.zone` at `jd`
+/// (`.None` -> LMT from longitude). `when_text` is the local civil stamp
+/// (`localStamp`); `jd_text` keeps the UTC `JD … UTC` secondary line.
+pub fn readout(state: sky.model.State, constellation_count: u64, clock: Option<LocalClock>) -> SkyReadout {
     let jd = state.time.jd
     let aobs = astro.Observer { lat_deg: state.observer.lat_deg, lon_deg: state.observer.lon_deg }
     let st = astro.sky_state(aobs, jd)
@@ -432,10 +549,11 @@ pub fn readout(state: sky.model.State, constellation_count: u64) -> SkyReadout {
     }
     let planets_text = join_middot(up.view_of())
     let illum_pct = std.f64.round(geom.clamp(st.moon.illum, 0.0, 1.0) * 100.0).to_i64()
+    let when_local = local_stamp(jd, state.observer.zone.clone(), state.observer.lon_deg, clock)
 
     SkyReadout {
         jd: jd,
-        when_text: sky.model.when_utc(jd),
+        when_text: when_local,
         jd_text: sky.model.jd_label(jd),
         sun_alt_deg: sun_alt_deg,
         sun_az_deg: sun_az_deg,

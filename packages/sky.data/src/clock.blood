@@ -1,0 +1,26 @@
+/// Local civil-clock lookups via Plasma `tz`: wall offset and abbreviation at
+/// an instant for an IANA zone, and the device's own IANA zone. Effectful
+/// (`std.sys.Fs` / `std.sys.Process` spawn `/bin/date` and `readlink` through
+/// `tz`); the pure stamp formatting lives in `sky.hud`.
+namespace sky.data
+
+/// Offset minutes east of UTC and the system abbreviation for `zone` at the
+/// instant `jd` (rounded to the nearest whole second, matching the reference
+/// `jdToMs`). `.None` when `zone` is empty, unsafe/unknown, or the lookup
+/// fails. Callers cache by `(zone, epoch second)`; see `sky.app.refresh_clock`.
+pub fn zone_clock(jd: f64, zone: str) -> Option<(i64, str)> needs { std.sys.Fs, std.sys.Process } {
+    if zone.len() == 0u64 {
+        return .None
+    }
+    let epoch_s = std.f64.round((jd - 2440587.5) * 86400.0).to_i64()
+    let m = tz.moment(epoch_s, zone)?
+    let off_min = std.f64.round(m.offset_sec.to_f64() / 60.0).to_i64()
+    .Some((off_min, m.abbr.clone()))
+}
+
+/// Machine's IANA zone name from `/etc/localtime` (for example
+/// `"America/Chicago"`); `.None` when unreadable/unknown. Used as the zone
+/// fallback when an IP-location provider omits `timezone.id`.
+pub fn device_zone() -> Option<str> needs { std.sys.Process } {
+    tz.device_zone()
+}

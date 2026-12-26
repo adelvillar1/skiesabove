@@ -391,7 +391,8 @@ was skipped to avoid layout churn.
 `SKY_TILE_FIXTURES=<dir>`, `SKY_SEARCH_FIXTURE=<file>`, `SKY_OFFLINE=1`,
 `SKY_ALLOW_NETWORK=1` (live smoke only), `SKY_LAYERS=<csv>`, `SKY_HUD=1`,
 `SKY_HUD_PANELS=sky,layers`, `SKY_HUD_PICKER=1`, `SKY_CARD=<name>`,
-`SKY_ART_DIR=<dir>`, `SKY_CAPTURE_PNG=<path>` (+ `SKY_CAPTURE_JD`,
+`SKY_ART_DIR=<dir>`, `SKY_IPLOC_FIXTURE=<file>` (Phase 6c, recorded ipwho.is
+body, no network), `SKY_CAPTURE_PNG=<path>` (+ `SKY_CAPTURE_JD`,
 `SKY_CAPTURE_SIZE`), `SKY_BENCH=1` (+ `SKY_BENCH_ITERS`), `SKY_JD`,
 `SKY_ASSETS_DIR`.
 Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
@@ -521,3 +522,77 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   with `save="already saved"`). Selftest **73/73** (4 new card checks;
   `click label opens card` replaces `click face label`), tests **91**
   (`tests/p6b_cards_tests.blood`, 9 tests).
+
+## Phase 6c — local civil clock and `USE MY LOCATION` (IP fix)
+
+- **Local civil clock.** `state.blood` caches the observer-zone clock in
+  `AppState.clock_zone` / `clock_jd_sec` / `clock_value: Option<sky.hud.LocalClock>`
+  / `clock_valid`; `refresh_clock(mut app)` looks it up once per `(zone, epoch
+  second)` via `sky.data.zone_clock(jd, zone)` (Plasma `tz` v0.2.0 `moment`,
+  one `/bin/date` spawn; offset + short abbreviation) and stores `.None` for
+  zoned-lookup failure or zone-less observers so `sky.hud.local_stamp` falls
+  back to LMT from longitude. `on_msg` ends with `refresh_clock(mut app)`
+  (ticks/JD cell edits/Apply/preset changes all update it); `prepare_app`
+  refreshes after parsing env/args. `readout_of` passes `app.clock_value` as
+  the new third argument of `sky.hud.readout`: dock primary `when` and the
+  Sky-state stamp become `YYYY-MM-DD HH:MM CST` (or `… LMT`) while `jd_text`
+  stays `JD … UTC`. Zone source is `Observer.zone`: presets carry IANA zones
+  (`America/Chicago`, `Europe/London`, `Asia/Tokyo`, `Australia/Sydney`,
+  `Pacific/Auckland`); manual APPLY and map-picker apply clear the zone (LMT,
+  web `presetFor` semantics); a matched preset keeps its name+zone.
+- **`USE MY LOCATION`.** `sky.hud` Observer panel shows `USE MY LOCATION`
+  beside `APPLY` (`Msg.UseMyLocation`), `PICK ON MAP` on the next row, and a
+  status line `HudUi.loc_status` / `loc_status_ok` under them when non-empty.
+  `locate_app(mut app)` is a blocking update-path handler, never on boot:
+  1. `SKY_IPLOC_FIXTURE` → read + `geocode.parse_ip_locate` offline (no
+     network, even if `allow_network == true`);
+  2. otherwise `cfg.allow_network == false` (the `SKY_OFFLINE`/QA default) →
+     offline warn copy, no network;
+  3. otherwise `geocode.ip_locate()` (Plasma `geocode` v0.2.0, keyless
+     ipwho.is, UA `plasma-geocode/0.2`, 15 s timeout, 256 KiB cap, no retry).
+  The result goes through `apply_ip_location`: provider/transport/HTTP/parse
+  failures set a warn `loc_status` and leave the observer untouched; success
+  sets observer name (`City, Region` via `located_name`), lat/lon, zone =
+  provider `timezone.id` (fallback `sky.data.device_zone()`, else empty →
+  LMT), drafts, and the status copy. `located_observer` applies the web
+  `presetFor` 0.02° tolerance: a located point within 0.02° of a preset keeps
+  that preset's name/zone/coords (and selects it in the preset row); otherwise
+  the located name is used. Copy (honest: city-level IP fix, not GPS):
+  `Network location · city-level`; failure
+  `network location: could not determine a position — try again, or pick a city`;
+  offline `network location: offline — pick a city, or use PICK ON MAP`;
+  fixture unreadable `network location: fixture unreadable — pick a city, or
+  use PICK ON MAP`; provider/transport/HTTP messages are adapted into the
+  `network location: … — …` form (`locate_error_text`).
+  **Scope decision:** CoreLocation/GPS needs a packaged `.app` with usage
+  description and user consent; this phase ships the network IP fallback the
+  task scoped (documented, city-level).
+- **QA.** `qa.blood` reads `loc_status` / `loc_ok` and `readout_of` now
+  `needs { std.sys.Fs, std.sys.Process }` for the zone clock. New committed
+  script `tests/fixtures/phase6/qa_locate.script` (`msg locate`, expects
+  observer/lat/lon/zone/loc_status/loc_ok/when/drafts, `capture`) runs 18/18
+  with `SKY_IPLOC_FIXTURE=plasma/geocode/tests/fixtures/ip_locate_sample.json`
+  (`SKY_HUD_PICKER=1 SKY_HUD_PANELS=sky,layers`) and writes the new committed
+  capture `tests/fixtures/phase6/located.png` (1280×880, sha256 `f3f67f1d…`,
+  196,535 B). QA scripts default `allow_network = false`; `SKY_ALLOW_NETWORK=1`
+  opts into the live path for smoke only.
+- **Parity fixture + tests.** `scripts/gen_time_fixtures.mjs` (Node Intl)
+  writes `tests/fixtures/phase6/local_stamp_cases.json` (168 zone cases = 8
+  zones × 21 instants incl. US/EU/AU/NZ DST boundaries + 50 LMT cases).
+  `tests/p6c_clock_locate_tests.blood` (10 tests): Intl offset/wall-clock
+  parity 168/168, abbreviation policy (50 match / 118 differ; real system `%Z`
+  used and divergences listed in NOTES), LMT math/rounding, `normalize_abbr`,
+  DST host lookups, parser/fixtures, observer selection, state glue
+  (fixture/offline/provider failure/matched preset), QA verbs/source wiring,
+  capture + NOTES hashes + untouched phase-2/3 hashes. Selftest **78/78**
+  (5 new: preset zone vs UTC, DST boundaries, LMT, fixture locate, offline/
+  failure copy); tests **101**; QA day_night 50/50, picker 16/16, card 18/18,
+  locate 18/18; matrix 6/6 PASS byte-identical.
+- **Captures.** Local-clock stamps + the Observer button/status row changed
+  every HUD frame, so all HUD/matrix captures were regenerated and their
+  NOTES/test hashes updated (phase4 `hud_day`/`hud_night`, all 6 matrix
+  baselines with `report.json` unchanged, `qa_script_capture.png`,
+  picker_open.png, constellation_card.png); phase-2/3 sky-only captures were
+  not touched (byte-identical hashes verified). One documented live smoke of
+  `msg locate` with `SKY_ALLOW_NETWORK=1` passed 6/6 (scratch, uncommitted;
+  recorded in `tests/fixtures/phase6/NOTES.md`).

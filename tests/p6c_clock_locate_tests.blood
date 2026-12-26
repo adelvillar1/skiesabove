@@ -1,0 +1,563 @@
+/// Phase 6c tests: local civil clock (JS Intl parity fixture, LMT math, zone
+/// abbreviations / DST boundaries), IP-location parser via Plasma `geocode`
+/// fixtures, state glue for USE MY LOCATION (observer/drafts/zone/stamp,
+/// matched preset, offline/failure copy), QA verbs and committed captures.
+namespace sky.tests
+
+priv fn p6c_hex(d: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for x in d {
+        let hi = (x >> 4u8).to_u64()
+        let lo = (x & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    out.to_str() ?? "".clone()
+}
+
+priv fn p6c_sha(bytes: [u8]) -> str {
+    p6c_hex(std.crypto.sha256(bytes))
+}
+
+priv fn p6c_near(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+/// Expected normalized system abbreviation (real macOS tz database via
+/// `/bin/date %Z`, GMT normalized to UTC by `sky.hud.normalize_abbr`) for the
+/// fixture zone/offset pairs. Documented divergences vs JS Intl short names
+/// are listed in tests/fixtures/phase6/NOTES.md.
+priv fn p6c_expected_sys_abbr(zone: str, off: i64) -> str {
+    if zone == "America/Chicago" {
+        if off == -360i64 { return "CST".clone() }
+        if off == -300i64 { return "CDT".clone() }
+    } else if zone == "Europe/London" {
+        if off == 0i64 { return "UTC".clone() }
+        if off == 60i64 { return "BST".clone() }
+    } else if zone == "Australia/Sydney" {
+        if off == 660i64 { return "AEDT".clone() }
+        if off == 600i64 { return "AEST".clone() }
+    } else if zone == "Asia/Tokyo" {
+        if off == 540i64 { return "JST".clone() }
+    } else if zone == "Pacific/Auckland" {
+        if off == 780i64 { return "NZDT".clone() }
+        if off == 720i64 { return "NZST".clone() }
+    } else if zone == "Asia/Kolkata" {
+        if off == 330i64 { return "IST".clone() }
+    } else if zone == "Antarctica/South_Pole" {
+        if off == 780i64 { return "NZDT".clone() }
+        if off == 720i64 { return "NZST".clone() }
+    } else if zone == "Atlantic/Reykjavik" {
+        if off == 0i64 { return "UTC".clone() }
+    }
+    "".clone()
+}
+
+priv fn p6c_send(mut app: sky.app.AppState, move m: sky.hud.Msg) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
+} {
+    sky.app.on_msg(mut app, move m, ui.Cmds.new<sky.hud.Msg>())
+}
+
+// ---------------------------------------------------------------- Intl fixture parity
+
+test "p6c local clock: Intl fixture offsets and wall clock match all 168 zone cases" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let raw = std.sys.Fs.read_text("../tests/fixtures/phase6/local_stamp_cases.json")?
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        let arr = root.field("zone_cases")?
+        let total = 0u64
+        let matches = 0u64
+        let diverges = 0u64
+        let chicago_ok = true
+        let reykjavik_ok = true
+        let london_winter_match = false
+        let london_summer_div = false
+        while true {
+            let nxt = arr.next_elem()?
+            if nxt is .None { break }
+            match nxt {
+                .Some(row) => {
+                    let zone = row.field("zone")?.as_str()?
+                    let jd = row.field("jd")?.as_f64()?
+                    let instant = row.field("instant")?.as_str()?
+                    let off_fx = row.field("offset_min")?.as_i64()?
+                    let abbr_fx = row.field("abbr")?.as_str()?
+                    let stamp_fx = row.field("local_stamp")?.as_str()?
+                    let prefix_fx = stamp_fx[0..16].clone()
+                    total += 1u64
+                    match sky.data.zone_clock(jd, zone.clone()) {
+                        .Some(c) => {
+                            let off = c.0
+                            let sys_norm = sky.hud.normalize_abbr(c.1.clone())
+                            let expected = p6c_expected_sys_abbr(zone.clone(), off)
+                            // System tzdb offsets agree with Intl in every case.
+                            assert off == off_fx
+                            assert expected.len() > 0u64
+                            assert sys_norm == expected
+                            // Wall clock computed from JD + offset matches Intl's local stamp prefix.
+                            let clock = sky.hud.LocalClock { offset_min: off, abbr: c.1.clone() }
+                            let stamp = sky.hud.local_stamp(jd, zone.clone(), 0.0, .Some(clock))
+                            let prefix_got = stamp[0..16].clone()
+                            assert prefix_got == prefix_fx
+                            assert stamp == "${prefix_fx} ${expected}"
+                            if abbr_fx == expected {
+                                matches += 1u64
+                                assert stamp == stamp_fx
+                                if zone == "America/Chicago" { }
+                            } else {
+                                diverges += 1u64
+                                assert stamp != stamp_fx
+                                assert abbr_fx.starts_with("UTC")
+                            }
+                            if zone == "America/Chicago" && abbr_fx != expected { chicago_ok = false }
+                            if zone == "Atlantic/Reykjavik" && abbr_fx != expected { reykjavik_ok = false }
+                            if zone == "Europe/London" && instant == "2026-01-15T12:00:00Z" {
+                                london_winter_match = abbr_fx == expected && abbr_fx == "UTC"
+                            }
+                            if zone == "Europe/London" && instant == "2026-07-15T12:00:00Z" {
+                                london_summer_div = abbr_fx == "UTC+1" && expected == "BST"
+                            }
+                            let _ = row.field("parts")?
+                        }
+                        .None => assert false
+                    }
+                }
+                .None => ()
+            }
+        }
+        assert total == 168u64
+        assert chicago_ok && reykjavik_ok
+        assert matches == 50u64 && diverges == 118u64 && matches + diverges == 168u64
+        assert london_winter_match && london_summer_div
+    }
+}
+
+test "p6c local clock: LMT fixture parity for 50 longitude/instant cases" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let raw = std.sys.Fs.read_text("../tests/fixtures/phase6/local_stamp_cases.json")?
+        let bytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(bytes)
+        let arr = root.field("lmt_cases")?
+        let total = 0u64
+        while true {
+            let nxt = arr.next_elem()?
+            if nxt is .None { break }
+            match nxt {
+                .Some(row) => {
+                    let jd = row.field("jd")?.as_f64()?
+                    let lon = row.field("lon_deg")?.as_f64()?
+                    let stamp_fx = row.field("local_stamp")?.as_str()?
+                    assert stamp_fx.ends_with(" LMT")
+                    assert sky.hud.lmt_stamp(jd, lon) == stamp_fx
+                    assert sky.hud.local_stamp(jd, "".clone(), lon, .None) == stamp_fx
+                    // Failed zone lookup also falls back to LMT.
+                    assert sky.hud.local_stamp(jd, "America/Chicago".clone(), lon, .None) == stamp_fx
+                    total += 1u64
+                }
+                .None => ()
+            }
+        }
+        assert total == 50u64
+    }
+}
+
+test "p6c local clock: pure stamp math, LMT rounding and abbreviation normalization" {
+    assert sky.hud.local_stamp_from_offset(2461213.25, -300i64, "CDT".clone()) == "2026-06-21 13:00 CDT"
+    assert sky.hud.local_stamp_from_offset(2461395.75, -360i64, "CST".clone()) == "2026-12-21 00:00 CST"
+    assert sky.hud.local_stamp_from_offset(2461213.25, 0i64, "GMT".clone()) == "2026-06-21 18:00 UTC"
+    assert sky.hud.local_stamp_from_offset(2461213.25, 60i64, "GMT+1".clone()) == "2026-06-21 19:00 UTC+1"
+    assert sky.hud.local_stamp_from_offset(2461213.25, 540i64, "JST".clone()) == "2026-06-22 03:00 JST"
+    assert sky.hud.local_stamp_from_offset(2461213.25, 330i64, "IST".clone()) == "2026-06-21 23:30 IST"
+    // Day rollover across UTC midnight and LMT rounding (Math.round).
+    assert sky.hud.lmt_stamp(2461213.25, 0.0) == "2026-06-21 18:00 LMT"
+    assert sky.hud.lmt_stamp(2461213.25, -87.6298) == "2026-06-21 12:09 LMT"
+    assert sky.hud.lmt_stamp(2461213.25, 179.9) == "2026-06-22 06:00 LMT"
+    assert sky.hud.lmt_stamp(2461213.25, -179.9) == "2026-06-21 06:00 LMT"
+    assert sky.hud.lmt_stamp(2461395.75, 151.2093) == "2026-12-21 16:05 LMT"
+    assert sky.hud.lmt_stamp(2461213.25, -0.125) == "2026-06-21 18:00 LMT"
+    assert sky.hud.lmt_stamp(2461213.25, 0.125) == "2026-06-21 18:01 LMT"
+    // Abbreviation normalization mirrors web tzAbbr Intl short names.
+    assert sky.hud.normalize_abbr("GMT".clone()) == "UTC"
+    assert sky.hud.normalize_abbr("GMT+1".clone()) == "UTC+1"
+    assert sky.hud.normalize_abbr("GMT-5:30".clone()) == "UTC-5:30"
+    assert sky.hud.normalize_abbr("+1245".clone()) == "UTC+12:45"
+    assert sky.hud.normalize_abbr("+0530".clone()) == "UTC+5:30"
+    assert sky.hud.normalize_abbr("-0330".clone()) == "UTC-3:30"
+    assert sky.hud.normalize_abbr("+0900".clone()) == "UTC+9"
+    assert sky.hud.normalize_abbr("CST".clone()) == "CST"
+    assert sky.hud.normalize_abbr("  BST  ".clone()) == "BST"
+    assert sky.hud.normalize_abbr("".clone()) == "local"
+    // Zone selection: zone + clock -> offset stamp; zone without lookup -> LMT.
+    let clock = sky.hud.LocalClock { offset_min: -300i64, abbr: "CDT".clone() }
+    assert sky.hud.local_stamp(2461213.25, "America/Chicago".clone(), -87.6298, .Some(clock)) == "2026-06-21 13:00 CDT"
+    assert sky.hud.local_stamp(2461213.25, "America/Chicago".clone(), -87.6298, .None) == "2026-06-21 12:09 LMT"
+    assert sky.hud.local_stamp(2461213.25, "".clone(), -87.6298, .None) == "2026-06-21 12:09 LMT"
+}
+
+test "p6c zone host lookups: DST instants, abbreviations, device zone and failures" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let jd_day = astro.jd_from_unix_s(1784116800.0)
+        let jd_winter = astro.jd_from_unix_s(1768478400.0)
+        let jd_spr_pre = astro.jd_from_unix_s(1772955000.0)
+        let jd_spr_post = astro.jd_from_unix_s(1772958600.0)
+        match sky.data.zone_clock(jd_day, "America/Chicago".clone()) {
+            .Some(c) => { assert c.0 == -300i64 && c.1 == "CDT" },
+            .None => assert false
+        }
+        match sky.data.zone_clock(jd_winter, "America/Chicago".clone()) {
+            .Some(c) => { assert c.0 == -360i64 && c.1 == "CST" },
+            .None => assert false
+        }
+        match sky.data.zone_clock(jd_spr_pre, "America/Chicago".clone()) {
+            .Some(c) => assert c.0 == -360i64 && c.1 == "CST",
+            .None => assert false
+        }
+        match sky.data.zone_clock(jd_spr_post, "America/Chicago".clone()) {
+            .Some(c) => assert c.0 == -300i64 && c.1 == "CDT",
+            .None => assert false
+        }
+        match sky.data.zone_clock(jd_day, "Europe/London".clone()) {
+            .Some(c) => assert c.0 == 60i64 && c.1 == "BST",
+            .None => assert false
+        }
+        match sky.data.zone_clock(jd_winter, "Europe/London".clone()) {
+            .Some(c) => assert c.0 == 0i64 && c.1 == "GMT",
+            .None => assert false
+        }
+        match sky.data.zone_clock(jd_day, "Australia/Sydney".clone()) {
+            .Some(c) => assert c.0 == 600i64 && c.1 == "AEST",
+            .None => assert false
+        }
+        match sky.data.zone_clock(jd_day, "Asia/Tokyo".clone()) {
+            .Some(c) => assert c.0 == 540i64 && c.1 == "JST",
+            .None => assert false
+        }
+        match sky.data.zone_clock(jd_day, "Asia/Kolkata".clone()) {
+            .Some(c) => assert c.0 == 330i64 && c.1 == "IST",
+            .None => assert false
+        }
+        match sky.data.zone_clock(jd_winter, "Pacific/Auckland".clone()) {
+            .Some(c) => assert c.0 == 780i64 && c.1 == "NZDT",
+            .None => assert false
+        }
+        match sky.data.zone_clock(jd_day, "Antarctica/South_Pole".clone()) {
+            .Some(c) => assert c.0 == 720i64 && c.1 == "NZST",
+            .None => assert false
+        }
+        match sky.data.zone_clock(jd_day, "Atlantic/Reykjavik".clone()) {
+            .Some(c) => assert c.0 == 0i64 && c.1 == "GMT",
+            .None => assert false
+        }
+        assert sky.data.zone_clock(jd_day, "".clone()).is_none()
+        assert sky.data.zone_clock(jd_day, "Mars/Olympus".clone()).is_none()
+        assert sky.data.zone_clock(jd_day, "../etc/passwd".clone()).is_none()
+        match sky.data.device_zone() {
+            .Some(z) => {
+                assert z.len() > 0u64
+                assert sky.data.zone_clock(jd_day, z).is_some()
+            }
+            .None => assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------- IP locate parser + glue
+
+test "p6c locate parser via plasma geocode fixtures and observer selection" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let raw = std.sys.Fs.read_text("../plasma/geocode/tests/fixtures/ip_locate_sample.json")?
+        let loc = geocode.parse_ip_locate(raw)?
+        assert loc.ok
+        assert loc.city == "Fulshear-Simonton"
+        assert loc.region_name == "Texas"
+        assert loc.country == "United States"
+        assert p6c_near(loc.lat_deg, 29.6944126, 1.0e-9)
+        assert p6c_near(loc.lon_deg, -95.9010141, 1.0e-9)
+        assert loc.zone == "America/Chicago"
+        assert loc.message is .None
+        match sky.app.located_observer(loc.clone(), .None) {
+            .Some(o) => {
+                assert o.name == "Fulshear-Simonton, Texas"
+                assert o.zone == "America/Chicago"
+                assert p6c_near(o.lat_deg, 29.6944126, 1.0e-9)
+                assert p6c_near(o.lon_deg, -95.9010141, 1.0e-9)
+            }
+            .None => assert false
+        }
+        // Provider failure payloads parse ok=false and yield no observer.
+        let fail = geocode.parse_ip_locate("{\"success\":false,\"message\":\"Reserved range\"}")?
+        assert !fail.ok
+        assert fail.message is .Some(_)
+        match fail.message {
+            .Some(m) => assert m == "Reserved range",
+            .None => assert false
+        }
+        assert sky.app.located_observer(fail, .None) is .None
+        // Matched preset keeps its name/zone and coordinates (0.02° tolerance).
+        let near_london = geocode.IpLocation {
+            ok: true,
+            city: "Paddington".clone(),
+            region_name: "England".clone(),
+            country: "United Kingdom".clone(),
+            lat_deg: 51.5075,
+            lon_deg: -0.1279,
+            zone: "Europe/London".clone(),
+            message: .None
+        }
+        match sky.app.located_observer(near_london, .None) {
+            .Some(o) => {
+                assert o.name == "London"
+                assert o.zone == "Europe/London"
+                assert p6c_near(o.lat_deg, 51.5074, 1.0e-9)
+            }
+            .None => assert false
+        }
+        // Missing provider zone falls back to the device zone, else empty (LMT).
+        let no_zone = geocode.IpLocation {
+            ok: true,
+            city: "Austin".clone(),
+            region_name: "".clone(),
+            country: "".clone(),
+            lat_deg: 30.2672,
+            lon_deg: -97.7431,
+            zone: "".clone(),
+            message: .None
+        }
+        match sky.app.located_observer(no_zone.clone(), .Some("Europe/London".clone())) {
+            .Some(o) => assert o.name == "Austin" && o.zone == "Europe/London",
+            .None => assert false
+        }
+        match sky.app.located_observer(no_zone, .None) {
+            .Some(o) => assert o.zone == "",
+            .None => assert false
+        }
+        // Name fallback order: city+region, city, region, country, Located.
+        assert sky.app.located_name("Austin".clone(), "Texas".clone(), "United States".clone()) == "Austin, Texas"
+        assert sky.app.located_name("Austin".clone(), "".clone(), "United States".clone()) == "Austin"
+        assert sky.app.located_name("".clone(), "Texas".clone(), "United States".clone()) == "Texas"
+        assert sky.app.located_name("".clone(), "".clone(), "United States".clone()) == "United States"
+        assert sky.app.located_name("".clone(), "".clone(), "".clone()) == "Located"
+    }
+}
+
+test "p6c state glue: fixture locate applies observer, zone, drafts, status and stamp" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let cfg = sky.app.DataConfig { store_dir: "".clone(), fixtures_dir: .None, allow_network: false }
+        let app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
+        app.hud_on = true
+        app.cfg = cfg
+        app.ip_loc_fixture = .Some("../plasma/geocode/tests/fixtures/ip_locate_sample.json".clone())
+        sky.app.refresh_clock(mut app)
+        p6c_send(mut app, sky.hud.Msg.SetPreset(3u64))
+        let up = sky.app.constellation_up_count(app.state.observer.lat_lon(), app.state.time.jd, app.assets.constellations)
+        let before = sky.hud.readout(app.state, up, app.clock_value.clone())
+        assert before.when_text == "2026-06-22 03:00 JST"
+        assert app.state.observer.zone == "Asia/Tokyo"
+        p6c_send(mut app, sky.hud.Msg.UseMyLocation)
+        let up2 = sky.app.constellation_up_count(app.state.observer.lat_lon(), app.state.time.jd, app.assets.constellations)
+        let after = sky.hud.readout(app.state, up2, app.clock_value.clone())
+        assert app.state.observer.name == "Fulshear-Simonton, Texas"
+        assert p6c_near(app.state.observer.lat_deg, 29.6944126, 1.0e-9)
+        assert p6c_near(app.state.observer.lon_deg, -95.9010141, 1.0e-9)
+        assert app.state.observer.zone == "America/Chicago"
+        assert p6c_near(app.hud.lat_draft, 29.6944126, 1.0e-9)
+        assert p6c_near(app.hud.lon_draft, -95.9010141, 1.0e-9)
+        assert app.hud.loc_status == sky.app.LOCATE_OK_TEXT
+        assert app.hud.loc_status == "Network location · city-level"
+        assert app.hud.loc_status_ok
+        assert after.when_text == "2026-06-21 13:00 CDT"
+        assert after.jd_text == sky.model.jd_label(sky.app.DEFAULT_JD)
+        assert sky.hud.preset_index(app.state.observer) is .None
+        // Drafts now reflect the located observer; APPLY keeps LMT semantics.
+        let app2 = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), sky.data.load_assets("../data/assets")?, 1280.0, 880.0)
+        app2.cfg = sky.app.DataConfig { store_dir: "".clone(), fixtures_dir: .None, allow_network: false }
+        p6c_send(mut app2, sky.hud.Msg.SetPreset(1u64))
+        assert app2.state.observer.zone == "Europe/London"
+        p6c_send(mut app2, sky.hud.Msg.ApplyObserver)
+        assert app2.state.observer.name == "Custom" && app2.state.observer.zone == ""
+        match sky.data.zone_clock(app2.state.time.jd, app2.state.observer.zone.clone()) {
+            .Some(_) => assert false,
+            .None => assert true
+        }
+    }
+}
+
+test "p6c state glue: matched preset fixture keeps preset name/zone" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let td = std.r#test.TempDir.with_prefix("p6cloc")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path().clone(), "london_fixture.json".clone())
+        let body = "{\"success\":true,\"latitude\":51.5075,\"longitude\":-0.1279,\"city\":\"Paddington\",\"region\":\"England\",\"country\":\"United Kingdom\",\"timezone\":{\"id\":\"Europe/London\"}}"
+        let _ = std.sys.Fs.write(path.clone(), std.bytes.of_str(body.clone()))?
+        let app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
+        app.hud_on = true
+        app.cfg = sky.app.DataConfig { store_dir: td.path().clone(), fixtures_dir: .None, allow_network: false }
+        app.ip_loc_fixture = .Some(path.clone())
+        sky.app.refresh_clock(mut app)
+        p6c_send(mut app, sky.hud.Msg.SetPreset(3u64))
+        p6c_send(mut app, sky.hud.Msg.UseMyLocation)
+        assert app.state.observer.name == "London"
+        assert app.state.observer.zone == "Europe/London"
+        assert p6c_near(app.state.observer.lat_deg, 51.5074, 1.0e-9)
+        assert p6c_near(app.state.observer.lon_deg, -0.1278, 1.0e-9)
+        assert app.hud.loc_status == sky.app.LOCATE_OK_TEXT && app.hud.loc_status_ok
+        match sky.hud.preset_index(app.state.observer) {
+            .Some(i) => assert i == 1u64,
+            .None => assert false
+        }
+        p6c_send(mut app, sky.hud.Msg.ApplyObserver)
+        assert app.state.observer.zone == ""
+    }
+}
+
+test "p6c locate offline, provider failure, unreadable fixture and error copy" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let cfg_off = sky.app.DataConfig { store_dir: "".clone(), fixtures_dir: .None, allow_network: false }
+        let app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets.clone(), 1280.0, 880.0)
+        app.hud_on = true
+        app.cfg = cfg_off.clone()
+        app.ip_loc_fixture = .None
+        sky.app.refresh_clock(mut app)
+        p6c_send(mut app, sky.hud.Msg.SetPreset(3u64))
+        p6c_send(mut app, sky.hud.Msg.UseMyLocation)
+        assert app.state.observer.name == "Tokyo" && app.state.observer.zone == "Asia/Tokyo"
+        assert app.hud.loc_status == sky.app.LOCATE_OFFLINE_TEXT
+        assert app.hud.loc_status == "network location: offline — pick a city, or use PICK ON MAP"
+        assert !app.hud.loc_status_ok
+
+        // Provider ok=false fixture body: warn copy with message, observer kept.
+        let td = std.r#test.TempDir.with_prefix("p6cfail")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let fail_path = std.path.join(td.path().clone(), "fail.json".clone())
+        let _ = std.sys.Fs.write(fail_path.clone(), std.bytes.of_str("{\"success\":false,\"message\":\"Reserved range\"}".clone()))?
+        let app2 = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets.clone(), 1280.0, 880.0)
+        app2.hud_on = true
+        app2.cfg = cfg_off.clone()
+        app2.ip_loc_fixture = .Some(fail_path.clone())
+        sky.app.refresh_clock(mut app2)
+        p6c_send(mut app2, sky.hud.Msg.SetPreset(3u64))
+        p6c_send(mut app2, sky.hud.Msg.UseMyLocation)
+        assert app2.state.observer.name == "Tokyo" && app2.state.observer.zone == "Asia/Tokyo"
+        assert app2.hud.loc_status == "network location: Reserved range — try again, or pick a city"
+        assert !app2.hud.loc_status_ok
+
+        // Unreadable fixture path and malformed fixture body both warn, never panic.
+        let app3 = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets.clone(), 1280.0, 880.0)
+        app3.hud_on = true
+        app3.cfg = cfg_off.clone()
+        app3.ip_loc_fixture = .Some(std.path.join(td.path().clone(), "missing.json".clone()))
+        sky.app.refresh_clock(mut app3)
+        p6c_send(mut app3, sky.hud.Msg.UseMyLocation)
+        assert app3.hud.loc_status == "network location: fixture unreadable — pick a city, or use PICK ON MAP"
+        assert !app3.hud.loc_status_ok
+        let bad_path = std.path.join(td.path().clone(), "bad.json".clone())
+        let _ = std.sys.Fs.write(bad_path.clone(), std.bytes.of_str("not json".clone()))?
+        let app4 = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
+        app4.hud_on = true
+        app4.cfg = cfg_off
+        app4.ip_loc_fixture = .Some(bad_path.clone())
+        sky.app.refresh_clock(mut app4)
+        p6c_send(mut app4, sky.hud.Msg.UseMyLocation)
+        assert app4.hud.loc_status == sky.app.LOCATE_FAIL_TEXT
+        assert app4.hud.loc_status == "network location: could not determine a position — try again, or pick a city"
+        assert !app4.hud.loc_status_ok
+
+        assert sky.app.locate_error_text(geocode.Error.Transport) == "network location: could not reach the locator — check network, or pick a city"
+        assert sky.app.locate_error_text(geocode.Error.HttpStatus { status: 429u32 }) == "network location: locator answered HTTP 429 — try again, or pick a city"
+        assert sky.app.locate_error_text(geocode.Error.Malformed) == sky.app.LOCATE_FAIL_TEXT
+        assert sky.app.locate_error_text(geocode.Error.Empty) == sky.app.LOCATE_FAIL_TEXT
+    }
+}
+
+// ---------------------------------------------------------------- QA + capture
+
+test "p6c qa_locate script verbs parse, execute 18/18 with fixture and wire UI source" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let text = std.sys.Fs.read_text("../tests/fixtures/phase6/qa_locate.script")?
+        let script = sky.app.parse_script(text)
+        assert script.errors.len() == 0u64
+        assert script.steps.len() == 20u64
+        let has_loc = sky.app.parse_script("msg locate\nexpect zone America/Chicago\nexpect loc_status Network location · city-level\nexpect loc_ok on".clone())
+        assert has_loc.errors.len() == 0u64 && has_loc.steps.len() == 4u64
+        let bad = sky.app.parse_script("msg locate extra\nexpect loc_ok maybe\nexpect zone\n".clone())
+        assert bad.errors.len() == 2u64
+        let assets = sky.data.load_assets("../data/assets")?
+        let app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
+        app.hud_on = true
+        app.cfg = sky.app.DataConfig { store_dir: "".clone(), fixtures_dir: .None, allow_network: false }
+        app.ip_loc_fixture = .Some("../plasma/geocode/tests/fixtures/ip_locate_sample.json".clone())
+        sky.app.refresh_clock(mut app)
+        let qs = sky.app.qa_new(app)
+        for step in script.steps {
+            let line = step.line
+            match sky.app.qa_apply(mut qs, step) {
+                .Capture { path } => {
+                    assert path == "tests/fixtures/phase6/located.png"
+                    sky.app.qa_record_capture(mut qs, line, path, true)
+                }
+                .Done => ()
+            }
+        }
+        assert qs.passed == 18u64 && qs.failed == 0u64
+        // Source wiring: button sends UseMyLocation; draw shows the copy; QA verb
+        // routes through the same message; SKY_IPLOC_FIXTURE read in prepare_app.
+        let draw = std.sys.Fs.read_text("../packages/sky.hud/src/draw.blood")?
+        assert draw.contains("USE MY LOCATION")
+        assert draw.contains("Msg.UseMyLocation")
+        assert draw.contains("locstatus")
+        let state_src = std.sys.Fs.read_text("../packages/sky.app/src/state.blood")?
+        assert state_src.contains(".UseMyLocation => locate_app(mut app)")
+        assert state_src.contains("pub fn located_observer")
+        assert state_src.contains("pub fn apply_ip_location")
+        let main_src = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert main_src.contains("SKY_IPLOC_FIXTURE")
+        assert main_src.contains("refresh_clock(mut app)")
+        let hud_src = std.sys.Fs.read_text("../packages/sky.hud/src/sky.hud.blood")?
+        assert hud_src.contains("pub fn local_stamp")
+        assert hud_src.contains("pub fn lmt_stamp")
+        assert hud_src.contains("UseMyLocation")
+        // Click routing unchanged: apply_sky_click still opens cards on labels and
+        // looks at bodies/stars; the locate handler only lives on its own arm.
+        assert state_src.contains("pub fn apply_sky_click")
+        assert state_src.contains("if hit.kind is .Label")
+        assert state_src.contains("open_card(mut app, name)")
+    }
+}
+
+test "p6c committed located capture + phase6 NOTES hashes and untouched sky captures" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let bytes = std.sys.Fs.read("../tests/fixtures/phase6/located.png")?
+        let img = png.decode(bytes.view_of())?
+        assert img.w == 1280u64 && img.h == 880u64 && img.rgba.len() == 1280u64 * 880u64 * 4u64
+        let sha = p6c_sha(bytes.view_of())
+        assert sha == "f3f67f1db0a78cb654fc3eb2a411bafa76fe03f1541377a70a05ef3e8f514cb9"
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase6/NOTES.md")?
+        assert notes.contains(sha)
+        assert notes.contains("located.png")
+        assert notes.contains("SKY_IPLOC_FIXTURE=plasma/geocode/tests/fixtures/ip_locate_sample.json")
+        assert notes.contains("QA_SCRIPT=tests/fixtures/phase6/qa_locate.script")
+        let qa_sha = p6c_sha(std.sys.Fs.read("../tests/fixtures/phase6/qa_locate.script")?.view_of())
+        assert notes.contains(qa_sha)
+        let fixture_sha = p6c_sha(std.sys.Fs.read("../tests/fixtures/phase6/local_stamp_cases.json")?.view_of())
+        assert notes.contains(fixture_sha)
+        // Phase-2/3 sky-only captures unchanged (no HUD => no clock/locate impact).
+        assert p6c_sha(std.sys.Fs.read("../tests/fixtures/phase2/chicago_day.png")?.view_of()).starts_with("1b5486d4")
+        assert p6c_sha(std.sys.Fs.read("../tests/fixtures/phase2/chicago_night.png")?.view_of()).starts_with("901518e8")
+        assert p6c_sha(std.sys.Fs.read("../tests/fixtures/phase3/chicago_osm_horizon.png")?.view_of()).starts_with("67072f32")
+        // Regenerated HUD/matrix captures recorded in phase4 NOTES.
+        let p4notes = std.sys.Fs.read_text("../tests/fixtures/phase4/NOTES.md")?
+        let hud = std.sys.Fs.read("../tests/fixtures/phase4/hud_day.png")?
+        let night = std.sys.Fs.read("../tests/fixtures/phase4/hud_night.png")?
+        let dsha = p6c_sha(hud.view_of())
+        let nsha = p6c_sha(night.view_of())
+        assert dsha == "6575a8396c8fe31557332a309a99d53ff6b759bb70d71150a4d7a049375f35af"
+        assert nsha == "a4eb5a58c8634f2420224d1d751651c5a9a624bf202583f8aa63c5f75f236b02"
+        assert p4notes.contains(dsha) && p4notes.contains(nsha)
+    }
+}

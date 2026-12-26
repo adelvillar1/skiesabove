@@ -12,7 +12,11 @@ lives in `sky.app`.
 - `src/sky.hud.blood` — formatting helpers (`fixed`, `coord_component_text`,
   `observer_coord_text`, `preset_index`, `facing_text`, …), HUD readout and
   eclipse search, gauge planning, label fade/declutter, the `HudUi`/`Msg`
-  message enum (HUD messages + Phase-5 picker messages).
+  message enum (HUD messages + Phase-5 picker messages + Phase-6c
+  `Msg.UseMyLocation`), local civil clock (`LocalClock`, `normalize_abbr`,
+  `local_stamp_from_offset`, `lmt_stamp`, `local_stamp`; `readout` takes
+  `Option<LocalClock>` and returns the local `when_text` with `JD … UTC` kept
+  as `jd_text`).
 - `src/draw.blood` — `HudData { ui, model, readout, status_osm, status_horizon,
   horizon_real, drag_target, picker, picker_ready }` and `draw_hud` (zstack +
   `Box.pad` absolute placement). When `picker.open`, draws the picker modal at
@@ -97,6 +101,9 @@ lives in `sky.app`.
   observer (name from pending or `picked location`, timezone empty → LMT
   readout) via `sky.app.apply_observer`, seeding the observer drafts and
   reloading ON data layers. CANCEL/Esc discard pending and keep the observer.
+  With the Phase-6c local clock the empty zone shows LMT (`YYYY-MM-DD HH:MM
+  LMT`); preset/`USE MY LOCATION` observers keep their zone and show the zone
+  abbreviation.
 
 ## Modal drawing details
 
@@ -151,8 +158,48 @@ lives in `sky.app`.
   and `PanKey` while `card.open` (same gate as the picker), and the overlay
   declares `blocks_input`.
 
+## Local civil clock + `USE MY LOCATION` (Phase 6c)
+
+- **Pure clock formatting (`src/sky.hud.blood`).** `LocalClock { offset_min:
+  i64, abbr: str }` is the looked-up zone offset + abbreviation; the package
+  stays pure (no `needs`). `local_stamp_from_offset(jd, offset_min, abbr)`
+  computes wall-clock parts from `jd` (seconds rounded like web `jdToMs`,
+  minute floor, expiry at year boundaries via `civil_from_days`) and renders
+  `YYYY-MM-DD HH:MM <abbr>`; `lmt_stamp(jd, lon_deg)` renders
+  `ms + Math.round(lon*4) min` as `YYYY-MM-DD HH:MM LMT` (JS `Math.round`
+  semantics = `floor(x + 0.5)`); `local_stamp(jd, zone, lon, clock)` picks the
+  zone stamp only when `zone` is non-empty and `clock` is `.Some`, otherwise
+  LMT. `normalize_abbr` mirrors the web `tzAbbr` normalization (`GMT`→`UTC`,
+  `GMT+1`→`UTC+1`, numeric `+1245`→`UTC+12:45`, `+0900`→`UTC+9`, `-0330`→
+  `UTC-3:30`, empty→`local`; letter abbreviations unchanged). `SkyReadout`
+  `readout(state, constellation_count, clock)` now sets `when_text` from
+  `local_stamp` (dock primary line + Sky-state stamp); `jd_text` remains
+  `JD … UTC`.
+- **Observer panel.** `HudUi.loc_status` / `loc_status_ok` carry the status
+  line (empty until a click; ok gold style for success, warn `c_warn` for
+  failures). The actions row is `APPLY` + `USE MY LOCATION`
+  (`Msg.UseMyLocation`), with `PICK ON MAP` on the following row (web order;
+  legacy `map picker arrives in Phase 5` caption still shown when
+  `picker_ready == false`). The status line renders as a wrapped text box
+  under the buttons only when non-empty.
+- **Locale truth / fixture.** `tests/fixtures/phase6/local_stamp_cases.json`
+  (Node `Intl`, `scripts/gen_time_fixtures.mjs`) supplies 168 zone cases + 50
+  LMT cases. Offsets and wall clocks match Intl 168/168; when JS Intl's en-US
+  short name differs from the macOS system `%Z` abbreviation (e.g. `GMT+1` vs
+  `BST`, `GMT+9` vs `JST`) the tests keep the real tz abbreviation at the
+  same offset and record the divergences in
+  `tests/fixtures/phase6/NOTES.md` / `tests/p6c_clock_locate_tests.blood`.
+- **Evidence:** `tests/fixtures/phase6/qa_locate.script` (18/18 with
+  `SKY_IPLOC_FIXTURE`) and `located.png`; all HUD/matrix captures were
+  regenerated and their NOTES hashes updated.
+
 ## Related tests / evidence
 
+- `tests/p6c_clock_locate_tests.blood` — Intl fixture parity (offsets, wall
+  clock, 50 match / 118 abbreviation divergences), LMT math, abbreviation
+  normalization, DST boundary zone lookups, locate parser/observer selection,
+  state glue (fixture/offline/matched preset), QA verbs and source wiring,
+  committed `located.png`/NOTES hashes.
 - `tests/p6b_cards_tests.blood` — card catalogue/copy (Orion/Andromeda/Boötes
   incl. unicode), asset/NOTES provenance, imaging WebP decode dims, fit math,
   open/close state + modal gate, label-click routing, QA card verbs, source
@@ -163,9 +210,9 @@ lives in `sky.app`.
   reference, pan/zoom anchor invariants, search fixture + cache-only path,
   saved places TempDir round-trip, modal gate, offline copy, QA verbs, capture
   + NOTES hash.
-- `sky.app.selftest.blood` — picker + card checks embedded in the 73-check
-  selftest (`SKY_QA=selftest`).
+- `sky.app.selftest.blood` — picker + card + clock/locate checks embedded in
+  the 78-check selftest (`SKY_QA=selftest`).
 - `tests/fixtures/phase5/` — synthetic tiles, `qa_picker.script`,
   `picker_open.png`, `NOTES.md`.
 - `tests/fixtures/phase6/` — `qa_card.script`, `constellation_card.png`,
-  `NOTES.md`.
+  `qa_locate.script`, `located.png`, `local_stamp_cases.json`, `NOTES.md`.

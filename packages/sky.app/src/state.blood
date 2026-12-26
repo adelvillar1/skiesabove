@@ -90,7 +90,17 @@ pub struct AppState {
     /// Card image keys queued for release on the next window flush.
     pub card_release: Vec<str>,
     /// Root of the constellation card art (`data/art`, with `cards/<slug>.card.webp`).
-    pub art_dir: str
+    pub art_dir: str,
+    /// Phase 6c IP-location fixture path from `SKY_IPLOC_FIXTURE` (when set,
+    /// USE MY LOCATION parses the recorded body with no network).
+    pub ip_loc_fixture: Option<str>,
+    /// Cached local-clock lookup for the current observer zone / instant
+    /// (refreshed by `refresh_clock`; at most one `/bin/date` spawn per new
+    /// `(zone, epoch second)`).
+    pub clock_zone: str,
+    pub clock_jd_sec: i64,
+    pub clock_value: Option<sky.hud.LocalClock>,
+    pub clock_valid: bool
 }
 
 /// Runtime data configuration (store/cache root, optional fixtures dir, and
@@ -140,7 +150,12 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         card: sky.hud.CardState.closed(),
         card_images: imaging.ImageStore.new(),
         card_release: Vec.new<str>(),
-        art_dir: "data/art".clone()
+        art_dir: "data/art".clone(),
+        ip_loc_fixture: .None,
+        clock_zone: "".clone(),
+        clock_jd_sec: 0i64,
+        clock_value: .None,
+        clock_valid: false
     }
 }
 
@@ -373,6 +388,184 @@ pub fn frame_data(s: AppState) -> FrameData {
         _ => ()
     }
     FrameData { osm: osm_opt, horizon: horizon_opt }
+}
+
+/// Phase-6c USE MY LOCATION copy: honest IP network fix (city-level, not GPS).
+pub const LOCATE_OK_TEXT: str = "Network location · city-level"
+/// Failure copy when the browser/web `GEO_REASONS` position error applies.
+pub const LOCATE_FAIL_TEXT: str = "network location: could not determine a position — try again, or pick a city"
+/// Failure copy when network transport is denied (offline / fixture QA).
+pub const LOCATE_OFFLINE_TEXT: str = "network location: offline — pick a city, or use PICK ON MAP"
+
+/// Refresh the cached local-clock lookup for the current observer zone and
+/// instant (`sky.data.zone_clock` -> `sky.hud.LocalClock`). Cache keyed by
+/// `(zone, epoch second)` so redraws and ticks within one second never spawn
+/// `/bin/date` again; a zone-less observer stores `.None` (LMT path). Called
+/// from `on_msg` (all message paths) and `prepare_app`.
+pub fn refresh_clock(mut app: AppState) needs { std.sys.Fs, std.sys.Process } {
+    let jd = app.state.time.jd
+    let sec = std.f64.round((jd - 2440587.5) * 86400.0).to_i64()
+    let zone = app.state.observer.zone.clone()
+    if app.clock_valid && app.clock_jd_sec == sec && app.clock_zone == zone {
+        return
+    }
+    let val: Option<sky.hud.LocalClock> = if zone.len() > 0u64 {
+        match sky.data.zone_clock(jd, zone.clone()) {
+            .Some(c) => .Some(sky.hud.LocalClock { offset_min: c.0, abbr: c.1.clone() }),
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    app.clock_zone = zone
+    app.clock_jd_sec = sec
+    app.clock_value = val
+    app.clock_valid = true
+}
+
+/// Located place name from provider fields: `City, Region` when both exist,
+/// else city, region, country, or `Located`.
+pub fn located_name(city: str, region_name: str, country: str) -> str {
+    let c = std.text.trim(city)
+    let r = std.text.trim(region_name)
+    let co = std.text.trim(country)
+    if c.len() > 0u64 {
+        if r.len() > 0u64 {
+            return "${c}, ${r}"
+        }
+        return c.clone()
+    }
+    if r.len() > 0u64 { return r.clone() }
+    if co.len() > 0u64 { return co.clone() }
+    "Located".clone()
+}
+
+/// Pure observer result for a successful IP location: if the coordinates lie
+/// within 0.02° of one of the ten presets (web `presetFor` tolerance), that
+/// preset is kept (name, zone and coordinates); otherwise the observer takes
+/// the located name, coordinates, and provider zone (falling back to the
+/// device zone when the provider omitted `timezone.id`, else no zone -> LMT).
+/// `.None` for `ok == false`.
+pub fn located_observer(loc: geocode.IpLocation, device_zone: Option<str>) -> Option<sky.model.Observer> {
+    if !loc.ok { return .None }
+    let ps = sky.model.presets()
+    for p in ps {
+        if std.f64.abs(p.lat_deg - loc.lat_deg) < 0.02 && std.f64.abs(p.lon_deg - loc.lon_deg) < 0.02 {
+            return .Some(p.clone())
+        }
+    }
+    let name = located_name(loc.city.clone(), loc.region_name.clone(), loc.country.clone())
+    let zone = if loc.zone.len() > 0u64 {
+        loc.zone.clone()
+    } else {
+        match device_zone {
+            .Some(z) if z.len() > 0u64 => z.clone(),
+            _ => "".clone()
+        }
+    }
+    .Some(sky.model.Observer { name: name, lat_deg: loc.lat_deg, lon_deg: loc.lon_deg, zone: zone })
+}
+
+/// Warn copy for an IP-location request failure. Transport/HTTP variants say
+/// what failed; body failures use the adapted web `GEO_REASONS[2]` copy.
+pub fn locate_error_text(e: geocode.Error) -> str {
+    match e {
+        .Transport => "network location: could not reach the locator — check network, or pick a city".clone(),
+        .HttpStatus { status } => "network location: locator answered HTTP ${status} — try again, or pick a city".clone(),
+        _ => LOCATE_FAIL_TEXT.clone()
+    }
+}
+
+/// Apply a parsed IP location to the observer and Observer panel status:
+/// success sets the observer (via `apply_observer`, seeding drafts and
+/// reloading ON layers), selects the matched preset or the located name, and
+/// stores the ok copy; provider `ok == false` sets a warn copy with the
+/// provider message and leaves the observer unchanged.
+pub fn apply_ip_location(mut app: AppState, loc: geocode.IpLocation, device_zone: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !loc.ok {
+        let detail = match loc.message.clone() {
+            .Some(m) if m.len() > 0u64 => m,
+            _ => "could not determine a position".clone()
+        }
+        app.hud.loc_status = "network location: ${detail} — try again, or pick a city"
+        app.hud.loc_status_ok = false
+        return
+    }
+    match located_observer(loc.clone(), device_zone) {
+        .Some(obs) => {
+            apply_observer(mut app, obs)
+            app.hud.loc_status = LOCATE_OK_TEXT.clone()
+            app.hud.loc_status_ok = true
+        }
+        .None => {
+            app.hud.loc_status = LOCATE_FAIL_TEXT.clone()
+            app.hud.loc_status_ok = false
+        }
+    }
+}
+
+/// USE MY LOCATION click handler (never runs at boot). Source order:
+/// 1. `SKY_IPLOC_FIXTURE` path (`app.ip_loc_fixture`): read the recorded body
+///    and parse it with Plasma `geocode.parse_ip_locate` — no network.
+/// 2. offline (`cfg.allow_network == false`, e.g. `SKY_OFFLINE=1` / fixture QA
+///    env): set the offline warn copy without any transport.
+/// 3. otherwise one blocking `geocode.ip_locate()` (`net.get` to ipwho.is,
+///    identifying UA, 15 s timeout); typed errors set warn copy.
+/// Provider `timezone.id` is used when present; the device zone via Plasma
+/// `tz.device_zone` is consulted only when the provider omits it. Blocking
+/// single request on the UI thread (same policy as picker search/reverse).
+pub fn locate_app(mut app: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    match app.ip_loc_fixture.clone() {
+        .Some(path) => {
+            let text_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(path.clone())?)
+            } catch {
+                _ => .None
+            }
+            let .Some(text) = text_opt else {
+                app.hud.loc_status = "network location: fixture unreadable — pick a city, or use PICK ON MAP".clone()
+                app.hud.loc_status_ok = false
+                return
+            }
+            let r = try geocode.parse_ip_locate(text.clone())
+            match r {
+                .Ok(loc) => {
+                    let dz: Option<str> = if loc.ok && loc.zone.len() == 0u64 {
+                        sky.data.device_zone()
+                    } else {
+                        .None
+                    }
+                    apply_ip_location(mut app, loc, dz)
+                }
+                .Err(_) => {
+                    app.hud.loc_status = LOCATE_FAIL_TEXT.clone()
+                    app.hud.loc_status_ok = false
+                }
+            }
+        }
+        .None => {
+            if !app.cfg.allow_network {
+                app.hud.loc_status = LOCATE_OFFLINE_TEXT.clone()
+                app.hud.loc_status_ok = false
+                return
+            }
+            let r = try geocode.ip_locate()
+            match r {
+                .Ok(loc) => {
+                    let dz: Option<str> = if loc.ok && loc.zone.len() == 0u64 {
+                        sky.data.device_zone()
+                    } else {
+                        .None
+                    }
+                    apply_ip_location(mut app, loc, dz)
+                }
+                .Err(e) => {
+                    app.hud.loc_status = locate_error_text(e)
+                    app.hud.loc_status_ok = false
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- HUD update / interactions
@@ -960,8 +1153,10 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
                 lon_deg: app.hud.lon_draft,
                 zone: "".clone()
             }
+            app.hud.loc_status = "".clone()
             apply_observer(mut app, obs)
         }
+        .UseMyLocation => locate_app(mut app)
         .TogglePlaying => reduce_state(mut app, sky.model.Action.TogglePlaying)
         .Now => apply_now(mut app, now_unix_ms())
         .SetSpeed(s) => reduce_state(mut app, sky.model.Action.SetSpeed(s))
@@ -1110,4 +1305,5 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             apply_tick(mut app, now)
         }
     }
+    refresh_clock(mut app)
 }
