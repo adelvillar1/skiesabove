@@ -589,24 +589,27 @@ pub fn ground_pump(
     let light = ground_lighting(render_sun_alt_deg, coverage)
     let cam = camera_for_view(view)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
-    let fog = gpu3d.Fog.new(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
-    let sfog = gpu3d.Fog.new(light.fog_colour, STRUCT_FOG_NEAR_M, STRUCT_FOG_FAR_M)
+    // Web parity: aerial fade (35..520 m) only on OSM buildings and roads
+    // (`applyAerialFade`, pre-light order in v0.5.0); the ground disc, ridges
+    // and illustrative trees/blocks carry no fog.
+    let fog = gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
     let hfog = gpu3d.Fog.new(light.fog_colour, HORIZON_FOG_NEAR_M, HORIZON_FOG_FAR_M)
+    let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
     let tints = osm_tints_linear()
     let foliage = foliage_linear()
     let blockc = block_linear()
-    // Ground-light calibration: the ground palette already carries the full
-    // day-phase darkening, so the disc is lit by a near-neutral fill (keeps
-    // night/dusk terrain readable like the palette) plus a warm sun term that
-    // adds the day-phase warmth/shading without double-darkening.
-    let ground_amb: [f32; 3] = [0.55, 0.58, 0.62]
-    let ground_sun: [f32; 3] = [light.sun_color[0] * 0.45, light.sun_color[1] * 0.45, light.sun_color[2] * 0.45]
+    // The ground disc is drawn "unlit" at ambient [1,1,1]: `ground_tint` is
+    // the palette divided by the texture's linear mean, so the textured disc
+    // averages `GroundSpec.ground_rgb` like the legacy micro3d fill instead of
+    // double-darkening the already day-phased palette.
+    let ground_amb: [f32; 3] = [1.0, 1.0, 1.0]
+    let zero: [f32; 3] = [0.0, 0.0, 0.0]
 
     let w0 = std.perf.now_ns()
     let tris = 0u64
     let ok = try {
         rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
-        // 1. Ground disc: lit textured mesh tinted by the ground palette.
+        // 1. Ground disc: unlit textured mesh tinted to the ground palette.
         match g.ground_mesh {
             .Some(m) => match g.ground_tex {
                 .Some(tex) => {
@@ -614,7 +617,7 @@ pub fn ground_pump(
                     o.albedo = .Some(tex)
                     o.tint = light.ground_tint
                     o.sun_dir = sun_dir
-                    o.sun_color = ground_sun
+                    o.sun_color = zero
                     o.ambient = ground_amb
                     o.cull_back = false
                     o.depth_test = true
@@ -632,8 +635,8 @@ pub fn ground_pump(
                     .Some(tex) => {
                         let o = gpu3d.MeshOpts.default()
                         o.albedo = .Some(tex)
-                        o.sun_color = [0.0, 0.0, 0.0]
-                        o.ambient = [1.0, 1.0, 1.0]
+                        o.sun_color = zero
+                        o.ambient = ground_amb
                         o.cull_back = false
                         rt.draw_mesh(m, cam, o)?
                         tris += g.ridge_tris / 2u64
@@ -647,8 +650,8 @@ pub fn ground_pump(
                     .Some(tex) => {
                         let o = gpu3d.MeshOpts.default()
                         o.albedo = .Some(tex)
-                        o.sun_color = [0.0, 0.0, 0.0]
-                        o.ambient = [1.0, 1.0, 1.0]
+                        o.sun_color = zero
+                        o.ambient = ground_amb
                         o.cull_back = false
                         rt.draw_mesh(m, cam, o)?
                         tris += g.ridge_tris - g.ridge_tris / 2u64
@@ -657,7 +660,8 @@ pub fn ground_pump(
                 }
                 .None => ()
             }
-            // 3. Illustrative trees and blocks (lit, aerial-faded).
+            // 3. Illustrative trees and blocks: lit by the three-light rig
+            // (sun + ambient + hemisphere); no aerial fade (web parity).
             match g.trees_mesh {
                 .Some(m) => {
                     let o = gpu3d.MeshOpts.default()
@@ -665,7 +669,7 @@ pub fn ground_pump(
                     o.sun_dir = sun_dir
                     o.sun_color = light.sun_color
                     o.ambient = light.ambient
-                    o.fog = .Some(sfog)
+                    o.hemi = .Some(hemi)
                     o.cull_back = false
                     rt.draw_mesh(m, cam, o)?
                     tris += g.tree_tris
@@ -679,7 +683,7 @@ pub fn ground_pump(
                     o.sun_dir = sun_dir
                     o.sun_color = light.sun_color
                     o.ambient = light.ambient
-                    o.fog = .Some(sfog)
+                    o.hemi = .Some(hemi)
                     o.cull_back = false
                     rt.draw_mesh(m, cam, o)?
                     tris += g.block_tris
@@ -687,7 +691,8 @@ pub fn ground_pump(
                 .None => ()
             }
         }
-        // 4. OSM roads + buildings (facade albedo, window-lights emissive).
+        // 4. OSM roads + buildings (facade albedo, window-lights emissive,
+        // pre-light aerial fade per web `applyAerialFade`).
         if osm_on {
             match g.roads_mesh {
                 .Some(m) => {
@@ -696,6 +701,7 @@ pub fn ground_pump(
                     o.sun_dir = sun_dir
                     o.sun_color = light.sun_color
                     o.ambient = light.ambient
+                    o.hemi = .Some(hemi)
                     o.fog = .Some(fog)
                     o.cull_back = false
                     rt.draw_mesh(m, cam, o)?
@@ -717,6 +723,7 @@ pub fn ground_pump(
                             o.sun_dir = sun_dir
                             o.sun_color = light.sun_color
                             o.ambient = light.ambient
+                            o.hemi = .Some(hemi)
                             o.fog = .Some(fog)
                             o.cull_back = false
                             rt.draw_mesh(part.mesh, cam, o)?
@@ -735,8 +742,8 @@ pub fn ground_pump(
                     .Some(tex) => {
                         let o = gpu3d.MeshOpts.default()
                         o.albedo = .Some(tex)
-                        o.sun_color = [0.0, 0.0, 0.0]
-                        o.ambient = [1.0, 1.0, 1.0]
+                        o.sun_color = zero
+                        o.ambient = ground_amb
                         o.fog = .Some(hfog)
                         o.cull_back = false
                         rt.draw_mesh(m, cam, o)?

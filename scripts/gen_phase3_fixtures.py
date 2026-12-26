@@ -159,7 +159,10 @@ def overpass_body():
                 "building": "garage",
                 "name": "Synthetic Garage D",
             },
-            "geometry": closed_ring(41.8803, -87.6320, 0.00012, 0.00015),
+            # Small garage footprint 100 m north-west (11.7 x 8.9 m): the old
+            # 27 x 25 m shed at 305 m read as a pale featureless horizon slab
+            # under the web's 35..520 m fade (58% haze on a 3.5 m wall).
+            "geometry": closed_ring(41.8790, -87.6306, 0.00004, 0.00007),
         },
         {
             "type": "way",
@@ -187,10 +190,13 @@ def overpass_body():
                 "highway": "residential",
                 "name": "Synthetic North Road",
             },
+            # Runs north through the observer's block (x -33..+33 m, was
+            # 33..116 m west: only a 1-px wedge at the frame's left edge) so
+            # the default north-looking view shows the ribbon crossing the ground.
             "geometry": line([
-                (41.8775, -87.6312),
-                (41.8805, -87.6308),
-                (41.8840, -87.6302),
+                (41.8775, -87.6302),
+                (41.8805, -87.6299),
+                (41.8840, -87.6294),
             ]),
         },
         {
@@ -200,10 +206,12 @@ def overpass_body():
                 "highway": "tertiary",
                 "name": "Synthetic Cross Street",
             },
+            # ~36 m north of the eye (was 211 m: 8 m wide subtended 0.3 px in
+            # the default view, invisible without MSAA).
             "geometry": line([
-                (41.8800, -87.6340),
-                (41.8800, -87.6295),
-                (41.8800, -87.6220),
+                (41.87842, -87.6340),
+                (41.87842, -87.6295),
+                (41.87842, -87.6220),
             ]),
         },
     ]

@@ -888,3 +888,21 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   QA captures + NOTES), all affected HUD/matrix/view/solar/art captures
   regenerated with updated hashes in their NOTES; matrix 6/6 byte-identical;
   tests 158/158, selftest 92/92.
+
+### Wave 6b.1 — lighting / fog / road polish (on the same pass)
+
+- `pump_ground` unchanged in shape; it now hands the pass a `GroundLight`
+  calibrated to the web three-light rig (sun `#fff4e0`, ambient `#223044`,
+  hemisphere `#8fa9c8`/`#3a3a30`, `sky.gpu.SUN_GAIN = HEMI_GAIN = 1.83`),
+  ground/palette tints computed directly from `GroundSpec` (ground tint =
+  palette linear ÷ measured `ground_texture()` linear mean × 0.86; road tint =
+  legacy road display colour ÷ horizontal light) and an OSM-only pre-light
+  aerial fog (`gpu3d.Fog.new_pre_light`, 35..520 m) — ground disc, ridges and
+  trees/blocks draw with `fog = .None` (web parity). Trees/blocks/roads/
+  buildings use `gpu3d.Hemi` (gpu3d v0.5.0).
+- Evidence: `tests/fixtures/phase10/NOTES.md` (before → after pixel probes:
+  ground day/dusk/night means vs palette, road ribbons day/dusk/night, Tower
+  A face ratio 1.06 → 1.46, ridge gradient, garage fix). All 38 committed
+  PNGs regenerated honestly; new hashes in every NOTES; tests 159/159,
+  selftest 92/92, QA 50/50 + 16/16 + 18/18 + 18/18 + 60/60 + 54/54 + 34/34 +
+  24/24, matrix 6/6 byte-identical (`report.json` unchanged).

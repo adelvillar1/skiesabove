@@ -25,7 +25,9 @@ pub const GROUND_REPEAT: f64 = 90.0
 /// Azimuth samples per illustrative ridge ring in the GPU pass (web 720/600;
 /// 240 keeps the silhouette smooth at a modest triangle count).
 pub const RIDGE_AZ_GPU: u64 = 240
-/// OSM aerial fade distances in metres (web `FADE_NEAR` / `FADE_FAR`).
+/// OSM aerial fade distances in metres (web `FADE_NEAR` / `FADE_FAR`): applied
+/// to OSM buildings and roads only (web's ground, ridges and illustrative
+/// structures have no aerial fade).
 pub const FOG_NEAR_M: f32 = 35.0
 pub const FOG_FAR_M: f32 = 520.0
 /// DEM horizon haze (gentle: the curtain sits ~1250 m out).
@@ -44,20 +46,27 @@ pub const TILE_ROWS: u64 = 8
 pub const FACADE_REPEAT: f64 = 1.0 / (BAY_M * 8.0)
 /// Plane UV for the plain wall texel used by roofs (top-left texel = wall fill).
 pub const ROOF_UV: f32 = 0.001
-/// Calibration: the web ground texture is very dark (sRGB ~32..62, linear
-/// mean ~0.024); this gain normalises it so the textured ground averages the
-/// ground palette colour after lighting.
-pub const GROUND_ALBEDO_GAIN: f64 = 26.0
-/// Aerial haze for the illustrative trees/blocks (gentle: the web applies its
-/// 35..520 m OSM fade only to real structures; the full fade would erase all
-/// six far blocks into the horizon).
-pub const STRUCT_FOG_NEAR_M: f32 = 600.0
-pub const STRUCT_FOG_FAR_M: f32 = 3200.0
-/// Directional sun gain (linear light sum on a sun-facing surface ≈ 1.0).
-pub const SUN_GAIN: f64 = 0.70
-/// Night skyglow floor (linear RGB) and horizon-colour fill gain (ambient).
-pub const AMBIENT_FLOOR: [f64; 3] = [0.14, 0.17, 0.22]
-pub const AMBIENT_HZ_GAIN: f64 = 0.22
+/// Linear-light mean of `ground_texture()` (computed from its deterministic
+/// bytes; the web ground texture is dark 32..62 sRGB, mean ≈ 0.019–0.027
+/// linear). Dividing the ground palette by this mean makes the textured disc
+/// average `GroundSpec.ground_rgb` on screen, so the ground follows the same
+/// palette as the legacy micro3d fill at day, dusk and night.
+pub const GROUND_TEX_MEAN_LINEAR: [f64; 3] = [0.02515, 0.026633, 0.019693]
+/// Ground tint headroom: the web noise has ±50% linear peaks, so the mean is
+/// set to 93% of the palette (tint × 0.86) to keep the brightest patches under
+/// 255 (legacy flat fill had no peaks).
+pub const GROUND_TINT_GAIN: f64 = 0.86
+/// Sun gain: linear multiplier for the web `dirLight` (#fff4e0, intensity 2.4
+/// · (1 − cov·0.94) · clamp(dayAmt·1.6, 0, 1)). Three.js MeshStandardMaterial
+/// divides diffuse by π (2.4/π ≈ 0.764); this LDR sRGB8 pass has no ACES
+/// tonemap, so the exposure is calibrated so a sun-facing facade reads
+/// ≈ facade texture × 0.8–1.1 (2.4 × 0.764 ≈ 1.83 without clipping).
+pub const SUN_GAIN: f64 = 1.83
+/// Hemisphere ambient gain (web `hemiLight` #8fa9c8 sky / #3a3a30 ground,
+/// intensity 2.4 · dayAmt · dim ÷ π, same LDR exposure as `SUN_GAIN`).
+pub const HEMI_GAIN: f64 = 1.83
+/// Ambient fill gain (web `ambLight` #223044 × (0.10 + 0.38·(1 − dayAmt))).
+pub const AMBIENT_GAIN: f64 = 1.0
 
 /// Raw RGBA8 texture bytes (row-major, top-left origin) plus dimensions.
 pub struct TexRgba {
@@ -390,19 +399,29 @@ pub fn gradient_texture(low: sky.scene.Rgb, high: sky.scene.Rgb) -> TexRgba {
 
 // ---------------------------------------------------------------- lighting
 
-/// Day-phase lighting and tints for the ground pass, derived from the same
-/// `sky.scene.GroundSpec` palette the sky uses (no new colours):
-/// - `sun_color = srgb(0xfff4e0) * SUN_GAIN * clamp(day_amt*1.6,0,1) * (1 - cov*0.94)`
-/// - `ambient = AMBIENT_FLOOR + horizon_linear * AMBIENT_HZ_GAIN`
-/// - `fog_colour = horizon_linear` (aerial fade target; the horizon palette)
-/// - `ground_tint = ground_linear * GROUND_ALBEDO_GAIN`
-/// - `road_tint = (0.105k, 0.110k, 0.118k)` linear, `k = 0.12 + 0.88*day_amt*dim`
-/// - `emissive_strength = clamp((1 - day_amt)*1.5, 0, 1) * 0.55`
+/// Day-phase lighting and tints for the ground pass, calibrated to the web's
+/// three-light rig (`src/viewer.ts`: `dirLight` #fff4e0, `ambLight` #223044,
+/// `hemiLight` #8fa9c8 / #3a3a30) from the same `sky.scene.GroundSpec` palette
+/// the sky uses (no new colours):
+/// - `sun_color = srgb(#fff4e0) * SUN_GAIN * clamp(day_amt*1.6,0,1) * (1 - cov*0.94)`
+/// - `ambient = srgb(#223044) * AMBIENT_GAIN * (0.10 + 0.38*(1 - day_amt))`
+/// - `hemi_sky/ground = srgb(#8fa9c8) / srgb(#3a3a30) * HEMI_GAIN * day_amt * dim`
+/// - `fog_colour = horizon linear` (aerial fade target: the horizon palette)
+/// - `ground_tint = ground_linear / GROUND_TEX_MEAN_LINEAR * GROUND_TINT_GAIN`
+///   (the disc is drawn unlit at ambient 1, so it renders the `ground_rgb`
+///   palette directly like the legacy micro3d fill)
+/// - `road_tint` = the legacy road display ribbon (`0.105k, 0.110k, 0.118k`,
+///   `k = 0.12 + 0.88*day_amt*dim`) as linear, divided by the rig's horizontal
+///   light (ambient + sun·sin(alt) + hemi sky) so roads render that same dark
+///   ribbon at day, dusk and night
+/// - `emissive_strength = clamp((1 - day_amt)*1.5, 0, 1) * 0.55` (web)
 pub struct GroundLight {
     pub day_amt: f64
     pub dim: f64
     pub sun_color: [f32; 3]
     pub ambient: [f32; 3]
+    pub hemi_sky: [f32; 3]
+    pub hemi_ground: [f32; 3]
     pub fog_colour: [f32; 3]
     pub fog_colour_display: sky.scene.Rgb
     pub ground_tint: [f32; 3]
@@ -419,25 +438,37 @@ pub fn ground_lighting(render_sun_alt_deg: f64, coverage: f64) -> GroundLight {
     let sun_on = clamp(spec.day_amt * 1.6, 0.0, 1.0) * (1.0 - cov * 0.94)
     let warm = hex_linear("#fff4e0")
     let sun_k = SUN_GAIN * sun_on
-    let amb_r = AMBIENT_FLOOR[0] + hz[0] * AMBIENT_HZ_GAIN
-    let amb_g = AMBIENT_FLOOR[1] + hz[1] * AMBIENT_HZ_GAIN
-    let amb_b = AMBIENT_FLOOR[2] + hz[2] * AMBIENT_HZ_GAIN
+    let amb_c = hex_linear("#223044")
+    let amb_k = AMBIENT_GAIN * (0.10 + 0.38 * (1.0 - spec.day_amt))
+    let sky_c = hex_linear("#8fa9c8")
+    let gnd_c = hex_linear("#3a3a30")
+    let hemi_k = HEMI_GAIN * spec.day_amt * spec.dim
     let gl = display_linear(spec.ground_rgb)
     let k = 0.12 + 0.88 * spec.day_amt * spec.dim
     let lit = clamp((1.0 - spec.day_amt) * 1.5, 0.0, 1.0)
+    // Horizontal light on the rig (up-facing normal +Y): ambient + sun·sin(alt)
+    // + hemi sky. Road ribbons are level, so dividing the legacy road display
+    // colour's linear value by this light lands the ribbon on that palette.
+    let up_sin = clamp(std.f64.sin(render_sun_alt_deg * DEG), 0.0, 1.0)
+    let road_disp = [0.105 * k, 0.110 * k, 0.118 * k]
+    let road_tint_r = srgb_to_linear(road_disp[0]) / std.f64.max(amb_c[0] * amb_k + warm[0] * sun_k * up_sin + sky_c[0] * hemi_k, 1.0e-3)
+    let road_tint_g = srgb_to_linear(road_disp[1]) / std.f64.max(amb_c[1] * amb_k + warm[1] * sun_k * up_sin + sky_c[1] * hemi_k, 1.0e-3)
+    let road_tint_b = srgb_to_linear(road_disp[2]) / std.f64.max(amb_c[2] * amb_k + warm[2] * sun_k * up_sin + sky_c[2] * hemi_k, 1.0e-3)
     GroundLight {
         day_amt: spec.day_amt,
         dim: spec.dim,
         sun_color: [(warm[0] * sun_k).to_f32(), (warm[1] * sun_k).to_f32(), (warm[2] * sun_k).to_f32()],
-        ambient: [amb_r.to_f32(), amb_g.to_f32(), amb_b.to_f32()],
+        ambient: [(amb_c[0] * amb_k).to_f32(), (amb_c[1] * amb_k).to_f32(), (amb_c[2] * amb_k).to_f32()],
+        hemi_sky: [(sky_c[0] * hemi_k).to_f32(), (sky_c[1] * hemi_k).to_f32(), (sky_c[2] * hemi_k).to_f32()],
+        hemi_ground: [(gnd_c[0] * hemi_k).to_f32(), (gnd_c[1] * hemi_k).to_f32(), (gnd_c[2] * hemi_k).to_f32()],
         fog_colour: [hz[0].to_f32(), hz[1].to_f32(), hz[2].to_f32()],
         fog_colour_display: spec.horizon_rgb,
         ground_tint: [
-            (gl[0] * GROUND_ALBEDO_GAIN).to_f32(),
-            (gl[1] * GROUND_ALBEDO_GAIN).to_f32(),
-            (gl[2] * GROUND_ALBEDO_GAIN).to_f32()
+            (gl[0] / GROUND_TEX_MEAN_LINEAR[0] * GROUND_TINT_GAIN).to_f32(),
+            (gl[1] / GROUND_TEX_MEAN_LINEAR[1] * GROUND_TINT_GAIN).to_f32(),
+            (gl[2] / GROUND_TEX_MEAN_LINEAR[2] * GROUND_TINT_GAIN).to_f32()
         ],
-        road_tint: [(0.105 * k).to_f32(), (0.110 * k).to_f32(), (0.118 * k).to_f32()],
+        road_tint: [road_tint_r.to_f32(), road_tint_g.to_f32(), road_tint_b.to_f32()],
         emissive_strength: (lit * 0.55).to_f32(),
         lit: lit,
         ground_rgb: spec

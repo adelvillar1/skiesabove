@@ -99,46 +99,99 @@ test "facade and window-lights textures: grid, mullions, lit-window rules" {
     assert lit == 18u64
 }
 
-test "ground lighting: day/dusk/night sun, ambient, fog colour and emissive strength" {
+test "ground lighting: web three-light rig (sun, ambient, hemisphere), palette tints and road ribbon" {
     let day = sky.gpu.ground_lighting(71.49, 0.0)
-    assert gt_close(day.day_amt, 1.0, 1.0e-9)
-    // sun_color = #fff4e0 linear * SUN_GAIN * 1.0
-    let warm = sky.gpu.srgb_to_linear(1.0)
-    assert warm == 1.0
-    assert gt_close(day.sun_color[0].to_f64(), 0.70, 1.0e-4)
-    assert gt_close(day.sun_color[1].to_f64(), 0.70 * sky.gpu.srgb_to_linear(244.0 / 255.0), 1.0e-4)
-    assert gt_close(day.sun_color[2].to_f64(), 0.70 * sky.gpu.srgb_to_linear(224.0 / 255.0), 1.0e-4)
+    assert gt_close(day.day_amt, 1.0, 1.0e-9) && gt_close(day.dim, 1.0, 1.0e-9)
+    // sun_color = srgb(#fff4e0) linear * SUN_GAIN * 1.0
+    let warm = sky.gpu.hex_linear("#fff4e0")
+    assert gt_close(day.sun_color[0].to_f64(), sky.gpu.SUN_GAIN, 1.0e-3)
+    assert gt_close(day.sun_color[1].to_f64(), warm[1] * sky.gpu.SUN_GAIN, 1.0e-3)
+    assert gt_close(day.sun_color[2].to_f64(), warm[2] * sky.gpu.SUN_GAIN, 1.0e-3)
+    // ambient = srgb(#223044) linear * (0.10 + 0.38*(1 - day_amt))
+    let amb_c = sky.gpu.hex_linear("#223044")
+    assert gt_close(day.ambient[0].to_f64(), amb_c[0] * 0.10, 1.0e-4)
+    assert gt_close(day.ambient[2].to_f64(), amb_c[2] * 0.10, 1.0e-4)
+    // hemi sky/ground = #8fa9c8 / #3a3a30 linear * HEMI_GAIN * day_amt * dim
+    let sky_c = sky.gpu.hex_linear("#8fa9c8")
+    let gnd_c = sky.gpu.hex_linear("#3a3a30")
+    assert gt_close(day.hemi_sky[0].to_f64(), sky_c[0] * sky.gpu.HEMI_GAIN, 1.0e-4)
+    assert gt_close(day.hemi_ground[1].to_f64(), gnd_c[1] * sky.gpu.HEMI_GAIN, 1.0e-4)
     // fog colour = linear horizon palette (day 0.60,0.73,0.86).
     let hz = sky.scene.ground_spec(71.49, 0.0).horizon_rgb
     assert gt_close(day.fog_colour_display.r, hz.r, 1.0e-12)
     assert gt_close(day.fog_colour[0].to_f64(), sky.gpu.srgb_to_linear(hz.r), 1.0e-5)
     assert gt_close(day.fog_colour[2].to_f64(), sky.gpu.srgb_to_linear(hz.b), 1.0e-5)
-    // ambient = floor + horizon_linear * 0.22.
-    assert gt_close(day.ambient[0].to_f64(), 0.14 + sky.gpu.srgb_to_linear(hz.r) * 0.22, 1.0e-5)
     // day: window glow off.
     assert day.emissive_strength == 0.0
-    // night: no sun, ambient = floor, windows glow (lit*0.55 = 0.55).
+    // Calibration target: a sun-facing facade (sun alt 71.49 -> vertical wall
+    // NdotL <= cos(alt) = 0.317) reads facade texture x 0.8-1.1 in linear light,
+    // and a shadow face (NdotL = 0) is clearly darker (>= 1.4 luminance ratio).
+    let ndl_max = std.f64.cos(71.49 * sky.scene.DEG)
+    let lit_g = day.ambient[1].to_f64() + day.sun_color[1].to_f64() * ndl_max + (day.hemi_sky[1].to_f64() + day.hemi_ground[1].to_f64()) * 0.5
+    let shd_g = day.ambient[1].to_f64() + (day.hemi_sky[1].to_f64() + day.hemi_ground[1].to_f64()) * 0.5
+    assert lit_g > 0.8 && lit_g < 1.1
+    let lit_px = sky.gpu.srgb_to_linear(sky.gpu.linear_to_srgb(sky.gpu.srgb_to_linear(0x5fu32.to_f64() / 255.0) * lit_g))
+    let shd_px = sky.gpu.srgb_to_linear(sky.gpu.linear_to_srgb(sky.gpu.srgb_to_linear(0x5fu32.to_f64() / 255.0) * shd_g))
+    assert shd_px > 0.0 && lit_px / shd_px >= 1.4
+    // ground tint = ground palette linear / texture mean * headroom gain.
+    assert gt_close(day.ground_tint[0].to_f64(), sky.gpu.srgb_to_linear(day.ground_rgb.ground_rgb.r) / sky.gpu.GROUND_TEX_MEAN_LINEAR[0] * sky.gpu.GROUND_TINT_GAIN, 1.0e-3)
+    assert gt_close(day.ground_tint[2].to_f64(), sky.gpu.srgb_to_linear(day.ground_rgb.ground_rgb.b) / sky.gpu.GROUND_TEX_MEAN_LINEAR[2] * sky.gpu.GROUND_TINT_GAIN, 1.0e-3)
+    // road tint: the legacy road ribbon display colour (0.105k, 0.110k, 0.118k)
+    // as linear divided by the rig's horizontal light -> renders that ribbon.
+    let horiz_r = amb_c[0] * 0.10 + warm[0] * sky.gpu.SUN_GAIN * std.f64.sin(71.49 * sky.scene.DEG) + sky_c[0] * sky.gpu.HEMI_GAIN
+    assert gt_close(day.road_tint[0].to_f64() * horiz_r, sky.gpu.srgb_to_linear(0.105), 1.0e-4)
+    // night: no sun, no hemisphere, ambient = #223044 * 0.48, windows glow.
     let night = sky.gpu.ground_lighting(-71.49, 0.0)
     assert night.day_amt == 0.0
     assert night.sun_color[0] == 0.0 && night.sun_color[1] == 0.0 && night.sun_color[2] == 0.0
-    assert gt_close(night.ambient[0].to_f64(), 0.14, 1.0e-3) && gt_close(night.ambient[2].to_f64(), 0.22, 1.0e-3)
+    assert night.hemi_sky[0] == 0.0 && night.hemi_ground[2] == 0.0
+    assert gt_close(night.ambient[0].to_f64(), amb_c[0] * 0.48, 1.0e-4)
     assert gt_close(night.emissive_strength.to_f64(), 0.55, 1.0e-6)
-    // dusk (sun -4°): partial day, warm sun below horizon drives twilight fill,
-    // windows already glow (lit = clamp((1-day_amt)*1.5) = 1).
+    // dusk (sun -4°): day_amt 0.2, sun at 32% (clamp(0.2*1.6,0,1)), hemi at 20%,
+    // windows already glow.
     let dusk = sky.gpu.ground_lighting(-4.0, 0.0)
     assert dusk.day_amt > 0.15 && dusk.day_amt < 0.25
+    assert gt_close(dusk.sun_color[0].to_f64(), sky.gpu.SUN_GAIN * 0.32, 1.0e-3)
     assert dusk.sun_color[0] > 0.0 && dusk.sun_color[0] < day.sun_color[0]
+    assert gt_close(dusk.hemi_sky[1].to_f64(), sky_c[1] * sky.gpu.HEMI_GAIN * dusk.day_amt * dusk.dim, 1.0e-4)
     assert gt_close(dusk.emissive_strength.to_f64(), 0.55, 1.0e-6)
-    // coverage dims the sun (1 - cov*0.94) and reports ground_rgb.
+    // coverage dims the sun (1 - cov*0.94) and keeps the ground palette.
     let cov = sky.gpu.ground_lighting(71.49, 1.0)
-    assert gt_close(cov.sun_color[0].to_f64(), 0.70 * 0.06, 1.0e-4)
-    assert gt_close(day.ground_tint[0].to_f64(), sky.gpu.srgb_to_linear(day.ground_rgb.ground_rgb.r) * sky.gpu.GROUND_ALBEDO_GAIN, 1.0e-3)
+    assert gt_close(cov.sun_color[0].to_f64(), sky.gpu.SUN_GAIN * 0.06, 1.0e-3)
     // Palette accessors are the web hex colours.
     let fol = sky.gpu.foliage_linear()
     assert gt_close(fol[0].to_f64(), sky.gpu.srgb_to_linear(0x4du64.to_f64() / 255.0), 1.0e-6)
     let tints = sky.gpu.osm_tints_linear()
     assert tints.len() == 6u64 && tints[0u64][0] == 1.0
     assert gt_close(tints[1u64][0].to_f64(), sky.gpu.srgb_to_linear(241.0 / 255.0), 1.0e-6)
+}
+
+test "ground texture linear mean matches GROUND_TEX_MEAN_LINEAR (palette-mean calibration)" {
+    let t = sky.gpu.ground_texture()
+    let sr = 0.0
+    let sg = 0.0
+    let sb = 0.0
+    let n = t.w * t.h
+    let i = 0u64
+    while i < n {
+        sr += sky.gpu.srgb_to_linear(t.rgba[i * 4u64].to_f64() / 255.0)
+        sg += sky.gpu.srgb_to_linear(t.rgba[i * 4u64 + 1u64].to_f64() / 255.0)
+        sb += sky.gpu.srgb_to_linear(t.rgba[i * 4u64 + 2u64].to_f64() / 255.0)
+        i += 1u64
+    }
+    let mr = sr / n.to_f64()
+    let mg = sg / n.to_f64()
+    let mb = sb / n.to_f64()
+    assert gt_close(mr, sky.gpu.GROUND_TEX_MEAN_LINEAR[0], 2.0e-4)
+    assert gt_close(mg, sky.gpu.GROUND_TEX_MEAN_LINEAR[1], 2.0e-4)
+    assert gt_close(mb, sky.gpu.GROUND_TEX_MEAN_LINEAR[2], 2.0e-4)
+    // Headroom: the tinted texture's peak channel stays near full scale at
+    // the day palette (ground_linear * TINT_GAIN * peak/mean <= 1.08).
+    let day = sky.gpu.ground_lighting(71.49, 0.0)
+    let gl = sky.gpu.display_linear(day.ground_rgb.ground_rgb)
+    let peak_r = 0.038204 / sky.gpu.GROUND_TEX_MEAN_LINEAR[0]
+    assert gl[1] * sky.gpu.GROUND_TINT_GAIN * (0.039546 / sky.gpu.GROUND_TEX_MEAN_LINEAR[1]) < 1.08
+    assert gl[0] * sky.gpu.GROUND_TINT_GAIN * peak_r < 1.08
 }
 
 test "structures layout: 26 cone trees + 6 box blocks match web buildStructures LCG" {
@@ -618,14 +671,14 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
             "../tests/fixtures/phase10/qa_ground_night_plain.png"
         ]
         let shas: [str; 8] = [
-            "348cc291cc62620e0f2a5d77b26852e2fd33f8bcef9f90bfdea46cbb963ccba4",
-            "909dda143c90c8785c5eb8580eac8f4c706724796031dbd76c8b0c3502bdb53e",
-            "aa0b1d2c36d685a6efa8a0dc11103a3783d1fdabf1b8a0d1096beb03ff4bee32",
-            "628e0fcc1d8e340369785e989ad9678c4ff88ab26b1dd087ba01b5b165393ebd",
-            "f72ebeaf1d9ef187bd331dd16f97edd9119e3256391bf83dd49fc2d161957316",
-            "9cfb61e25a41bb4d5a3774007a82e4925ebcacc7dc532c383ee91b9e6ae7cad1",
-            "60be37819d5e86cf6b9e19d9b9de84eaebaf2a63e041dfbeb1ee7e2651864713",
-            "ee78455a4f8dbed82664c3ffe3efa1a9a56621283e8608b4c26a1214da04189c"
+            "fc696a6ca6beb28fcc0022eed829998d7f3448cbb06ac96147359b779e54ff1e",
+            "8e08d7746a4860bc10f6b06c8b393115c8357726a82ef5d34b543e3d8ac99fbd",
+            "ee3c177b6ab138cad7293c9a4d0e37e4e59cb6a4c6ccfc927e24bed384b0b5d7",
+            "43a6889ba9c3788509ebf1cdedf1cb85974fd6bed0226cb217275a8b8a2489d8",
+            "3aa6008600f373c8d24b0005229f7a39d3bea0f9bf3ac6a98f9f6214fbd00277",
+            "918c90ecc053f3d9cb69a1ba60d9d74b579b6b63e84355683c9dbeb3fe7377eb",
+            "3f14b5cf208dac5674c3bd2141d24a80e24ac7350a80d6dd3b60f5046124d8f0",
+            "d1c186e65fb1d93279145772ddf0112fa375eeaee4e2fdc08d3de4455f12035d"
         ]
         let i = 0u64
         while i < 8u64 {
@@ -649,7 +702,10 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
         let db = gt_img_px(day, 640u64, 860u64)
         let nb = gt_img_px(night, 640u64, 860u64)
         assert db.1 > db.0 && db.0 > db.2 && db.1 >= 160u8
-        assert nb.1 >= nb.0 && nb.1 < 20u8
+        // Night ground renders the ground palette (22,23,20) × the texture
+        // (mean = palette); the sample sits at g ≈ 20, below the 22–23 palette
+        // mean only by texture texel.
+        assert nb.1 >= nb.0 && nb.1 < 24u8
         // Window lights: off in daylight, warm at night and on the dusk glow.
         assert gt_warm_count(day_osm) == 0u64
         assert gt_warm_count(night_osm) > 30u64

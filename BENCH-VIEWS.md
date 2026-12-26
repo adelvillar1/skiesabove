@@ -183,3 +183,33 @@ night's gradient-texture swap is a one-off ~1 ms inside the first night frame
 (30-frame median excludes it). Per-line output is recorded in
 `~/.hermes/plans/2026-12-25_175428-gpu3d-wave5.md` and
 `tests/fixtures/phase10/NOTES.md`.
+
+## Wave 6b.1 — ground-pass lighting/fog polish (re-measured 2026-12-26, release build)
+
+Same command and fixture as Wave 6b; gpu3d v0.5.0 (`MeshOpts.hemi`, pre-light
+`Fog.new_pre_light`). Three runs:
+
+| Measurement | Run 1 | Run 2 | Run 3 |
+| --- | ---: | ---: | ---: |
+| First frame total (3 textures + 3 gradients + 8 meshes + upload + draw) | 23.9 ms | 34.1 ms | 29.7 ms |
+| — texture gen+upload (`tex_ms`) | 5.8 | 7.1 | 6.5 |
+| — geometry build+upload (`build_ms`) | 5.9 | 7.2 | 6.6 |
+| — draw wall (`begin_frame`→`end_frame`) / GPU (`gpu_ms_last`) | 3.7 / 0.4 | 7.9 / 4.1 | 4.0 / 0.5 |
+| Day steady frame (3000 tris): ground wall / GPU | 0.8 / 0.2 ms | 0.8 / 0.2 ms | 0.8 / 0.2 ms |
+| Day steady: upper-sky CPU `build_sky_frame` | 0.5 | 0.7 | 0.6 |
+| Day steady: combined frame / fps | 1.3 ms / 755 | 1.5 ms / 667 | 1.4 ms / 709 |
+| Night steady frame: ground wall / GPU | 0.4 / 0.1 ms | 0.8 / 0.2 ms | 0.7 / 0.2 ms |
+| Night steady: upper-sky CPU | 0.6 | 0.7 | 0.7 |
+| Night steady: combined frame / fps | 1.0 ms / 1002 | 1.5 ms / 669 | 1.3 ms / 746 |
+
+Gate: 60 fps (16 ms) — combined **1.0–1.5 ms (~670–1000 fps)**, ~11× under
+budget; first frame 24–34 ms once per session (the range is CPU/thermal noise
+on first-frame texture gen + mesh upload, same order as Wave 6b's 27–28 ms).
+
+Same release build, `SKY_VIEW_BENCH=1 SKY_STORE_DIR=$(mktemp -d)` (re-measured
+once): Milky Way 320,900 pts build 197.9 ms, wall 2.7–3.1 ms, GPU 2.4–2.7 ms,
+327–367 fps; solar bake sun 37.8 ms / surfaces 82.6 ms / halo 8.8 ms,
+decode+bake 221.1 ms, upload 50.8 ms, build 272.0 ms; solar frames wall
+0.6–1.1 ms, GPU 0.3–0.4 ms, 951–1612 fps. `SKY_ART_BENCH=1`: 8-azimuth sweep
+median 18.0 ms total / 0.5 ms GPU, max 20 plates / 623 quads, decoded 53 /
+evicted 29. All within their gates (unchanged by 6b.1; ground path only).

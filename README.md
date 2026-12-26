@@ -12,7 +12,7 @@ as git submodules under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`)
 - `packages/sky.scene` — pure micro3d scene builders (stars, Milky Way band, lines, bodies, ground, horizon, OSM)
 - `packages/sky.data` — OSM/terrain/geocode clients, local clock (`tz`) lookups, cache, settings store, assets
 - `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting, top-right `GALAXIES`/`MILKY WAY`/`SOLAR SYSTEM` view entries
-- `packages/sky.gpu` — `gpu3d` scene builders and Wave 6b foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, and the Wave 6b ground pass (`ground.blood` pure ports of ground/facade/window-light textures, day-phase lighting, ridge/trees/blocks/OSM/horizon geometry; `ground_gpu.blood` runtime on gpu3d v0.4.0 fog/tint/repeat textures)
+- `packages/sky.gpu` — `gpu3d` scene builders and Wave 6b foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, and the Wave 6b ground pass (`ground.blood` pure ports of ground/facade/window-light textures, three-light rig lighting sun+ambient+hemisphere, ridge/trees/blocks/OSM/horizon geometry; `ground_gpu.blood` runtime on gpu3d v0.5.0 hemisphere ambient + pre-light fog + tint + repeat textures)
 - `packages/sky.views` — Wave 5a/5b modal view-card host: `ViewState`, 1098×828 GPU target presented through external texture slot 1, orbit/zoom/presets/tabs/labels/chrome, info panels
 - `packages/sky.app` — entry, runner loop, input, render pipeline, IP locate glue, view pump/QA hooks
 - `tests` — golden captures, fixtures, state/selftest tests
@@ -608,6 +608,53 @@ Counts: tests **158/158**, selftest **92/92** (twice, no store), QA 50/50 +
 16/16 + 18/18 + 18/18 + 60/60 + 54/54 + 34/34 + **24/24** (phase10), matrix
 6/6; fresh rsync copy `blood check` ok + all green; gpu3d v0.4.0 fresh copy
 28/28 + release bench PASS.
+
+**Wave 6b.1 — lighting / fog / road / ridge polish DONE (2026-12-26):**
+vision review of the Wave 6b captures (pale gray-cyan sliver at the left
+horizon, roads not visible, flat/washed facade lighting, weak ridge gradient,
+crude tree/block shading, olive-green dusk ground) fixed without new
+invented colours:
+
+- **gpu3d v0.5.0** (library-first, submodule pin tag `v0.5.0`): adds
+  `Hemi { sky, ground }` + `MeshOpts.hemi` (hemisphere ambient
+  `mix(ground, sky, n.y*0.5+0.5)` added to the light sum) and
+  `Fog.pre_light` / `Fog.new_pre_light` (albedo fade toward the fog colour
+  before tint/lighting, emissive × (1 − factor) — the Three.js
+  `applyAerialFade` order); uniform block 96 → 104 floats; 29/29 tests
+  (fresh copy + release bench gate PASS).
+- **Fog is OSM-only** (web parity): ground disc, ridge rings and trees/blocks
+  draw with `fog = None`; buildings/roads carry the pre-light 35..520 m fade.
+- **Three-light rig** from `src/viewer.ts`: sun `#fff4e0` × 1.83·(1−cov·0.94)·
+  clamp(day_amt·1.6,0,1), ambient `#223044` × (0.10+0.38·(1−day_amt)),
+  hemisphere `#8fa9c8`/`#3a3a30` × 1.83·day_amt·dim (calibrated 2.4·2.4/π for
+  the LDR sRGB8 pass): Tower A face ratio 1.06 → **1.46**, hazed Tower C front
+  window-grid sd 4.5 → 11.3, 0 clipped wall pixels.
+- **Ground** renders the `GroundSpec.ground_rgb` palette directly (tint =
+  palette linear ÷ measured `ground_texture()` linear mean × 0.86, drawn
+  unlit): day (200,214,182) vs (219,235,199), dusk (55,59,50) vs (61,66,56)
+  (was olive (35,40,29)), night (19,21,18) vs (22,23,20) (was (9,11,7)).
+- **Roads** render the legacy road display ribbon (`0.105k, 0.110k, 0.118k`
+  linear ÷ horizontal light): day (27,28,30), dusk (8,8,9), night (3,3,3) on
+  the ground band; the synthetic fixture's Cross Street now sits ~36 m north
+  (7 px ribbon) and North Road runs through the observer's block so both
+  ribbons are visible in the default north view (`scripts/gen_phase3_fixtures.py`,
+  `overpass_chicago.json` `a566745a…`; counts unchanged 6 buildings / 2 roads /
+  8 road tris). Fixture `Garage D` is a realistic 11.7×8.9 m garage 100 m
+  north-west (was a 27×25 m slab at 305 m at 58% haze = the pale horizon slab).
+- **Ridge gradient** verified (top 0.34/0.38/0.46 → base 0.14/0.17/0.22 of the
+  horizon palette; lum 67.1 → 32.3, no flip, base meets ground at row 711→712).
+- **Trees/blocks** lit by sun+ambient+hemisphere → two-tone facets; no shadows
+  yet (next wave, documented).
+- All 38 committed PNGs regenerated honestly with the documented commands
+  (new sizes/sha256 in every NOTES; matrix 6/6 byte-identical after an empty-dir
+  refill, `report.json` unchanged `fa9081d8…`). Probes before → after in
+  `tests/fixtures/phase10/NOTES.md`.
+- Counts: tests **159/159** (one new pure test), selftest **92/92** (twice, no
+  store), QA 50/50 + 16/16 + 18/18 + 18/18 + 60/60 + 54/54 + 34/34 + 24/24,
+  matrix 6/6; fresh rsync copy `blood check` ok + all green; gpu3d v0.5.0
+  fresh copy 29/29 + release bench PASS. Bench `SKY_GROUND_BENCH=1` re-measured
+  (3 runs): combined frame 1.0–1.5 ms (~670–1000 fps), first frame 24–34 ms
+  once; view/ART benches re-measured in `BENCH-VIEWS.md`.
 
 ## QA / env hooks (all in `sky.app.main`)
 

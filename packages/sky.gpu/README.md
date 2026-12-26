@@ -5,8 +5,8 @@ and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
 Way and Solar System view cards, the Wave 5c on-sky constellation ART
 overlay, or the Wave 6b enhanced ground pass.
 
-Status: **v0.4.0** (Wave 6b), Blood 0.0.19, macOS arm64. Depends on Plasma
-`geom` v0.2.0, `gpu3d` **v0.4.0** (`allow_ffi: true`), `osmgeo`, `dem`,
+Status: **v0.4.1** (Wave 6b.1 polish), Blood 0.0.19, macOS arm64. Depends on
+Plasma `geom` v0.2.0, `gpu3d` **v0.5.0** (`allow_ffi: true`), `osmgeo`, `dem`,
 `imaging` (`allow_ffi: true`, ImageIO decode) and `sky.scene` (path dep
 `../sky.scene`, ART/ground geometry) (`ffi.symbols: ["gpu3d_*",
 "plasma_decode_*"]`; headless usage also provides `gpu3d.GpuMetal` +
@@ -221,7 +221,7 @@ with `ffi.symbols: ["gpu3d_*"]`.
   `solar_scene.blood`); Phase-8 captures were regenerated accordingly.
 
 
-## Wave 6b — enhanced ground pass (`v0.4.0`, `src/ground.blood` + `src/ground_gpu.blood`)
+## Wave 6b — enhanced ground pass (`v0.4.1`, `src/ground.blood` + `src/ground_gpu.blood`)
 
 Pure ports (`ground.blood`, deterministic, no services):
 
@@ -232,12 +232,15 @@ Pure ports (`ground.blood`, deterministic, no services):
   (256², 18 lit cells `(r*7+col*13)%11<3`, `#ffc98a`/`#ffe3bd`/`#d7e4ff` ×
   web emissive `0xffb877` baked in linear light; texel (0,0) black),
   `gradient_texture(low, high)` (1×256).
-- `ground_lighting(render_sun_alt_deg, coverage) -> GroundLight`: sun
-  (`#fff4e0` linear × `SUN_GAIN=0.70` × `clamp(day_amt*1.6,0,1)` ×
-  `(1-cov*0.94)`), ambient (`[0.14,0.17,0.22]` floor + horizon-linear × 0.22),
-  fog colour = linear horizon palette, ground tint = ground palette × 26,
-  road tint = `(0.105k,0.110k,0.118k)` linear `k=0.12+0.88·day_amt·dim`,
-  emissive strength `clamp((1-day_amt)*1.5,0,1)*0.55`, plus palette tint
+- `ground_lighting(render_sun_alt_deg, coverage) -> GroundLight` (v0.4.1: the
+  web three-light rig): sun (`#fff4e0` linear × `SUN_GAIN=1.83` ×
+  `clamp(day_amt*1.6,0,1)` × `(1-cov*0.94)`), ambient (`#223044` linear ×
+  `0.10 + 0.38·(1-day_amt)`), hemisphere (`#8fa9c8`/`#3a3a30` linear ×
+  `HEMI_GAIN=1.83` × `day_amt·dim`), fog colour = linear horizon palette,
+  `ground_tint = palette linear ÷ GROUND_TEX_MEAN_LINEAR (0.02515, 0.026633,
+  0.019693) × GROUND_TINT_GAIN 0.86`, `road_tint = legacy road display colour
+  (0.105k, 0.110k, 0.118k) as linear ÷ the rig's horizontal light`,
+  `emissive_strength = clamp((1-day_amt)*1.5,0,1)*0.55`, plus palette tint
   accessors (`osm_tints_linear`, `foliage_linear`, `block_linear`).
 - Geometry builders returning `MeshBuf` (`positions/normals/uvs/indices`):
   `build_ground_disc` (96 tris, radius 1400 m, y −1.6, UV 90 repeats across
@@ -265,14 +268,19 @@ Runtime (`ground_gpu.blood`):
   horizon_on, horizon_rev, horizon: Option<dem.Mesh>) -> bool`: same key →
   cheap false no-op; rebuilds base/OSM/horizon only when data revisions change
   (release old meshes first); target cleared transparent each frame; draws
-  ground → ridges → trees/blocks (terrain) → roads → OSM buildings → horizon
-  with depth; presents once via `present_to_window(..., true)`.
-  `ground_release(g, window) -> bool` unbinds/frees everything.
-- Tests: `tests/ground_tests.blood` (10 tests: pure texture/lighting/
-  structures/geometry/OSM + GPU probes for layers, depth ordering, roads,
-  night window lights, release, app pump/legacy, build_sky_frame, phase10
-  captures). Look decisions/deviations: see `tests/fixtures/phase10/NOTES.md`
-  (neutral ground fill 0.55/0.58/0.62 + 45% sun so night/dusk terrain stays
-  visible; illustrative structures haze 600..3200 m vs web no-fog; OSM fog
-  35..520 m exact; roofs sample plain wall texel; LDR sRGB8; no shadows/
-  MSAA/mips; 1× target).
+  ground (unlit palette tint, no fog) → ridges (unlit gradients, no fog) →
+  trees/blocks (sun + ambient + `gpu3d.Hemi`, no fog) → roads (legacy ribbon
+  tint, sun + ambient + hemi, pre-light fog) → OSM buildings (facade albedo +
+  window-lights emissive, sun + ambient + hemi, `Fog.new_pre_light` 35..520 m)
+  → horizon (gradient + gentle haze) with depth; presents once via
+  `present_to_window(..., true)`. `ground_release(g, window) -> bool`
+  unbinds/frees everything.
+- Tests: `tests/ground_tests.blood` (11 tests: pure texture/lighting/
+  structures/geometry/OSM + ground-texture mean/headroom + GPU probes for
+  layers, depth ordering, roads, night window lights, release, app pump/
+  legacy, build_sky_frame, phase10 captures). Look decisions/deviations: see
+  `tests/fixtures/phase10/NOTES.md` (tri-light rig calibrated to 2.4·2.4/π
+  for the LDR sRGB8 pass; ground renders the palette directly via the measured
+  texture mean × 0.86 headroom; OSM-only pre-light fog 35..520 m; ground/
+  ridges/structures no fog; roofs sample the plain wall texel; LDR sRGB8; no
+  shadows/MSAA/mips; 1× target).
