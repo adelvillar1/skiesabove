@@ -1,0 +1,161 @@
+/// Phase-6b constellation card modal state and pure helpers (copy strings,
+/// class capitalisation, illustration fit math). No I/O and no window:
+/// `sky.app` resolves the catalogue info, decodes the WebP illustration and
+/// uploads/flushes the image handle; the draw code lives in `card_draw.blood`.
+namespace sky.hud
+
+/// Card modal panel width in points.
+pub const CARD_PANEL_W: f32 = 820.0
+/// Card modal panel height in points.
+pub const CARD_PANEL_H: f32 = 640.0
+/// Illustration figure box width in points (image is fitted inside).
+pub const CARD_FIGURE_W: f32 = 440.0
+/// Illustration figure box height in points (image is fitted inside).
+pub const CARD_FIGURE_H: f32 = 440.0
+/// Kicker above the constellation name (reference `.constcard-kicker`).
+pub const CARD_KICKER: str = "Renaissance-style study"
+/// Fact row label: meaning of the name.
+pub const CARD_FACT_MEANING: str = "Name means"
+/// Fact row label: figure class.
+pub const CARD_FACT_CLASS: str = "Figure"
+/// Fact row label: IAU abbreviation.
+pub const CARD_FACT_ABBR: str = "IAU abbreviation"
+/// Caption under the illustration (reference `constellation-card.ts`).
+pub const CARD_CAPTION: str = "Original AI-generated Renaissance-style study · posed to the constellation’s measured star geometry · north up, east left"
+/// Note paragraph (reference `constellation-card.ts`, verbatim).
+pub const CARD_NOTE: str = "The figure is drawn from what the name means — Orion the hunter, Ursa Major the bear — and composed over a guide of the constellation’s own star geometry. The sky projection uses a transparent luminous version of the same study; toggle ART to see it on the sky."
+/// Provenance paragraph (reference `constellation-card.ts`, verbatim).
+pub const CARD_SOURCE: str = "Original AI-generated Renaissance-style study (not a Leonardo manuscript or historical reproduction), generated with an image model using public-domain Renaissance references (Leonardo studies; historical star atlases) and a star-layout guide derived from the app’s constellation lines and star catalogue (d3-celestial / Hipparcos, BSD-3). Name meanings are after OpenStax Astronomy (CC BY 4.0, table L1)."
+/// Copy shown in place of the illustration when decoding/loading failed
+/// (reference `img` error handler).
+pub const CARD_IMAGE_ERROR_NOTE: str = "The illustration for this constellation did not load."
+
+/// Closed card state (no card open, no image).
+pub fn CardState.closed() -> CardState {
+    CardState {
+        open: false,
+        name: "".clone(),
+        slug: "".clone(),
+        meaning: "".clone(),
+        cls: "".clone(),
+        abbr: "".clone(),
+        key: "".clone(),
+        image: .None,
+        img_w: 0u64,
+        img_h: 0u64,
+        rgba: Vec.new<u8>(),
+        image_error: false,
+        caption: CARD_CAPTION.clone(),
+        note: CARD_NOTE.clone(),
+        source: CARD_SOURCE.clone()
+    }
+}
+
+/// Open card state for one catalogue entry: content strings filled, image
+/// fields empty until `sky.app.open_card` decodes the illustration and the
+/// upload flush stores `image`.
+pub fn CardState.open_for(
+    move name: str,
+    move slug: str,
+    move meaning: str,
+    move cls: str,
+    move abbr: str,
+    move key: str
+) -> CardState {
+    let c = CardState.closed()
+    c.open = true
+    c.name = name
+    c.slug = slug
+    c.meaning = meaning
+    c.cls = cls
+    c.abbr = abbr
+    c.key = key
+    c
+}
+
+/// Upper-case the first scalar (reference `cap`: `animal` -> `Animal`);
+/// the rest is preserved unchanged. Empty input stays empty.
+pub fn capitalize_first(s: str) -> str {
+    let out = "".clone()
+    let first = true
+    for c: u32 in s.chars() {
+        let cc: u32 = c
+        if first {
+            first = false
+            let up = if cc >= 97u32 && cc <= 122u32 { cc - 32u32 } else { cc }
+            std.text.push_scalar(mut out, up)
+        } else {
+            std.text.push_scalar(mut out, cc)
+        }
+    }
+    out
+}
+
+/// Fitted illustration rectangle inside a `box_w` x `box_h` figure box:
+/// preserve aspect ratio, contain (scale = min of both axis ratios), centred.
+pub struct CardFit {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32
+}
+
+/// Fit an `img_w` x `img_h` illustration into `box_w` x `box_h`, preserving
+/// aspect ratio and centring it. Zero/!finite inputs yield a zero-size rect
+/// at the box centre (nothing drawn).
+pub fn card_fit(img_w: u64, img_h: u64, box_w: f32, box_h: f32) -> CardFit {
+    if img_w == 0u64 || img_h == 0u64 || !(box_w > 0.0) || !(box_h > 0.0) {
+        return CardFit { x: box_w * 0.5, y: box_h * 0.5, w: 0.0, h: 0.0 }
+    }
+    let iw = img_w.to_f64()
+    let ih = img_h.to_f64()
+    let bw = box_w.to_f64()
+    let bh = box_h.to_f64()
+    let sx = bw / iw
+    let sy = bh / ih
+    let scale = if sx < sy { sx } else { sy }
+    let w = iw * scale
+    let h = ih * scale
+    CardFit {
+        x: ((bw - w) * 0.5).to_f32(),
+        y: ((bh - h) * 0.5).to_f32(),
+        w: w.to_f32(),
+        h: h.to_f32()
+    }
+}
+
+/// Complete constellation card modal state. Held inside AppState; pure data
+/// except the uploaded host `ui.ImageId` handle. `rgba` holds decoded RGBA8
+/// pixels between decode and upload (empty once uploaded); `image` is the
+/// uploaded handle once `flush_card_uploads` succeeded.
+pub struct CardState {
+    /// True while the modal overlay is open (blocks sky interactions).
+    pub open: bool,
+    /// Constellation display name (e.g. `Orion`, `Boötes`).
+    pub name: str,
+    /// Illustration slug from `info.art` (e.g. `orion`), used for the asset
+    /// path `data/art/cards/<slug>.card.webp`.
+    pub slug: str,
+    /// `info.meaning` copy.
+    pub meaning: str,
+    /// Capitalised `info.cls` copy (`Character`, `Animal`, `Object`).
+    pub cls: str,
+    /// `info.abbr` copy (`Ori`, `And`, `Boo`).
+    pub abbr: str,
+    /// `imaging.ImageStore` key for the uploaded illustration (`card_<slug>`).
+    pub key: str,
+    /// Uploaded host image handle, or `.None` before upload/failed upload.
+    pub image: Option<ui.ImageId>,
+    /// Decoded illustration width in pixels (0 before decode).
+    pub img_w: u64,
+    /// Decoded illustration height in pixels (0 before decode).
+    pub img_h: u64,
+    /// Decoded RGBA8 bytes awaiting upload (cleared after upload).
+    pub rgba: Vec<u8>,
+    /// True when the illustration file/decode failed; the figure is replaced
+    /// by `CARD_IMAGE_ERROR_NOTE`.
+    pub image_error: bool,
+    pub caption: str,
+    pub note: str,
+    pub source: str
+}

@@ -99,6 +99,7 @@ It is **statistically equivalent** to the web band, not point-identical.
 | --- | --- |
 | `SkyPoint { ra_deg, dec_deg }`, `Polyline { points: Vec<SkyPoint> }`, `Constellation { name, center_ra_deg, center_dec_deg, lines: Vec<Polyline> }` | Neutral data (J2000 degrees). |
 | `parse_constellations_json(text) -> Vec<Constellation> fails { std.json.Bad }` | Decodes `data/assets/constellations.json` (`constellations[].{name, center:[ra,dec], lines:[[[ra,dec],...]]}`; `info`/counts ignored). |
+| `CardInfo { name, meaning, cls, abbr, art }`, `parse_card_infos_json(text) -> Vec<CardInfo> fails { std.json.Bad }` | Phase-6b card catalogue from the same file's `constellations[].info` blocks, in catalogue order. |
 | `constellation_lines(observer, jd, view, constellations: [Constellation]) -> Vec<LineSeg>` | Every polyline segment whose **both** endpoints are above `CULL_ALT_RAD` and project in front of the camera. `LineSeg { ax, ay, bx, by, a_depth, b_depth, constellation_index }`. |
 | `constellation_labels(observer, jd, view, constellations) -> Vec<LabelSpec>` | Centre RA/Dec → alt/az (cull below `CULL_ALT_RAD`) → pixels. `LabelSpec { name, x, y, depth, priority, alt_deg, az_deg }`; `priority` = input order (lower higher priority) for declutter. |
 

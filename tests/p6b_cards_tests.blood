@@ -1,0 +1,370 @@
+/// Phase 6b tests: constellation card catalogue/copy (incl. unicode Boötes),
+/// committed art assets + NOTES provenance, imaging WebP decode dims, pure
+/// fit math, open/close/modal-gate via on_msg, label-click routing, QA card
+/// verbs, source wiring (Esc/CloseCard, input gate) and the committed capture.
+namespace sky.tests
+
+priv fn p6b_hex(d: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for x in d {
+        let hi = (x >> 4u8).to_u64()
+        let lo = (x & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    out.to_str() ?? "".clone()
+}
+
+priv fn p6b_sha(bytes: [u8]) -> str {
+    p6b_hex(std.crypto.sha256(bytes))
+}
+
+priv fn p6b_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn p6b_send(mut app: sky.app.AppState, move m: sky.hud.Msg) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
+} {
+    sky.app.on_msg(mut app, move m, ui.Cmds.new<sky.hud.Msg>())
+}
+
+priv fn p6b_app(assets: sky.data.Assets, art_root: str) -> sky.app.AppState {
+    let cfg = sky.app.DataConfig { store_dir: "".clone(), fixtures_dir: .None, allow_network: false }
+    let app = sky.app.new_app(sky.model.State.default(sky.app.NIGHT_JD), assets, 1280.0, 880.0)
+    app.hud_on = true
+    app.cfg = cfg
+    app.art_dir = art_root.clone()
+    app
+}
+
+test "p6b card catalogue and copy constants match reference" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        assert assets.cards.len() == 89u64
+        let orion = sky.app.find_card_info(assets.cards.view_of(), "Orion".clone())
+        match orion {
+            .Some(i) => {
+                assert i.name == "Orion"
+                assert i.meaning == "The hunter"
+                assert i.cls == "character"
+                assert i.abbr == "Ori"
+                assert i.art == "orion"
+            }
+            .None => assert false
+        }
+        match sky.app.find_card_info(assets.cards.view_of(), "Andromeda".clone()) {
+            .Some(i) => {
+                assert i.meaning == "Princess of Ethiopia"
+                assert i.abbr == "And"
+                assert i.art == "andromeda"
+            }
+            .None => assert false
+        }
+        match sky.app.find_card_info(assets.cards.view_of(), "Boötes".clone()) {
+            .Some(i) => {
+                assert i.name == "Boötes"
+                assert i.meaning == "Herdsman"
+                assert sky.hud.capitalize_first(i.cls.clone()) == "Character"
+                assert i.abbr == "Boo"
+                assert i.art == "bootes"
+            }
+            .None => assert false
+        }
+        assert sky.app.find_card_info(assets.cards.view_of(), "NoSuch".clone()) is .None
+        // Reference constellation-card.ts copy, verbatim.
+        assert sky.hud.CARD_KICKER == "Renaissance-style study"
+        assert sky.hud.CARD_FACT_MEANING == "Name means"
+        assert sky.hud.CARD_FACT_CLASS == "Figure"
+        assert sky.hud.CARD_FACT_ABBR == "IAU abbreviation"
+        assert sky.hud.CARD_CAPTION == "Original AI-generated Renaissance-style study · posed to the constellation’s measured star geometry · north up, east left"
+        assert sky.hud.CARD_NOTE == "The figure is drawn from what the name means — Orion the hunter, Ursa Major the bear — and composed over a guide of the constellation’s own star geometry. The sky projection uses a transparent luminous version of the same study; toggle ART to see it on the sky."
+        assert sky.hud.CARD_SOURCE == "Original AI-generated Renaissance-style study (not a Leonardo manuscript or historical reproduction), generated with an image model using public-domain Renaissance references (Leonardo studies; historical star atlases) and a star-layout guide derived from the app’s constellation lines and star catalogue (d3-celestial / Hipparcos, BSD-3). Name meanings are after OpenStax Astronomy (CC BY 4.0, table L1)."
+        assert sky.hud.CARD_IMAGE_ERROR_NOTE == "The illustration for this constellation did not load."
+        assert sky.hud.capitalize_first("animal".clone()) == "Animal"
+        assert sky.hud.capitalize_first("OBJECT".clone()) == "OBJECT"
+        assert sky.hud.capitalize_first("".clone()) == ""
+        // CardState builders.
+        let closed = sky.hud.CardState.closed()
+        assert !closed.open && closed.image is .None && closed.caption == sky.hud.CARD_CAPTION
+        let opened = sky.hud.CardState.open_for(
+            "Orion".clone(), "orion".clone(), "The hunter".clone(), "Character".clone(), "Ori".clone(), "card_orion".clone()
+        )
+        assert opened.open && opened.name == "Orion" && opened.slug == "orion"
+        assert opened.meaning == "The hunter" && opened.cls == "Character" && opened.abbr == "Ori"
+        assert opened.key == "card_orion" && opened.img_w == 0u64 && opened.img_h == 0u64
+        assert opened.caption == sky.hud.CARD_CAPTION && opened.note == sky.hud.CARD_NOTE
+        assert opened.source == sky.hud.CARD_SOURCE && !opened.image_error
+    }
+}
+
+test "p6b card assets: 89 webp files, total bytes, NOTES provenance table" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("../data/art/NOTES.md")?
+        assert notes.contains("Source commit: `325081940767f255e9494a2159c35fa00e8d3603`")
+        assert notes.contains("- Cards: **89** (`card.webp`, one per constellation)")
+        assert notes.contains("- Total bytes: **8898912**")
+        assert notes.contains("- Skipped unreferenced source cards: 0")
+        let entries = std.sys.Fs.list("../data/art/cards")?
+        assert entries.len() == 89u64
+        let total = 0u64
+        let orion_sha = "".clone()
+        let and_sha = "".clone()
+        let bootes_sha = "".clone()
+        let orion_size = 0u64
+        let bootes_size = 0u64
+        for e in entries {
+            let p = std.path.join("../data/art/cards".clone(), e.name.clone())
+            let b = std.sys.Fs.read(p)?
+            total += b.len()
+            if e.name == "orion.card.webp" {
+                orion_sha = p6b_sha(b.view_of())
+                orion_size = b.len()
+            }
+            if e.name == "andromeda.card.webp" { and_sha = p6b_sha(b.view_of()) }
+            if e.name == "bootes.card.webp" {
+                bootes_sha = p6b_sha(b.view_of())
+                bootes_size = b.len()
+            }
+        }
+        assert total == 8898912u64
+        assert orion_size == 110134u64 && bootes_size == 71034u64
+        assert orion_sha == "54375874a3434739926225a78637f5937e7018ce37e3e8cb8a3ec0ae959d3655"
+        assert notes.contains(orion_sha)
+        assert notes.contains(and_sha)
+        assert notes.contains(bootes_sha)
+        assert notes.contains("| `orion.card.webp` | Orion | 736×1100 | 110134 |")
+        assert notes.contains("| `bootes.card.webp` | Boötes | 550×1100 | 71034 |")
+    }
+}
+
+test "p6b card webp decode dims via plasma imaging (ImageIO)" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let ob = std.sys.Fs.read("../data/art/cards/orion.card.webp")?
+        match imaging.sniff(ob.view_of()) {
+            .Some(f) => assert f is imaging.Format.Webp,
+            .None => assert false
+        }
+        let oi = imaging.decode_any(ob.view_of())?
+        assert oi.w == 736u64 && oi.h == 1100u64
+        assert oi.rgba.len() == 736u64 * 1100u64 * 4u64
+        let ab = std.sys.Fs.read("../data/art/cards/andromeda.card.webp")?
+        let ai = imaging.decode_any(ab.view_of())?
+        assert ai.w == 1100u64 && ai.h == 877u64
+        assert ai.rgba.len() == 1100u64 * 877u64 * 4u64
+        let bb = std.sys.Fs.read("../data/art/cards/bootes.card.webp")?
+        let bi = imaging.decode_any(bb.view_of())?
+        assert bi.w == 550u64 && bi.h == 1100u64
+        assert bi.rgba.len() == 550u64 * 1100u64 * 4u64
+    }
+}
+
+test "p6b card fit math preserves aspect and centers" {
+    let f1 = sky.hud.card_fit(736u64, 1100u64, 440.0, 440.0)
+    assert p6b_close(f1.w.to_f64(), 294.4, 1.0e-3)
+    assert p6b_close(f1.h.to_f64(), 440.0, 1.0e-6)
+    assert p6b_close(f1.x.to_f64(), 72.8, 1.0e-3)
+    assert p6b_close(f1.y.to_f64(), 0.0, 1.0e-6)
+    let f2 = sky.hud.card_fit(1100u64, 877u64, 440.0, 440.0)
+    assert p6b_close(f2.w.to_f64(), 440.0, 1.0e-6)
+    assert p6b_close(f2.h.to_f64(), 350.8, 1.0e-3)
+    assert p6b_close(f2.x.to_f64(), 0.0, 1.0e-6)
+    assert p6b_close(f2.y.to_f64(), 44.6, 1.0e-3)
+    let f3 = sky.hud.card_fit(1000u64, 1000u64, 440.0, 440.0)
+    assert p6b_close(f3.w.to_f64(), 440.0, 1.0e-6)
+    assert p6b_close(f3.h.to_f64(), 440.0, 1.0e-6)
+    let f4 = sky.hud.card_fit(0u64, 1100u64, 440.0, 440.0)
+    assert f4.w == 0.0 && f4.h == 0.0
+    assert p6b_close(f4.x.to_f64(), 220.0, 1.0e-6)
+    assert p6b_close(f4.y.to_f64(), 220.0, 1.0e-6)
+    assert sky.hud.CARD_PANEL_W == 820.0 && sky.hud.CARD_PANEL_H == 640.0
+    assert sky.hud.CARD_FIGURE_W == 440.0 && sky.hud.CARD_FIGURE_H == 440.0
+}
+
+test "p6b card open close state and modal input gate" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let app = p6b_app(assets, "../data/art".clone())
+
+        // Unknown names are a no-op.
+        p6b_send(mut app, sky.hud.Msg.OpenCard("NoSuch".clone()))
+        assert !app.card.open
+
+        p6b_send(mut app, sky.hud.Msg.OpenCard("Orion".clone()))
+        assert app.card.open
+        assert app.card.name == "Orion" && app.card.slug == "orion"
+        assert app.card.meaning == "The hunter" && app.card.cls == "Character" && app.card.abbr == "Ori"
+        assert app.card.key == "card_orion"
+        assert app.card.img_w == 736u64 && app.card.img_h == 1100u64
+        assert app.card.rgba.len() == 736u64 * 1100u64 * 4u64
+        assert !app.card.image_error && app.card.image is .None
+        assert app.card.note.contains("toggle ART to see it on the sky.")
+
+        // Gated sky interactions while open: drag, click, wheel, arrows.
+        let look0 = app.state.look.clone()
+        p6b_send(mut app, sky.hud.Msg.SkyDown(600.0, 400.0, 0u64))
+        p6b_send(mut app, sky.hud.Msg.SkyMove(660.0, 400.0))
+        p6b_send(mut app, sky.hud.Msg.SkyUp(660.0, 400.0, 50_000_000u64))
+        p6b_send(mut app, sky.hud.Msg.Wheel(100.0))
+        p6b_send(mut app, sky.hud.Msg.PanKey(5.0, 5.0))
+        assert app.state.look.yaw_deg == look0.yaw_deg
+        assert app.state.look.pitch_deg == look0.pitch_deg
+        assert app.state.look.fov_deg == look0.fov_deg
+        assert app.drag_target == 0u8
+
+        // Close queues the key for release; reopen replaces content.
+        p6b_send(mut app, sky.hud.Msg.CloseCard)
+        assert !app.card.open && app.card.key == "" && app.card.image is .None
+        assert app.card_release.len() == 1u64 && app.card_release[0u64] == "card_orion"
+        p6b_send(mut app, sky.hud.Msg.OpenCard("Andromeda".clone()))
+        assert app.card.open && app.card.name == "Andromeda"
+        assert app.card.img_w == 1100u64 && app.card.img_h == 877u64
+        assert !app.card.image_error
+        // Replacing an open card queues the previous key for release.
+        p6b_send(mut app, sky.hud.Msg.OpenCard("Boötes".clone()))
+        assert app.card.name == "Boötes" && app.card.slug == "bootes"
+        assert app.card.cls == "Character" && app.card.abbr == "Boo"
+        assert app.card.img_w == 550u64 && app.card.img_h == 1100u64
+        assert app.card_release.len() == 2u64 && app.card_release[1u64] == "card_andromeda"
+        p6b_send(mut app, sky.hud.Msg.CloseCard)
+        assert !app.card.open && app.card_release.len() == 3u64
+    }
+}
+
+test "p6b click on a constellation name label opens its card without turning the view" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let app = p6b_app(assets, "../data/art".clone())
+        let observer = app.state.observer.lat_lon()
+        let view = sky.app.view_for(app.state, 1280.0, 880.0)
+        let field = sky.scene.body_field(observer, app.state.time.jd, app.assets.comets, view)
+        let labels = sky.scene.constellation_labels(observer, app.state.time.jd, view, app.assets.constellations)
+        let found = false
+        let lx = 0.0
+        let ly = 0.0
+        let lname = "".clone()
+        for l in labels {
+            if found { break }
+            let w = l.name.len().to_f64() * 6.3
+            if !sky.hud.label_in_view(l.x, l.y, w, 13.0, 1280.0, 880.0, l.alt_deg) { continue }
+            let clear = true
+            for b in field.bodies {
+                if b.visible {
+                    let dx = b.x - l.x
+                    let dy = b.y - l.y
+                    if dx * dx + dy * dy < 40.0 * 40.0 { clear = false }
+                }
+            }
+            if !clear { continue }
+            match sky.app.pick_hit(app.state, app.assets, 1280.0, 880.0, l.x, l.y) {
+                .Some(h) => {
+                    if h.kind is sky.app.PickKind.Label && h.name == l.name {
+                        found = true
+                        lx = l.x
+                        ly = l.y
+                        lname = l.name.clone()
+                    }
+                }
+                .None => ()
+            }
+        }
+        assert found
+        let look0 = app.state.look.clone()
+        p6b_send(mut app, sky.hud.Msg.SkyDown(lx.to_f32(), ly.to_f32(), 6_000_000_000u64))
+        p6b_send(mut app, sky.hud.Msg.SkyUp(lx.to_f32(), ly.to_f32(), 6_100_000_000u64))
+        assert app.card.open && app.card.name == lname
+        assert app.state.look.yaw_deg == look0.yaw_deg
+        assert app.state.look.pitch_deg == look0.pitch_deg
+        assert app.state.look.fov_deg == look0.fov_deg
+    }
+}
+
+test "p6b qa script parses and executes card verbs and expectations" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let text = "# card QA\nmsg card_open Orion\nexpect card_open on\nexpect card_name Orion\nexpect card_slug orion\nexpect card_meaning The hunter\nexpect card_abbr Ori\nexpect card_class Character\nexpect card_image_w 736\nexpect card_image_h 1100\nexpect card_caption Original AI-generated Renaissance-style study · posed to the constellation’s measured star geometry · north up, east left\nexpect card_note The figure is drawn from what the name means — Orion the hunter, Ursa Major the bear — and composed over a guide of the constellation’s own star geometry. The sky projection uses a transparent luminous version of the same study; toggle ART to see it on the sky.\nexpect card_source Original AI-generated Renaissance-style study (not a Leonardo manuscript or historical reproduction), generated with an image model using public-domain Renaissance references (Leonardo studies; historical star atlases) and a star-layout guide derived from the app’s constellation lines and star catalogue (d3-celestial / Hipparcos, BSD-3). Name meanings are after OpenStax Astronomy (CC BY 4.0, table L1).\nmsg card_close\nexpect card_open off\nexpect card_name \nmsg card_open Boötes\nexpect card_name Boötes\nexpect card_slug bootes\nexpect card_meaning Herdsman\nexpect card_abbr Boo\nexpect card_class Character\nexpect card_image_w 550\nexpect card_image_h 1100\n"
+        let script = sky.app.parse_script(text)
+        assert script.errors.len() == 0u64
+        assert script.steps.len() == 23u64
+        let app = p6b_app(assets, "../data/art".clone())
+        let qs = sky.app.qa_new(app)
+        for step in script.steps {
+            let what = sky.app.qa_apply(mut qs, step)
+            match what {
+                .Done => ()
+                .Capture { path: _ } => assert false
+            }
+        }
+        assert qs.failed == 0u64 && qs.passed == 20u64
+        // Bad arity is reported, not silently accepted.
+        let bad = sky.app.parse_script("msg card_open\nexpect card_open maybe\n")
+        assert bad.errors.len() == 2u64
+    }
+}
+
+test "p6b constellation card modal source wiring" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let card_draw = std.sys.Fs.read_text("../packages/sky.hud/src/card_draw.blood")?
+        assert card_draw.contains("v.key(.Escape, ui.Mods {}, Msg.CloseCard)")
+        assert card_draw.contains("blocks_input: true")
+        assert card_draw.contains("v.on_click(Msg.CloseCard)")
+        assert card_draw.contains("card_image") || card_draw.contains("draw_card_image")
+        assert card_draw.contains("card_kicker") && card_draw.contains("card_fact_meaning")
+        let draw = std.sys.Fs.read_text("../packages/sky.hud/src/draw.blood")?
+        assert draw.contains("if data.card.open {")
+        assert draw.contains("draw_card(mut v, data.card.clone())")
+        let state = std.sys.Fs.read_text("../packages/sky.app/src/state.blood")?
+        assert state.contains(".OpenCard(name) => open_card(mut app, name)")
+        assert state.contains(".CloseCard => close_card(mut app)")
+        assert state.contains("if !app.picker.open && !app.card.open")
+        assert state.contains("if hit.kind is .Label")
+        let main_src = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert main_src.contains("flush_card_uploads(mut app, mut sh)")
+        assert main_src.contains("flush_card_uploads(mut state, mut lw.sh)")
+        assert main_src.contains("SKY_CARD")
+    }
+}
+
+test "p6b committed constellation card capture: 1280x880, NOTES command and sha256" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let bytes = std.sys.Fs.read("../tests/fixtures/phase6/constellation_card.png")?
+        let img = png.decode(bytes.view_of())?
+        assert img.w == 1280u64 && img.h == 880u64
+        let sha = p6b_sha(bytes.view_of())
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase6/NOTES.md")?
+        assert notes.contains(sha)
+        assert notes.contains("constellation_card.png")
+        assert notes.contains("SKY_CARD=Orion")
+        assert notes.contains("SKY_CAPTURE_JD=2461395.75")
+        assert notes.contains("SKY_HUD_PANELS=sky,layers")
+        // Card pixels present: the figure box / panel covers the centre; the
+        // parchment illustration is warm/bright relative to the dark panel.
+        let warm = 0u64
+        let x0 = 220u64
+        let x1 = 660u64
+        let y0 = 180u64
+        let y1 = 620u64
+        let y = y0
+        while y < y1 {
+            let x = x0
+            while x < x1 {
+                let at = (y * img.w + x) * 4u64
+                let r = img.rgba[at].to_u64()
+                let g = img.rgba[at + 1u64].to_u64()
+                if r > 120u64 && g > 90u64 { warm += 1u64 }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        assert warm > 5000u64
+        // Prior committed captures stay untouched (their exact hash assertions
+        // live in the phase tests; spot-check they still decode as PNG).
+        let p2d = std.sys.Fs.read("../tests/fixtures/phase2/chicago_day.png")?
+        let p2n = std.sys.Fs.read("../tests/fixtures/phase2/chicago_night.png")?
+        let p5p = std.sys.Fs.read("../tests/fixtures/phase5/picker_open.png")?
+        assert png.decode(p2d.view_of())?.w == 1280u64
+        assert png.decode(p2n.view_of())?.w == 1280u64
+        assert png.decode(p5p.view_of())?.w == 1280u64
+    }
+}

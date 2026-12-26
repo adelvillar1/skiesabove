@@ -28,7 +28,7 @@ priv fn p5_hex(d: [u8; 32]) -> str {
 }
 
 priv fn p5_send(mut app: sky.app.AppState, move m: sky.hud.Msg) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     sky.app.on_msg(mut app, move m, ui.Cmds.new<sky.hud.Msg>())
 }
@@ -42,14 +42,14 @@ priv fn p5_new_app(assets: sky.data.Assets, cfg: sky.app.DataConfig) -> sky.app.
 }
 
 priv fn p5_click(mut app: sky.app.AppState, x: f32, y: f32) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     p5_send(mut app, sky.hud.Msg.PickerMapDown(x, y, 0u64))
     p5_send(mut app, sky.hud.Msg.PickerMapUp(x, y, 50_000_000u64))
 }
 
 priv fn p5_search(mut app: sky.app.AppState, move q: str) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     p5_send(mut app, sky.hud.Msg.PickerQueryInput(move q))
     p5_send(mut app, sky.hud.Msg.PickerSearch)
@@ -78,7 +78,7 @@ priv fn p5_seed_tiles(store_dir: str) -> (u64, u64) needs { std.sys.Fs, std.sys.
 // ---------------------------------------------------------------- fixtures
 
 test "p5 synthetic tile fixtures decode, are distinct, and NOTES records provenance" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, imaging.ImageIO } {
         let paths: [str; 12] = [
             "../tests/fixtures/phase5/tiles/13/2101/3043.png",
             "../tests/fixtures/phase5/tiles/13/2101/3044.png",
@@ -211,7 +211,7 @@ test "p5 tile placement geometry: six placements, exact rects, clipping inside m
 // ---------------------------------------------------------------- loader
 
 test "p5 loader offline: fixture cache loads six tiles; missing, corrupt eviction, cap" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, imaging.ImageIO } {
         let td = std.r#test.TempDir.with_prefix("p5load")?
         defer std.r#test.TempDir.close_quiet(move td)
         let (seeded, expected) = p5_seed_tiles(td.path().clone())
@@ -271,7 +271,7 @@ test "p5 loader offline: fixture cache loads six tiles; missing, corrupt evictio
 // ---------------------------------------------------------------- state machine
 
 test "p5 picker state machine: open, click, apply, cancel, Esc/PickerClose, reopen" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, imaging.ImageIO } {
         let assets = sky.data.load_assets("../data/assets")?
         let td = std.r#test.TempDir.with_prefix("p5state")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -351,7 +351,7 @@ test "p5 picker state machine: open, click, apply, cancel, Esc/PickerClose, reop
 // ---------------------------------------------------------------- click math
 
 test "p5 click to latlon: map centre is exact observer; offset matches hand reference" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, imaging.ImageIO } {
         let vp = maptile.Viewport.new(geodesy.LatLon.new(41.8781, -87.6298), 13.0, 468.0, 384.0)
         let centre = maptile.screen_to_lonlat(vp, 234.0, 192.0)
         assert p5_near(centre.lat_deg, 41.8781, 1.0e-9)
@@ -400,7 +400,7 @@ test "p5 click to latlon: map centre is exact observer; offset matches hand refe
 // ---------------------------------------------------------------- pan / zoom
 
 test "p5 drag pan: tile shift, anchor invariance, click-vs-drag discrimination, release reload" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, imaging.ImageIO } {
         let assets = sky.data.load_assets("../data/assets")?
         let td = std.r#test.TempDir.with_prefix("p5pan")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -470,7 +470,7 @@ test "p5 drag pan: tile shift, anchor invariance, click-vs-drag discrimination, 
 }
 
 test "p5 wheel zoom: anchor invariance, status copy, z12 tiles, clamp 3..18" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, imaging.ImageIO } {
         let assets = sky.data.load_assets("../data/assets")?
         let td = std.r#test.TempDir.with_prefix("p5zoom")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -545,7 +545,7 @@ test "p5 wheel zoom: anchor invariance, status copy, z12 tiles, clamp 3..18" {
 // ---------------------------------------------------------------- search
 
 test "p5 search: recorded geocode fixture through search_places_fetch and cache-only" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, imaging.ImageIO } {
         let search_bytes = std.sys.Fs.read("../plasma/geocode/tests/fixtures/search_chicago.json")?
         let fetched = sky.data.search_places_fetch("  Chicago ", 5u64, { req =>
             net.Response { status: 200u32, body: search_bytes.clone(), class: .Ok }
@@ -614,7 +614,7 @@ test "p5 search: recorded geocode fixture through search_places_fetch and cache-
 }
 
 test "p5 picker search state: results, pick result centers, error copy, bad index" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, imaging.ImageIO } {
         let assets = sky.data.load_assets("../data/assets")?
         let td = std.r#test.TempDir.with_prefix("p5sstate")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -690,7 +690,7 @@ test "p5 picker search state: results, pick result centers, error copy, bad inde
 // ---------------------------------------------------------------- saved places
 
 test "p5 saved places through TempDir: save, dedupe, load, pick, apply; corrupt file tolerated" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, imaging.ImageIO } {
         let assets = sky.data.load_assets("../data/assets")?
         let td = std.r#test.TempDir.with_prefix("p5saved")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -762,7 +762,7 @@ test "p5 saved places through TempDir: save, dedupe, load, pick, apply; corrupt 
 // ---------------------------------------------------------------- modal gate + offline copy
 
 test "p5 modal gate: sky look/click/wheel/keyboard messages do not leak while picker is open" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, imaging.ImageIO } {
         let assets = sky.data.load_assets("../data/assets")?
         let td = std.r#test.TempDir.with_prefix("p5gate")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -803,7 +803,7 @@ test "p5 modal gate: sky look/click/wheel/keyboard messages do not leak while pi
 }
 
 test "p5 offline empty store: missing-tile status, search copy, click/apply, no panic" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, imaging.ImageIO } {
         let assets = sky.data.load_assets("../data/assets")?
         let td = std.r#test.TempDir.with_prefix("p5off")?
         defer std.r#test.TempDir.close_quiet(move td)
@@ -839,7 +839,7 @@ test "p5 offline empty store: missing-tile status, search copy, click/apply, no 
 // ---------------------------------------------------------------- QA verbs
 
 test "p5 QA script parser + executor: picker verbs with computed expectations" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, imaging.ImageIO } {
         let text = "# picker verbs\nmsg picker_open\nexpect picker_open on\nexpect picker_tiles 6\nexpect picker_missing 0\nexpect picker_status tiles: 6 loaded · 0 missing · zoom 13\nexpect picker_pending_name Chicago\nmsg picker_click 330 100\nexpect picker_lat 41.8898577468 0.000001\nexpect picker_lon -87.6133205078 0.000001\nexpect picker_pending_name picked location\nexpect picker_coords 41.89° N, 87.61° W\nmsg picker_drag 200 200 250 220\nexpect picker_tiles 6\nexpect picker_missing 3\nexpect picker_lat 41.8898577468 0.000001\nmsg picker_wheel 234 192 1\nexpect picker_zoom 12\nexpect picker_status tiles: 6 loaded · 3 missing · zoom 12\nmsg picker_wheel 234 192 -1\nexpect picker_zoom 13\nmsg picker_save\nexpect picker_saved 1\nexpect picker_saved_note saved\nexpect picker_saved0 picked location\nmsg picker_search Chicago\nexpect picker_results 1\nexpect picker_result0 Chicago\nexpect picker_search_status\nmsg picker_pick_result 0\nexpect picker_lat 41.8755616 0.000001\nexpect picker_lon -87.6244212 0.000001\nexpect picker_pending_name Chicago\nexpect picker_tiles 4\nexpect picker_missing 0\nmsg picker_apply\nexpect picker_open off\nexpect observer Chicago\nexpect lat 41.8755616 0.000001\nexpect lon -87.6244212 0.000001\nmsg picker_open\nmsg picker_close\nexpect picker_open off\nexpect observer Chicago\n"
         let script = sky.app.parse_script(text)
         assert script.errors.len() == 0u64
@@ -924,7 +924,7 @@ test "p5 QA script parser + executor: picker verbs with computed expectations" {
 // ---------------------------------------------------------------- committed capture + hashes
 
 test "p5 committed picker capture decodes 1280x880 and NOTES records command + sha" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, imaging.ImageIO } {
         let bytes = std.sys.Fs.read("../tests/fixtures/phase5/picker_open.png")?
         let img = png.decode(bytes.clone())?
         assert img.w == 1280u64 && img.h == 880u64

@@ -870,27 +870,46 @@ pub fn pick_priority(kind: sky.scene.BodyKind) -> i32 {
     }
 }
 
-/// Click-to-face target at screen point `(x, y)`: returns `(yaw_deg,
-/// pitch_deg)` = the target's topocentric azimuth/altitude, or `.None`.
-///
-/// Candidates are projected with the same pinhole view as the frame and
-/// hit-tested with `overlay.pick_point` (priority × 1e6 + radius − distance):
-/// planets 4, Moon 3 / constellation label 3, Sun 2 / comets 2, stars 1.
-/// Bodies use the web pick radii (Sun 16, Moon 14, planets 10, comets 10 px,
-/// at least the drawn sprite radius); stars are only pickable when the day
-/// fade leaves the field visible (`day_fade >= STAR_FADE_SKIP`) with an 8 px
-/// target; constellation labels are in-view labels with a half-width radius
-/// (6.3 px/char estimate). Occlusion is approximated: only the horizon/alt
-/// cuts and viewport margin are applied (no ridge/hill silhouette test, no
-/// depth occlusion behind buildings).
-pub fn pick_target(
+/// What a pick landed on: a rendered body sprite, a star, or a constellation
+/// name label.
+@derive(Copy, Eq)
+pub enum PickKind {
+    Body,
+    Star,
+    Label
+}
+
+/// Pick result at a screen point: the target's topocentric azimuth/altitude
+/// plus what was hit (and its name for bodies/labels).
+pub struct PickHit {
+    pub az_deg: f64,
+    pub alt_deg: f64,
+    pub kind: PickKind,
+    /// Body name (`.Body`), constellation display name (`.Label`), or empty
+    /// for `.Star`.
+    pub name: str
+}
+
+/// Hit-test at screen point `(x, y)` with the same priority rules as
+/// `pick_target`, returning what was hit. Candidates are projected with the
+/// same pinhole view as the frame and hit-tested with `overlay.pick_point`
+/// (priority × 1e6 + radius − distance): planets 4, Moon 3 / constellation
+/// label 3, Sun 2 / comets 2, stars 1. Bodies use the web pick radii (Sun 16,
+/// Moon 14, planets 10, comets 10 px, at least the drawn sprite radius); stars
+/// are only pickable when the day fade leaves the field visible
+/// (`day_fade >= STAR_FADE_SKIP`) with an 8 px target; constellation labels
+/// are in-view labels with a half-width radius (6.3 px/char estimate).
+/// Occlusion is approximated: only the horizon/alt cuts and viewport margin
+/// are applied (no ridge/hill silhouette test, no depth occlusion behind
+/// buildings).
+pub fn pick_hit(
     state: sky.model.State,
     assets: sky.data.Assets,
     width: f64,
     height: f64,
     x: f64,
     y: f64
-) -> Option<(f64, f64)> {
+) -> Option<PickHit> {
     let view = view_for(state, width, height)
     let observer = state.observer.lat_lon()
     let jd = state.time.jd
@@ -901,7 +920,7 @@ pub fn pick_target(
     }
     let day_fade = sky.scene.day_fade(sun_alt_deg, field.solar_coverage)
     let items = Vec.with_capacity<overlay.PointItem>(64)
-    let tgts = Vec.with_capacity<(f64, f64)>(64)
+    let hits = Vec.with_capacity<PickHit>(64)
     let margin = 40.0
     for b in field.bodies {
         if b.visible && b.x >= -margin && b.x <= width + margin && b.y >= -margin && b.y <= height + margin {
@@ -911,8 +930,13 @@ pub fn pick_target(
                 else if b.kind is .Sun { 16.0 }
                 else { 10.0 }
             let r = std.f64.max(base, b.radius_px.to_f64())
-            let id = tgts.len()
-            tgts.push((b.az_deg, b.alt_deg))
+            let id = hits.len()
+            hits.push(PickHit {
+                az_deg: b.az_deg,
+                alt_deg: b.alt_deg,
+                kind: PickKind.Body,
+                name: b.name.clone()
+            })
             items.push(overlay.PointItem.new(id, b.x, b.y, r, pri))
         }
     }
@@ -920,8 +944,13 @@ pub fn pick_target(
         let stars = sky.scene.star_sprites_faded(observer, jd, view, assets.catalog, day_fade)
         for s in stars {
             if s.x >= -10.0 && s.x <= width + 10.0 && s.y >= -10.0 && s.y <= height + 10.0 {
-                let id = tgts.len()
-                tgts.push((s.az_deg, s.alt_deg))
+                let id = hits.len()
+                hits.push(PickHit {
+                    az_deg: s.az_deg,
+                    alt_deg: s.alt_deg,
+                    kind: PickKind.Star,
+                    name: "".clone()
+                })
                 let r = std.f64.max(8.0, s.radius_px.to_f64() + 4.0)
                 items.push(overlay.PointItem.new(id, s.x, s.y, r, 1))
             }
@@ -932,17 +961,47 @@ pub fn pick_target(
         let w = l.name.len().to_f64() * 6.3
         let h = 13.0
         if sky.hud.label_in_view(l.x, l.y, w, h, width, height, l.alt_deg) {
-            let id = tgts.len()
-            tgts.push((l.az_deg, l.alt_deg))
+            let id = hits.len()
+            hits.push(PickHit {
+                az_deg: l.az_deg,
+                alt_deg: l.alt_deg,
+                kind: PickKind.Label,
+                name: l.name.clone()
+            })
             let r = std.f64.max(10.0, w * 0.5)
             items.push(overlay.PointItem.new(id, l.x, l.y, r, 3))
         }
     }
     match overlay.pick_point(items.view_of(), x, y) {
-        .Some(id) => match tgts.get_view(id) {
-            .Some(t) => .Some((t.0, t.1)),
+        .Some(id) => match hits.get_view(id) {
+            .Some(h) => .Some(PickHit {
+                az_deg: h.az_deg,
+                alt_deg: h.alt_deg,
+                kind: h.kind,
+                name: h.name.clone()
+            }),
             .None => .None
         },
+        .None => .None
+    }
+}
+
+/// Click-to-face target at screen point `(x, y)`: returns `(yaw_deg,
+/// pitch_deg)` = the target's topocentric azimuth/altitude, or `.None`.
+/// Thin wrapper over `pick_hit` (see it for priority/radius rules); a label
+/// hit still reports the label centre here — `sky.app.apply_sky_click`
+/// inspects `pick_hit` directly so name labels open the constellation card
+/// instead of facing them.
+pub fn pick_target(
+    state: sky.model.State,
+    assets: sky.data.Assets,
+    width: f64,
+    height: f64,
+    x: f64,
+    y: f64
+) -> Option<(f64, f64)> {
+    match pick_hit(state, assets, width, height, x, y) {
+        .Some(h) => .Some((h.az_deg, h.alt_deg)),
         .None => .None
     }
 }

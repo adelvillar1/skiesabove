@@ -81,7 +81,16 @@ pub struct AppState {
     /// Phase-5 PICK ON MAP button style: true in interactive runs and when
     /// `SKY_HUD_PICKER=1` (phase5 capture); false by default so Phase-4
     /// HUD golden captures stay byte-identical.
-    pub picker_ready: bool
+    pub picker_ready: bool,
+    /// Phase-6b constellation card modal state (closed until a name label is
+    /// clicked / `Msg.OpenCard` / `SKY_CARD`).
+    pub card: sky.hud.CardState,
+    /// Uploaded card illustration handles keyed by `CardState.key`.
+    pub card_images: imaging.ImageStore,
+    /// Card image keys queued for release on the next window flush.
+    pub card_release: Vec<str>,
+    /// Root of the constellation card art (`data/art`, with `cards/<slug>.card.webp`).
+    pub art_dir: str
 }
 
 /// Runtime data configuration (store/cache root, optional fixtures dir, and
@@ -127,7 +136,11 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         picker_images: imaging.ImageStore.new(),
         picker_release: Vec.new<str>(),
         picker_key_seq: 0u64,
-        picker_ready: false
+        picker_ready: false,
+        card: sky.hud.CardState.closed(),
+        card_images: imaging.ImageStore.new(),
+        card_release: Vec.new<str>(),
+        art_dir: "data/art".clone()
     }
 }
 
@@ -456,15 +469,22 @@ pub fn drag_gain_deg() -> f64 {
 }
 
 /// Apply a release-time click-to-face at window point `(x, y)` if
-/// `overlay.is_click` accepts the travel/duration: sets the look to the
-/// picked object's alt/az (keeping FOV). Returns true when a target was hit.
-pub fn apply_sky_click(mut app: AppState, x: f32, y: f32, travel_x: f64, travel_y: f64, ms: f64) -> bool {
+/// `overlay.is_click` accepts the travel/duration: a constellation name label
+/// opens its card (`open_card`, Phase 6b — the reference web behaviour) and
+/// other targets (bodies/stars) set the look to the picked object's alt/az
+/// (keeping FOV). Returns true when a target was hit.
+pub fn apply_sky_click(mut app: AppState, x: f32, y: f32, travel_x: f64, travel_y: f64, ms: f64) -> bool needs { std.sys.Fs, imaging.ImageIO } {
     if !overlay.is_click(travel_x, travel_y, ms) { return false }
     let w = app.width.to_f64()
     let h = app.height.to_f64()
-    match pick_target(app.state, app.assets, w, h, x.to_f64(), y.to_f64()) {
-        .Some(t) => {
-            reduce_state(mut app, sky.model.Action.LookAt(t.0, t.1))
+    match pick_hit(app.state, app.assets, w, h, x.to_f64(), y.to_f64()) {
+        .Some(hit) => {
+            if hit.kind is .Label {
+                let name = hit.name.clone()
+                open_card(mut app, name)
+            } else {
+                reduce_state(mut app, sky.model.Action.LookAt(hit.az_deg, hit.alt_deg))
+            }
             true
         }
         .None => false
@@ -564,6 +584,9 @@ pub fn reload_picker_tiles(mut app: AppState) needs { std.sys.Fs, std.sys.Clock,
 /// open.
 pub fn open_picker(mut app: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if app.picker.open { return }
+    if app.card.open {
+        close_card(mut app)
+    }
     let saved = sky.data.load_saved_places_or_empty(app.cfg.store_dir.clone())
     let obs = app.state.observer.clone()
     let p = sky.hud.PickerState.open_for(obs)
@@ -772,11 +795,144 @@ pub fn flush_picker_uploads(mut app: AppState, mut window: ui.Window) -> bool ne
     changed
 }
 
+// ---------------------------------------------------------------- constellation cards (Phase 6b)
+
+/// Root of the constellation card art: `SKY_ART_DIR` override, else `data/art`
+/// / `../data/art` whichever exists (repo root or `tests/` cwd), else
+/// `data/art`. Cards live at `<art_dir>/cards/<slug>.card.webp`.
+pub fn art_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var_non_empty("SKY_ART_DIR") {
+        .Some(d) => d,
+        .None => {
+            if std.sys.Fs.exists("data/art".clone()) ?? false {
+                "data/art".clone()
+            } else if std.sys.Fs.exists("../data/art".clone()) ?? false {
+                "../data/art".clone()
+            } else {
+                "data/art".clone()
+            }
+        }
+    }
+}
+
+/// Catalogue lookup by constellation display name (`Orion`, `Boötes`, ...).
+pub fn find_card_info(cards: [sky.scene.CardInfo], name: str) -> Option<sky.scene.CardInfo> {
+    for c in cards {
+        if c.name == name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+/// Open the constellation card for `name` (reference web behaviour: clicking
+/// a name label opens its card): resolves the catalogue entry in
+/// `app.assets.cards`, replaces any open card (queueing its image key for
+/// release), then lazily reads and decodes `data/art/cards/<slug>.card.webp`
+/// through Plasma `imaging` (macOS ImageIO WebP). A missing file or decode
+/// failure leaves the card open with `image_error = true` (the figure shows
+/// the reference error copy). Unknown names are a no-op. Closes the picker
+/// modal if it was open (one modal at a time). Never fails or panics.
+pub fn open_card(mut app: AppState, move name: str) needs { std.sys.Fs, imaging.ImageIO } {
+    let info = match find_card_info(app.assets.cards.view_of(), name) {
+        .Some(i) => i,
+        .None => return
+    }
+    if app.picker.open {
+        close_picker(mut app)
+    }
+    if app.card.key.len() > 0u64 {
+        app.card_release.push(app.card.key.clone())
+    }
+    let cls = sky.hud.capitalize_first(info.cls.clone())
+    let key = "card_${info.art}"
+    app.card = sky.hud.CardState.open_for(
+        info.name.clone(),
+        info.art.clone(),
+        info.meaning.clone(),
+        cls,
+        info.abbr.clone(),
+        key
+    )
+    let path = std.path.join(
+        app.art_dir.clone(),
+        std.path.join("cards".clone(), "${info.art}.card.webp")
+    )
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        _ => .None
+    }
+    match bytes_opt {
+        .Some(bytes) => {
+            let dec_opt: Option<imaging.Decoded> = try {
+                .Some(imaging.decode_any(bytes.view_of())?)
+            } catch {
+                _ => .None
+            }
+            match dec_opt {
+                .Some(img) => {
+                    app.card.img_w = img.w
+                    app.card.img_h = img.h
+                    app.card.rgba = img.rgba
+                    app.card.image_error = false
+                }
+                .None => {
+                    app.card.image_error = true
+                }
+            }
+        }
+        .None => {
+            app.card.image_error = true
+        }
+    }
+}
+
+/// Close the constellation card: queues its uploaded image key for release
+/// on the next window flush and resets the card state to closed.
+pub fn close_card(mut app: AppState) {
+    if app.card.key.len() > 0u64 {
+        app.card_release.push(app.card.key.clone())
+    }
+    app.card = sky.hud.CardState.closed()
+}
+
+/// Flush card illustration uploads/releases into the window (called from the
+/// interactive runner loop and before QA capture paths, like
+/// `flush_picker_uploads`). Uploads the decoded RGBA buffer once into
+/// `app.card_images` under `app.card.key` and clears the buffer; queued
+/// release keys are freed first. Returns true when anything changed.
+pub fn flush_card_uploads(mut app: AppState, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+    let changed = false
+    if app.card_release.len() > 0u64 {
+        let pending = std.mem.replace(mut app.card_release, Vec.new<str>())
+        for key in pending {
+            let _ = app.card_images.release(key, mut window)
+        }
+        changed = true
+    }
+    if app.card.open && app.card.rgba.len() > 0u64 && app.card.image is .None {
+        let key = app.card.key.clone()
+        let w = app.card.img_w
+        let h = app.card.img_h
+        let rgba = app.card.rgba.clone()
+        match app.card_images.upload(key, rgba.view_of(), w, h, mut window) {
+            .Some(id) => {
+                app.card.image = .Some(id)
+                app.card.rgba = Vec.new<u8>()
+                changed = true
+            }
+            .None => ()
+        }
+    }
+    changed
+}
+
 /// HUD / interaction message update. Pure state transitions plus the Phase-3
 /// synchronous data loads (services `Fs`, `Clock`, `Process`) and the clock
 /// reads for NOW/Tick.
 pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let _ = cmds
     match m {
@@ -819,7 +975,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
         }
         .SnapHeading(h) => reduce_state(mut app, sky.model.Action.SnapHeading(h))
         .PanKey(dyaw, dpitch) => {
-            if !app.picker.open {
+            if !app.picker.open && !app.card.open {
                 reduce_state(mut app, sky.model.Action.PanLook(dyaw, dpitch))
             }
         }
@@ -842,7 +998,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
         }
         .PointerRelease => { app.drag_target = 0u8 }
         .SkyDown(x, y, t) => {
-            if !app.picker.open {
+            if !app.picker.open && !app.card.open {
                 app.drag_target = 1u8
                 app.sky_down_x = x
                 app.sky_down_y = y
@@ -852,7 +1008,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             }
         }
         .SkyMove(x, y) => {
-            if app.drag_target == 1u8 && !app.picker.open {
+            if app.drag_target == 1u8 && !app.picker.open && !app.card.open {
                 let dx = (x - app.sky_last_x).to_f64()
                 let dy = (y - app.sky_last_y).to_f64()
                 app.sky_last_x = x
@@ -862,7 +1018,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             }
         }
         .SkyUp(x, y, t) => {
-            if app.drag_target == 1u8 && !app.picker.open {
+            if app.drag_target == 1u8 && !app.picker.open && !app.card.open {
                 app.drag_target = 0u8
                 let travel_x = (x - app.sky_down_x).to_f64()
                 let travel_y = (y - app.sky_down_y).to_f64()
@@ -875,12 +1031,12 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             }
         }
         .SkyCancel => {
-            if !app.picker.open {
+            if !app.picker.open && !app.card.open {
                 app.drag_target = 0u8
             }
         }
         .Wheel(dy) => {
-            if !app.picker.open {
+            if !app.picker.open && !app.card.open {
                 reduce_state(mut app, sky.model.Action.Zoom(dy.to_f64()))
             }
         }
@@ -946,6 +1102,8 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
                 }
             }
         }
+        .OpenCard(name) => open_card(mut app, name)
+        .CloseCard => close_card(mut app)
         .NextEclipse => next_eclipse(mut app)
         .Tick => {
             let now = std.sys.Clock.now()

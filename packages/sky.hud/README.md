@@ -28,6 +28,16 @@ lives in `sky.app`.
   `picker_saved_index/add`, `picker_pending_coords_text`, `coord_pair_text`,
   `picker_pending_name`, `picker_result_name`, `picker_tile_status`,
   `truncate_chars`.
+- `src/card.blood` — Phase-6b constellation card state and pure helpers:
+  `CardState { open, name, slug, meaning, cls, abbr, key, image, img_w,
+  img_h, rgba, image_error, caption, note, source }`, `CardState.closed /
+  open_for`, constants (`CARD_PANEL_W = 820`, `CARD_PANEL_H = 640`,
+  `CARD_FIGURE_W/H = 440`, kicker/fact labels + reference caption/note/source
+  copy + image-error copy), `capitalize_first`, `card_fit` (contain fit +
+  centre, returns `CardFit { x, y, w, h }`).
+- `src/card_draw.blood` — Phase-6b modal drawing: `draw_card` (full-viewport
+  scrim + centered 820×640 panel), `draw_card_header`, `draw_card_figure`,
+  `draw_card_image`, `draw_card_facts`.
 - `src/picker_draw.blood` — Phase-5 modal drawing: `draw_picker` (full-viewport
   scrim + centered 760 px panel), `draw_picker_map` (468×384 clipped map
   container with absolutely placed tile images + canvas crosshair + pointer/
@@ -109,14 +119,53 @@ lives in `sky.app`.
   interactive runs and with `SKY_HUD_PICKER=1` (Phase-5 capture), and `false`
   by default so committed Phase-4 HUD captures stay byte-identical.
 
+## Constellation card contract (Phase 6b)
+
+- **Open/close**: `Msg.OpenCard(str)` (display name, e.g. `Orion` / `Boötes`)
+  and `Msg.CloseCard` (Esc key, scrim click, close `✕` button). `sky.app`
+  resolves the catalogue entry, lazily reads/decodes
+  `<art_dir>/cards/<slug>.card.webp` through Plasma `imaging` (ImageIO WebP) and
+  stores the decoded RGBA + dimensions in the `CardState`; the image upload is
+  flushed into `imaging.ImageStore` (`flush_card_uploads`) and the key queued
+  for release when the card closes or is replaced. `HudData.card` carries the
+  state into `draw_hud`; when `card.open` is false `draw_card` declares nothing
+  (so earlier captures stay byte-identical).
+- **Layout**: full-viewport scrim `srgb(0,0,0,0.62)` (`overlay`/`blocks_input`)
+  with a centred **820×640** panel (`srgb(10,14,22,0.98)`, radius 12, gold
+  hairline, 18 px pad). Header: gold mono kicker `Renaissance-style study`,
+  22 pt name title, 30×30 `✕` close button. Body row: left figure column
+  (440 px) with a 440×440 clipped figure frame holding the fitted illustration
+  (`card_fit`, contain + centre) and the caption underneath; right column with
+  the facts block (`Name means` → `meaning`, `Figure` → capitalised `cls`,
+  `IAU abbreviation` → `abbr`), the note paragraph and the provenance
+  paragraph (`View.text_box` wrapping).
+- **Copy**: kicker/fact labels and caption/note/source strings are verbatim
+  from the reference `src/constellation-card.ts` (typographic apostrophes/em
+  dash/middle dot preserved); the copy states the studies are original
+  AI-generated Renaissance-style work, not Leonardo manuscripts or historical
+  reproductions. A missing/failed decode shows the reference figure-error
+  copy (`CARD_IMAGE_ERROR_NOTE`) instead of the image. Documented deviation:
+  the note's last sentence mentions the reference `ART` toggle, a web-only
+  layer this app does not ship.
+- **Modal gate**: `sky.app.on_msg` ignores `SkyDown/Move/Up/Cancel`, `Wheel`
+  and `PanKey` while `card.open` (same gate as the picker), and the overlay
+  declares `blocks_input`.
+
 ## Related tests / evidence
+
+- `tests/p6b_cards_tests.blood` — card catalogue/copy (Orion/Andromeda/Boötes
+  incl. unicode), asset/NOTES provenance, imaging WebP decode dims, fit math,
+  open/close state + modal gate, label-click routing, QA card verbs, source
+  wiring (Esc/CloseCard, blocks_input), committed capture hash.
 
 - `tests/p5_picker_tests.blood` — picker state machine, tile placement
   geometry/clipping, loader offline/corrupt/eviction, click→lat/lon vs hand
   reference, pan/zoom anchor invariants, search fixture + cache-only path,
   saved places TempDir round-trip, modal gate, offline copy, QA verbs, capture
   + NOTES hash.
-- `sky.app.selftest.blood` — 10 picker checks embedded in the 67-check
+- `sky.app.selftest.blood` — picker + card checks embedded in the 73-check
   selftest (`SKY_QA=selftest`).
 - `tests/fixtures/phase5/` — synthetic tiles, `qa_picker.script`,
   `picker_open.png`, `NOTES.md`.
+- `tests/fixtures/phase6/` — `qa_card.script`, `constellation_card.png`,
+  `NOTES.md`.

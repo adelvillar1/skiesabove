@@ -72,6 +72,14 @@ Astronomy (CC BY 4.0, table L1) via eleanorlutz/western_constellations_atlas_of_
 (ODbL). The old 1801/1822/1824 plate scans and their fetch scripts have been
 retired.
 
+In this native Blood app the 89 `*.card.webp` full-parchment studies are copied
+byte-for-byte into `data/art/cards/<slug>.card.webp` from the source commit
+`325081940767f255e9494a2159c35fa00e8d3603` by `scripts/gen_art_assets.py`; the
+provenance table (per-file sha256, dimensions, total 8,898,912 bytes) is in
+`data/art/NOTES.md`. The illustrations are the same original AI-generated
+work described above — not Leonardo manuscripts, historical plates, or
+reproductions.
+
 ## Galaxy Atlas references (no bundled media)
 
 The Galaxy Atlas (`public/views/galaxies*.{html,js}`) bundles no third-party

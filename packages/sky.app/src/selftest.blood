@@ -51,7 +51,7 @@ priv fn st_app(assets: sky.data.Assets, cfg: DataConfig, jd: f64) -> AppState {
 }
 
 priv fn st_send(mut app: AppState, move m: sky.hud.Msg) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     on_msg(mut app, move m, ui.Cmds.new<sky.hud.Msg>())
 }
@@ -117,7 +117,7 @@ priv fn st_store_roundtrip(dir: str) -> bool needs { std.sys.Fs } {
 // ---------------------------------------------------------------- presets / observer
 
 priv fn st_presets(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let ps = sky.model.presets()
     add_check(mut out, "presets count",
@@ -146,7 +146,7 @@ priv fn st_presets(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: Data
 }
 
 priv fn st_observer(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     // Draft nudges clamp at +-89.5 / +-180.
     let ap = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
@@ -200,7 +200,7 @@ priv fn st_observer(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: Dat
 // ---------------------------------------------------------------- layers
 
 priv fn st_layers(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig, store_dir: str) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let lay = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
     let base = st_total(lay)
@@ -358,7 +358,7 @@ priv fn st_layers(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataC
 // ---------------------------------------------------------------- time
 
 priv fn st_time(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let tp = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
     st_send(mut tp, sky.hud.Msg.SetTimeOfDay(720.0))
@@ -460,7 +460,7 @@ priv fn st_time(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataCon
 // ---------------------------------------------------------------- look
 
 priv fn st_look(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     // Drag look: 10 px right / 5 px down -> 10*gain yaw, 5*gain pitch.
     let lk = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
@@ -577,7 +577,7 @@ priv fn st_look(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataCon
 // ---------------------------------------------------------------- click-to-face
 
 priv fn st_click(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     // Sun: look 2° beside the Sun, pick at its projected point, click → face it,
     // FOV preserved.
@@ -672,7 +672,10 @@ priv fn st_click(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataCo
     add_check(mut out, "click face planet", planet_ok,
         "Mars pick/click → yaw ${f4v(cp.state.look.yaw_deg)} pitch ${f4v(cp.state.look.pitch_deg)}")
 
-    // Constellation label at night (priority 3 > stars 1).
+    // Constellation label at night (priority 3 > stars 1): clicking a name
+    // gets the label hit (pick_target still reports its centre) and opens its
+    // constellation card instead of turning the view (Phase 6b; reference web
+    // behaviour). Look/FOV stay unchanged.
     let cl = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
     let lv = view_for(cl.state, 1280.0, 880.0)
     let lf = sky.scene.body_field(nobs, NIGHT_JD, cl.assets.comets, lv)
@@ -682,6 +685,7 @@ priv fn st_click(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataCo
     let ly = 0.0
     let laz = 0.0
     let lalt = 0.0
+    let lname = "".clone()
     for l in raw {
         if found { break }
         let w = l.name.len().to_f64() * 6.3
@@ -703,19 +707,22 @@ priv fn st_click(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataCo
                     ly = l.y
                     laz = l.az_deg
                     lalt = l.alt_deg
+                    lname = l.name.clone()
                 }
             }
             .None => ()
         }
     }
+    let c_look0 = cl.state.look.clone()
     if found {
         st_send(mut cl, sky.hud.Msg.SkyDown(lx.to_f32(), ly.to_f32(), 6_000_000_000u64))
         st_send(mut cl, sky.hud.Msg.SkyUp(lx.to_f32(), ly.to_f32(), 6_100_000_000u64))
     }
-    add_check(mut out, "click face label",
-        found && near(cl.state.look.yaw_deg, laz, 1.0e-6) && near(cl.state.look.pitch_deg, lalt, 1.0e-6)
-        && cl.state.look.fov_deg == 78.0,
-        "label pick/click found=${found} → yaw ${f4v(cl.state.look.yaw_deg)} pitch ${f4v(cl.state.look.pitch_deg)}")
+    add_check(mut out, "click label opens card",
+        found && cl.card.open && cl.card.name == lname && cl.card.slug.len() > 0u64
+        && cl.state.look.yaw_deg == c_look0.yaw_deg && cl.state.look.pitch_deg == c_look0.pitch_deg
+        && cl.state.look.fov_deg == c_look0.fov_deg,
+        "label pick/click found=${found} name=\"${lname}\" card_open=${bool_s(cl.card.open)} card=${cl.card.name} look=${f4v(cl.state.look.yaw_deg)},${f4v(cl.state.look.pitch_deg)} (label centre ${f4v(laz)},${f4v(lalt)})")
 
     // Star at night: lowest priority, pickable in open sky away from labels.
     let cs = st_app(assets.clone(), cfg.clone(), NIGHT_JD)
@@ -794,7 +801,7 @@ priv fn st_click(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataCo
 // ---------------------------------------------------------------- readout
 
 priv fn st_readout_checks(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let day = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
     let daobs = astro.Observer { lat_deg: day.state.observer.lat_deg, lon_deg: day.state.observer.lon_deg }
@@ -846,7 +853,7 @@ priv fn st_readout_checks(mut out: Vec<CheckResult>, assets: sky.data.Assets, cf
 // ---------------------------------------------------------------- eclipses
 
 priv fn st_eclipses(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     // None status at ordinary instants.
     let day = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
@@ -1097,14 +1104,14 @@ priv fn resolve_first(paths: [str]) -> Option<str> needs { std.sys.Fs } {
 }
 
 priv fn st_picker_click(mut app: AppState, x: f32, y: f32) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     st_send(mut app, sky.hud.Msg.PickerMapDown(x, y, 0u64))
     st_send(mut app, sky.hud.Msg.PickerMapUp(x, y, 50_000_000u64))
 }
 
 priv fn st_picker_search(mut app: AppState, move q: str) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     st_send(mut app, sky.hud.Msg.PickerQueryInput(move q))
     st_send(mut app, sky.hud.Msg.PickerSearch)
@@ -1123,7 +1130,7 @@ priv fn st_picker(
     picker_store: str,
     tile_expected: u64,
     search_seeded: bool,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO } {
     let _ = base_cfg
     let cfg = DataConfig { store_dir: picker_store.clone(), fixtures_dir: .None, allow_network: false }
 
@@ -1416,6 +1423,165 @@ priv fn st_picker(
         "policy ${f4v(pol.min_zoom)}..${f4v(pol.max_zoom)}, dedupe n=${mut_list.len()}, trunc=\"${trunc}\"")
 }
 
+// ---------------------------------------------------------------- constellation cards (Phase 6b)
+
+priv fn st_card_match(
+    info_opt: Option<sky.scene.CardInfo>,
+    name: str,
+    meaning: str,
+    cls_cap: str,
+    abbr: str,
+    art: str
+) -> bool {
+    match info_opt {
+        .Some(i) => i.name == name && i.meaning == meaning
+            && sky.hud.capitalize_first(i.cls.clone()) == cls_cap
+            && i.abbr == abbr && i.art == art,
+        .None => false
+    }
+}
+
+/// Phase-6b constellation card checks: catalogue/copy content (Orion,
+/// Andromeda, Boötes incl. non-ASCII), open/close state + modal input gate,
+/// image decode dimensions for two cards through Plasma `imaging`, and the
+/// pure portrait/landscape fit math.
+priv fn st_cards(
+    mut out: Vec<CheckResult>,
+    assets: sky.data.Assets,
+    cfg: DataConfig,
+    art_root: str
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO } {
+    // 1) Catalogue + copy constants (reference constellation-card.ts, verbatim).
+    let caption_expect = "Original AI-generated Renaissance-style study · posed to the constellation’s measured star geometry · north up, east left"
+    let note_expect = "The figure is drawn from what the name means — Orion the hunter, Ursa Major the bear — and composed over a guide of the constellation’s own star geometry. The sky projection uses a transparent luminous version of the same study; toggle ART to see it on the sky."
+    let source_expect = "Original AI-generated Renaissance-style study (not a Leonardo manuscript or historical reproduction), generated with an image model using public-domain Renaissance references (Leonardo studies; historical star atlases) and a star-layout guide derived from the app’s constellation lines and star catalogue (d3-celestial / Hipparcos, BSD-3). Name meanings are after OpenStax Astronomy (CC BY 4.0, table L1)."
+    let orion = find_card_info(assets.cards.view_of(), "Orion".clone())
+    let andromeda = find_card_info(assets.cards.view_of(), "Andromeda".clone())
+    let bootes = find_card_info(assets.cards.view_of(), "Boötes".clone())
+    let copy_ok = assets.cards.len() == 89u64
+        && st_card_match(orion.clone(), "Orion".clone(), "The hunter".clone(), "Character".clone(), "Ori".clone(), "orion".clone())
+        && st_card_match(andromeda.clone(), "Andromeda".clone(), "Princess of Ethiopia".clone(), "Character".clone(), "And".clone(), "andromeda".clone())
+        && st_card_match(bootes.clone(), "Boötes".clone(), "Herdsman".clone(), "Character".clone(), "Boo".clone(), "bootes".clone())
+        && sky.hud.CARD_KICKER == "Renaissance-style study"
+        && sky.hud.CARD_FACT_MEANING == "Name means"
+        && sky.hud.CARD_FACT_CLASS == "Figure"
+        && sky.hud.CARD_FACT_ABBR == "IAU abbreviation"
+        && sky.hud.CARD_CAPTION == caption_expect
+        && sky.hud.CARD_NOTE == note_expect
+        && sky.hud.CARD_SOURCE == source_expect
+        && sky.hud.CARD_IMAGE_ERROR_NOTE == "The illustration for this constellation did not load."
+        && sky.hud.capitalize_first("animal".clone()) == "Animal"
+        && sky.hud.capitalize_first("".clone()) == ""
+    add_check(mut out, "card content copy", copy_ok,
+        "catalogue=${assets.cards.len()} Orion/Andromeda/Boötes fields (The hunter · Character · Ori; Herdsman · Boo unicode); kicker/caption/note/source constants match reference")
+
+    // 2) Open/close state, modal gate (no look/wheel leak while open), Esc
+    // message closes, unknown name no-op, decode populated dimensions.
+    let ca = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    ca.art_dir = art_root.clone()
+    st_send(mut ca, sky.hud.Msg.OpenCard("Orion".clone()))
+    let open_ok = ca.card.open && ca.card.name == "Orion" && ca.card.slug == "orion"
+        && ca.card.meaning == "The hunter" && ca.card.cls == "Character" && ca.card.abbr == "Ori"
+        && ca.card.key == "card_orion" && ca.card.img_w == 736u64 && ca.card.img_h == 1100u64
+        && ca.card.rgba.len() == 736u64 * 1100u64 * 4u64 && !ca.card.image_error
+        && ca.card.image is .None && ca.card.caption == sky.hud.CARD_CAPTION
+        && ca.card.note == sky.hud.CARD_NOTE && ca.card.source == sky.hud.CARD_SOURCE
+    let look0 = ca.state.look.clone()
+    st_send(mut ca, sky.hud.Msg.SkyDown(600.0, 400.0, 0u64))
+    st_send(mut ca, sky.hud.Msg.SkyMove(660.0, 400.0))
+    st_send(mut ca, sky.hud.Msg.SkyUp(660.0, 400.0, 50_000_000u64))
+    st_send(mut ca, sky.hud.Msg.Wheel(100.0))
+    st_send(mut ca, sky.hud.Msg.PanKey(5.0, 5.0))
+    let gated_ok = ca.state.look.yaw_deg == look0.yaw_deg
+        && ca.state.look.pitch_deg == look0.pitch_deg
+        && ca.state.look.fov_deg == look0.fov_deg && ca.drag_target == 0u8
+    st_send(mut ca, sky.hud.Msg.CloseCard)
+    let closed_ok = !ca.card.open && ca.card.key == ""
+        && ca.card_release.len() == 1u64 && ca.card_release[0u64] == "card_orion"
+        && ca.card.image is .None
+    st_send(mut ca, sky.hud.Msg.OpenCard("NoSuch".clone()))
+    let unknown_ok = !ca.card.open
+    st_send(mut ca, sky.hud.Msg.OpenCard("Andromeda".clone()))
+    let reopened_ok = ca.card.open && ca.card.name == "Andromeda" && ca.card.slug == "andromeda"
+        && ca.card.img_w == 1100u64 && ca.card.img_h == 877u64 && !ca.card.image_error
+    st_send(mut ca, sky.hud.Msg.CloseCard)
+    add_check(mut out, "card open close state", open_ok && gated_ok && closed_ok && unknown_ok && reopened_ok,
+        "open=${bool_s(open_ok)} gate=${bool_s(gated_ok)} close=${bool_s(closed_ok)} unknown=${bool_s(unknown_ok)} andromeda=${bool_s(reopened_ok)} Orion 736x1100, Andromeda 1100x877")
+
+    // 3) WebP decode dimensions for two cards through Plasma `imaging`
+    // (ImageIO path, same decoder the modal uses).
+    let orion_dim_ok = false
+    let and_dim_ok = false
+    let sniff_ok = false
+    let obytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(std.path.join(art_root.clone(), "cards/orion.card.webp".clone()))?)
+    } catch {
+        _ => .None
+    }
+    match obytes_opt {
+        .Some(ob) => {
+            match imaging.sniff(ob.view_of()) {
+                .Some(f) => { sniff_ok = f is imaging.Format.Webp }
+                .None => ()
+            }
+            let dec: Option<imaging.Decoded> = try {
+                .Some(imaging.decode_any(ob.view_of())?)
+            } catch {
+                _ => .None
+            }
+            match dec {
+                .Some(img) => {
+                    orion_dim_ok = img.w == 736u64 && img.h == 1100u64
+                        && img.rgba.len() == 736u64 * 1100u64 * 4u64
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    let abytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(std.path.join(art_root.clone(), "cards/andromeda.card.webp".clone()))?)
+    } catch {
+        _ => .None
+    }
+    match abytes_opt {
+        .Some(ab) => {
+            let dec: Option<imaging.Decoded> = try {
+                .Some(imaging.decode_any(ab.view_of())?)
+            } catch {
+                _ => .None
+            }
+            match dec {
+                .Some(img) => {
+                    and_dim_ok = img.w == 1100u64 && img.h == 877u64
+                        && img.rgba.len() == 1100u64 * 877u64 * 4u64
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    add_check(mut out, "card image decode dims",
+        orion_dim_ok && and_dim_ok && sniff_ok,
+        "orion 736x1100=${bool_s(orion_dim_ok)} andromeda 1100x877=${bool_s(and_dim_ok)} webp sniff=${bool_s(sniff_ok)}")
+
+    // 4) Pure portrait/landscape fit math + panel constants.
+    let f1 = sky.hud.card_fit(736u64, 1100u64, 440.0, 440.0)
+    let f2 = sky.hud.card_fit(1100u64, 877u64, 440.0, 440.0)
+    let f3 = sky.hud.card_fit(1000u64, 1000u64, 440.0, 440.0)
+    let f4 = sky.hud.card_fit(0u64, 0u64, 440.0, 440.0)
+    let fit_ok = near(f1.w.to_f64(), 294.4, 1.0e-3) && near(f1.h.to_f64(), 440.0, 1.0e-6)
+        && near(f1.x.to_f64(), 72.8, 1.0e-3) && near(f1.y.to_f64(), 0.0, 1.0e-6)
+        && near(f2.w.to_f64(), 440.0, 1.0e-6) && near(f2.h.to_f64(), 350.8, 1.0e-3)
+        && near(f2.x.to_f64(), 0.0, 1.0e-6) && near(f2.y.to_f64(), 44.6, 1.0e-3)
+        && near(f3.w.to_f64(), 440.0, 1.0e-6) && near(f3.h.to_f64(), 440.0, 1.0e-6)
+        && f4.w == 0.0 && f4.h == 0.0 && near(f4.x.to_f64(), 220.0, 1.0e-6)
+        && sky.hud.CARD_PANEL_W == 820.0 && sky.hud.CARD_PANEL_H == 640.0
+        && sky.hud.CARD_FIGURE_W == 440.0 && sky.hud.CARD_FIGURE_H == 440.0
+    add_check(mut out, "card portrait scaling math", fit_ok,
+        "Orion 736x1100 → ${f4v(f1.w.to_f64())}x${f4v(f1.h.to_f64())} @ ${f4v(f1.x.to_f64())},${f4v(f1.y.to_f64())}; Andromeda 1100x877 → ${f4v(f2.w.to_f64())}x${f4v(f2.h.to_f64())} @ ${f4v(f2.y.to_f64())}; square 440x440; panel 820x640")
+}
+
 // ---------------------------------------------------------------- entry point
 
 /// Run every selftest check. Pure with respect to the UI (no window); needs
@@ -1425,9 +1591,23 @@ pub fn run_selftest(
     assets: sky.data.Assets,
     store_dir: str,
     fixtures_dir: Option<str>
-) -> SelftestReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+) -> SelftestReport needs { std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO } {
     let out = Vec.with_capacity<CheckResult>(64)
-    let cfg = DataConfig { store_dir: store_dir.clone(), fixtures_dir: fixtures_dir.clone(), allow_network: false }
+    // Run-unique isolation: every selftest sub-store lives under a fresh
+    // directory per run so repeated `SKY_QA=selftest` runs (with or without
+    // SKY_STORE_DIR, including the default app-support/TMPDIR store) never
+    // reuse a previous run's saved places or caches.
+    let run_ns = std.sys.Clock.now()
+    let mut_run = std.path.join(store_dir.clone(), "selftest-run-${run_ns}")
+    if std.sys.Fs.exists(mut_run.clone()) ?? false {
+        let seq = 1u64
+        while std.sys.Fs.exists("${mut_run}-${seq}".clone()) ?? false {
+            seq += 1u64
+        }
+        mut_run = "${mut_run}-${seq}"
+    }
+    let run_dir = mut_run
+    let cfg = DataConfig { store_dir: run_dir.clone(), fixtures_dir: fixtures_dir.clone(), allow_network: false }
 
     // Seed the cache from committed fixtures (OSM Overpass + terrarium tiles)
     // once so the OSM/horizon layer checks can load Ready offline.
@@ -1435,7 +1615,7 @@ pub fn run_selftest(
     let tiles = 0u64
     let fixture_err = "".clone()
     if fixtures_dir is .Some(fdir) {
-        let cache_root = sky.data.cache_dir(store_dir.clone())
+        let cache_root = sky.data.cache_dir(run_dir.clone())
         let center = sky.model.State.default(DEFAULT_JD).observer.lat_lon()
         let seed = sky.data.seed_fixture_cache(cache_root, fdir.clone(), center, sky.data.OSM_RADIUS_M, sky.data.TerrainOptions.default())
         seeded = seed.osm_seeded
@@ -1448,7 +1628,7 @@ pub fn run_selftest(
     // Phase-5 picker fixtures: synthetic OSM tiles + the recorded Nominatim
     // search body, resolved relative to the current directory (tests/ or repo
     // root) and seeded into a dedicated picker sub-store for offline checks.
-    let picker_store = "${store_dir}/picker-selftest".clone()
+    let picker_store = "${run_dir}/picker-selftest".clone()
     let picker_cache = sky.data.cache_dir(picker_store.clone())
     let mut_tile_expected = 0u64
     match resolve_first([
@@ -1482,17 +1662,26 @@ pub fn run_selftest(
     }
     st_presets(mut out, assets.clone(), cfg.clone())
     st_observer(mut out, assets.clone(), cfg.clone())
-    st_layers(mut out, assets.clone(), cfg.clone(), store_dir.clone())
+    st_layers(mut out, assets.clone(), cfg.clone(), run_dir.clone())
     st_time(mut out, assets.clone(), cfg.clone())
     st_look(mut out, assets.clone(), cfg.clone())
     st_click(mut out, assets.clone(), cfg.clone())
     st_readout_checks(mut out, assets.clone(), cfg.clone())
     st_eclipses(mut out, assets.clone(), cfg.clone())
     st_labels(mut out, assets.clone(), cfg.clone())
-    st_store(mut out, store_dir.clone())
+    st_store(mut out, run_dir.clone())
     st_gauges(mut out)
     st_invariants(mut out, assets.clone())
     st_picker(mut out, assets.clone(), cfg.clone(), picker_store, mut_tile_expected, mut_search_seeded)
+    let art_root = match resolve_first([
+        "data/art".clone(),
+        "../data/art".clone(),
+        "../../data/art".clone()
+    ]) {
+        .Some(d) => d,
+        .None => "data/art".clone()
+    }
+    st_cards(mut out, assets.clone(), cfg.clone(), art_root)
 
     // Fixture-seeding summary as a check: proves the fixture cache was
     // populated (OSM body + 9 tiles) when run with fixtures.

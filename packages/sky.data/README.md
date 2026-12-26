@@ -129,13 +129,16 @@ Nominatim etiquette (identifying UA, <= 1 request/second) is owned by
 ### Assets loader (`src/assets.blood`)
 
 ```blood
-pub struct Assets { catalog: starcat.Catalog, constellations: Vec<sky.scene.Constellation>, comets: Vec<astro.CometElements> }
+pub struct Assets { catalog: starcat.Catalog, constellations: Vec<sky.scene.Constellation>, cards: Vec<sky.scene.CardInfo>, comets: Vec<astro.CometElements> }
 pub fn load_assets(dir: str) -> Assets needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, starcat.Error }
 ```
 
 Moved from `sky.app` in Phase 3 so all effectful I/O lives here: reads
 `<dir>/{stars.i16, constellations.json, comets.json}` and decodes with
-`starcat` / `sky.scene` pure parsers.
+`starcat` / `sky.scene` pure parsers. `cards` carries the Phase-6b
+constellation card catalogue (`name, meaning, cls, abbr, art`) parsed from the
+same `constellations.json`; the card WebP images under `data/art/cards/` are
+read/decoded lazily by `sky.app.open_card` (not at boot).
 
 ### Fixture cache seeding (`src/fixtures.blood`)
 

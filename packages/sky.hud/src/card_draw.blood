@@ -1,0 +1,173 @@
+/// Phase-6b constellation card modal drawing: full-viewport scrim + centred
+/// 820×640 dark panel with the kicker/name header, close ✕ button, the
+/// decoded illustration fitted (aspect preserved) into a 440×440 figure box,
+/// the caption, the facts block (`Name means`, `Figure`, `IAU abbreviation`),
+/// the note and the provenance paragraph. Esc and the scrim close it.
+///
+/// The illustration handle comes from `CardState.image` (uploaded through
+/// `imaging.ImageStore` by `sky.app.flush_card_uploads`); until an upload
+/// lands, or when decoding failed, the figure shows a placeholder/error copy.
+namespace sky.hud
+
+/// Draw the whole constellation card modal overlay. Call as a direct child of
+/// the root `zstack`; when `c.open` is false this declares nothing.
+pub fn draw_card(mut v: ui.View<Msg>, c: CardState) {
+    if !c.open {
+        return
+    }
+    let scrim = ui.Color.srgb(0u8, 0u8, 0u8, 0.62)
+    let stack_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(scrim)
+    })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let panel_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(ui.Color.srgb(10u8, 14u8, 22u8, 0.98)),
+        border_w: 1.0,
+        border: .Some(c_gold_a(0.28)),
+        radius: 12.0,
+        pad: ui.Insets.all(18.0)
+    })
+    let inner = c.clone()
+    v.stack("card_overlay", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+        v.rect("card_backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(Msg.CloseCard)
+        v.decorative()
+        v.col("card_center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("card_middle", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                v.col("card_panel", ui.Box {
+                    style: panel_st,
+                    w: .Fixed { pt: CARD_PANEL_W },
+                    h: .Fixed { pt: CARD_PANEL_H },
+                    gap: 10.0
+                }) { mut v =>
+                    v.key(.Escape, ui.Mods {}, Msg.CloseCard)
+                    draw_card_header(mut v, inner.clone())
+                    v.row("card_body", ui.Box {
+                        w: .Fill,
+                        h: .Hug,
+                        gap: 14.0,
+                        align: .Start
+                    }) { mut v =>
+                        draw_card_figure(mut v, inner.clone())
+                        draw_card_facts(mut v, inner.clone())
+                    }
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+priv fn draw_card_header(mut v: ui.View<Msg>, c: CardState) {
+    let kicker_st = style_text(mut v, 9.5, ui.FACE_MONO, c_gold())
+    let name_st = style_text(mut v, 22.0, ui.FACE_SEMIBOLD, c_ink())
+    let close_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.05)),
+        hover_bg: .Some(c_hover()),
+        color: .Some(c_ink()),
+        border_w: 1.0,
+        border: .Some(c_hairline()),
+        radius: 7.0,
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+    })
+    v.row("card_header", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        v.col("card_titles", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("card_kicker", CARD_KICKER.clone(), kicker_st)
+            v.text("card_name", c.name.clone(), name_st)
+        }
+        v.button_box("card_close", "✕", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, close_st, Msg.CloseCard)
+    }
+}
+
+priv fn draw_card_figure(mut v: ui.View<Msg>, c: CardState) {
+    let frame_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(4u8, 6u8, 10u8, 0.92)),
+        border_w: 1.0,
+        border: .Some(c_hairline()),
+        radius: 8.0,
+        clip_children: true
+    })
+    let cap_st = style_text(mut v, 8.6, ui.FACE_REGULAR, c_dim())
+    let note_st = style_text(mut v, 10.0, ui.FACE_MONO, c_dim())
+    let placeholder_st = style_text(mut v, 9.0, ui.FACE_MONO, c_faint())
+    let has_image = c.image is .Some(_)
+    let image_error = c.image_error
+    v.col("card_figure_col", ui.Box { w: .Fixed { pt: CARD_FIGURE_W }, h: .Hug, gap: 6.0 }) { mut v =>
+        v.col("card_figure", ui.Box {
+            style: frame_st,
+            w: .Fixed { pt: CARD_FIGURE_W },
+            h: .Fixed { pt: CARD_FIGURE_H },
+            justify: .Center,
+            align: .Center
+        }) { mut v =>
+            if image_error {
+                v.text_box("card_img_error", CARD_IMAGE_ERROR_NOTE.clone(), .Fill, .Hug, note_st)
+            } else if has_image {
+                let fit = card_fit(c.img_w, c.img_h, CARD_FIGURE_W, CARD_FIGURE_H)
+                if fit.w > 0.0 && fit.h > 0.0 {
+                    match c.image {
+                        .Some(id) => draw_card_image(mut v, fit, id),
+                        .None => ()
+                    }
+                }
+            } else {
+                v.text("card_img_wait", "loading illustration…", placeholder_st)
+            }
+        }
+        v.text_box("card_caption", c.caption.clone(), .Fill, .Hug, cap_st)
+    }
+}
+
+/// Place the uploaded illustration at `fit` (box-local, non-negative
+/// offsets) inside the clipped figure frame.
+priv fn draw_card_image(mut v: ui.View<Msg>, fit: CardFit, id: ui.ImageId) {
+    v.col("card_img_at", ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .Start,
+        align: .Start,
+        pad: ui.Insets {
+            left: fit.x,
+            top: fit.y,
+            right: 0.0,
+            bottom: 0.0,
+            specified: true
+        }
+    }) { mut v =>
+        v.image("card_img", ui.Size { w: fit.w, h: fit.h }, id)
+    }
+}
+
+priv fn card_fact(mut v: ui.View<Msg>, key: str, label: str, value: str, mono: bool) {
+    let dt_st = style_text(mut v, 8.8, ui.FACE_MONO, c_gold())
+    let dd_st = if mono {
+        style_text(mut v, 11.5, ui.FACE_MONO, c_ink())
+    } else {
+        style_text(mut v, 12.0, ui.FACE_MEDIUM, c_ink())
+    }
+    v.col(key, ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+        v.text("dt", label, dt_st)
+        v.text_box("dd", value, .Fill, .Hug, dd_st)
+    }
+}
+
+priv fn draw_card_facts(mut v: ui.View<Msg>, c: CardState) {
+    let note_st = style_text(mut v, 9.4, ui.FACE_REGULAR, c_text())
+    let src_st = style_text(mut v, 8.3, ui.FACE_REGULAR, c_faint())
+    v.col("card_facts", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }) { mut v =>
+        v.col("card_dl", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { mut v =>
+            card_fact(mut v, "card_fact_meaning", CARD_FACT_MEANING.clone(), c.meaning.clone(), false)
+            card_fact(mut v, "card_fact_class", CARD_FACT_CLASS.clone(), c.cls.clone(), false)
+            card_fact(mut v, "card_fact_abbr", CARD_FACT_ABBR.clone(), c.abbr.clone(), true)
+        }
+        v.text_box("card_note", c.note.clone(), .Fill, .Hug, note_st)
+        v.text_box("card_source", c.source.clone(), .Fill, .Hug, src_st)
+    }
+}

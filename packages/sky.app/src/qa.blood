@@ -47,6 +47,10 @@
 ///   picker_save                       SAVE THIS PLACE
 ///   picker_apply                      USE THIS LOCATION
 ///
+/// Phase-6b constellation card verbs (`msg`):
+///   card_open <name>                  open the constellation card (rest of line)
+///   card_close                        close the card (same message as Esc / ✕ / scrim)
+///
 /// Expect fields (`expect`):
 ///   yaw|pitch|fov|jd|lat|lon|draft_lat|draft_lon|sun_alt|sun_az|moon_alt|
 ///   moon_az|coverage <value> [tol]
@@ -63,6 +67,12 @@
 ///   picker_tiles|picker_results|picker_saved|picker_missing <count>
 ///   picker_status|picker_search_status|picker_saved_note|picker_pending_name|
 ///   picker_coords|picker_result0|picker_saved0 <rest of line>
+///
+/// Phase-6b constellation card expect fields:
+///   card_open on|off
+///   card_image_w|card_image_h <pixels>
+///   card_name|card_slug|card_meaning|card_class|card_abbr|card_caption|
+///   card_note|card_source <rest of line>
 ///
 /// Stateful `msg` verbs honour the same update function as the interactive
 /// Runner; main refuses `SKY_QA_SCRIPT` unless `SKY_STORE_DIR` or
@@ -114,7 +124,16 @@ pub enum QaTextField {
     PickerPendingName,
     PickerCoords,
     PickerResult0,
-    PickerSaved0
+    PickerSaved0,
+    // Phase 6b constellation card text fields
+    CardName,
+    CardSlug,
+    CardMeaning,
+    CardClass,
+    CardAbbr,
+    CardCaption,
+    CardNote,
+    CardSource
 }
 
 /// One scripted assertion.
@@ -147,6 +166,9 @@ pub enum QaExpect {
     PickerResults(u64),
     PickerSaved(u64),
     PickerMissing(u64),
+    CardOpen(bool),
+    CardImageW(u64),
+    CardImageH(u64),
     Text(QaTextField, str)
 }
 
@@ -483,6 +505,15 @@ priv fn parse_msg(ws: [str]) -> Option<QaAction> {
         let i = parse_u64(ws[2u64]) ?? return .None
         return .Some(QaAction.Msg(sky.hud.Msg.PickerSavedPick(i)))
     }
+    // Phase 6b constellation card verbs:
+    if verb == "card_open" {
+        if ws.len() < 3u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.OpenCard(rest_from(ws, 2u64))))
+    }
+    if verb == "card_close" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.CloseCard))
+    }
     .None
 }
 
@@ -600,6 +631,21 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         let v = parse_u64(ws[2u64]) ?? return .None
         return .Some(QaExpect.PickerMissing(v))
     }
+    if f == "card_open" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.CardOpen(b))
+    }
+    if f == "card_image_w" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.CardImageW(v))
+    }
+    if f == "card_image_h" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.CardImageH(v))
+    }
     // Text fields compare the rest of the line (may be empty).
     let expected = rest_from(ws, 2u64)
     if f == "observer" { return .Some(QaExpect.Text(.Observer, expected.clone())) }
@@ -625,6 +671,14 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     if f == "picker_coords" { return .Some(QaExpect.Text(.PickerCoords, expected.clone())) }
     if f == "picker_result0" { return .Some(QaExpect.Text(.PickerResult0, expected.clone())) }
     if f == "picker_saved0" { return .Some(QaExpect.Text(.PickerSaved0, expected.clone())) }
+    if f == "card_name" { return .Some(QaExpect.Text(.CardName, expected.clone())) }
+    if f == "card_slug" { return .Some(QaExpect.Text(.CardSlug, expected.clone())) }
+    if f == "card_meaning" { return .Some(QaExpect.Text(.CardMeaning, expected.clone())) }
+    if f == "card_class" { return .Some(QaExpect.Text(.CardClass, expected.clone())) }
+    if f == "card_abbr" { return .Some(QaExpect.Text(.CardAbbr, expected.clone())) }
+    if f == "card_caption" { return .Some(QaExpect.Text(.CardCaption, expected.clone())) }
+    if f == "card_note" { return .Some(QaExpect.Text(.CardNote, expected.clone())) }
+    if f == "card_source" { return .Some(QaExpect.Text(.CardSource, expected.clone())) }
     .None
 }
 
@@ -807,6 +861,9 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult {
         .PickerResults(v) => count_result(line, "picker_results", r.app.picker.results.len(), v),
         .PickerSaved(v) => count_result(line, "picker_saved", r.app.picker.saved.len(), v),
         .PickerMissing(v) => count_result(line, "picker_missing", r.app.picker.missing, v),
+        .CardOpen(b) => bool_result(line, "card_open", r.app.card.open, b),
+        .CardImageW(v) => count_result(line, "card_image_w", r.app.card.img_w, v),
+        .CardImageH(v) => count_result(line, "card_image_h", r.app.card.img_h, v),
         .Text(field, want) => {
             let rd = readout_of(r.app)
             match field {
@@ -847,12 +904,20 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult {
                     }
                     text_result(line, "picker_saved0", got, want)
                 }
+                .CardName => text_result(line, "card_name", r.app.card.name.clone(), want),
+                .CardSlug => text_result(line, "card_slug", r.app.card.slug.clone(), want),
+                .CardMeaning => text_result(line, "card_meaning", r.app.card.meaning.clone(), want),
+                .CardClass => text_result(line, "card_class", r.app.card.cls.clone(), want),
+                .CardAbbr => text_result(line, "card_abbr", r.app.card.abbr.clone(), want),
+                .CardCaption => text_result(line, "card_caption", r.app.card.caption.clone(), want),
+                .CardNote => text_result(line, "card_note", r.app.card.note.clone(), want),
+                .CardSource => text_result(line, "card_source", r.app.card.source.clone(), want)
             }
         }
     }
 }
 
-priv fn apply_action(mut r: QaRunner, move a: QaAction) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn apply_action(mut r: QaRunner, move a: QaAction) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO } {
     match move a {
         .Msg(m) => on_msg(mut r.app, move m, ui.Cmds.new<sky.hud.Msg>()),
         .SetJd(jd) => {
@@ -916,7 +981,7 @@ priv fn record(mut r: QaRunner, res: QaResult) {
 /// `.Done`; capture steps return `.Capture` so the host can render/capture
 /// with a headless window and then call `qa_record_capture`.
 pub fn qa_apply(mut r: QaRunner, step: QaStep) -> QaApply needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let line = step.line
     match step.kind {

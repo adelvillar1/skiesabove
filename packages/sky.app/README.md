@@ -39,9 +39,12 @@ workspace Plasma members (`geom`, `geodesy`, `astro`, `starcat`, `micro3d`,
   documented at the top of the file (includes the Phase-5 `picker_*` verbs and
   expectations).
 - `src/selftest.blood` — `run_selftest(assets, store_dir, fixtures_dir)` →
-  `SelftestReport` with 69 named `CheckResult`s (pure state/effects, callable
-  from tests with `provide { std.sys.Host }`; includes 10 Phase-5 picker
-  checks and 2 Phase-6a Milky Way checks).
+  `SelftestReport` with 73 named `CheckResult`s (pure state/effects, callable
+  from tests with `provide { std.sys.Host, imaging.ImageIO }`; includes 10
+  Phase-5 picker checks, 2 Phase-6a Milky Way checks and Phase-6b card checks
+  incl. `click label opens card`). Sub-stores are created under a run-unique
+  `selftest-run-<clock ns>` directory so repeated selftests never reuse a
+  previous run's saved places/caches.
 
 ## Render pipeline contract (`src/render.blood`, namespace `sky.app`)
 
@@ -383,16 +386,17 @@ was skipped to avoid layout churn.
 
 ### QA env reference
 
-`SKY_QA` (`selftest`|`script`|`matrix`), `SKY_QA_SCRIPT=<file>`,
-`SKY_QA_MATRIX=1`, `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>`,
-`SKY_STORE_DIR=<dir>`, `SKY_DATA_FIXTURES=<dir>`, `SKY_TILE_FIXTURES=<dir>`,
-`SKY_SEARCH_FIXTURE=<file>`, `SKY_OFFLINE=1`, `SKY_ALLOW_NETWORK=1` (live
-smoke only), `SKY_LAYERS=<csv>`, `SKY_HUD=1`, `SKY_HUD_PANELS=sky,layers`,
-`SKY_HUD_PICKER=1`, `SKY_CAPTURE_PNG=<path>` (+ `SKY_CAPTURE_JD`,
+`SKY_QA` (`selftest`|`script`|`matrix`), `SKY_QA_SCRIPT=<file>`, `SKY_QA_MATRIX=1`, `SKY_MATRIX_OUT=<dir>`,
+`SKY_MATRIX_DIR=<dir>`, `SKY_STORE_DIR=<dir>`, `SKY_DATA_FIXTURES=<dir>`,
+`SKY_TILE_FIXTURES=<dir>`, `SKY_SEARCH_FIXTURE=<file>`, `SKY_OFFLINE=1`,
+`SKY_ALLOW_NETWORK=1` (live smoke only), `SKY_LAYERS=<csv>`, `SKY_HUD=1`,
+`SKY_HUD_PANELS=sky,layers`, `SKY_HUD_PICKER=1`, `SKY_CARD=<name>`,
+`SKY_ART_DIR=<dir>`, `SKY_CAPTURE_PNG=<path>` (+ `SKY_CAPTURE_JD`,
 `SKY_CAPTURE_SIZE`), `SKY_BENCH=1` (+ `SKY_BENCH_ITERS`), `SKY_JD`,
 `SKY_ASSETS_DIR`.
 Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
-`tests/fixtures/phase4/matrix/NOTES.md` and `tests/fixtures/phase5/NOTES.md`.
+`tests/fixtures/phase4/matrix/NOTES.md`, `tests/fixtures/phase5/NOTES.md` and
+`tests/fixtures/phase6/NOTES.md`.
 
 ## Phase 5 — map picker, search, saved places
 
@@ -449,3 +453,71 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   `seed_phase5_fixtures`; both force offline. `tests/fixtures/phase5/NOTES.md`
   records hashes, hand click→lat/lon reference, R1 placement technique, the
   live smoke and existing-capture invariance.
+
+## Phase 6b — constellation cards (and selftest isolation)
+
+- **Art assets.** `scripts/gen_art_assets.py` copies the 89 reference
+  `card.webp` illustrations (`~/Projects/skiesabove` commit `3250819…`) into
+  `data/art/cards/<slug>.card.webp` byte-for-byte and emits
+  `data/art/NOTES.md` (per-file sha256 + dimensions + total 8,898,912 bytes;
+  mapping `constellations.json` `info.art` → `<slug>.card.webp`, 89/89, 0
+  skipped). Attribution is in `NOTICE.md`. `sky.scene.CardInfo` /
+  `parse_card_infos_json` parses the catalogue `info` blocks and
+  `sky.data.Assets.cards` carries them (same `constellations.json` read).
+- **Decode path.** Plasma `imaging.decode_any` (macOS ImageIO WebP) decodes
+  the cards in-process; verified headless (Orion 736×1100, Andromeda 1100×877,
+  Boötes 550×1100; WebP sniff; RGBA8 `w*h*4`). No offline `sips`/PNG fallback
+  was needed. `sky.app` and `tests` depend on `imaging` with
+  `allow_ffi: true` and declare `ffi: Ffi { symbols: ["plasma_decode_*"] }`
+  so the extern `imaging.ImageIO` service can be provided at their roots.
+- **Card state (`src/state.blood`).** `AppState` adds `card: sky.hud.CardState`,
+  `card_images: imaging.ImageStore`, `card_release: Vec<str>` and
+  `art_dir: str` (`sky.app.art_dir()`: `SKY_ART_DIR`, else `data/art` or
+  `../data/art`). `open_card(mut app, name)` looks up the catalogue entry,
+  closes the picker if open, queues any previous card key for release, builds
+  `CardState.open_for(...)` (`cls` capitalised via `sky.hud.capitalize_first`),
+  reads `<art_dir>/cards/<slug>.card.webp` and decodes it into
+  `rgba/img_w/img_h` (failure sets `image_error`); unknown names are a no-op.
+  `close_card` queues the key and resets to `CardState.closed()`.
+  `flush_card_uploads(mut app, mut window)` releases queued keys then uploads
+  `rgba` once through `ImageStore.upload` (same machinery as picker tiles),
+  called from `flush_runner` (interactive loop), `capture_once`, `qa_script`
+  captures and the runner turn; `OpenCard(str)` / `CloseCard` are the new
+  `Msg` variants handled in `on_msg`.
+- **Click routing change.** `render.blood` adds `PickKind { Body, Star, Label }`,
+  `PickHit { az_deg, alt_deg, kind, name }` and `pick_hit(...)`; `pick_target`
+  is now a thin wrapper returning `(az, alt)`. `apply_sky_click` inspects the
+  hit kind: a **label** hit calls `open_card(name)` (reference web behaviour:
+  clicking a name opens its card), while bodies/stars still `LookAt` as
+  before (priority table unchanged: planet 4 > Moon/label 3 > Sun/comet 2 >
+  star 1). The modal gate in `on_msg` now ignores sky drag/wheel/arrows while
+  either `picker.open` or `card.open`; `open_picker` and `open_card` close the
+  other modal so only one is open.
+- **Modal (`sky.hud`).** `card.blood` (state, constants, copy, `capitalize_first`,
+  `card_fit`) and `card_draw.blood` (`draw_card`) render the 820×640 dark panel
+  over a dim scrim: kicker `Renaissance-style study`, name title, close `✕`,
+  decoded illustration fitted by aspect into the 440×440 clipped figure frame,
+  caption, facts (`Name means` / `Figure` / `IAU abbreviation`), note and
+  provenance paragraph — copy verbatim from reference
+  `src/constellation-card.ts` (documented deviation: the note mentions the
+  web-only `ART` toggle). Esc (`v.key(.Escape, …, Msg.CloseCard)`), scrim click
+  and `✕` all send `CloseCard`; overlay is `blocks_input`.
+- **QA.** `qa.blood` adds `msg card_open <name>` / `msg card_close` and
+  expectations `card_open on|off`, `card_image_w|h`, text `card_name`,
+  `card_slug`, `card_meaning`, `card_class`, `card_abbr`, `card_caption`,
+  `card_note`, `card_source`. `SKY_CARD=<name>` opens a card in `prepare_app`
+  for captures. Example script `tests/fixtures/phase6/qa_card.script`
+  (18/18, offline). Committed capture
+  `tests/fixtures/phase6/constellation_card.png` (1280×880, night JD
+  2461395.75, `SKY_HUD=1 SKY_HUD_PANELS=sky,layers SKY_CARD=Orion`,
+  sha256 `7d997477…`, 507,604 B, byte-reproducible) with command + hashes in
+  `tests/fixtures/phase6/NOTES.md`; prior PNGs unchanged (card only opens on
+  demand; matrix resets `card` closed).
+- **Selftest isolation fix.** `run_selftest` now derives a run-unique
+  `selftest-run-<clock ns>` root under `store_dir` and places every sub-store
+  (fixture cache, picker store, offline sub-stores, saved-places checks) under
+  it, so repeated `SKY_QA=selftest` runs pass with or without `SKY_STORE_DIR`
+  (previously the second run without it failed `picker saved places store`
+  with `save="already saved"`). Selftest **73/73** (4 new card checks;
+  `click label opens card` replaces `click face label`), tests **91**
+  (`tests/p6b_cards_tests.blood`, 9 tests).

@@ -181,7 +181,8 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
                 horizon_real: horizon_real,
                 drag_target: s.drag_target,
                 picker: s.picker.clone(),
-                picker_ready: s.picker_ready
+                picker_ready: s.picker_ready,
+                card: s.card.clone()
             }
             sky.hud.draw_hud(mut v, hud_data, vp.w, vp.h)
         }
@@ -196,7 +197,7 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
 
 /// Update function: HUD messages and app interactions (`sky.app.on_msg`).
 pub fn on_app(mut s: AppState, move m: sky.hud.Msg, mut cmds: ui.Cmds<sky.hud.Msg>) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     on_msg(mut s, move m, cmds)
 }
@@ -253,7 +254,7 @@ priv fn try_load(dir: str) -> Option<sky.data.Assets> needs { std.sys.Fs } {
 /// `hud_on` turns the HUD overlay on; `SKY_HUD_PANELS=sky,layers` opens the
 /// named HUD panels for QA captures.
 priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: DataConfig, hud_on: bool) -> AppState needs {
-    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let st0 = sky.model.State.default(jd)
     let st = st0
@@ -267,6 +268,7 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     let app = new_app(st, assets, w, h)
     app.hud_on = hud_on
     app.cfg = cfg.clone()
+    app.art_dir = art_dir()
     if std.sys.Env.var_non_empty("SKY_HUD_PICKER") is .Some(_) {
         app.picker_ready = true
     }
@@ -292,6 +294,10 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         }
     }
     load_layers_if_needed(mut app, cfg)
+    match std.sys.Env.var_non_empty("SKY_CARD") {
+        .Some(name) => open_card(mut app, name),
+        .None => ()
+    }
     app
 }
 
@@ -314,6 +320,7 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs { ui.WindowHost, 
     }
     defer sh.close()
     let _ = flush_picker_uploads(mut app, mut sh)
+    let _ = flush_card_uploads(mut app, mut sh)
     let scene = ui.Scene.open<sky.hud.Msg>(64u64, app.width, app.height)
     scene.prefer(ui.MotionPref.Instant)
     // HUD captures step through the host text metrics (`step_host_with`) so
@@ -344,9 +351,10 @@ priv fn flush_runner(mut state: AppState, mut runner: ui.app.Runner<ui.app.Main,
         .Some(ix) => {
             match runner.take_slot(ix) {
                 .Some(lw) => {
-                    let changed = flush_picker_uploads(mut state, mut lw.sh)
+                    let picker_changed = flush_picker_uploads(mut state, mut lw.sh)
+                    let card_changed = flush_card_uploads(mut state, mut lw.sh)
                     runner.restore_slot(ix, move lw)
-                    changed
+                    picker_changed || card_changed
                 }
                 .None => false
             }
@@ -356,7 +364,7 @@ priv fn flush_runner(mut state: AppState, mut runner: ui.app.Runner<ui.app.Main,
 }
 
 priv fn run_interactive(move app: AppState) -> u8 needs {
-    ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process
+    ui.WindowHost, std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let runner = ui.app.Runner.open<ui.app.Main, sky.hud.Msg>()
     defer runner.close()
@@ -505,7 +513,7 @@ priv fn qa_resolve_fixtures() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 /// app's real Scene/update path (proves the draw wiring), then run the named
 /// state checks and print `ok N name` / `FAIL N name: detail` + summary.
 priv fn qa_selftest(assets: sky.data.Assets) -> u8 needs {
-    ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process
+    ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let store = qa_store_dir()
     let fixtures = qa_resolve_fixtures()
@@ -543,7 +551,7 @@ priv fn qa_selftest(assets: sky.data.Assets) -> u8 needs {
 /// `on_msg` + headless capture. Refused unless `SKY_STORE_DIR` or
 /// `SKY_DATA_FIXTURES` is set (so QA scripts never touch the real app store).
 priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
-    ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process
+    ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let path = match std.sys.Env.var_non_empty("SKY_QA_SCRIPT") {
         .Some(p) => p,
@@ -599,6 +607,7 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
         match what {
             .Capture { path: cap_path } => {
                 let _ = flush_picker_uploads(mut qs.app, mut sh)
+                let _ = flush_card_uploads(mut qs.app, mut sh)
                 let kind = scene.step_host_with(qs.app.clone(), mut sh, draw_app)
                 let _ = ui.Window.present(mut sh, mut scene, kind, true)
                 let ok = golden.capture_png(sh, cap_path.clone())
@@ -632,7 +641,7 @@ priv fn matrix_decode(bytes: [u8]) -> Option<png.Image> {
 /// and write `report.json` with `golden.write_report`. `SKY_MATRIX_OUT=<dir>`
 /// writes fresh captures + report there instead (baselines untouched).
 priv fn qa_matrix(assets: sky.data.Assets) -> u8 needs {
-    ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process
+    ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let base_env = env_or("SKY_MATRIX_DIR", "tests/fixtures/phase4/matrix")
     let base = if dir_exists(base_env.clone()) {
@@ -679,6 +688,7 @@ priv fn qa_matrix(assets: sky.data.Assets) -> u8 needs {
         app.state.layers = sky.model.Layers.default()
         app.hud.sky_open = true
         app.hud.layers_open = true
+        app.card = sky.hud.CardState.closed()
         let rc = capture_once(opath.clone(), mut app)
         if rc != 0u8 {
             print_out("matrix: capture failed for ${mv.name}\n")
@@ -734,15 +744,15 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     match std.sys.Env.var_non_empty("SKY_QA") {
         .Some(mode) => {
             if mode == "selftest" {
-                let rc = provide { ui.WindowHost } { qa_selftest(assets.clone()) }
+                let rc = provide { ui.WindowHost, imaging.ImageIO } { qa_selftest(assets.clone()) }
                 return rc
             }
             if mode == "matrix" {
-                let rc = provide { ui.WindowHost } { qa_matrix(assets.clone()) }
+                let rc = provide { ui.WindowHost, imaging.ImageIO } { qa_matrix(assets.clone()) }
                 return rc
             }
             if mode == "script" {
-                let rc = provide { ui.WindowHost } { qa_script(assets.clone()) }
+                let rc = provide { ui.WindowHost, imaging.ImageIO } { qa_script(assets.clone()) }
                 return rc
             }
             print_out("sky.app: unknown SKY_QA mode \"${mode}\" (selftest|script|matrix)\n")
@@ -751,11 +761,11 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         .None => ()
     }
     if std.sys.Env.var_non_empty("SKY_QA_SCRIPT") is .Some(_) {
-        let rc = provide { ui.WindowHost } { qa_script(assets.clone()) }
+        let rc = provide { ui.WindowHost, imaging.ImageIO } { qa_script(assets.clone()) }
         return rc
     }
     if std.sys.Env.var_non_empty("SKY_QA_MATRIX") is .Some(_) {
-        let rc = provide { ui.WindowHost } { qa_matrix(assets.clone()) }
+        let rc = provide { ui.WindowHost, imaging.ImageIO } { qa_matrix(assets.clone()) }
         return rc
     }
     if std.sys.Env.var_non_empty("SKY_BENCH") is .Some(_) {
@@ -767,16 +777,16 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let jd = parse_f64_or(env_or("SKY_CAPTURE_JD", "2461213.25"), DEFAULT_JD)
         let (w, h) = parse_size(env_or("SKY_CAPTURE_SIZE", "1280x880"))
         let hud_on = std.sys.Env.var_non_empty("SKY_HUD") is .Some(_)
-        let app = prepare_app(jd, move assets, w, h, cfg, hud_on)
-        let rc = provide { ui.WindowHost } {
+        let rc = provide { ui.WindowHost, imaging.ImageIO } {
+            let app = prepare_app(jd, move assets, w, h, cfg, hud_on)
             capture_once(path, mut app)
         }
         return rc
     }
     let jd = parse_f64_or(env_or("SKY_JD", "2461213.25"), DEFAULT_JD)
-    let app = prepare_app(jd, move assets, DEFAULT_WIDTH, DEFAULT_HEIGHT, cfg, true)
-    app.picker_ready = true
-    let rc = provide { ui.WindowHost } {
+    let rc = provide { ui.WindowHost, imaging.ImageIO } {
+        let app = prepare_app(jd, move assets, DEFAULT_WIDTH, DEFAULT_HEIGHT, cfg, true)
+        app.picker_ready = true
         run_interactive(move app)
     }
     rc
