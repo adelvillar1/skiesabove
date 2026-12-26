@@ -45,6 +45,9 @@ pub struct GroundGpu {
     pub shadow_map: Option<gpu3d.ShadowMap>
     /// True when `shadow_map` holds a completed depth pass for the stored keys.
     pub shadow_valid: bool
+    /// Wave 7 Phase 3: context generation the uploaded ground resources live
+    /// in when drawn into the shared HDR target (`0` = not uploaded for HDR).
+    pub hdr_ctx_gen: u64
     /// True when the last rendered frame enabled sun shadows.
     pub shadow_enabled: bool
     pub shadow_sun_alt: f64
@@ -124,6 +127,7 @@ pub fn ground_gpu_new() -> GroundGpu {
         blocks_mesh: .None,
         shadow_map: .None,
         shadow_valid: false,
+        hdr_ctx_gen: 0u64,
         shadow_enabled: false,
         shadow_sun_alt: 0.0,
         shadow_sun_az: 0.0,
@@ -624,6 +628,65 @@ priv fn ensure_shadow(
 ///
 /// `osm` / `horizon` are only needed when their layer is on and the revision
 /// differs from the built one; pass `.None` otherwise (cached meshes stay).
+/// Wave 7 Phase 3: forgets every cached ground-pass handle after the context
+/// that owned them was dropped (the shared HDR runtime releases its context
+/// in `sky_hdr_release`). No GPU calls: the dropped context freed the Metal
+/// objects. Resets counters/keys so the legacy path can rebuild cleanly.
+pub fn ground_forget(mut g: GroundGpu) {
+    if g.bound {
+        g.bound = false
+    }
+    g.ctx = .None
+    g.target = .None
+    g.ground_tex = .None
+    g.facade_tex = .None
+    g.windows_tex = .None
+    g.ridge_far_tex = .None
+    g.ridge_near_tex = .None
+    g.horizon_tex = .None
+    g.ground_mesh = .None
+    g.ridge_far_mesh = .None
+    g.ridge_near_mesh = .None
+    g.trees_mesh = .None
+    g.blocks_mesh = .None
+    g.roads_mesh = .None
+    g.horizon_mesh = .None
+    g.shadow_map = .None
+    g.osm_meshes = Vec.new<GroundMeshPart>()
+    g.image_ready = false
+    g.failed = false
+    g.base_built = false
+    g.grad_valid = false
+    g.osm_built = false
+    g.osm_built_rev = 0u64
+    g.horizon_built = false
+    g.horizon_built_rev = 0u64
+    g.shadow_valid = false
+    g.shadow_enabled = false
+    g.shadow_sun_alt = 0.0
+    g.shadow_sun_az = 0.0
+    g.shadow_terrain = false
+    g.shadow_osm = false
+    g.shadow_osm_rev = 0u64
+    g.shadow_gpu_ms = 0.0
+    g.hdr_ctx_gen = 0u64
+    g.building_count = 0u64
+    g.wall_tris = 0u64
+    g.roof_tris = 0u64
+    g.road_tris = 0u64
+    g.horizon_tris = 0u64
+    g.ground_tris = 0u64
+    g.ridge_tris = 0u64
+    g.tree_tris = 0u64
+    g.block_tris = 0u64
+    g.tree_count = 0u64
+    g.block_count = 0u64
+    g.tris_last = 0u64
+    g.target_w = 0u64
+    g.target_h = 0u64
+    g.r_valid = false
+}
+
 pub fn ground_pump(
     mut g: GroundGpu,
     mut window: ui.Window,
@@ -964,4 +1027,297 @@ pub fn ground_pump(
     // If the OSM/horizon layer is on with data, its meshes are drawn above;
     // if the layer is off the cached meshes stay uploaded for a cheap re-toggle.
     true
+}
+
+/// Wave 7 Phase 3: prepares the ground pass for the shared HDR scene target
+/// owned by `sky.gpu.SkyGpu`. Uploads/caches textures and meshes on `ctx`
+/// (forgetting stale handles when `ctx_gen` changed), rebuilds gradient/OSM/
+/// horizon meshes on revision changes, and renders the directional shadow
+/// depth pass (bound to `rt`) when the Sun is up. Must be called BEFORE
+/// `rt.begin_frame`; the drawing itself happens in `ground_draw_prepared`
+/// inside the open HDR frame. Returns false on GPU failure.
+pub fn ground_prepare(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    rt: gpu3d.RenderTarget,
+    ctx_gen: u64,
+    view: sky.scene.View,
+    sun_alt_deg: f64,
+    sun_az_deg: f64,
+    render_sun_alt_deg: f64,
+    coverage: f64,
+    daylight: bool,
+    terrain: bool,
+    osm_on: bool,
+    osm_rev: u64,
+    osm: Option<osmgeo.Geometry>,
+    horizon_on: bool,
+    horizon_rev: u64,
+    horizon: Option<dem.Mesh>
+) -> bool needs { gpu3d.GpuMetal } {
+    let _ = view
+    if g.hdr_ctx_gen != ctx_gen {
+        ground_forget(mut g)
+        g.hdr_ctx_gen = ctx_gen
+    }
+    let need_osm_build = osm_on && (!g.osm_built || g.osm_built_rev != osm_rev)
+    let need_horizon_build = horizon_on && (!g.horizon_built || g.horizon_built_rev != horizon_rev)
+    let b0 = std.perf.now_ns()
+    if !ensure_base(mut g, ctx) {
+        g.failed = true
+        g.image_ready = false
+        return false
+    }
+    if !ensure_gradients(mut g, ctx, render_sun_alt_deg, coverage) {
+        g.failed = true
+        g.image_ready = false
+        return false
+    }
+    if need_osm_build {
+        if !ensure_osm(mut g, ctx, osm_rev, osm) {
+            g.failed = true
+            g.image_ready = false
+            return false
+        }
+    }
+    if need_horizon_build {
+        if !ensure_horizon(mut g, ctx, horizon_rev, horizon) {
+            g.failed = true
+            g.image_ready = false
+            return false
+        }
+    }
+    let b1 = std.perf.now_ns()
+    g.build_ms = (b1 - b0).to_f64() / 1_000_000.0
+    let shadows_on = shadow_active(sun_alt_deg, daylight)
+    g.shadow_enabled = shadows_on
+    if shadows_on {
+        if !ensure_shadow(mut g, ctx, rt, sun_alt_deg, sun_az_deg, terrain, osm_on, osm_rev) {
+            g.failed = true
+            g.image_ready = false
+            return false
+        }
+    } else {
+        let _ = try { rt.set_shadow(.None)?; true } catch { _ => false }
+    }
+    true
+}
+
+/// Wave 7 Phase 3 HDR-only window-light emissive gain: the web emissive
+/// strength (`clamp((1 − dayAmt)·1.5, 0, 1)·0.55`, ≤0.55) keeps lunar-window
+/// linear values ≈0.3–0.5, below UnrealBloom's 0.85 threshold, so the HDR
+/// ground pass multiplies that term by this gain (only when `ground_draw_prepared`
+/// draws into the HDR target) to push lit windows over threshold for a bloom
+/// halo. The legacy RGBA8 path keeps the unchanged web strength.
+pub const HDR_EMISSIVE_GAIN: f32 = 3.5
+
+/// Wave 7 Phase 3: draws the prepared ground pass into the already-open HDR
+/// frame `rt` (no `begin_frame`/`end_frame`): ground disc → ridge rings →
+/// trees/blocks → OSM roads/buildings → DEM horizon, with the same lighting
+/// rig, pre-light OSM fog and shadow sampling as `ground_pump`. Returns false
+/// on a draw failure; updates the ground counters and `image_ready`.
+pub fn ground_draw_prepared(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    rt: gpu3d.RenderTarget,
+    view: sky.scene.View,
+    sun_alt_deg: f64,
+    sun_az_deg: f64,
+    render_sun_alt_deg: f64,
+    coverage: f64,
+    daylight: bool,
+    terrain: bool,
+    osm_on: bool,
+    horizon_on: bool
+) -> bool needs { gpu3d.GpuMetal } {
+    let light = ground_lighting(render_sun_alt_deg, coverage)
+    let cam = camera_for_view(view)
+    let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
+    let fog = gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
+    let hfog = gpu3d.Fog.new(light.fog_colour, HORIZON_FOG_NEAR_M, HORIZON_FOG_FAR_M)
+    let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
+    let tints = osm_tints_linear()
+    let foliage = foliage_linear()
+    let blockc = block_linear()
+    let ground_amb: [f32; 3] = [1.0, 1.0, 1.0]
+    let zero: [f32; 3] = [0.0, 0.0, 0.0]
+    let shadows_on = shadow_active(sun_alt_deg, daylight)
+    g.shadow_enabled = shadows_on
+    let _ = ctx
+    let w0 = std.perf.now_ns()
+    let tris = 0u64
+    let draw_res: Option<u64> = try {
+        match g.ground_mesh {
+            .Some(m) => match g.ground_tex {
+                .Some(tex) => {
+                    let o = gpu3d.MeshOpts.default()
+                    o.albedo = .Some(tex)
+                    o.tint = light.ground_tint
+                    o.sun_dir = sun_dir
+                    o.sun_color = light.sun_color
+                    o.ambient = light.ambient
+                    o.hemi = .Some(hemi)
+                    o.receive_shadow = shadows_on
+                    o.cull_back = false
+                    o.depth_test = true
+                    rt.draw_mesh(m, cam, o)?
+                    tris += g.ground_tris
+                }
+                .None => ()
+            }
+            .None => ()
+        }
+        if terrain {
+            match g.ridge_far_mesh {
+                .Some(m) => match g.ridge_far_tex {
+                    .Some(tex) => {
+                        let o = gpu3d.MeshOpts.default()
+                        o.albedo = .Some(tex)
+                        o.sun_color = zero
+                        o.ambient = ground_amb
+                        o.cull_back = false
+                        rt.draw_mesh(m, cam, o)?
+                        tris += g.ridge_tris / 2u64
+                    }
+                    .None => ()
+                }
+                .None => ()
+            }
+            match g.ridge_near_mesh {
+                .Some(m) => match g.ridge_near_tex {
+                    .Some(tex) => {
+                        let o = gpu3d.MeshOpts.default()
+                        o.albedo = .Some(tex)
+                        o.sun_color = zero
+                        o.ambient = ground_amb
+                        o.cull_back = false
+                        rt.draw_mesh(m, cam, o)?
+                        tris += g.ridge_tris - g.ridge_tris / 2u64
+                    }
+                    .None => ()
+                }
+                .None => ()
+            }
+            match g.trees_mesh {
+                .Some(m) => {
+                    let o = gpu3d.MeshOpts.default()
+                    o.tint = foliage
+                    o.sun_dir = sun_dir
+                    o.sun_color = light.sun_color
+                    o.ambient = light.ambient
+                    o.hemi = .Some(hemi)
+                    o.cull_back = false
+                    rt.draw_mesh(m, cam, o)?
+                    tris += g.tree_tris
+                }
+                .None => ()
+            }
+            match g.blocks_mesh {
+                .Some(m) => {
+                    let o = gpu3d.MeshOpts.default()
+                    o.tint = blockc
+                    o.sun_dir = sun_dir
+                    o.sun_color = light.sun_color
+                    o.ambient = light.ambient
+                    o.hemi = .Some(hemi)
+                    o.cull_back = false
+                    rt.draw_mesh(m, cam, o)?
+                    tris += g.block_tris
+                }
+                .None => ()
+            }
+        }
+        if osm_on {
+            match g.roads_mesh {
+                .Some(m) => {
+                    let o = gpu3d.MeshOpts.default()
+                    o.tint = light.road_tint
+                    o.sun_dir = sun_dir
+                    o.sun_color = light.sun_color
+                    o.ambient = light.ambient
+                    o.hemi = .Some(hemi)
+                    o.fog = .Some(fog)
+                    o.cull_back = false
+                    rt.draw_mesh(m, cam, o)?
+                    tris += g.road_tris
+                }
+                .None => ()
+            }
+            match g.facade_tex {
+                .Some(ftex) => match g.windows_tex {
+                    .Some(wtex) => {
+                        for part in g.osm_meshes.view_of() {
+                            let o = gpu3d.MeshOpts.default()
+                            o.albedo = .Some(ftex)
+                            o.emissive_map = .Some(wtex)
+                            o.emissive_strength = light.emissive_strength * HDR_EMISSIVE_GAIN
+                            if part.tint < tints.len() {
+                                o.tint = tints[part.tint]
+                            }
+                            o.sun_dir = sun_dir
+                            o.sun_color = light.sun_color
+                            o.ambient = light.ambient
+                            o.hemi = .Some(hemi)
+                            o.fog = .Some(fog)
+                            o.cull_back = false
+                            rt.draw_mesh(part.mesh, cam, o)?
+                        }
+                        tris += g.wall_tris + g.roof_tris
+                    }
+                    .None => ()
+                }
+                .None => ()
+            }
+        }
+        if horizon_on {
+            match g.horizon_mesh {
+                .Some(m) => match g.horizon_tex {
+                    .Some(tex) => {
+                        let o = gpu3d.MeshOpts.default()
+                        o.albedo = .Some(tex)
+                        o.sun_color = zero
+                        o.ambient = ground_amb
+                        o.fog = .Some(hfog)
+                        o.cull_back = false
+                        rt.draw_mesh(m, cam, o)?
+                        tris += g.horizon_tris
+                    }
+                    .None => ()
+                }
+                .None => ()
+            }
+        }
+        .Some(tris)
+    } catch { _ => .None }
+    let w1 = std.perf.now_ns()
+    match draw_res {
+        .Some(t) => {
+            g.wall_ms = (w1 - w0).to_f64() / 1_000_000.0
+            g.tris_last = t
+            g.r_valid = true
+            g.r_yaw = view.yaw_deg
+            g.r_pitch = view.pitch_deg
+            g.r_fov = view.fov_y_deg
+            g.r_w = view.width
+            g.r_h = view.height
+            g.r_sun_alt = sun_alt_deg
+            g.r_sun_az = sun_az_deg
+            g.r_render_sun = render_sun_alt_deg
+            g.r_cov = coverage
+            g.r_daylight = daylight
+            g.r_terrain = terrain
+            g.r_osm = osm_on
+            g.r_horizon = horizon_on
+            g.r_grad_sun = render_sun_alt_deg
+            g.r_grad_cov = coverage
+            g.image_ready = true
+            g.failed = false
+            true
+        }
+        .None => {
+            g.failed = true
+            g.image_ready = false
+            false
+        }
+    }
 }

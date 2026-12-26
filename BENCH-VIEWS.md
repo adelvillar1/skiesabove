@@ -311,3 +311,34 @@ Gate: 60 fps (16 ms) — combined **1.3–1.5 ms day (~677–794 fps)** and
 **0.9–1.4 ms night (~737–1122 fps)**, ~10–17× under budget; first frame
 24.7–28.1 ms once per session (same band as 6b.3). The albedo
 colour-space change (`srgb = false`) costs nothing measurable in the shader.
+
+## Wave 7 Phase 3 — whole-scene HDR main view (measured 2026-12-26, release build)
+
+`SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase3 SKY_LAYERS=osm,horizon
+SKY_STORE_DIR=$(mktemp -d) SKY_HDR_BENCH=1 /tmp/skyapp` (1280×880, headless).
+First frame builds context/targets/dome MSL/Moon texture+mesh/ground uploads
++ shadow pass; steady = 30 frames with view yaw varied 0.01°/frame so the HDR
+target, post chain and ground resources stay cached. Day/dusk/night include
+`osm,horizon` (3,010 ground tris; day shadow on).
+
+| Measurement | Day | Dusk | Night |
+| --- | ---: | ---: | ---: |
+| First frame total ms | 52.5 | 25.2 | 38.4 |
+| — Moon decode/upload `tex_ms` | 15.2 | 9.8 | 11.8 |
+| — ground uploads/rebuild `ground_build_ms` | 6.0 | 6.0 | 9.0 |
+| — shadow GPU ms (first) | 0.1 | 0.0 | 0.0 |
+| — scene HDR GPU ms (first) | 0.4 | 0.4 | 7.3 |
+| — post GPU ms (first) | 0.6 | 0.8 | 1.1 |
+| Steady wall ms (30 frames) | 2.6 | 4.8 | 5.1 |
+| Steady scene GPU ms | 0.4 | 0.6 | 0.4 |
+| Steady post GPU ms | 0.6 | 0.8 | 0.6 |
+| Steady combined GPU ms | 1.0 | 1.4 | 1.1 |
+| Steady fps | 378.1 | 208.3 | 195.7 |
+| Points / lines / ground tris | 6–7 / 335 / 3010 | 2309 / 313 / 3010 | 2046–2047 / 335 / 3010 |
+
+First night frame's 7.3 ms scene GPU is first-use pipeline/upload warm; steady
+is 0.4 ms. `ground_wall_ms` reads 0.0 because in the shared HDR target the
+ground draw only enqueues commands until `end_frame`; steady wall includes the
+HDR frame, post chain and presentation. Gate 60 fps (16 ms): steady
+2.6–5.1 ms wall (~196–378 fps), ~3–6× under budget; whole frame GPU
+(scene + bloom/ACES post) 1.0–1.4 ms. Same M4 / Blood 0.0.19 / gpu3d v0.8.0.

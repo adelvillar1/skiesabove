@@ -2,13 +2,21 @@
 
 `sky.app` is the native macOS `pkg/ui` entry for Skies Above: it loads the
 committed star/constellation/comet assets once (through `sky.data.load_assets`),
-renders one 1280×880 sky frame into `ui.engine.TriInst` triangles with `micro3d`
-v0.2.0 + `ui3d` v0.2.0, submits it to the window through `ui.View.tris`
+and since Wave 7 Phase 3 renders the main view through the whole-scene gpu3d
+v0.8.0 HDR pipeline by default — `sky.gpu.SkyGpu` draws the dome
+`CustomShader`, additive HDR sky/Sun point clouds, Moon sphere and line
+ribbons, and the shared ground pass into one `Rgba16f` 4× MSAA
+`depth_readable` target, then `PostChain` (UnrealBloom + ACES) into an
+`Srgba8` image presented on slot raw 3; composite root is `[hdr_layer]` →
+`[art_layer slot 2]` → labels/HUD (`SKY_SKY=legacy` restores the Wave 6b
+micro3d-sky + RGBA8 ground path). Historical LDR description: it renders one
+1280×880 sky frame into `ui.engine.TriInst` triangles with `micro3d` v0.2.0 +
+`ui3d` v0.2.0, submits it to the window through `ui.View.tris`
 (`ui3d.submit_tris`), renders optional Phase-3 OSM building/road geometry and
 the real-horizon curtain when those layers are on and ready, composites the
 Wave-5c on-sky constellation ART overlay image between the upper sky and the
-ground/ridge (`pump_art` → `sky.gpu.ArtGpu`, external slot raw 2), and owns the
-Phase-4 HUD overlay (title, facing dial/strip, observer panel, time dock,
+ground/ridge (`pump_art` → `sky.gpu.ArtGpu`, external slot raw 2), and owns
+the Phase-4 HUD overlay (title, facing dial/strip, observer panel, time dock,
 sky-state panel, layers drawer, constellation labels, status/credits strip),
 pointer/keyboard interactions, eclipse jump, and the Phase-4b QA hooks
 (selftest, scripted driver, golden capture matrix).
@@ -1010,3 +1018,40 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   `fa9081d8…`); tests **162/162**, selftest 92/92, QA
   50/16/18/18/60/54/34/24; bench `SKY_GROUND_BENCH=1` 3 runs: first frame
   24.7–28.1 ms, day 1.3–1.5 ms (677–794 fps), night 0.9–1.4 ms (737–1122 fps).
+
+## Wave 7 Phase 3 — whole-scene HDR main view (default; 2026-12-26)
+
+- **State:** `AppState` gains `sky_gpu: sky.gpu.SkyGpu`, `sky_legacy: bool`
+  (`SKY_SKY=legacy`; default false = HDR). `using_hdr(s) = !s.sky_legacy &&
+  s.sky_gpu.image_ready`. `pump_ground` (state.blood) dispatches: HDR default
+  → `sky.gpu.sky_hdr_pump` (with `build_scene` sky inputs, `astro.sky_state_with_comets`,
+  OSM/horizon revision-keyed geometry, `ground_prepare` + shared frame) and
+  `sky.gpu.sky_hdr_release` when switching to legacy; legacy → old micro3d sky
+  + RGBA8 `ground_pump` (`SKY_GROUND=legacy` releases the GPU ground back to
+  micro3d ground tris), releasing
+  any legacy GPU ground before returning to HDR. HDR ignores
+  `SKY_GROUND=legacy`.
+- **Draw order:** in `draw_app_plain`/`draw_app_hud` `draw_base_stack` draws
+  the HDR layer (`image slot raw 3`, full viewport, `hdr_layer`/`hdr_img`) then
+  ART slot 2 over it, then labels/HUD — web z-order. Legacy keeps
+  `sky_upper` → ART → `sky_lower`/GPU ground.
+- **QA verbs/expects:** `sky_hdr_ready on|off`, `sky_points N`, `sky_lines N`,
+  `sky_glare <v> <tol>`, `post_bloom on|off`, `sky_engine hdr|legacy`. The
+  scripted QA driver now pumps picker/card/view/art/ground after every action
+  (so capture-less scripts observe ready counters; same-key pumps no-op).
+- **Capture hooks:** `SKY_CAPTURE_YAW=<deg>` + `SKY_CAPTURE_PITCH=<deg>` apply
+  a look override before `SKY_CAPTURE_PNG` (used for `hdr_sun_glare` and
+  `hdr_eclipse`).
+- **Bench:** `SKY_HDR_BENCH=1` (uses `osm,horizon` fixtures) prints first-frame
+  (incl. `tex_ms`, `ground_build_ms`, shadow/scene/post GPU ms) and 30-frame
+  steady median wall/GPU/fps for day/dusk/night; numbers in `BENCH-VIEWS.md`
+  (`2.6–5.1 ms` wall, `196–378 fps`, GPU scene+post `1.0–1.4 ms`).
+- **Evidence:** `tests/fixtures/phase11/NOTES.md`; 7 new captures + `qa_hdr`
+  19/19; all 40 prior main-view captures regenerated through HDR with NOTES
+  sha256/size + hash tests updated (68 PNGs total, 21 static unchanged);
+  matrix 6/6 byte-identical after empty-dir regen (`report.json` unchanged);
+  legacy `SKY_SKY=legacy` reproduces old day `fabce25f…` / night `08eb891e…`
+  hashes. Tests **171/171** (`ph7_sky_tests.blood` 9 new), selftest 92/92 ×2.
+  QA 50/16/18/18/60/54/34/24/19. Deviations (Sun as HDR point layers from
+  radial stops, HDR-only window emissive gain 3.5, flat-normal Moon sphere,
+  no AO yet) in `tests/fixtures/phase11/NOTES.md`.

@@ -210,6 +210,13 @@ pub enum QaExpect {
     GroundHorizonTris(u64),
     GroundTrees(u64),
     GroundBlocks(u64),
+    // Wave 7 Phase 3 whole-scene HDR expectations
+    SkyHdrReady(bool),
+    SkyPoints(u64),
+    SkyLines(u64),
+    SkyGlare(f64, f64),
+    PostBloom(bool),
+    SkyEngine(str),
     Text(QaTextField, str)
 }
 
@@ -811,6 +818,25 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         let v = parse_u64(ws[2u64]) ?? return .None
         return .Some(QaExpect.GroundBlocks(v))
     }
+    if f == "sky_hdr_ready" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SkyHdrReady(b))
+    }
+    if f == "sky_points" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SkyPoints(v))
+    }
+    if f == "sky_lines" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SkyLines(v))
+    }
+    if f == "sky_glare" {
+        match expect_num(ws, 0.001) { .Some((v, t)) => return .Some(QaExpect.SkyGlare(v, t)), .None => return .None }
+    }
+    if f == "post_bloom" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.PostBloom(b))
+    }
     if f == "picker_open" {
         if ws.len() != 3u64 { return .None }
         let b = parse_bool(ws[2u64]) ?? return .None
@@ -924,6 +950,7 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     if f == "observer" { return .Some(QaExpect.Text(.Observer, expected.clone())) }
     if f == "facing" { return .Some(QaExpect.Text(.Facing, expected.clone())) }
     if f == "sun_phase" { return .Some(QaExpect.Text(.SunPhase, expected.clone())) }
+    if f == "sky_engine" { return .Some(QaExpect.SkyEngine(expected.clone())) }
     if f == "sun_alt_text" { return .Some(QaExpect.Text(.SunAltText, expected.clone())) }
     if f == "sun_az_text" { return .Some(QaExpect.Text(.SunAzText, expected.clone())) }
     if f == "planets" { return .Some(QaExpect.Text(.Planets, expected.clone())) }
@@ -1143,6 +1170,15 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .GroundHorizonTris(v) => count_result(line, "ground_horizon_tris", r.app.ground_gpu.horizon_tris, v),
         .GroundTrees(v) => count_result(line, "ground_trees", r.app.ground_gpu.tree_count, v),
         .GroundBlocks(v) => count_result(line, "ground_blocks", r.app.ground_gpu.block_count, v),
+        .SkyHdrReady(b) => bool_result(line, "sky_hdr_ready", r.app.sky_gpu.image_ready, b),
+        .SkyPoints(v) => count_result(line, "sky_points", r.app.sky_gpu.last_points, v),
+        .SkyLines(v) => count_result(line, "sky_lines", r.app.sky_gpu.last_lines, v),
+        .SkyGlare(v, t) => num_result(line, "sky_glare", r.app.sky_gpu.last_glare, v, t),
+        .PostBloom(b) => bool_result(line, "post_bloom", r.app.sky_gpu.bloom, b),
+        .SkyEngine(want) => {
+            let got = if r.app.sky_legacy { "legacy".clone() } else { "hdr".clone() }
+            text_result(line, "sky_engine", got, want)
+        }
         .PickerOpen(b) => bool_result(line, "picker_open", r.app.picker.open, b),
         .PickerLat(v, t) => num_result(line, "picker_lat", qa_picker_lat(r.app), v, t),
         .PickerLon(v, t) => num_result(line, "picker_lon", qa_picker_lon(r.app), v, t),

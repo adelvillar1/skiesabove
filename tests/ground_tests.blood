@@ -772,14 +772,20 @@ test "phase10 app path: pump_ground builds fixture OSM ground; legacy flag relea
         assert app.ground_gpu.tris_last == 3010u64
         // Same revision + same camera -> cheap no-op.
         assert !sky.app.pump_ground(mut app, mut mut_sh)
-        // Legacy A/B: pump releases the GPU ground pass (micro3d ground tris drawn).
+        // Wave 7: default HDR ignores SKY_GROUND=legacy (the ground pass always
+        // draws into the shared Hdr target); same key -> cheap no-op.
         app.ground_legacy = true
-        let rel = sky.app.pump_ground(mut app, mut mut_sh)
-        assert rel && !app.ground_gpu.image_ready && app.ground_gpu.ctx is .None
+        assert !sky.app.pump_ground(mut app, mut mut_sh)
         app.ground_legacy = false
+        // Legacy A/B (`SKY_SKY=legacy`): pump releases the HDR runtime (drops the
+        // context + GPU ground handles) and runs the RGBA8 ground pass.
+        app.sky_legacy = true
+        let rel = sky.app.pump_ground(mut app, mut mut_sh)
+        assert rel && app.ground_gpu.image_ready && app.ground_gpu.ctx is .Some(_) && !app.sky_gpu.image_ready && app.sky_gpu.ctx is .None
+        app.sky_legacy = false
         assert sky.app.pump_ground(mut app, mut mut_sh)
-        assert app.ground_gpu.image_ready
-        let _ = sky.gpu.ground_release(mut app.ground_gpu, mut mut_sh)
+        assert app.ground_gpu.image_ready && app.sky_gpu.image_ready
+        let _ = sky.gpu.sky_hdr_release(mut app.sky_gpu, mut app.ground_gpu, mut mut_sh)
     }
 }
 
@@ -798,15 +804,15 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
             "../tests/fixtures/phase10/qa_ground_night_plain.png"
         ]
         let shas: [str; 9] = [
-            "fabce25fa5a06ba81a4bd29a51354a7e540948c118ac34f63bc6fe5ef1fbd272",
-            "08eb891ea557cdac97d1f3451fb2039e69a4b9dc540e2c388bc7e9b2c97cb4e7",
-            "dfcce3e0dc944383484b0b6be6b7b3d05afc8f644697017f2df8d18c086547d5",
-            "648483f8672c907e01f076c68f7451d950049c4012586f0bcd58fca2af1b658d",
-            "1f155e7a8fc8e93321359273332e1e3abd197e95dd5c22fd9425e0e1f9dd2f28",
-            "6267375b25d3c90e340a003be5398643e643e0049e812c8c935b4ff25cc9b7db",
-            "22396f968c148523c39caa7a24e748c01e906f990e50fec22a2db2d4a46a8dd3",
-            "b89779ef374b6a31b629bbf6669735c642f699244a4d0e27669d2d970c900796",
-            "d64689892c7d22dfc07e0ed13b3f53ae2fd7a38676eef00c5639713004920082"
+            "52de9fb4bbbc326c0122a85ec96809362032416e45f7338db7b6080615f9c848",
+            "92577f1623b04367b3aa6d7b15ca3ab92f61b81681d327ca5f49dd3b432acde9",
+            "472219f87758d71762354a2efe7eab2d8b15572454b472d12a173d486095ce02",
+            "24c1b306180841105d9cbf761d89211c1c142fd871bf9f128eff30a03f3d7f58",
+            "8b565c0878116aab8fb26c702f1893a7721fdace0b66adf180235e878efec4ae",
+            "e8512ca3b57e1e6bcc2442875202b164087937a3b0a7b8e6637387ce64c72ed5",
+            "e1bf804dd1c2b0565aec66c968d05a51bd575b556d670634ca98f14840b99b14",
+            "169f347deb514b293fcb4ebfdf4ba27bd2dc9ee73fed2bbf4726c45daf82cbf2",
+            "614ef56ad151d399aee3674119521c272c1f4aeb5610083284d6f12e8964ec56"
         ]
         let i = 0u64
         while i < 9u64 {

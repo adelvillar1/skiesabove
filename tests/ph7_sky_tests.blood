@@ -1,0 +1,736 @@
+/// Wave 7 Phase 3 tests: whole-scene HDR pipeline calibration against the
+/// independent Python reference (`tests/fixtures/phase11/reference.json`):
+/// exact three-r160 ACES + OETF, ground physical rig through ACES, DOME_FRAG
+/// CustomShader pixels (day/dusk/night/eclipse, ±2/255), pure additive sky
+/// point/line/Moon builders, HDR Sun glare bloom energy, 4x MSAA coverage,
+/// legacy-vs-HDR switch parity, determinism and the phase11 captures.
+namespace sky.tests
+
+priv fn p7_hex(d: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for x in d {
+        let hi = (x >> 4u8).to_u64()
+        let lo = (x & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    out.to_str() ?? "".clone()
+}
+
+priv fn p7_sha(bytes: [u8]) -> str {
+    p7_hex(std.crypto.sha256(bytes))
+}
+
+priv fn p7_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn p7_img_px(img: png.Image, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let i = (y * img.w + x) * 4u64
+    (img.rgba[i], img.rgba[i + 1u64], img.rgba[i + 2u64], img.rgba[i + 3u64])
+}
+
+priv fn p7_sha_img(img: png.Image) -> str {
+    let d = std.crypto.sha256(img.rgba.view_of())
+    p7_hex(d)
+}
+
+priv fn p7_luma(p: (u8, u8, u8)) -> f64 {
+    p.0.to_f64() * 0.299 + p.1.to_f64() * 0.587 + p.2.to_f64() * 0.114
+}
+
+priv fn p7_tri(l: [f64; 3], b: [u8; 3]) -> bool {
+    p7_close(l[0], b[0].to_f64(), 1.5) && p7_close(l[1], b[1].to_f64(), 1.5) && p7_close(l[2], b[2].to_f64(), 1.5)
+}
+
+test "ph7 ACES/OETF calibration matches independent Python reference (exact three-r160 ACES)" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../tests/fixtures/phase11/reference.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(raw))
+        let arr = root.field("aces_cases")?
+        let n = 0u64
+        let worst = 0.0
+        while true {
+            let nxt = arr.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(c) {
+                let lin = c.field("linear")?
+                let l = [lin.index(0)?.as_f64()?, lin.index(1)?.as_f64()?, lin.index(2)?.as_f64()?]
+                let exp = c.field("exposure")?.as_f64()?
+                let b = c.field("bytes")?
+                let e = [b.index(0)?.as_u64()?, b.index(1)?.as_u64()?, b.index(2)?.as_u64()?]
+                let got = sky.gpu.aces_display_bytes(l, exp)
+                assert got[0].to_u64() <= e[0] + 1u64 && e[0] <= got[0].to_u64() + 1u64
+                assert got[1].to_u64() <= e[1] + 1u64 && e[1] <= got[1].to_u64() + 1u64
+                assert got[2].to_u64() <= e[2] + 1u64 && e[2] <= got[2].to_u64() + 1u64
+                let d0 = std.f64.abs(got[0].to_f64() - e[0].to_f64())
+                let d1 = std.f64.abs(got[1].to_f64() - e[1].to_f64())
+                let d2 = std.f64.abs(got[2].to_f64() - e[2].to_f64())
+                let m = std.f64.max(std.f64.max(d0, d1), d2)
+                if m > worst { worst = m }
+                n += 1u64
+            }
+        }
+        assert n == 36u64
+        assert worst <= 1.0
+        // Known anchors from the Python reference: 0.18 -> 127, 1.0 -> 226, 4.0 -> 250.
+        assert sky.gpu.aces_display_bytes([0.18, 0.18, 0.18], 1.0) == [127u8, 127u8, 127u8]
+        assert sky.gpu.aces_display_bytes([1.0, 1.0, 1.0], 1.0) == [226u8, 226u8, 226u8]
+        assert sky.gpu.aces_display_bytes([4.0, 4.0, 4.0], 1.0) == [250u8, 250u8, 250u8]
+    }
+}
+
+test "ph7 ground physical rig through ACES matches independent Python reference" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../tests/fixtures/phase11/reference.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(raw))
+        let arr = root.field("ground_cases")?
+        let n = 0u64
+        while true {
+            let nxt = arr.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(c) {
+                let ralt = c.field("render_sun_alt_deg")?.as_f64()?
+                let cov = c.field("coverage")?.as_f64()?
+                let ndl = c.field("ndl")?.as_f64()?
+                let ny = c.field("ny")?.as_f64()?
+                let vis = c.field("sun_visible")?.as_f64()?
+                let t = c.field("tint")?
+                let tint: [f32; 3] = [t.index(0)?.as_f64()?.to_f32(), t.index(1)?.as_f64()?.to_f32(), t.index(2)?.as_f64()?.to_f32()]
+                let a = c.field("albedo")?
+                let alb = [a.index(0)?.as_f64()?, a.index(1)?.as_f64()?, a.index(2)?.as_f64()?]
+                let b = c.field("bytes")?
+                let e = [b.index(0)?.as_u64()?, b.index(1)?.as_u64()?, b.index(2)?.as_u64()?]
+                let got = sky.gpu.expected_ground_aces_display(ralt, cov, tint, alb, ndl, ny, vis)
+                assert got[0].to_u64() <= e[0] + 1u64 && e[0] <= got[0].to_u64() + 1u64
+                assert got[1].to_u64() <= e[1] + 1u64 && e[1] <= got[1].to_u64() + 1u64
+                assert got[2].to_u64() <= e[2] + 1u64 && e[2] <= got[2].to_u64() + 1u64
+                n += 1u64
+            }
+        }
+        assert n >= 8u64
+        // Day ground (Sun 71.49°) is mid olive; night is black; eclipse dims.
+        let tint_day: [f32; 3] = [0.86f32, 0.92f32, 0.78f32]
+        let alb: [f64; 3] = [0.171726, 0.177197, 0.149802]
+        let day = sky.gpu.expected_ground_aces_display(71.49, 0.0, tint_day, alb, 0.9476, 1.0, 1.0)
+        let night = sky.gpu.expected_ground_aces_display(-18.0, 0.0, tint_day, alb, 0.0, 1.0, 1.0)
+        assert day[0] >= 118u8 && day[0] <= 135u8 && day[1] > day[0] && day[0] > day[2]
+        assert night[0] <= 2u8 && night[1] <= 2u8 && night[2] <= 2u8
+    }
+}
+
+test "ph7 dome uniform block matches independent Python reference (24 floats)" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../tests/fixtures/phase11/reference.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(raw))
+        let arr = root.field("dome_cases")?
+        let cases = 0u64
+        while true {
+            let nxt = arr.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(c) {
+                let salt = c.field("sun_alt_deg")?.as_f64()?
+                let saz = c.field("sun_az_deg")?.as_f64()?
+                let ralt = c.field("render_sun_alt_deg")?.as_f64()?
+                let cov = c.field("coverage")?.as_f64()?
+                let yaw = c.field("yaw_deg")?.as_f64()?
+                let pitch = c.field("pitch_deg")?.as_f64()?
+                let fov = c.field("fov_deg")?.as_f64()?
+                let w = c.field("w")?.as_u64()?
+                let h = c.field("h")?.as_u64()?
+                let u = sky.gpu.dome_uniforms(salt, saz, ralt, cov, yaw, pitch, fov, w, h)
+                assert u.len() == 24u64
+                let uf = c.field("uniforms")?
+                let i = 0u64
+                while i < 24u64 {
+                    let exp = uf.index(i)?.as_f64()?
+                    let d = std.f64.abs(u[i].to_f64() - exp)
+                    assert d <= 2.0e-5 || p7_close(u[i].to_f64(), exp, 2.0e-5)
+                    i += 1u64
+                }
+                cases += 1u64
+            }
+        }
+        assert cases == 8u64
+    }
+}
+
+test "ph7 DOME_FRAG CustomShader pixels match independent Python reference day/dusk/night/eclipse (±2)" {
+    provide { std.sys.Host, gpu3d.GpuMetal, imaging.ImageIO } {
+        let raw = std.sys.Fs.read_text("../tests/fixtures/phase11/reference.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(raw))
+        let arr = root.field("dome_cases")?
+        let ctx = gpu3d.GpuContext.new()?
+        let hdr = ctx.target_opts(gpu3d.TargetOpts {
+            w: 1280u64, h: 880u64, format: .Rgba16f, samples: gpu3d.TARGET_SAMPLES_4X, depth_readable: true
+        })?
+        assert hdr.samples == 4u64 && hdr.depth_readable
+        let out = ctx.target(1280u64, 880u64)?
+        let chain = ctx.post_chain()?
+        let sh = ctx.custom_shader(sky.gpu.DOME_MSL, 24u64)?
+        let ps = gpu3d.PostSettings.web_defaults()
+        ps.bloom_enabled = false
+        let cases = 0u64
+        let worst = 0i64
+        let mut_first_hash: Option<str> = .None
+        while true {
+            let nxt = arr.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(c) {
+                let salt = c.field("sun_alt_deg")?.as_f64()?
+                let saz = c.field("sun_az_deg")?.as_f64()?
+                let ralt = c.field("render_sun_alt_deg")?.as_f64()?
+                let cov = c.field("coverage")?.as_f64()?
+                let yaw = c.field("yaw_deg")?.as_f64()?
+                let pitch = c.field("pitch_deg")?.as_f64()?
+                let fov = c.field("fov_deg")?.as_f64()?
+                let w = c.field("w")?.as_u64()?
+                let h = c.field("h")?.as_u64()?
+                let u = sky.gpu.dome_uniforms(salt, saz, ralt, cov, yaw, pitch, fov, w, h)
+                hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+                hdr.draw_custom_fullscreen(sh, u.view_of())?
+                hdr.end_frame()?
+                chain.process(hdr, out, ps)?
+                let img = out.readback_rgba8()?
+                assert img.w == 1280u64 && img.h == 880u64
+                let samples = c.field("samples")?
+                let sn = 0u64
+                while true {
+                    let snxt = samples.next_elem()?
+                    if snxt is .None { break }
+                    if snxt is .Some(sm) {
+                        let x = sm.field("x")?.as_u64()?
+                        let y = sm.field("y")?.as_u64()?
+                        let b = sm.field("bytes")?
+                        let e = [b.index(0)?.as_u64()?, b.index(1)?.as_u64()?, b.index(2)?.as_u64()?]
+                        let p = p7_img_px(img, x, y)
+                        let d0 = std.f64.abs(p.0.to_f64() - e[0].to_f64())
+                        let d1 = std.f64.abs(p.1.to_f64() - e[1].to_f64())
+                        let d2 = std.f64.abs(p.2.to_f64() - e[2].to_f64())
+                        let mx = std.f64.max(std.f64.max(d0, d1), d2)
+                        if mx.to_i64() > worst { worst = mx.to_i64() }
+                        assert d0 <= 2.0 && d1 <= 2.0 && d2 <= 2.0
+                        assert p.3 == 255u8
+                        sn += 1u64
+                    }
+                }
+                assert sn >= 8u64
+                if cases == 0u64 {
+                    mut_first_hash = .Some(p7_sha_img(img))
+                } else if cases == 1u64 {
+                    let img2 = out.readback_rgba8()?
+                    assert p7_sha_img(img2) == p7_sha_img(out.readback_rgba8()?)
+                }
+                cases += 1u64
+            }
+        }
+        assert cases == 8u64
+        assert worst <= 2i64
+        match mut_first_hash {
+            .Some(h) => assert h.len() == 64u64,
+            .None => assert false
+        }
+        let _ = hdr.release() ?? ()
+        let _ = out.release() ?? ()
+        let _ = chain.release(ctx) ?? ()
+        let _ = sh.release(ctx) ?? ()
+        ctx.drop()
+    }
+}
+
+test "ph7 sky builders: stars, Milky Way, planets/comets, Sun layers, Moon, line ribbons vs web formulas" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        // --- star/planet formula fixture from the independent Python reference
+        let raw = std.sys.Fs.read_text("../tests/fixtures/phase11/reference.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(raw))
+        let sc = root.field("star_cases")?
+        let sn = 0u64
+        while true {
+            let nxt = sc.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(c) {
+                let mag = c.field("mag")?.as_f64()?
+                let size = c.field("size_px")?.as_f64()?
+                let bright = c.field("bright")?.as_f64()?
+                assert p7_close(sky.scene.star_size_px(mag), size, 1.0e-9)
+                assert p7_close(sky.scene.star_brightness(mag), bright, 1.0e-9)
+                sn += 1u64
+            }
+        }
+        assert sn == 5u64
+        // Sun glow / disc procedural radial stops match the web radialTex CSS stops.
+        let glow = sky.gpu.sun_glow_stops()
+        assert glow.len() == 4u64
+        assert glow[0u64].t == 0.0 && glow[0u64].r == 1.0 && p7_close(glow[0u64].g, 1.0, 1.0e-12)
+        assert p7_close(glow[1u64].t, 0.14, 1.0e-12) && p7_close(glow[1u64].a, 0.85, 1.0e-12)
+        assert p7_close(glow[2u64].t, 0.36, 1.0e-12) && p7_close(glow[2u64].a, 0.22, 1.0e-12)
+        assert glow[3u64].t == 1.0 && glow[3u64].a == 0.0
+        let disc = sky.gpu.sun_disc_stops()
+        assert disc.len() == 4u64 && p7_close(disc[1u64].t, 0.82, 1.0e-12)
+        assert p7_close(disc[2u64].a, 0.65, 1.0e-12) && disc[3u64].a == 0.0
+        assert sky.gpu.SUN_DISC_HDR == 4.0 && sky.gpu.SUN_GLOW_HDR_IN == 2.1
+        let lc = sky.gpu.line_colour_linear()
+        assert p7_close(lc[0], sky.gpu.srgb_to_linear(93.0 / 255.0), 1.0e-12)
+        assert p7_close(lc[2], sky.gpu.srgb_to_linear(166.0 / 255.0), 1.0e-12)
+
+        // --- night scene builders
+        let state = sky.model.State.default(sky.app.NIGHT_JD)
+        let view = sky.app.view_for(state, 1280.0, 880.0)
+        let inputs = sky.app.build_scene(state, view, assets, state.layers)
+        let stars = sky.gpu.star_points(inputs.stars.view_of())
+        assert stars.count == inputs.stars.len() && stars.count > 100u64
+        assert stars.positions.len() == 3u64 * stars.count
+        assert stars.colors.len() == 4u64 * stars.count
+        assert stars.sizes.len() == stars.count && stars.alphas.len() == stars.count
+        let si = 0u64
+        while si < stars.count {
+            let s = inputs.stars[si]
+            let dir = sky.scene.dir_from_alt_az(s.alt_deg, s.az_deg)
+            let px = stars.positions[si * 3u64].to_f64()
+            let py = stars.positions[si * 3u64 + 1u64].to_f64()
+            let pz = stars.positions[si * 3u64 + 2u64].to_f64()
+            assert p7_close(px, dir.x.to_f64() * 1300.0, 1.0e-2)
+            assert p7_close(py, dir.y.to_f64() * 1300.0, 1.0e-2)
+            assert p7_close(pz, dir.z.to_f64() * 1300.0, 1.0e-2)
+            assert p7_close(stars.colors[si * 4u64].to_f64(), s.rgb.r, 1.0e-6)
+            assert p7_close(stars.colors[si * 4u64 + 3u64].to_f64(), s.bright.to_f64(), 1.0e-6)
+            assert p7_close(stars.sizes[si].to_f64(), s.radius_px.to_f64() * 2.0, 1.0e-6)
+            assert p7_close(stars.alphas[si].to_f64(), s.bright.to_f64(), 1.0e-6)
+            si += 1u64
+        }
+        // deterministic standalone builder
+        let stars_b = sky.gpu.star_points(inputs.stars.view_of())
+        assert stars_b.count == stars.count && stars_b.positions[0u64] == stars.positions[0u64]
+        let milky = sky.gpu.milky_points(inputs.milky.view_of())
+        assert milky.count == inputs.milky.len() && milky.count > 100u64
+        let mi = 0u64
+        while mi < 20u64 && mi < milky.count {
+            let m = inputs.milky[mi]
+            let r = std.f64.sqrt(
+                milky.positions[mi * 3u64].to_f64() * milky.positions[mi * 3u64].to_f64()
+                + milky.positions[mi * 3u64 + 1u64].to_f64() * milky.positions[mi * 3u64 + 1u64].to_f64()
+                + milky.positions[mi * 3u64 + 2u64].to_f64() * milky.positions[mi * 3u64 + 2u64].to_f64()
+            )
+            assert p7_close(r, 1300.0 * 0.995, 1.0e-2)
+            assert p7_close(milky.colors[mi * 4u64].to_f64(), 0.78, 1.0e-6)
+            assert p7_close(milky.colors[mi * 4u64 + 1u64].to_f64(), 0.80, 1.0e-6)
+            assert p7_close(milky.colors[mi * 4u64 + 2u64].to_f64(), 0.86, 1.0e-6)
+            assert p7_close(milky.colors[mi * 4u64 + 3u64].to_f64(), m.bright.to_f64(), 1.0e-6)
+            assert p7_close(milky.sizes[mi].to_f64(), m.radius_px.to_f64() * 2.0, 1.0e-6)
+            mi += 1u64
+        }
+        // bodies: planets/comets counted and layer-gated; Sun/Moon captured.
+        let bb = sky.gpu.build_body_points(inputs.bodies.view_of(), true, true)
+        let expect_pts = 0u64
+        let expect_planets = 0u64
+        let expect_comets = 0u64
+        for b in inputs.bodies {
+            if b.visible {
+                match b.kind {
+                    .Planet(_) => { expect_planets += 1u64; expect_pts += 1u64 }
+                    .Comet(_) => { expect_comets += 1u64; expect_pts += 1u64 }
+                    _ => ()
+                }
+            }
+        }
+        assert bb.points.count == expect_pts
+        let bb_no_planets = sky.gpu.build_body_points(inputs.bodies.view_of(), false, true)
+        assert bb_no_planets.points.count == expect_comets
+        let bb_none = sky.gpu.build_body_points(inputs.bodies.view_of(), false, false)
+        assert bb_none.points.count == 0u64
+        // Moon sphere: 40x28 UV sphere, unit radius, 2240 tris; true angular size.
+        let moon = sky.gpu.build_moon_sphere()
+        assert moon.positions.len() / 3u64 == 1189u64
+        assert moon.indices.len() / 3u64 == 2240u64
+        assert moon.normals.len() == moon.positions.len() && moon.uvs.len() / 2u64 == 1189u64
+        let vi = 0u64
+        while vi < 1189u64 {
+            let x = moon.positions[vi * 3u64].to_f64()
+            let y = moon.positions[vi * 3u64 + 1u64].to_f64()
+            let z = moon.positions[vi * 3u64 + 2u64].to_f64()
+            let rr = std.f64.sqrt(x * x + y * y + z * z)
+            assert p7_close(rr, 1.0, 1.0e-5)
+            vi += 1u64
+        }
+        let mr = sky.gpu.moon_world_radius(385000.0)
+        let mr_exp = 1300.0 * 0.96 * std.f64.tan(std.f64.asin(1737.4 / 385000.0))
+        assert p7_close(mr, mr_exp, 1.0e-9) && mr > 5.0 && mr < 6.0
+        // Line ribbons: deterministic, on LINE_SPHERE_RADIUS, 2 tris per segment.
+        let obs = state.observer.lat_lon()
+        let lm = sky.gpu.build_line_ribbons(assets.constellations.view_of(), obs, sky.app.NIGHT_JD, view)
+        let segs = sky.gpu.line_ribbon_segments(lm)
+        assert segs > 100u64 && lm.indices.len() == segs * 6u64
+        let lm2 = sky.gpu.build_line_ribbons(assets.constellations.view_of(), obs, sky.app.NIGHT_JD, view)
+        assert lm2.indices.len() == lm.indices.len() && lm2.positions[0u64] == lm.positions[0u64]
+        let li = 0u64
+        while li < 20u64 {
+            let x = lm.positions[li * 3u64].to_f64()
+            let y = lm.positions[li * 3u64 + 1u64].to_f64()
+            let z = lm.positions[li * 3u64 + 2u64].to_f64()
+            let rr = std.f64.sqrt(x * x + y * y + z * z)
+            assert p7_close(rr, 1297.4, 0.05)
+            li += 1u64
+        }
+
+        // --- Sun layers: day (4 points), coverage alpha, totality corona (5).
+        let sun = sky.gpu.SunInfo { visible: true, alt_deg: 40.0, az_deg: 180.0, radius_px: 2.5 }
+        let sb = sky.gpu.build_sun_points(sun, 0.0, false, 2.6)
+        assert sb.glare_peak == 4.0 && sb.cloud.count == 4u64
+        assert p7_close(sb.cloud.sizes[3u64].to_f64(), 5.0, 1.0e-5)
+        assert p7_close(sb.cloud.sizes[0u64].to_f64(), 5.0 * 78.0 / 12.2, 1.0e-4)
+        assert p7_close(sb.cloud.colors[3u64 * 4u64].to_f64(), 4.0, 1.0e-5)
+        assert p7_close(sb.cloud.colors[3u64 * 4u64 + 3u64].to_f64(), 1.0, 1.0e-6)
+        // first glow layer alpha = opacity * stop 0.36 alpha (0.22)
+        assert p7_close(sb.cloud.colors[0u64 * 4u64 + 3u64].to_f64(), 0.9 * 0.22, 1.0e-6)
+        let sb_cov = sky.gpu.build_sun_points(sun, 0.5843, false, 2.6)
+        assert p7_close(sb_cov.cloud.colors[0u64 * 4u64 + 3u64].to_f64(), 0.9 * (1.0 - 0.5843 * 0.985) * 0.22, 1.0e-6)
+        let sb_tot = sky.gpu.build_sun_points(sun, 1.0, true, 2.6)
+        assert sb_tot.cloud.count == 5u64
+        assert p7_close(sb_tot.cloud.sizes[4u64].to_f64(), 2.6 * 14.0, 1.0e-4)
+        assert p7_close(sb_tot.cloud.colors[4u64 * 4u64 + 3u64].to_f64(), 1.0, 1.0e-6)
+        let sb_hidden = sky.gpu.build_sun_points(sky.gpu.SunInfo { visible: false, alt_deg: -20.0, az_deg: 0.0, radius_px: 2.5 }, 0.0, false, 2.6)
+        assert sb_hidden.cloud.count == 0u64 && sb_hidden.glare_peak == 0.0
+    }
+}
+
+test "ph7 HDR sun glare: bloom adds halo energy around the additive Sun cloud" {
+    provide { gpu3d.GpuMetal, imaging.ImageIO } {
+        let ctx = gpu3d.GpuContext.new()?
+        let w = 640u64
+        let h = 440u64
+        let hdr = ctx.target_opts(gpu3d.TargetOpts { w: w, h: h, format: .Rgba16f, samples: gpu3d.TARGET_SAMPLES_4X, depth_readable: false })?
+        let out = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let view = sky.scene.View.new(0.0, 0.0, 78.0, w.to_f64(), h.to_f64())
+        let focal = (h.to_f64() * 0.5) / std.f64.tan(39.0 * sky.scene.DEG)
+        let sun = sky.gpu.SunInfo { visible: true, alt_deg: 0.0, az_deg: 0.0, radius_px: focal * 0.0048 }
+        let sb = sky.gpu.build_sun_points(sun, 0.0, false, 2.6)
+        let cloud = ctx.point_cloud(
+            sb.cloud.positions.view_of(), sb.cloud.colors.view_of(), sb.cloud.sizes.view_of(), sb.cloud.alphas.view_of()
+        )?
+        let cam = sky.gpu.camera_for_view(view)
+        let mut_on: [u8; 3] = [0u8; 3]
+        let mut_off: [u8; 3] = [0u8; 3]
+        let mut_ring_on = 0.0
+        let mut_ring_off = 0.0
+        let bloom_modes = [true, false]
+        let bi = 0u64
+        while bi < 2u64 {
+            hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            hdr.draw_points(cloud, cam, gpu3d.PointOpts.default())?
+            hdr.end_frame()?
+            let ps = gpu3d.PostSettings.web_defaults()
+            ps.bloom_enabled = bloom_modes[bi]
+            chain.process(hdr, out, ps)?
+            let img = out.readback_rgba8()?
+            let cx = w / 2u64
+            let cy = h / 2u64
+            let cp = p7_img_px(img, cx, cy)
+            let ring = 0.0
+            let y = 0u64
+            while y < h {
+                let x = 0u64
+                while x < w {
+                    let dx = x.to_f64() - cx.to_f64()
+                    let dy = y.to_f64() - cy.to_f64()
+                    let r = std.f64.sqrt(dx * dx + dy * dy)
+                    if r >= 6.0 && r <= 28.0 {
+                        let p = p7_img_px(img, x, y)
+                        ring += p.0.to_f64() + p.1.to_f64() + p.2.to_f64()
+                    }
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            if bi == 0u64 {
+                mut_on = [cp.0, cp.1, cp.2]
+                mut_ring_on = ring
+            } else {
+                mut_off = [cp.0, cp.1, cp.2]
+                mut_ring_off = ring
+            }
+            bi += 1u64
+        }
+        // Bloom halo carries measurable extra energy in the 6..28 px ring
+        // around the Sun and keeps the clipped disc core at least as bright.
+        let core_on = p7_luma((mut_on[0], mut_on[1], mut_on[2]))
+        let core_off = p7_luma((mut_off[0], mut_off[1], mut_off[2]))
+        assert core_on >= core_off - 1.0
+        assert core_off > 230.0
+        assert mut_ring_on > mut_ring_off * 1.05 && mut_ring_on - mut_ring_off > 20000.0
+        // Determinism: re-render bloom-on once more and compare the PNG hash.
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr.draw_points(cloud, cam, gpu3d.PointOpts.default())?
+        hdr.end_frame()?
+        let ps2 = gpu3d.PostSettings.web_defaults()
+        chain.process(hdr, out, ps2)?
+        let img_a = out.readback_rgba8()?
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        hdr.draw_points(cloud, cam, gpu3d.PointOpts.default())?
+        hdr.end_frame()?
+        chain.process(hdr, out, ps2)?
+        let img_b = out.readback_rgba8()?
+        assert p7_sha_img(img_a) == p7_sha_img(img_b)
+        let _ = cloud.release(ctx) ?? ()
+        let _ = chain.release(ctx) ?? ()
+        let _ = out.release() ?? ()
+        let _ = hdr.release() ?? ()
+        ctx.drop()
+    }
+}
+
+test "ph7 HDR 4x MSAA edge coverage vs 1x with the SkyGpu target options" {
+    provide { gpu3d.GpuMetal, imaging.ImageIO } {
+        let ctx = gpu3d.GpuContext.new()?
+        let w = 320u64
+        let h = 220u64
+        // Diagonal bright triangle on black at z=-2 (view space), torus of px coverage.
+        let mb = sky.gpu.MeshBuf.new()
+        let uv: [f32; 2] = [0.0, 0.0]
+        let a = geom.Vec3.new(-0.55, -0.45, -2.0)
+        let b = geom.Vec3.new(0.62, -0.37, -2.0)
+        let c = geom.Vec3.new(0.08, 0.58, -2.0)
+        mb.flat_tri(a, b, c, geom.Vec3.new(0.0, 0.0, 1.0), uv, uv, uv)
+        let mesh = ctx.mesh(mb.positions.view_of(), mb.normals.view_of(), mb.uvs.view_of(), mb.indices.view_of())?
+        let cam = gpu3d.Camera.new(geom.Vec3.new(0.0, 0.0, 0.0), geom.Vec3.new(0.0, 0.0, -1.0), geom.Vec3.new(0.0, 1.0, 0.0), (78.0 * sky.scene.DEG).to_f32(), 0.1, 100.0)
+        let out = ctx.target(w, h)?
+        let chain = ctx.post_chain()?
+        let ps = gpu3d.PostSettings.web_defaults()
+        ps.bloom_enabled = false
+        let samples = [gpu3d.TARGET_SAMPLES_4X, gpu3d.TARGET_SAMPLES_1X]
+        let inter = [0u64; 2]
+        let bi = 0u64
+        while bi < 2u64 {
+            let hdr = ctx.target_opts(gpu3d.TargetOpts { w: w, h: h, format: .Rgba16f, samples: samples[bi], depth_readable: true })?
+            hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+            let o = gpu3d.MeshOpts.default()
+            o.emissive = [0.9, 0.7, 0.3]
+            o.ambient = [0.0, 0.0, 0.0]
+            o.sun_color = [0.0, 0.0, 0.0]
+            o.cull_back = false
+            o.depth_test = false
+            hdr.draw_mesh(mesh, cam, o)?
+            hdr.end_frame()?
+            chain.process(hdr, out, ps)?
+            let img = out.readback_rgba8()?
+            // intermediate coverage pixels: strictly between the black sky and
+            // the lit emissive face on every channel.
+            let y = 0u64
+            while y < h {
+                let x = 0u64
+                while x < w {
+                    let p = p7_img_px(img, x, y)
+                    // lit face is warm (r>>b); intermediate coverage scales all channels
+                    if p.0 > 12u8 && p.0 < 180u8 && p.2 > 4u8 && p.2 < 90u8 {
+                        inter[bi] += 1u64
+                    }
+                    x += 1u64
+                }
+                y += 1u64
+            }
+            assert img.w == w && img.h == h
+            let _ = hdr.release() ?? ()
+            bi += 1u64
+        }
+        // 4x MSAA resolves intermediate coverage along the diagonal edges; 1x is binary.
+        assert inter[0u64] > 40u64
+        assert inter[1u64] == 0u64
+        let _ = mesh.release(ctx) ?? ()
+        let _ = chain.release(ctx) ?? ()
+        let _ = out.release() ?? ()
+        ctx.drop()
+    }
+}
+
+test "ph7 app HDR pump + SKY_SKY legacy switch parity, counts and determinism" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let sh = ui.Window.open(320.0, 220.0, "ph7 hdr", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        let mut_sh = sh
+        let mut_app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets.clone(), 320.0, 220.0)
+        mut_app.gpu_dir = "../data/gpu".clone()
+        let changed = sky.app.pump_ground(mut mut_app, mut mut_sh)
+        assert changed && mut_app.sky_gpu.image_ready && !mut_app.sky_gpu.failed
+        assert sky.app.using_hdr(mut_app)
+        assert mut_app.ground_gpu.image_ready && !mut_app.ground_gpu.failed
+        assert mut_app.ground_gpu.tris_last == 1492u64
+        assert mut_app.sky_gpu.last_points == 7u64
+        assert mut_app.sky_gpu.last_lines == 335u64
+        assert mut_app.sky_gpu.last_glare == 4.0
+        assert mut_app.sky_gpu.bloom
+        assert mut_app.sky_gpu.hdr is .Some(_) && mut_app.sky_gpu.out is .Some(_)
+        match mut_app.sky_gpu.hdr {
+            .Some(rt) => assert rt.samples == 4u64 && rt.depth_readable && rt.w == 320u64 && rt.h == 220u64,
+            .None => assert false
+        }
+        // Same key: cheap no-op (0 GPU).
+        assert !sky.app.pump_ground(mut mut_app, mut mut_sh)
+        // Determinism: a fresh app renders the same bytes.
+        let mut_app2 = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 320.0, 220.0)
+        mut_app2.gpu_dir = "../data/gpu".clone()
+        assert sky.app.pump_ground(mut mut_app2, mut mut_sh)
+        let img_a = match mut_app.sky_gpu.out {
+            .Some(rt) => rt.readback_rgba8()?,
+            .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
+        }
+        let img_b = match mut_app2.sky_gpu.out {
+            .Some(rt) => rt.readback_rgba8()?,
+            .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
+        }
+        assert img_a.w == 320u64 && p7_sha_img(img_a) == p7_sha_img(img_b)
+        // Each frame CPU work: hdr + each build path is deterministic; the
+        // committed phase11 day capture is checked in the hash test below.
+        // Switch to legacy: HDR runtime released (ctx dropped), old RGBA8 ground path renders.
+        mut_app.sky_legacy = true
+        let rel = sky.app.pump_ground(mut mut_app, mut mut_sh)
+        assert rel
+        assert !mut_app.sky_gpu.image_ready && mut_app.sky_gpu.ctx is .None && !sky.app.using_hdr(mut_app)
+        assert mut_app.ground_gpu.image_ready && mut_app.ground_gpu.tris_last == 1492u64
+        // Back to HDR: legacy ground released, HDR renders again.
+        mut_app.sky_legacy = false
+        assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+        assert mut_app.sky_gpu.image_ready && sky.app.using_hdr(mut_app)
+        assert mut_app.ground_gpu.image_ready && mut_app.ground_gpu.tris_last == 1492u64
+        // Release everything.
+        let _ = sky.gpu.sky_hdr_release(mut mut_app.sky_gpu, mut mut_app.ground_gpu, mut mut_sh)
+        let _ = sky.gpu.sky_hdr_release(mut mut_app2.sky_gpu, mut mut_app2.ground_gpu, mut mut_sh)
+    }
+}
+
+test "ph7 phase11 captures: hash/size table, NOTES, QA script, calibration pixel probes" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase11/NOTES.md")?
+        let files: [str; 7] = [
+            "../tests/fixtures/phase11/hdr_day.png",
+            "../tests/fixtures/phase11/hdr_dusk.png",
+            "../tests/fixtures/phase11/hdr_night.png",
+            "../tests/fixtures/phase11/hdr_day_osm.png",
+            "../tests/fixtures/phase11/hdr_night_osm.png",
+            "../tests/fixtures/phase11/hdr_sun_glare.png",
+            "../tests/fixtures/phase11/hdr_eclipse.png"
+        ]
+        let shas: [str; 7] = [
+            "52de9fb4bbbc326c0122a85ec96809362032416e45f7338db7b6080615f9c848",
+            "f30f7bf69793013b48c73dbe83872fc270b891dfa8e32dd216df702d7b322d2f",
+            "92577f1623b04367b3aa6d7b15ca3ab92f61b81681d327ca5f49dd3b432acde9",
+            "472219f87758d71762354a2efe7eab2d8b15572454b472d12a173d486095ce02",
+            "24c1b306180841105d9cbf761d89211c1c142fd871bf9f128eff30a03f3d7f58",
+            "354b15a89bd464e8033c8ce3697689d3dd60a34eafa915741f43e33d986328fb",
+            "9b0ccca1b6fe6233679a155c0b288029cb1c706e62ab7d116dcc1f5ec8443b4a"
+        ]
+        let sizes: [u64; 7] = [332555, 341888, 111756, 392907, 223027, 234770, 229203]
+        let i = 0u64
+        while i < 7u64 {
+            let bytes = std.sys.Fs.read(files[i].clone())?
+            assert bytes.len() == sizes[i]
+            let sha = p7_sha(bytes.view_of())
+            assert sha == shas[i]
+            assert notes.contains(shas[i])
+            let img = png.decode(bytes)?
+            assert img.w == 1280u64 && img.h == 880u64 && img.rgba.len() == 1280u64 * 880u64 * 4u64
+            i += 1u64
+        }
+        assert notes.contains("qa_hdr.script") && notes.contains("19/19")
+        assert notes.contains("reference.json") && notes.contains("gen_reference.py")
+        assert notes.contains("SKY_SKY=legacy") && notes.contains("fabce25f") && notes.contains("08eb891e")
+        assert notes.contains("fa9081d8a299e27b6c4a599febdfad068c180df6defdd5f9d67f3dc95e92bf85")
+        // QA script and reference fixture present + documented.
+        let qscript = std.sys.Fs.read_text("../tests/fixtures/phase11/qa_hdr.script")?
+        assert qscript.contains("expect sky_engine hdr") && qscript.contains("expect sky_glare 4.0 0.001")
+        assert qscript.contains("expect sky_points 2046")
+        let refj = std.sys.Fs.read_text("../tests/fixtures/phase11/reference.json")?
+        assert refj.contains("dome_cases") && refj.contains("ground_cases") && refj.contains("aces_cases")
+        let gen = std.sys.Fs.read_text("../tests/fixtures/phase11/gen_reference.py")?
+        assert gen.contains("ACESFilmicToneMapping") && gen.contains("DOME_FRAG")
+
+        // Pixel probes on the committed captures.
+        let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_day.png")?)?
+        let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_night.png")?)?
+        let dusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_dusk.png")?)?
+        let day_osm = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_day_osm.png")?)?
+        let night_osm = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_night_osm.png")?)?
+        let glare = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_sun_glare.png")?)?
+        let ecl = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_eclipse.png")?)?
+        let d_top = p7_img_px(day, 640u64, 20u64)
+        assert d_top.0 >= 120u8 && d_top.0 <= 135u8 && d_top.1 > d_top.0 && d_top.2 > d_top.1
+        let dusk_h = p7_img_px(dusk, 200u64, 630u64)
+        let dusk_t = p7_img_px(dusk, 640u64, 40u64)
+        assert dusk_h.0 > dusk_h.1 && dusk_h.1 > dusk_h.2 && dusk_h.0 > dusk_t.0 + 100u8
+        assert dusk_t.2 > dusk_t.0
+        let night_star = p7_img_px(night, 636u64, 284u64)
+        assert p7_luma((night_star.0, night_star.1, night_star.2)) > 200.0
+        // Sun glare: centered saturated core + strong bloom halo ring 10..40 px.
+        let gc = p7_img_px(glare, 639u64, 438u64)
+        assert gc.0 >= 250u8 && gc.1 >= 250u8 && gc.2 >= 250u8
+        let ring = 0.0
+        let y = 398u64
+        while y < 479u64 {
+            let x = 599u64
+            while x < 680u64 {
+                let dx = x.to_f64() - 639.0
+                let dy = y.to_f64() - 438.0
+                let r = std.f64.sqrt(dx * dx + dy * dy)
+                if r >= 10.0 && r <= 40.0 {
+                    let p = p7_img_px(glare, x, y)
+                    ring += p.0.to_f64() + p.1.to_f64() + p.2.to_f64()
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        assert ring > 2000000.0
+        // Eclipse: dark Moon core with bright ring/glow immediately around it.
+        let ec = p7_img_px(ecl, 640u64, 440u64)
+        let er = p7_img_px(ecl, 643u64, 440u64)
+        assert p7_luma((ec.0, ec.1, ec.2)) < 140.0
+        assert p7_luma((er.0, er.1, er.2)) > p7_luma((ec.0, ec.1, ec.2)) + 80.0
+        // Day OSM: strong antialiased silhouette edges (intermediate pixels).
+        let aa = 0u64
+        let yy = 0u64
+        while yy < 880u64 {
+            let xx = 1u64
+            while xx < 1279u64 {
+                let a = p7_img_px(day_osm, xx - 1u64, yy)
+                let c = p7_img_px(day_osm, xx, yy)
+                let b = p7_img_px(day_osm, xx + 1u64, yy)
+                let d0 = byte_abs(a.0, b.0)
+                let d1 = byte_abs(a.1, b.1)
+                let d2 = byte_abs(a.2, b.2)
+                let diff = std.num.max(d0, std.num.max(d1, d2))
+                if diff >= 40u64
+                    && c.0.to_u64() >= std.num.min(a.0.to_u64(), b.0.to_u64()) && c.0.to_u64() <= std.num.max(a.0.to_u64(), b.0.to_u64())
+                    && c.1.to_u64() >= std.num.min(a.1.to_u64(), b.1.to_u64()) && c.1.to_u64() <= std.num.max(a.1.to_u64(), b.1.to_u64())
+                    && c.2.to_u64() >= std.num.min(a.2.to_u64(), b.2.to_u64()) && c.2.to_u64() <= std.num.max(a.2.to_u64(), b.2.to_u64())
+                    && c.0 != a.0 && c.0 != b.0 {
+                    aa += 1u64
+                }
+                xx += 1u64
+            }
+            yy += 1u64
+        }
+        assert aa > 500u64
+        // Night OSM bloomed windows: many warm pixels vs the clear night capture.
+        let warm_osm = 0u64
+        let warm_plain = 0u64
+        let wy = 0u64
+        while wy < 880u64 {
+            let wx = 0u64
+            while wx < 1280u64 {
+                let p = p7_img_px(night_osm, wx, wy)
+                if p.0.to_i64() > 60i64 && p.0.to_i64() > p.1.to_i64() + 8i64 && p.1 > p.2 { warm_osm += 1u64 }
+                let q = p7_img_px(night, wx, wy)
+                if q.0.to_i64() > 60i64 && q.0.to_i64() > q.1.to_i64() + 8i64 && q.1 > q.2 { warm_plain += 1u64 }
+                wx += 1u64
+            }
+            wy += 1u64
+        }
+        assert warm_osm > warm_plain + 3000u64 && warm_osm > 5000u64
+    }
+}
+
+priv fn byte_abs(a: u8, b: u8) -> u64 {
+    let d = a.to_i64() - b.to_i64()
+    if d < 0 { (0i64 - d).to_u64() } else { d.to_u64() }
+}

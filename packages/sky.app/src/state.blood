@@ -114,6 +114,12 @@ pub struct AppState {
     pub ground_gpu: sky.gpu.GroundGpu,
     /// Wave 6b A/B switch: `SKY_GROUND=legacy` keeps the micro3d ground tris.
     pub ground_legacy: bool,
+    /// Wave 7 Phase 3 whole-scene HDR runtime (default path: sky + ground in
+    /// one Rgba16f 4x MSAA target → PostChain → Srgba8 on slot 3).
+    pub sky_gpu: sky.gpu.SkyGpu,
+    /// Wave 7 A/B switch: `SKY_SKY=legacy` keeps the micro3d sky + RGBA8
+    /// ground path (releases the HDR runtime); default is HDR.
+    pub sky_legacy: bool,
     /// Data revision counters bumped whenever OSM/horizon loads change (the
     /// ground pass rebuilds its meshes only when these change).
     pub osm_rev: u64,
@@ -182,6 +188,8 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         art_gpu: sky.gpu.art_gpu_new(),
         ground_gpu: sky.gpu.ground_gpu_new(),
         ground_legacy: false,
+        sky_gpu: sky.gpu.sky_gpu_new(),
+        sky_legacy: false,
         osm_rev: 0u64,
         horizon_rev: 0u64,
         gpu_dir: "data/gpu".clone(),
@@ -1402,24 +1410,107 @@ pub fn pump_art(mut app: AppState, mut window: ui.Window) -> bool needs {
 /// Only passes OSM/horizon geometry when the layer is on and the data revision
 /// differs from the built one (the GPU caches meshes until the data changes).
 /// Returns true when the ground-pass image was (re)rendered or released.
+///
+/// Wave 7 Phase 3: the default path is the whole-scene HDR pipeline
+/// (`sky.gpu.sky_hdr_pump`: dome + sky + Moon + ground in one Rgba16f 4x MSAA
+/// target → PostChain → Srgba8 presented on slot 3); `SKY_SKY=legacy`
+/// (`app.sky_legacy`) keeps the old micro3d sky + RGBA8 gpu3d ground pass.
 pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
-    gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost
+    gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO
 } {
-    if app.ground_legacy {
-        return sky.gpu.ground_release(mut app.ground_gpu, mut window)
+    if app.sky_legacy {
+        // A/B legacy path: release the HDR runtime (drops its context and
+        // forgets the ground handles that lived in it), then run the old path.
+        let rel_hdr = sky.gpu.sky_hdr_release(mut app.sky_gpu, mut app.ground_gpu, mut window)
+        if app.ground_legacy {
+            return sky.gpu.ground_release(mut app.ground_gpu, mut window) || rel_hdr
+        }
+        let view = view_for(app.state, app.width.to_f64(), app.height.to_f64())
+        let obs = app.state.observer
+        let jd = app.state.time.jd
+        let sky_st = astro.sky_state(astro.Observer { lat_deg: obs.lat_deg, lon_deg: obs.lon_deg }, jd)
+        let sun_alt_deg = sky_st.sun.alt_rad / astro.DEG
+        let sun_az_deg = sky_st.sun.az_rad / astro.DEG
+        let coverage = match sky_st.solar {
+            .Some(e) => if e.visible { geom.clamp(e.coverage, 0.0, 1.0) } else { 0.0 },
+            .None => 0.0
+        }
+        let daylight = app.state.layers.daylight
+        let render_sun_alt = if daylight { sun_alt_deg } else { sky.app.SUN_OFF_ALT_DEG }
+        let layers = app.state.layers
+        let osm_ready = match app.osm {
+            .Ready { .. } => true,
+            _ => false
+        }
+        let horizon_ready = match app.horizon {
+            .Ready { .. } => true,
+            _ => false
+        }
+        let osm_on = layers.osm && osm_ready
+        let horizon_on = layers.horizon && horizon_ready
+        let need_osm = osm_on && (!app.ground_gpu.osm_built || app.ground_gpu.osm_built_rev != app.osm_rev)
+        let need_horizon = horizon_on && (!app.ground_gpu.horizon_built || app.ground_gpu.horizon_built_rev != app.horizon_rev)
+        let osm_opt: Option<osmgeo.Geometry> = if need_osm {
+            match app.osm {
+                .Ready { geometry, .. } => .Some(geometry.clone()),
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        let horizon_opt: Option<dem.Mesh> = if need_horizon {
+            match app.horizon {
+                .Ready { mesh, .. } => .Some(mesh.clone()),
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        let changed = sky.gpu.ground_pump(
+            mut app.ground_gpu,
+            mut window,
+            view,
+            sun_alt_deg,
+            sun_az_deg,
+            render_sun_alt,
+            coverage,
+            daylight,
+            layers.terrain,
+            osm_on,
+            app.osm_rev,
+            osm_opt,
+            horizon_on,
+            app.horizon_rev,
+            horizon_opt
+        )
+        return changed || rel_hdr
+    }
+
+    // Default: whole-scene HDR. If the legacy ground pass still owns a
+    // context/target/slot binding (e.g. a test flipped `sky_legacy`), release it.
+    let mut_rel_legacy = false
+    if app.ground_gpu.bound || app.ground_gpu.ctx is .Some(_) || app.ground_gpu.target is .Some(_) {
+        mut_rel_legacy = sky.gpu.ground_release(mut app.ground_gpu, mut window)
     }
     let view = view_for(app.state, app.width.to_f64(), app.height.to_f64())
     let obs = app.state.observer
     let jd = app.state.time.jd
-    let sky_st = astro.sky_state(astro.Observer { lat_deg: obs.lat_deg, lon_deg: obs.lon_deg }, jd)
+    let sky_st = astro.sky_state_with_comets(
+        astro.Observer { lat_deg: obs.lat_deg, lon_deg: obs.lon_deg }, jd, app.assets.comets.view_of()
+    )
     let sun_alt_deg = sky_st.sun.alt_rad / astro.DEG
     let sun_az_deg = sky_st.sun.az_rad / astro.DEG
     let coverage = match sky_st.solar {
         .Some(e) => if e.visible { geom.clamp(e.coverage, 0.0, 1.0) } else { 0.0 },
         .None => 0.0
     }
+    let eclipse_total = match sky_st.solar {
+        .Some(e) => e.visible && e.total,
+        .None => false
+    }
     let daylight = app.state.layers.daylight
     let render_sun_alt = if daylight { sun_alt_deg } else { sky.app.SUN_OFF_ALT_DEG }
+    let moon_dist_km = sky_st.moon.dist_km
     let layers = app.state.layers
     let osm_ready = match app.osm {
         .Ready { .. } => true,
@@ -1449,15 +1540,36 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
     } else {
         .None
     }
-    sky.gpu.ground_pump(
+    // Pure sky inputs (stars/milky/bodies already day-faded and layer-gated;
+    // bodies keep all records so the builder can find Sun/Moon and gate
+    // planets/comets by the layer flags).
+    let inputs = sky.app.build_scene(app.state, view, app.assets, layers)
+    let gpu_dir = app.gpu_dir.clone()
+    let changed = sky.gpu.sky_hdr_pump(
+        mut app.sky_gpu,
         mut app.ground_gpu,
         mut window,
+        gpu_dir,
         view,
+        obs.lat_deg,
+        obs.lon_deg,
+        jd,
         sun_alt_deg,
         sun_az_deg,
         render_sun_alt,
         coverage,
+        eclipse_total,
         daylight,
+        moon_dist_km,
+        inputs.stars.view_of(),
+        inputs.milky.view_of(),
+        inputs.bodies.view_of(),
+        app.assets.constellations.view_of(),
+        inputs.line_alpha,
+        layers.milky,
+        layers.lines,
+        layers.planets,
+        layers.comets,
         layers.terrain,
         osm_on,
         app.osm_rev,
@@ -1466,6 +1578,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
         app.horizon_rev,
         horizon_opt
     )
+    changed || mut_rel_legacy
 }
 
 /// HUD / interaction message update. Pure state transitions plus the Phase-3

@@ -1,0 +1,681 @@
+/// Wave 7 Phase 3 — runtime for the whole main-sky HDR scene on gpu3d v0.8.0.
+///
+/// Owns one `GpuContext`, an `Rgba16f` 4x MSAA `depth_readable` scene target,
+/// the shared `Srgba8` post output, a `PostChain`, the DOME_FRAG
+/// `CustomShader`, the Moon texture/sphere and the per-frame sky draws. Each
+/// frame:
+///
+/// 1. `ground_prepare` uploads/caches the ground-pass meshes on the shared
+///    context and renders the shadow depth pass (bound to the HDR target)
+///    before the scene frame opens;
+/// 2. one HDR frame (`begin_frame([0,0,0,1], 1.0)`):
+///    dome CustomShader → additive sky point cloud (stars, Milky Way,
+///    planets/comets) → unlit constellation ribbon mesh → additive Sun cloud
+///    (layered HDR glow + disc + totality corona) → lit textured Moon sphere →
+///    the shared ground pass (`ground_draw_prepared`);
+/// 3. `PostChain.process(hdr, out, PostSettings.web_defaults())` (UnrealBloom
+///    0.55 / 0.8 / 0.85 + exposure 1.0 + three-r160 ACES → `Srgba8`);
+/// 4. presents `out` on external slot raw 3 (`SKY_HDR_SLOT_RAW`).
+///
+/// `SKY_SKY=legacy` in the app keeps the old micro3d sky + RGBA8 ground path;
+/// this runtime is released while legacy runs (`sky_hdr_release` drops the
+/// context and forgets the ground-pass handles that lived in it).
+namespace sky.gpu
+
+/// Whole-scene HDR runtime state: context, targets, post chain, dome shader,
+/// Moon resources, per-frame counts/timings and the dirty key of the last
+/// rendered frame.
+pub struct SkyGpu {
+    pub ctx: Option<gpu3d.GpuContext>
+    /// Incremented each time a new context is created (ground handles from an
+    /// older context are forgotten on the next `ground_prepare`).
+    pub ctx_gen: u64
+    pub hdr: Option<gpu3d.RenderTarget>
+    pub out: Option<gpu3d.RenderTarget>
+    pub post: Option<gpu3d.PostChain>
+    pub bound: bool
+    pub target_w: u64
+    pub target_h: u64
+    pub image_ready: bool
+    pub failed: bool
+    pub dome: Option<gpu3d.CustomShader>
+    pub moon_tex: Option<gpu3d.Texture>
+    pub moon_mesh: Option<gpu3d.Mesh>
+    pub tex_loaded: bool
+    pub tex_ms: f64
+    // last frame counts/metrics
+    pub last_points: u64
+    pub last_stars: u64
+    pub last_milky: u64
+    pub last_bodies: u64
+    pub last_sun: u64
+    pub last_lines: u64
+    pub last_line_tris: u64
+    pub last_glare: f64
+    pub bloom: bool
+    pub moon_visible: bool
+    pub frame_wall_ms: f64
+    pub sky_gpu_ms: f64
+    pub post_gpu_ms: f64
+    pub ground_wall_ms: f64
+    // dirty key of the last rendered frame
+    pub r_valid: bool
+    pub r_lat: f64
+    pub r_lon: f64
+    pub r_jd: f64
+    pub r_yaw: f64
+    pub r_pitch: f64
+    pub r_fov: f64
+    pub r_w: f64
+    pub r_h: f64
+    pub r_sun_alt: f64
+    pub r_sun_az: f64
+    pub r_render_sun: f64
+    pub r_cov: f64
+    pub r_total: bool
+    pub r_daylight: bool
+    pub r_terrain: bool
+    pub r_osm: bool
+    pub r_horizon: bool
+    pub r_osm_rev: u64
+    pub r_horizon_rev: u64
+    pub r_layers_bits: u64
+    pub r_moon_dist: f64
+}
+
+/// Empty HDR runtime: no context, no targets, no GPU work.
+pub fn sky_gpu_new() -> SkyGpu {
+    SkyGpu {
+        ctx: .None,
+        ctx_gen: 0u64,
+        hdr: .None,
+        out: .None,
+        post: .None,
+        bound: false,
+        target_w: 0u64,
+        target_h: 0u64,
+        image_ready: false,
+        failed: false,
+        dome: .None,
+        moon_tex: .None,
+        moon_mesh: .None,
+        tex_loaded: false,
+        tex_ms: 0.0,
+        last_points: 0u64,
+        last_stars: 0u64,
+        last_milky: 0u64,
+        last_bodies: 0u64,
+        last_sun: 0u64,
+        last_lines: 0u64,
+        last_line_tris: 0u64,
+        last_glare: 0.0,
+        bloom: true,
+        moon_visible: false,
+        frame_wall_ms: 0.0,
+        sky_gpu_ms: 0.0,
+        post_gpu_ms: 0.0,
+        ground_wall_ms: 0.0,
+        r_valid: false,
+        r_lat: 0.0,
+        r_lon: 0.0,
+        r_jd: 0.0,
+        r_yaw: 0.0,
+        r_pitch: 0.0,
+        r_fov: 0.0,
+        r_w: 0.0,
+        r_h: 0.0,
+        r_sun_alt: 0.0,
+        r_sun_az: 0.0,
+        r_render_sun: 0.0,
+        r_cov: 0.0,
+        r_total: false,
+        r_daylight: true,
+        r_terrain: true,
+        r_osm: false,
+        r_horizon: false,
+        r_osm_rev: 0u64,
+        r_horizon_rev: 0u64,
+        r_layers_bits: 0u64,
+        r_moon_dist: 0.0
+    }
+}
+
+/// External slot the HDR post output (`Srgba8`) is bound to.
+pub fn sky_hdr_slot() -> ui.ExternalSlot {
+    ui.ExternalSlot { raw: SKY_HDR_SLOT_RAW }
+}
+
+priv fn release_opt_tex(t: Option<gpu3d.Texture>, ctx: gpu3d.GpuContext) -> () needs { gpu3d.GpuMetal } {
+    match t {
+        .Some(x) => { let _ = try { x.release(ctx)?; true } catch { _ => false } }
+        .None => ()
+    }
+}
+
+priv fn release_opt_mesh(m: Option<gpu3d.Mesh>, ctx: gpu3d.GpuContext) -> () needs { gpu3d.GpuMetal } {
+    match m {
+        .Some(x) => { let _ = try { x.release(ctx)?; true } catch { _ => false } }
+        .None => ()
+    }
+}
+
+priv fn release_opt_cloud(c: Option<gpu3d.PointCloud>, ctx: gpu3d.GpuContext) -> () needs { gpu3d.GpuMetal } {
+    match c {
+        .Some(x) => { let _ = try { x.release(ctx)?; true } catch { _ => false } }
+        .None => ()
+    }
+}
+
+/// Releases the whole HDR runtime: unbinds slot 3, frees the dome shader,
+/// Moon texture/sphere, post chain, output/scene targets, drops the context
+/// and forgets the ground-pass handles that were uploaded into it. Returns
+/// true when anything was live.
+pub fn sky_hdr_release(
+    mut g: SkyGpu,
+    mut ground: GroundGpu,
+    mut window: ui.Window
+) -> bool needs { gpu3d.GpuMetal, ui.WindowHost } {
+    let changed = g.image_ready || g.bound || g.hdr is .Some(_) || g.ctx is .Some(_)
+    if g.bound {
+        gpu3d.unbind_window(mut window, sky_hdr_slot())
+        g.bound = false
+    }
+    match g.ctx {
+        .Some(c) => {
+            match g.dome {
+                .Some(sh) => { let _ = try { sh.release(c)?; true } catch { _ => false } }
+                .None => ()
+            }
+            g.dome = .None
+            release_opt_mesh(g.moon_mesh, c)
+            g.moon_mesh = .None
+            release_opt_tex(g.moon_tex, c)
+            g.moon_tex = .None
+            match g.post {
+                .Some(pc) => { let _ = try { pc.release(c)?; true } catch { _ => false } }
+                .None => ()
+            }
+            g.post = .None
+            match g.out {
+                .Some(rt) => { let _ = try { rt.release()?; true } catch { _ => false } }
+                .None => ()
+            }
+            g.out = .None
+            match g.hdr {
+                .Some(rt) => { let _ = try { rt.release()?; true } catch { _ => false } }
+                .None => ()
+            }
+            g.hdr = .None
+            let c0 = c
+            c0.drop()
+            g.ctx = .None
+            ground_forget(mut ground)
+        }
+        .None => {
+            ground_forget(mut ground)
+        }
+    }
+    g.bound = false
+    g.image_ready = false
+    g.failed = false
+    g.tex_loaded = false
+    g.tex_ms = 0.0
+    g.target_w = 0u64
+    g.target_h = 0u64
+    g.last_points = 0u64
+    g.last_stars = 0u64
+    g.last_milky = 0u64
+    g.last_bodies = 0u64
+    g.last_sun = 0u64
+    g.last_lines = 0u64
+    g.last_line_tris = 0u64
+    g.last_glare = 0.0
+    g.moon_visible = false
+    g.frame_wall_ms = 0.0
+    g.sky_gpu_ms = 0.0
+    g.post_gpu_ms = 0.0
+    g.ground_wall_ms = 0.0
+    g.r_valid = false
+    changed
+}
+
+/// Pumps the whole-scene HDR frame for `view` and the supplied scene state.
+/// Returns false on failure or when the dirty key is unchanged (0 GPU work);
+/// true when a new frame was rendered and presented on slot 3 (caller must
+/// invalidate the pkg/ui scene).
+///
+/// Sky inputs (`stars`/`milky`/`bodies`) come from `sky.app.build_scene`
+/// (already day-faded / layer-gated); `constellations` + observer/jd rebuild
+/// the world-space line ribbons; the ground pass shares the same HDR target
+/// and shadow map via `ground_prepare` / `ground_draw_prepared`.
+pub fn sky_hdr_pump(
+    mut g: SkyGpu,
+    mut ground: GroundGpu,
+    mut window: ui.Window,
+    gpu_dir: str,
+    view: sky.scene.View,
+    lat_deg: f64,
+    lon_deg: f64,
+    jd: f64,
+    sun_alt_deg: f64,
+    sun_az_deg: f64,
+    render_sun_alt_deg: f64,
+    coverage: f64,
+    eclipse_total: bool,
+    daylight: bool,
+    moon_dist_km: f64,
+    stars: [sky.scene.StarSpec],
+    milky: [sky.scene.MilkySpec],
+    bodies: [sky.scene.BodySpec],
+    constellations: [sky.scene.Constellation],
+    line_alpha: f64,
+    milky_on: bool,
+    lines_on: bool,
+    planets_on: bool,
+    comets_on: bool,
+    terrain: bool,
+    osm_on: bool,
+    osm_rev: u64,
+    osm: Option<osmgeo.Geometry>,
+    horizon_on: bool,
+    horizon_rev: u64,
+    horizon: Option<dem.Mesh>
+) -> bool needs {
+    gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO
+} {
+    let tw = view.width.to_u64()
+    let th = view.height.to_u64()
+    if tw == 0u64 || th == 0u64 {
+        return false
+    }
+    let layers_bits = (if milky_on { 1u64 } else { 0u64 })
+        + (if lines_on { 2u64 } else { 0u64 })
+        + (if planets_on { 4u64 } else { 0u64 })
+        + (if comets_on { 8u64 } else { 0u64 })
+    let key_same = g.image_ready && g.bound && g.r_valid
+        && g.r_lat == lat_deg && g.r_lon == lon_deg && g.r_jd == jd
+        && g.r_yaw == view.yaw_deg && g.r_pitch == view.pitch_deg && g.r_fov == view.fov_y_deg
+        && g.r_w == view.width && g.r_h == view.height
+        && g.r_sun_alt == sun_alt_deg && g.r_sun_az == sun_az_deg
+        && g.r_render_sun == render_sun_alt_deg && g.r_cov == coverage && g.r_total == eclipse_total
+        && g.r_daylight == daylight && g.r_terrain == terrain
+        && g.r_osm == osm_on && g.r_horizon == horizon_on
+        && g.r_osm_rev == osm_rev && g.r_horizon_rev == horizon_rev
+        && g.r_layers_bits == layers_bits && g.r_moon_dist == moon_dist_km
+    if key_same {
+        return false
+    }
+
+    // Context (created on first HDR frame).
+    match g.ctx {
+        .Some(_) => (),
+        .None => {
+            let created: Option<gpu3d.GpuContext> = try { .Some(gpu3d.GpuContext.new()?) } catch { _ => .None }
+            match created {
+                .Some(c0) => {
+                    g.ctx = .Some(c0)
+                    g.ctx_gen += 1u64
+                }
+                .None => {
+                    g.failed = true
+                    g.image_ready = false
+                    return false
+                }
+            }
+        }
+    }
+    let ctx = match g.ctx {
+        .Some(c) => c,
+        .None => return false
+    }
+
+    // Targets + post chain sized to the viewport.
+    let need_target = g.hdr is .None || g.out is .None || g.target_w != tw || g.target_h != th
+    if need_target {
+        if g.bound {
+            gpu3d.unbind_window(mut window, sky_hdr_slot())
+            g.bound = false
+        }
+        match g.post {
+            .Some(pc) => { let _ = try { pc.release(ctx)?; true } catch { _ => false } }
+            .None => ()
+        }
+        g.post = .None
+        match g.out {
+            .Some(rt) => { let _ = try { rt.release()?; true } catch { _ => false } }
+            .None => ()
+        }
+        g.out = .None
+        match g.hdr {
+            .Some(rt) => { let _ = try { rt.release()?; true } catch { _ => false } }
+            .None => ()
+        }
+        g.hdr = .None
+        let made_hdr: Option<gpu3d.RenderTarget> = try {
+            .Some(ctx.target_opts(gpu3d.TargetOpts {
+                w: tw,
+                h: th,
+                format: .Rgba16f,
+                samples: gpu3d.TARGET_SAMPLES_4X,
+                depth_readable: true
+            })?)
+        } catch { _ => .None }
+        let hdr_rt = match made_hdr {
+            .Some(rt) => { g.hdr = .Some(rt); rt },
+            .None => {
+                g.failed = true
+                g.image_ready = false
+                return false
+            }
+        }
+        let made_out: Option<gpu3d.RenderTarget> = try { .Some(ctx.target(tw, th)?) } catch { _ => .None }
+        match made_out {
+            .Some(rt) => g.out = .Some(rt),
+            .None => {
+                g.failed = true
+                g.image_ready = false
+                return false
+            }
+        }
+        let made_post: Option<gpu3d.PostChain> = try { .Some(ctx.post_chain()?) } catch { _ => .None }
+        match made_post {
+            .Some(pc) => g.post = .Some(pc),
+            .None => {
+                g.failed = true
+                g.image_ready = false
+                return false
+            }
+        }
+        g.target_w = tw
+        g.target_h = th
+        let _ = hdr_rt
+    }
+    let hdr = match g.hdr {
+        .Some(r) => r,
+        .None => return false
+    }
+    let out_rt = match g.out {
+        .Some(r) => r,
+        .None => return false
+    }
+    let chain = match g.post {
+        .Some(p) => p,
+        .None => return false
+    }
+
+    // Dome CustomShader (compile once per context).
+    if g.dome is .None {
+        let sh_opt: Option<gpu3d.CustomShader> = try {
+            .Some(ctx.custom_shader(DOME_MSL, 24u64)?)
+        } catch { _ => .None }
+        match sh_opt {
+            .Some(sh) => g.dome = .Some(sh),
+            .None => {
+                g.failed = true
+                g.image_ready = false
+                return false
+            }
+        }
+    }
+    let dome_sh = match g.dome {
+        .Some(sh) => sh,
+        .None => return false
+    }
+
+    // Moon texture (`data/gpu/textures/moon.jpg`, sRGB) + unit UV sphere (once).
+    if !g.tex_loaded {
+        let t0 = std.perf.now_ns()
+        let path = std.path.join(gpu_dir.clone(), std.path.join("textures".clone(), "moon.jpg".clone()))
+        let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path.clone())?) } catch { _ => .None }
+        match bytes_opt {
+            .Some(bytes) => {
+                let dec_opt: Option<imaging.Decoded> = try { .Some(imaging.decode_any(bytes.view_of())?) } catch { _ => .None }
+                match dec_opt {
+                    .Some(img) => {
+                        let tex_opt: Option<gpu3d.Texture> = try {
+                            .Some(ctx.texture(img.rgba.view_of(), img.w, img.h, true)?)
+                        } catch { _ => .None }
+                        match tex_opt {
+                            .Some(t) => g.moon_tex = .Some(t),
+                            .None => ()
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        if g.moon_mesh is .None {
+            let mb = build_moon_sphere()
+            let m_opt: Option<gpu3d.Mesh> = try {
+                .Some(ctx.mesh(mb.positions.view_of(), mb.normals.view_of(), mb.uvs.view_of(), mb.indices.view_of())?)
+            } catch { _ => .None }
+            match m_opt {
+                .Some(m) => g.moon_mesh = .Some(m),
+                .None => ()
+            }
+        }
+        g.tex_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        g.tex_loaded = true
+    }
+
+    // ---- pure scene build (CPU)
+    let cam = camera_for_view(view)
+    let dome_u = dome_uniforms(
+        sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage,
+        view.yaw_deg, view.pitch_deg, view.fov_y_deg, tw, th
+    )
+    let sky_c = sky_cloud_new()
+    push_star_points(mut sky_c, stars)
+    push_milky_points(mut sky_c, milky)
+    let body_b = build_body_points(bodies, planets_on, comets_on)
+    let star_n = stars.len()
+    let milky_n = milky.len()
+    let body_n = body_b.points.count
+    let sun_b = build_sun_points(body_b.sun, coverage, eclipse_total, body_b.moon.radius_px)
+    let sun_n = sun_b.cloud.count
+    merge_sky_cloud(mut sky_c, body_b.points)
+    let points_n = sky_c.count
+    let obs = geodesy.LatLon.new(lat_deg, lon_deg)
+    let line_mb = if lines_on {
+        build_line_ribbons(constellations, obs, jd, view)
+    } else {
+        MeshBuf.new()
+    }
+    let line_tris = line_mb.indices.len() / 3u64
+    let line_segs = line_tris / 2u64
+    let moon_visible = body_b.moon.visible
+    let moon_info = body_b.moon
+    let sun_info = body_b.sun
+    let line_col = line_colour_linear()
+    let line_opts_col: [f32; 3] = [line_col[0].to_f32(), line_col[1].to_f32(), line_col[2].to_f32()]
+
+    // ---- ground prepare BEFORE opening the HDR frame (uploads + shadow pass)
+    if !ground_prepare(
+        mut ground, ctx, hdr, g.ctx_gen, view,
+        sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage, daylight, terrain,
+        osm_on, osm_rev, osm, horizon_on, horizon_rev, horizon
+    ) {
+        g.failed = true
+        g.image_ready = false
+        return false
+    }
+
+    // ---- uploads
+    let mut_sky_cloud: Option<gpu3d.PointCloud> = .None
+    let mut_sun_cloud: Option<gpu3d.PointCloud> = .None
+    let mut_line_mesh: Option<gpu3d.Mesh> = .None
+    let up_ok = try {
+        if sky_c.count > 0u64 {
+            mut_sky_cloud = .Some(ctx.point_cloud(
+                sky_c.positions.view_of(), sky_c.colors.view_of(), sky_c.sizes.view_of(), sky_c.alphas.view_of()
+            )?)
+        }
+        if sun_b.cloud.count > 0u64 {
+            mut_sun_cloud = .Some(ctx.point_cloud(
+                sun_b.cloud.positions.view_of(), sun_b.cloud.colors.view_of(), sun_b.cloud.sizes.view_of(), sun_b.cloud.alphas.view_of()
+            )?)
+        }
+        if line_tris > 0u64 {
+            mut_line_mesh = .Some(ctx.mesh(
+                line_mb.positions.view_of(), line_mb.normals.view_of(), line_mb.uvs.view_of(), line_mb.indices.view_of()
+            )?)
+        }
+        true
+    } catch { _ => false }
+    if !up_ok {
+        g.failed = true
+        g.image_ready = false
+        return false
+    }
+
+    let light = ground_lighting(render_sun_alt_deg, coverage)
+    let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
+    let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
+    let moon_tex_opt = g.moon_tex
+    let moon_mesh_opt = g.moon_mesh
+    let alpha_f = line_alpha.to_f32()
+
+    let w0 = std.perf.now_ns()
+    let frame_ok = try {
+        hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        // 1. Dome (fullscreen DOME_FRAG port)
+        hdr.draw_custom_fullscreen(dome_sh, dome_u.view_of())?
+        // 2. Additive sky points: stars, Milky Way, planets/comets
+        match mut_sky_cloud {
+            .Some(c) => hdr.draw_points(c, cam, gpu3d.PointOpts.default())?,
+            .None => ()
+        }
+        // 3. Constellation line ribbons (unlit emissive, straight alpha)
+        match mut_line_mesh {
+            .Some(m) => {
+                let o = gpu3d.MeshOpts.default()
+                o.emissive = line_opts_col
+                o.ambient = [0.0, 0.0, 0.0]
+                o.sun_color = [0.0, 0.0, 0.0]
+                o.alpha = alpha_f
+                o.blend_alpha = true
+                o.depth_test = true
+                o.cull_back = false
+                o.receive_shadow = false
+                o.ao = false
+                hdr.draw_mesh(m, cam, o)?
+            }
+            .None => ()
+        }
+        // 4. Sun additive glow + disc (+ corona when total)
+        match mut_sun_cloud {
+            .Some(c) => hdr.draw_points(c, cam, gpu3d.PointOpts.default())?,
+            .None => ()
+        }
+        // 5. Moon: lit textured sphere, true angular size (occludes the Sun)
+        if moon_visible {
+            match moon_tex_opt {
+                .Some(mtex) => {
+                    match moon_mesh_opt {
+                        .Some(mm) => {
+                            let o = gpu3d.MeshOpts.default()
+                            o.model = moon_model_matrix(moon_info, moon_dist_km)
+                            o.albedo = .Some(mtex)
+                            o.sun_dir = sun_dir
+                            o.sun_color = light.sun_color
+                            o.ambient = light.ambient
+                            o.hemi = .Some(hemi)
+                            o.cull_back = true
+                            o.depth_test = true
+                            o.blend_alpha = false
+                            o.cast_shadow = false
+                            o.receive_shadow = false
+                            o.ao = false
+                            hdr.draw_mesh(mm, cam, o)?
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        // 6. Ground pass (shared target, depth-tested after the sky)
+        if !ground_draw_prepared(
+            mut ground, ctx, hdr, view,
+            sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage, daylight,
+            terrain, osm_on, horizon_on
+        ) {
+            return false
+        }
+        hdr.end_frame()?
+        true
+    } catch { _ => false }
+    let w1 = std.perf.now_ns()
+
+    // Release per-frame handles.
+    release_opt_cloud(mut_sky_cloud, ctx)
+    release_opt_cloud(mut_sun_cloud, ctx)
+    release_opt_mesh(mut_line_mesh, ctx)
+    if !frame_ok {
+        g.failed = true
+        g.image_ready = false
+        return false
+    }
+    let scene_gpu = hdr.gpu_ms_last()
+
+    // ---- post: UnrealBloom web defaults + exposure 1.0 + ACES -> Srgba8
+    let post_ok = try {
+        chain.process(hdr, out_rt, gpu3d.PostSettings.web_defaults())?
+        true
+    } catch { _ => false }
+    if !post_ok {
+        g.failed = true
+        g.image_ready = false
+        return false
+    }
+    let post_gpu = out_rt.gpu_ms_last()
+
+    if !g.bound {
+        let bound_ok = try {
+            gpu3d.present_to_window(ctx, mut window, out_rt, sky_hdr_slot(), false)?
+        } catch { _ => false }
+        g.bound = bound_ok
+    }
+    let w2 = std.perf.now_ns()
+
+    g.last_points = points_n
+    g.last_stars = star_n
+    g.last_milky = milky_n
+    g.last_bodies = body_n
+    g.last_sun = sun_n
+    g.last_lines = line_segs
+    g.last_line_tris = line_tris
+    g.last_glare = sun_b.glare_peak
+    g.bloom = true
+    g.moon_visible = moon_visible
+    g.frame_wall_ms = (w2 - w0).to_f64() / 1_000_000.0
+    g.sky_gpu_ms = scene_gpu
+    g.post_gpu_ms = post_gpu
+    g.ground_wall_ms = ground.wall_ms
+    g.r_valid = true
+    g.r_lat = lat_deg
+    g.r_lon = lon_deg
+    g.r_jd = jd
+    g.r_yaw = view.yaw_deg
+    g.r_pitch = view.pitch_deg
+    g.r_fov = view.fov_y_deg
+    g.r_w = view.width
+    g.r_h = view.height
+    g.r_sun_alt = sun_alt_deg
+    g.r_sun_az = sun_az_deg
+    g.r_render_sun = render_sun_alt_deg
+    g.r_cov = coverage
+    g.r_total = eclipse_total
+    g.r_daylight = daylight
+    g.r_terrain = terrain
+    g.r_osm = osm_on
+    g.r_horizon = horizon_on
+    g.r_osm_rev = osm_rev
+    g.r_horizon_rev = horizon_rev
+    g.r_layers_bits = layers_bits
+    g.r_moon_dist = moon_dist_km
+    g.image_ready = true
+    g.failed = false
+    true
+}

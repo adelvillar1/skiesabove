@@ -1,10 +1,15 @@
-# Skies Above — Blood app (Wave 6b.4)
+# Skies Above — Blood app (Wave 7 Phase 3)
 
-Native macOS `pkg/ui` app: the sky above an observer at an instant, with
-textured/lit ground, illustrative ridges and structures, OSM buildings with
-facade + lit-window textures, the real horizon, and live `gpu3d` modal view
-cards for the Galaxy Atlas and Milky Way. Consumes the pinned Plasma libraries
-as git submodules under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`).
+Native macOS `pkg/ui` app: the sky above an observer at an instant, rendered
+through the whole-scene gpu3d v0.8.0 HDR pipeline (dome `CustomShader`,
+additive HDR stars/Milky Way/planets/Sun, lit Moon sphere, constellation
+ribbons, shared `Rgba16f` 4× MSAA ground pass → UnrealBloom + ACES →
+`Srgba8`), with textured/lit ground, illustrative ridges and structures, OSM
+buildings with facade + lit-window textures, the real horizon, and live
+`gpu3d` modal view cards for the Galaxy Atlas and Milky Way. Consumes the
+pinned Plasma libraries as git submodules under `plasma/` (`pkg/ui` v0.0.19 is
+locked in `package.lock`). `SKY_SKY=legacy` restores the Wave 6b micro3d-sky +
+RGBA8 ground path for A/B.
 
 ## Layout
 
@@ -12,7 +17,7 @@ as git submodules under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`)
 - `packages/sky.scene` — pure micro3d scene builders (stars, Milky Way band, lines, bodies, ground, horizon, OSM)
 - `packages/sky.data` — OSM/terrain/geocode clients, local clock (`tz`) lookups, cache, settings store, assets
 - `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting, top-right `GALAXIES`/`MILKY WAY`/`SOLAR SYSTEM` view entries
-- `packages/sky.gpu` — `gpu3d` scene builders and Wave 6b foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, and the Wave 6b ground pass (`ground.blood` pure ports of ground/facade/window-light textures, literal web physical lighting rig — all light colours /π-scaled on CPU, horizon-driven hemisphere, linear ground/road material colours, raw-linear ground texture upload (`srgb = false`, web NoColorSpace parity); ridge/trees/blocks/OSM/horizon geometry; `ground_gpu.blood` runtime on gpu3d v0.6.0 hemisphere ambient + pre-light fog + tint + repeat textures + directional sun shadows via a 2048² depth pass, 3×3 PCF, bias/normal/slope bias)
+- `packages/sky.gpu` — `gpu3d` scene builders and the main-scene foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, the Wave 6b ground pass (`ground.blood` pure ports of ground/facade/window-light textures, literal web physical lighting rig — all light colours /π-scaled on CPU, horizon-driven hemisphere, linear ground/road material colours, raw-linear ground texture upload (`srgb = false`, web NoColorSpace parity); ridge/trees/blocks/OSM/horizon geometry; `ground_gpu.blood` runtime + directional sun shadows via a 2048² depth pass, 3×3 PCF, bias/normal/slope bias) and **Wave 7 Phase 3 whole-scene HDR** (`sky_gpu.blood` DOME_FRAG MSL `CustomShader`, additive HDR star/Milky Way/planet/comet/Sun point clouds with web sizes/brightness, Moon 40×28 lit textured sphere at true angular size, constellation line ribbons, ACES calibration helpers; `sky_hdr.blood` `SkyGpu` runtime owning the `Rgba16f` 4× MSAA `depth_readable` target, shared ground draws, `PostChain` bloom+ACES → `Srgba8` on slot 3) on gpu3d v0.8.0
 - `packages/sky.views` — Wave 5a/5b modal view-card host: `ViewState`, 1098×828 GPU target presented through external texture slot 1, orbit/zoom/presets/tabs/labels/chrome, info panels
 - `packages/sky.app` — entry, runner loop, input, render pipeline, IP locate glue, view pump/QA hooks
 - `tests` — golden captures, fixtures, state/selftest tests
@@ -758,15 +763,72 @@ selftest 92/92, QA 50/16/18/18/60/54/34/24; bench `SKY_GROUND_BENCH=1` first
 frame 24.7–28.1 ms, day 1.3–1.5 ms (677–794 fps), night 0.9–1.4 ms
 (737–1122 fps).
 
+## Wave 7 Phase 3 — whole-scene HDR main view (default) DONE (2026-12-26)
+
+The honeycomb sky/ground main view now renders through gpu3d v0.8.0's HDR
+pipeline by default: `sky.gpu.SkyGpu` draws the dome (`DOME_MSL` port of web
+`DOME_FRAG` via `CustomShader`), additive HDR point clouds for stars / Milky
+Way / planets / comets / Sun glow+disc+corona, a lit textured Moon sphere at
+true angular size, and unlit constellation line ribbons into one `Rgba16f`
+4× MSAA `depth_readable` target shared with the existing ground pass (shadow
+density map as today); `PostChain.process(hdr, out,
+PostSettings.web_defaults())` adds UnrealBloom + exposure + exact three-r160
+ACES into `Srgba8`, presented on external slot raw 3. Composite root is
+reordered to `[post image slot 3] → [ART overlay slot 2] → labels/HUD` (web
+z-order). `SKY_SKY=legacy` restores the Wave 6b micro3d-sky + RGBA8 ground
+path byte-for-byte (old day `fabce25f…` / night `08eb891e…` hashes preserved);
+`SKY_GROUND=legacy` now only applies in legacy mode. `sky.gpu` bumped to
+`0.7.0`.
+
+- **Files:** `packages/sky.gpu/src/sky_gpu.blood` (pure builders/calibration),
+  `packages/sky.gpu/src/sky_hdr.blood` (`SkyGpu` runtime), `ground_gpu.blood`
+  (`ground_prepare`/`ground_draw_prepared`/`ground_forget`, `HDR_EMISSIVE_GAIN
+  3.5` HDR-only window boost), `sky.app/src/{state,main,qa}.blood` (default HDR
+  pump, `using_hdr`, HDR layer, `SKY_SKY` switch, `SKY_HDR_BENCH`, QA verbs
+  `sky_hdr_ready`/`sky_points`/`sky_lines`/`sky_glare`/`post_bloom`/
+  `sky_engine`, `SKY_CAPTURE_YAW`/`PITCH`, QA driver pumps after actions).
+- **Fixtures/tests:** `tests/fixtures/phase11/` 7 captures (`hdr_day`,
+  `hdr_dusk`, `hdr_night`, `hdr_day_osm`, `hdr_night_osm`, `hdr_sun_glare`,
+  `hdr_eclipse`) + `qa_hdr.script` (19/19) + `reference.json` (independent
+  Python: exact three-r160 ACES/OETF 36 cases, ground rig→ACES 9 cases,
+  DOME_FRAG 8 cases × 9 pixels, uniforms, star formulas) + `gen_reference.py`
+  + `NOTES.md`; `tests/ph7_sky_tests.blood` 9 tests (ACES/ground/dome ≤±2/255,
+  builders, synthetic Sun bloom energy +43,882 ring units, 4× vs 1× MSAA
+  coverage, HDR/legacy switch parity + determinism, phase11 capture hashes).
+- **Regenerated evidence:** all 40 prior main-view PNGs via documented
+  commands (phase2×2, phase3×1, phase4 HUD×2 + QA×1 + matrix×6, phase5 picker,
+  phase6 card + located, phase7×6, phase8×5, phase9×5, phase10×9); 21 static
+  terrain/tile PNGs unchanged; **68 PNGs total**; every phase NOTES
+  sha256/size table + hash test updated; identities hold (`hdr_day` =
+  `phase2/chicago_day` = `phase10/enhanced_day`, etc.). Matrix regenerated
+  from an empty dir; second `SKY_QA_MATRIX=1` run 6/6 PASS byte-identical;
+  `report.json` unchanged (`fa9081d8…`, 747 B). Legacy day/night hashes
+  preserved (`SKY_SKY=legacy`).
+- **QA/bench:** `qa_hdr.script` 19/19; phase4 50/50, phase5 16/16, phase6
+  18/18 + 18/18, phase7 60/60, phase8 54/54, phase9 34/34, phase10 24/24.
+  `SKY_HDR_BENCH=1`: first frame 52.5/25.2/38.4 ms (day/dusk/night, incl.
+  Moon decode 15.2/9.8/11.8 ms); steady 2.6/4.8/5.1 ms wall = 378/208/196 fps
+  at 1280×880 with OSM fixtures + horizon (GPU scene 0.4–0.6 ms + post
+  0.6–0.8 ms steady); table in `BENCH-VIEWS.md`.
+- **Counts:** tests **171/171**, selftest 92/92 (×2, no store).
+- **Deviations/limits** (full list in `tests/fixtures/phase11/NOTES.md`): Sun
+  glow/disc are additive HDR point layers from procedural radial stops (gpu3d
+  textured quads are RGBA8 Normal/Screen only); HDR-only window emissive gain
+  3.5 to cross bloom threshold 0.85; Moon flat-normal sphere; gpu3d round
+  sprites replace web per-fragment star shaders; no AO yet (Phase 4);
+  night ground stays literal-web black.
+
 ## QA / env hooks (all in `sky.app.main`)
 
 | Env | Purpose |
 | --- | --- |
 | `SKY_QA=selftest` | headless HUD render + 92 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
-| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, and Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*` verbs); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
+| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*`, and Wave 7 `sky_hdr_ready`/`sky_points`/`sky_lines`/`sky_glare`/`post_bloom`/`sky_engine` verbs; the driver pumps the ground/HDR pass after each action); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
 | `SKY_QA_MATRIX=1` | capture/compare the 6-frame golden matrix (`golden` thresholds + `report.json`); optional `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>` |
 | `SKY_GROUND_BENCH=1` | Wave 6b ground-pass bench: first-frame build (incl. shadow depth pass `shadow_pass_ms`) + 30 steady day/night frames (wall/GPU ms, upper-sky CPU, combined fps, `shadow=on/off`) at 1280×880 (`BENCH-VIEWS.md`) |
-| `SKY_GROUND=legacy` | A/B switch: draw the old micro3d ground/ridge/horizon/OSM triangles instead of the gpu3d ground pass |
+| `SKY_HDR_BENCH=1` | Wave 7 Phase 3 whole-scene HDR bench: first-frame build (context, targets, dome MSL compile, Moon decode/upload, ground + shadow) + 30 steady day/dusk/night frames (wall/GPU ms, scene GPU, post GPU) at 1280×880 (`BENCH-VIEWS.md`) |
+| `SKY_SKY=legacy` | Wave 7 A/B switch: restore the Wave 6b micro3d-sky + RGBA8 ground path (no HDR/post); default HDR. `SKY_GROUND=legacy` only applies in legacy mode |
+| `SKY_GROUND=legacy` | A/B switch (legacy sky path only): draw the old micro3d ground/ridge/horizon/OSM triangles instead of the gpu3d ground pass |
 | `SKY_ART_BENCH=1` | Wave 5c ART bench: first-frame lazy decode/upload, 30 cached frames, same-key no-op and 8-azimuth sweep (`BENCH-VIEWS.md`) |
 | `SKY_VIEW_BENCH=1` | Wave 5a/5b per-view bench (galaxy m31/m51/ngc1300, Milky Way 4 presets, Solar overview/Earth/comets + bake breakdown): build, median wall/GPU ms and fps at 1098×828 (`BENCH-VIEWS.md`) |
 | `SKY_GPU_DIR=<dir>` | root of `data/gpu` (default `data/gpu` or `../data/gpu`) |
@@ -779,7 +841,7 @@ frame 24.7–28.1 ms, day 1.3–1.5 ms (677–794 fps), night 0.9–1.4 ms
 | `SKY_CARD=<name>` | open a constellation card (e.g. `SKY_CARD=Orion`) before capture/render; lazy WebP decode via `imaging` (ImageIO) |
 | `SKY_ART_DIR=<dir>` | constellation card art root override (default `data/art`, else `../data/art` when run from `tests/`) |
 | `SKY_IPLOC_FIXTURE=<file>` | Phase-6c `USE MY LOCATION` fixture: parse the recorded ipwho.is JSON body instead of networking (no network; deterministic QA/tests) |
-| `SKY_CAPTURE_PNG=<path>` | headless `golden.capture_png` capture; optional `SKY_CAPTURE_JD=<jd>`, `SKY_CAPTURE_SIZE=WxH` |
+| `SKY_CAPTURE_PNG=<path>` | headless `golden.capture_png` capture; optional `SKY_CAPTURE_JD=<jd>`, `SKY_CAPTURE_SIZE=WxH`, and Wave 7 look override `SKY_CAPTURE_YAW=<deg>` + `SKY_CAPTURE_PITCH=<deg>` |
 | `SKY_BENCH=1` | CPU bench for day/dusk/night frames (`SKY_BENCH_ITERS=<n>`) |
 | `SKY_LAYERS=osm,horizon,art,…` | initial layers ON at startup (loads on demand; `art` lazily parses sharp `data/art/art.json` + decodes visible plates) |
 | `SKY_DATA_FIXTURES=<dir>` | seed fixture cache from committed Overpass/terrarium files (forces offline) |

@@ -5,14 +5,110 @@ and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
 Way and Solar System view cards, the Wave 5c on-sky constellation ART
 overlay, or the Wave 6b enhanced ground pass.
 
-Status: **v0.6.1** (Wave 6b.4 raw-linear ground texture / web colour-space parity; v0.6.0 Wave 6b.3 literal web physical lighting rig), Blood 0.0.19, macOS arm64. Depends on
-Plasma `geom` v0.2.0, `gpu3d` **v0.6.0** (`allow_ffi: true`), `osmgeo`, `dem`,
-`imaging` (`allow_ffi: true`, ImageIO decode) and `sky.scene` (path dep
-`../sky.scene`, ART/ground geometry) (`ffi.symbols: ["gpu3d_*",
-"plasma_decode_*"]`; headless usage also provides `gpu3d.GpuMetal` +
-`imaging.ImageIO`, and `ui.WindowHost`/`ui.MacUnsafeHost` for
-`art_pump`/`ground_pump` presentation). No window creation, no app state, no
-`pkg/ui` drawing.
+Status: **v0.7.0** (Wave 7 Phase 3 whole-scene HDR: dome `CustomShader`,
+additive HDR sky/Sun point clouds, Moon sphere, line ribbons, shared
+`Rgba16f` 4× MSAA `depth_readable` target + `PostChain` web defaults, slot-3
+present; v0.6.1 Wave 6b.4 raw-linear ground texture; v0.6.0 Wave 6b.3 literal
+web physical lighting rig), Blood 0.0.19, macOS arm64. Depends on
+Plasma `geom` v0.2.0, `gpu3d` **v0.8.0** (`allow_ffi: true`; uses `TargetOpts`,
+`PostChain`, `CustomShader`, `PointCloud`, `Ao` reserved for Phase 4),
+`osmgeo`, `dem`, `imaging` (`allow_ffi: true`, ImageIO decode) and
+`sky.scene` (path dep `../sky.scene`, ART/ground geometry)
+(`ffi.symbols: ["gpu3d_*", "plasma_decode_*"]`; headless usage also provides
+`gpu3d.GpuMetal` + `imaging.ImageIO`, `std.sys.Fs`, and
+`ui.WindowHost`/`ui.MacUnsafeHost` for `art_pump`/`ground_pump`/`sky_hdr_pump`
+presentation). No window creation, no app state, no `pkg/ui` drawing.
+
+## Wave 7 Phase 3 — whole-scene HDR runtime (`v0.7.0`)
+
+- `src/sky_gpu.blood` (pure builders + calibration):
+  - `DOME_MSL` — fullscreen MSL port of the web `DOME_FRAG`
+    (`src/scene/sky.ts:29-57`): pixel world direction from the three YXZ
+    camera basis columns + NDC, night/day palettes, `pow(h,0.55)`,
+    azimuth-relative dusk glow (`atan2` + floor mod, `x*x` instead of negative
+    `pow`), `dim = 1 − cov·0.95`, ACES applied later by `PostChain`.
+    `dome_uniforms(...)` packs 6 × float4 = 24 floats (`U[0] = sunDir.xyz +
+    renderSunAlt`, `U[1] = w,h,tanHalfFov,aspect`, `U[2..4] = camera basis
+    columns 0/1/2`, `U[5] = dim`); `SKY_HDR_SLOT_RAW = 3`,
+    `SKY_HDR_SAMPLES = 4`.
+  - Sky point builder: `SkyCloud` (`positions` 3n, `colors` 4n linear rgb +
+    alpha, `sizes` n px diameters, `alphas` n) + `star_points` (radius
+    `STAR_SPHERE_RADIUS` 1300, size `2·radius_px`, colour raw web rgb, alpha
+    `bright`), `milky_points` (radius 1300·0.995, `(0.78,0.80,0.86)`, alpha
+    `bright`), `build_body_points` (planets `SKY_RADIUS·PLANET_SPHERE_FACTOR`,
+    comets `·COMET_SPHERE_FACTOR`, layer flags gate each; returns `SunInfo` /
+    `MoonInfo` snapshots), `merge_sky_cloud`.
+  - Sun glow/disc/corona: procedural radial stops (`sun_glow_stops`: t 0
+    rgba(255,255,250,1), .14 rgba(255,236,190,.85), .36 rgba(255,190,110,.22),
+    1 transparent; `sun_disc_stops`: 0 rgba(255,252,240,1), .82
+    rgba(255,240,205,1), .96 rgba(255,214,150,.65), 1 rgba(255,200,120,0)) and
+    `build_sun_points`: additive HDR point layers at `SKY_RADIUS·0.97` — 3 glow
+    rings (`SUN_GLOW_HDR_OUT 0.9 / MID 1.35 / IN 2.1`, sizes 1 / 0.5 / 0.28 of
+    the web 78-unit glow diameter, alpha `0.9·(1−cov·0.985)·stop_a`), disc
+    (`SUN_DISC_HDR 4.0`, web `12.2` diameter × `2·radius_px`), and a totality
+    corona (`CORONA_HDR 1.4`, `CORONA_SCALE 14 × moon_radius_px`, only when
+    `eclipse_total`). `glare_peak` = 4.0 when the Sun is visible else 0.
+  - Moon: `moon_world_radius(dist_km) = 1300·0.96·tan(asin(1737.4/dist))`
+    (true angular size), `moon_model_matrix(moon, dist)`, `build_moon_sphere`
+    (40 lon × 28 lat, 1,189 shared verts / 2,240 tris, unit normals = position,
+    UV u = lon/40, v = lat/28 with v=0 at north pole for gpu3d top-left UV).
+  - Lines: `build_line_ribbons(constellations, observer, jd, view)` — thin
+    world-space quads on `LINE_SPHERE_RADIUS` 1297.4, width 1 px at view
+    centre (`LINE_WIDTH_PX 1`), culled at `CULL_ALT_RAD` like
+    `sky.scene.constellation_lines`, linear `#5d7fa6` via
+    `line_colour_linear`; `line_ribbon_segments` = tris/2.
+  - Calibration helpers: `aces_filmic` (exact three-r160 matrices + RRT/ODT),
+    `srgb_oetf_three`, `aces_display_bytes`, `expected_ground_aces_display`
+    (ground rig `ground_lighting` → exposure-1 ACES), `Line...`, plus
+    `srgb_to_linear`/`byte_from_unit` reused from `ground.blood`.
+  - Constants also used by app/tests: `SUN_DIST_FACTOR 0.97`,
+    `SUN_DISC_SCALE 12.2`, `SUN_GLOW_SCALE 78`, `MOON_DIST_FACTOR 0.96`,
+    `MOON_RADIUS_KM 1737.4`, `CORONA_SCALE 14`.
+- `src/sky_hdr.blood`: `SkyGpu` struct + `sky_gpu_new`, `sky_hdr_slot()`,
+  `sky_hdr_release(g, ground, window)`, `sky_hdr_pump(...) -> bool`:
+  - lazily creates one `GpuContext`; sizes/recreates `Rgba16f` 4× MSAA
+    `depth_readable` HDR target + `Srgba8` out + `PostChain` on viewport
+    change; compiles dome `CustomShader` once; decodes/uploads `moon.jpg`
+    (sRGB) + Moon mesh once; records `tex_ms`;
+  - dirty key covers viewport, camera, observer/jd, sun alt/az, render Sun
+    alt, coverage/total, daylight, terrain, OSM/horizon layer + revision,
+    milky/lines/planets/comets layer bits, Moon distance (same key = cheap
+    false);
+  - order per frame: `ground_prepare` (uploads + shadow pass bound to hdr) →
+    `begin_frame([0,0,0,1],1.0)` → dome → additive sky points → line mesh →
+    Sun points → Moon mesh → `ground_draw_prepared` → `end_frame` →
+    `PostChain.process(hdr, out, PostSettings.web_defaults())` (bloom 0.55 /
+    0.8 / 0.85, exposure 1.0, `SceneAlpha`, ACES → Srgba8) → present `out` on
+    slot raw 3 once;
+  - records `last_points/stars/milky/bodies/sun/lines/line_tris/glare`,
+    `bloom = true`, `moon_visible`, `frame_wall_ms`, `sky_gpu_ms`,
+    `post_gpu_ms`, `ground_wall_ms`, `failed`, `image_ready` and the r_* key
+    fields.
+- `src/ground_gpu.blood`: `ground_forget(g)` (drops handles after a shared
+  context is released), `ground_prepare(g, ctx, rt, ctx_gen, view, sun alt/az,
+  render alt, coverage, daylight, terrain, osm_on, osm_rev, osm, horizon_on,
+  horizon_rev, horizon)` and `ground_draw_prepared(g, ctx, rt, view, sun
+  alt/az, render alt, coverage, daylight, terrain, osm_on, horizon_on)`
+  (draws the existing ground layer stack into an already-open frame, no
+  `begin_frame`/`end_frame`). `HDR_EMISSIVE_GAIN = 3.5` multiplies the window
+  light emissive strength **only** in the HDR draw (push over the 0.85 bloom
+  threshold); legacy `ground_pump` unchanged. New `GroundGpu.hdr_ctx_gen`
+  triggers `ground_forget` on context generation change.
+- Limits/deviations are recorded in `tests/fixtures/phase11/NOTES.md`
+  (additive Sun realized as HDR point layers from radial stops; HDR window
+  gain 3.5; flat-normal Moon sphere; no AO; gpu3d round sprites instead of
+  per-fragment web point shaders; stars/Milky Way share the existing count
+  budgets).
+
+Tests: `tests/ph7_sky_tests.blood` (9 tests) with independent reference
+fixtures `tests/fixtures/phase11/reference.json` (generated by
+`gen_reference.py`): ACES/OETF 36 cases ≤1/255, ground rig through ACES 9
+cases ≤1/255, dome `CustomShader` 8 cases × 9 samples within ±2/255, builder
+formulas, synthetic Sun bloom energy +43,882 ring units, 4× vs 1× MSAA
+coverage (>40 intermediate vs 0), app HDR/legacy switch parity + determinism,
+phase11 capture hash/probe test. Captures/QA/bench: `tests/fixtures/phase11/`
+7 captures + `qa_hdr.script` 19/19, `SKY_HDR_BENCH=1` numbers in `BENCH-VIEWS.md`).
+
 
 ## Source map / API
 

@@ -1,0 +1,747 @@
+/// Wave 7 Phase 3 — pure builders and calibration formulas for the whole
+/// main-sky HDR scene on gpu3d v0.8.0:
+///
+/// - `DOME_MSL` is the fullscreen MSL port of the web `DOME_FRAG`
+///   (`src/scene/sky.ts:29-57`): pixel world direction reconstructed from the
+///   three.js YXZ camera basis + NDC, night/day palettes, `pow(h, 0.55)`,
+///   azimuth-relative dusk glow, `uDim = 1 - cov*0.95`. `dome_uniforms`
+///   packs the 24-float (`6 x float4`) uniform block (the exact layout
+///   verified pixel-exact in the Phase 0c spike).
+/// - additive HDR point clouds (gpu3d round soft sprites): stars, Milky Way,
+///   planets/comets with the web size/brightness formulas, and the Sun's
+///   layered glow + disc + totality corona (HDR > 1 → bloom glare).
+/// - the Moon's unit UV sphere mesh and model transform (lit textured sphere,
+///   true angular size) and the constellation line ribbon mesh (unlit thin
+///   world-space quads on `LINE_SPHERE_RADIUS`).
+/// - independent calibration helpers: exact three-r160 ACES filmic +
+///   sRGBTransferOETF (`aces_filmic`, `srgb_oetf_three`,
+///   `aces_display_bytes`) and the ground rig through ACES
+///   (`expected_ground_aces_display`), plus the procedural radial-gradient
+///   stops for the Sun glow/disc textures.
+///
+/// Everything here is pure (no services, no GPU); `sky_hdr.blood` owns the
+/// runtime (context, HDR target, post chain, slot 3 presentation).
+///
+/// Deviations recorded in `tests/fixtures/phase11/NOTES.md`: gpu3d textured
+/// quads are RGBA8 with Normal/Screen blend only (no additive HDR blend), so
+/// the Sun radial gradients are realized as layered additive point sprites
+/// whose colours come from the procedural radial stops (peak HDR 4.0); the
+/// gpu3d round-sprite falloff replaces the web point shader's `exp(-3.2 d2)`.
+namespace sky.gpu
+
+/// External-slot raw id for the HDR post image (Srgba8) on the main window
+/// (`sky.views` raw 1, ART raw 2; the legacy RGBA8 ground pass also used raw
+/// 3 and is unbound whenever the HDR path owns the frame).
+pub const SKY_HDR_SLOT_RAW: u32 = 3u32
+/// 4x MSAA on the HDR scene target (gpu3d v0.7.0 `TargetOpts.samples`).
+pub const SKY_HDR_SAMPLES: u64 = 4u64
+/// Sun sprite world factor/scale constants from the web `bodies.ts`
+/// (`SUN_SPHERE_FACTOR`, sprite scale 12.2 disc / 78 glow).
+pub const SUN_DIST_FACTOR: f64 = 0.97
+pub const SUN_DISC_SCALE: f64 = 12.2
+pub const SUN_GLOW_SCALE: f64 = 78.0
+/// Moon orbit radius factor (`SKY_R * 0.96`) and radius in km (`astro.R_MOON`).
+pub const MOON_DIST_FACTOR: f64 = 0.96
+pub const MOON_RADIUS_KM: f64 = 1737.4
+/// Web corona sprite scale (`moonR * 14`) and its opacity when total.
+pub const CORONA_SCALE: f64 = 14.0
+/// HDR intensities for the Sun's additive sprites (bloom threshold 0.85):
+/// layered glow gains and the HDR disc peak. `SUN_DISC_HDR` is also the
+/// reported `sky_glare` peak (max colour component × alpha of the sun cloud).
+pub const SUN_GLOW_HDR_OUT: f64 = 0.9
+pub const SUN_GLOW_HDR_MID: f64 = 1.35
+pub const SUN_GLOW_HDR_IN: f64 = 2.1
+pub const SUN_DISC_HDR: f64 = 4.0
+pub const CORONA_HDR: f64 = 1.4
+/// Web constellation line colour `0x5d7fa6` (sRGB hex → linear in
+/// `line_colour_linear`) and web `lineMat.opacity` factor 0.42 lives in
+/// `sky.scene.line_alpha`.
+pub const LINE_HEX_R: f64 = 93.0 / 255.0
+pub const LINE_HEX_G: f64 = 127.0 / 255.0
+pub const LINE_HEX_B: f64 = 166.0 / 255.0
+/// Ribbon width in screen pixels at the view centre (web `LineBasicMaterial`
+/// default linewidth 1).
+pub const LINE_WIDTH_PX: f64 = 1.0
+
+/// Line colour as linear RGB (three.js `new THREE.Color(0x5d7fa6)` converts
+/// the sRGB hex into linear working space).
+pub fn line_colour_linear() -> [f64; 3] {
+    [srgb_to_linear(LINE_HEX_R), srgb_to_linear(LINE_HEX_G), srgb_to_linear(LINE_HEX_B)]
+}
+
+// ---------------------------------------------------------------- dome MSL
+
+/// MSL fullscreen port of the web `DOME_FRAG` (fixed `vertex_main` /
+/// `fragment_main`, uniform block 6 × float4 = 24 floats; see `dome_uniforms`):
+/// `U[0] = (sunDir.xyz, sunAltRad=renderSunAlt)`, `U[1] = (w, h, tanHalfFov,
+/// aspect)`, `U[2..5] = camera basis columns / dim`. `x*x` replaces GLSL
+/// `pow(negative, 2)` for dusk/facing, `atan2` and a floor-based mod replace
+/// GLSL `atan(y,x)`/`mod`. Validated against the independent Python reference
+/// to ≤1/255 full-frame in the Phase 0c spike (40 cases).
+pub const DOME_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VOut { float4 pos [[position]]; };
+
+vertex VOut vertex_main(uint vid [[vertex_id]]) {
+    VOut o;
+    float2 p = float2(float((vid << 1u) & 2u), float(vid & 2u));
+    o.pos = float4(p * 2.0f - 1.0f, 0.0f, 1.0f);
+    return o;
+}
+
+// U[0] = (sunDir.xyz, sunAltRad)
+// U[1] = (widthPx, heightPx, tanHalfFov, aspect)
+// U[2] = camera basis col0 (world dir of camera-local +X), w unused
+// U[3] = camera basis col1 (world dir of camera-local +Y), w unused
+// U[4] = camera basis col2 (world dir of camera-local +Z), w unused
+// U[5] = (dim = 1 - cov*0.95, 0, 0, 0)
+fragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {
+    float2 res = float2(U[1].x, U[1].y);
+    float2 frag = in.pos.xy;
+    float2 ndc = float2(frag.x / res.x * 2.0f - 1.0f, 1.0f - frag.y / res.y * 2.0f);
+    float t = U[1].z;
+    float aspect = U[1].w;
+    float3 vv = float3(ndc.x * aspect * t, ndc.y * t, -1.0f);
+    float3 d = normalize(U[2].xyz * vv.x + U[3].xyz * vv.y + U[4].xyz * vv.z);
+
+    float3 sunDir = U[0].xyz;
+    float sunAlt = U[0].w;
+    float dim = U[5].x;
+
+    float h = max(d.y, 0.0f);
+    float day = smoothstep(-0.10f, 0.20f, sunAlt);
+    float dx = (sunAlt + 0.04f) / 0.13f;
+    float dusk = exp(-(dx * dx));
+
+    float3 nightZen = float3(0.004f, 0.007f, 0.016f);
+    float3 nightHor = float3(0.010f, 0.016f, 0.030f);
+    float3 dayZen = float3(0.13f, 0.30f, 0.60f);
+    float3 dayHor = float3(0.60f, 0.73f, 0.86f);
+
+    float3 zen = mix(nightZen, dayZen, day);
+    float3 hor = mix(nightHor, dayHor, day);
+    float3 col = mix(hor, zen, pow(h, 0.55f));
+
+    float sunAz = atan2(sunDir.x, -sunDir.z);
+    float dirAz = atan2(d.x, -d.z);
+    float q = dirAz - sunAz + 3.14159265f;
+    float m = q - 6.2831853f * floor(q / 6.2831853f);
+    float dAz = abs(m - 3.14159265f);
+    float f = dAz / 0.85f;
+    float facing = exp(-(f * f));
+    col += float3(0.62f, 0.26f, 0.07f) * dusk * facing * exp(-h * 7.0f) * 1.9f;
+
+    return float4(col * dim, 1.0f);
+}
+"#
+
+/// Packs the 24 dome uniform floats (6 × float4) for a frame. `sun_alt_deg` /
+/// `sun_az_deg` are the true topocentric Sun position (Sun direction);
+/// `render_sun_alt_deg` is the web `renderSunAlt` (-18° when DAYLIGHT is off,
+/// fed as `uSunAlt`); `coverage` is the visible solar-eclipse coverage.
+/// All math in f64, narrowed once into f32 slots (Phase 0c precision rule).
+pub fn dome_uniforms(
+    sun_alt_deg: f64,
+    sun_az_deg: f64,
+    render_sun_alt_deg: f64,
+    coverage: f64,
+    yaw_deg: f64,
+    pitch_deg: f64,
+    fov_deg: f64,
+    w: u64,
+    h: u64
+) -> Vec<f32> {
+    let alt_rad = sun_alt_deg * sky.scene.DEG
+    let az_rad = sun_az_deg * sky.scene.DEG
+    let sun_x = std.f64.cos(alt_rad) * std.f64.sin(az_rad)
+    let sun_y = std.f64.sin(alt_rad)
+    let sun_z = -std.f64.cos(alt_rad) * std.f64.cos(az_rad)
+    let render_alt_rad = render_sun_alt_deg * sky.scene.DEG
+    let cov = geom.clamp(coverage, 0.0, 1.0)
+    let dim = 1.0 - cov * 0.95
+    let yaw = yaw_deg * sky.scene.DEG
+    let pitch = pitch_deg * sky.scene.DEG
+    let t = std.f64.tan(fov_deg * sky.scene.DEG * 0.5)
+    let aspect = w.to_f64() / h.to_f64()
+    let cy = std.f64.cos(yaw)
+    let sy = std.f64.sin(yaw)
+    let cp = std.f64.cos(pitch)
+    let sp = std.f64.sin(pitch)
+    let u = Vec.with_capacity<f32>(24u64)
+    // U[0] sunDir.xyz, uSunAlt (renderSunAlt radians)
+    u.push(sun_x.to_f32())
+    u.push(sun_y.to_f32())
+    u.push(sun_z.to_f32())
+    u.push(render_alt_rad.to_f32())
+    // U[1] width, height, tanHalfFov, aspect
+    u.push(w.to_f64().to_f32())
+    u.push(h.to_f64().to_f32())
+    u.push(t.to_f32())
+    u.push(aspect.to_f32())
+    // U[2] camera basis col0 = (cos yaw, 0, sin yaw)
+    u.push(cy.to_f32())
+    u.push(0.0)
+    u.push(sy.to_f32())
+    u.push(0.0)
+    // U[3] col1 = (-sin yaw sin pitch, cos pitch, cos yaw sin pitch)
+    u.push((-sy * sp).to_f32())
+    u.push(cp.to_f32())
+    u.push((cy * sp).to_f32())
+    u.push(0.0)
+    // U[4] col2 = (-sin yaw cos pitch, -sin pitch, cos yaw cos pitch)
+    u.push((-sy * cp).to_f32())
+    u.push((-sp).to_f32())
+    u.push((cy * cp).to_f32())
+    u.push(0.0)
+    // U[5] dim
+    u.push(dim.to_f32())
+    u.push(0.0)
+    u.push(0.0)
+    u.push(0.0)
+    u
+}
+
+// ---------------------------------------------------------------- ACES / sRGB
+
+/// Exact three r160 `ACESFilmicToneMapping` on linear RGB (`color *= exposure
+/// / 0.6; ACESInputMat; RRTAndODTFit; ACESOutputMat; saturate`). Matrices are
+/// the `mat3(vec3(...), vec3(...), vec3(...))` columns from three.module.js;
+/// with `col0 = (0.59719, 0.35458, 0.04823)` etc. the product is
+/// `out_j = dot(v, row_j)` where `row_j` is the j-th listed column (verified
+/// against the independent Python reference and the GPU post shader).
+pub fn aces_filmic(linear: [f64; 3], exposure: f64) -> [f64; 3] {
+    let k = exposure / 0.6
+    let v0 = linear[0] * k
+    let v1 = linear[1] * k
+    let v2 = linear[2] * k
+    let a0 = v0 * 0.59719 + v1 * 0.35458 + v2 * 0.04823
+    let a1 = v0 * 0.07600 + v1 * 0.90834 + v2 * 0.01566
+    let a2 = v0 * 0.02840 + v1 * 0.13383 + v2 * 0.83777
+    let b0 = (a0 * (a0 + 0.0245786) - 0.000090537) / (a0 * (0.983729 * a0 + 0.4329510) + 0.238081)
+    let b1 = (a1 * (a1 + 0.0245786) - 0.000090537) / (a1 * (0.983729 * a1 + 0.4329510) + 0.238081)
+    let b2 = (a2 * (a2 + 0.0245786) - 0.000090537) / (a2 * (0.983729 * a2 + 0.4329510) + 0.238081)
+    let o0 = b0 * 1.60475 + b1 * -0.53108 + b2 * -0.07367
+    let o1 = b0 * -0.10208 + b1 * 1.10813 + b2 * -0.00605
+    let o2 = b0 * -0.00327 + b1 * -0.07276 + b2 * 1.07602
+    [geom.clamp(o0, 0.0, 1.0), geom.clamp(o1, 0.0, 1.0), geom.clamp(o2, 0.0, 1.0)]
+}
+
+/// Exact three r160 `sRGBTransferOETF`: `mix(pow(rgb, 0.41666) * 1.055 -
+/// 0.055, rgb * 12.92, lessThanEqual(rgb, 0.0031308))`.
+pub fn srgb_oetf_three(v: f64) -> f64 {
+    if v <= 0.0031308 {
+        v * 12.92
+    } else {
+        std.f64.pow(std.f64.max(v, 0.0), 0.41666) * 1.055 - 0.055
+    }
+}
+
+/// Linear HDR RGB → ACES (exposure) → three sRGB OETF → display bytes
+/// (`round(·*255)` clamped). Independent pure reference for the HDR post
+/// output (the GPU writes linear ACES into an `Srgba8` target whose hardware
+/// sRGB encode was measured to match this curve within 1 LSB).
+pub fn aces_display_bytes(linear: [f64; 3], exposure: f64) -> [u8; 3] {
+    let c = aces_filmic(linear, exposure)
+    let r = geom.clamp(srgb_oetf_three(c[0]), 0.0, 1.0)
+    let g = geom.clamp(srgb_oetf_three(c[1]), 0.0, 1.0)
+    let b = geom.clamp(srgb_oetf_three(c[2]), 0.0, 1.0)
+    [byte_from_unit(r), byte_from_unit(g), byte_from_unit(b)]
+}
+
+/// Ground rig through the HDR pipeline: the linear lit colour of a ground-pass
+/// fragment (`albedo * tint * (ambient + sun_color*ndl*visibility +
+/// mix(hemi_ground, hemi_sky, ny*0.5 + 0.5))`, the same formula as
+/// `lit_display_rgb` but WITHOUT the LDR sRGB encode) → `aces_display_bytes`
+/// at exposure 1.0. Calibration reference for the ACES ground look.
+pub fn expected_ground_aces_display(
+    render_sun_alt_deg: f64,
+    coverage: f64,
+    tint: [f32; 3],
+    albedo_linear: [f64; 3],
+    ndl: f64,
+    ny: f64,
+    sun_visible: f64
+) -> [u8; 3] {
+    let light = ground_lighting(render_sun_alt_deg, coverage)
+    let w = geom.clamp(ny * 0.5 + 0.5, 0.0, 1.0)
+    let out_lin: [f64; 3] = [0.0, 0.0, 0.0]
+    let i = 0u64
+    while i < 3u64 {
+        let g0 = light.hemi_ground[i].to_f64()
+        let g1 = light.hemi_sky[i].to_f64()
+        let hn = g0 + (g1 - g0) * w
+        let lsum = light.ambient[i].to_f64() + light.sun_color[i].to_f64() * ndl * sun_visible + hn
+        out_lin[i] = albedo_linear[i] * tint[i].to_f64() * lsum
+        i += 1u64
+    }
+    aces_display_bytes(out_lin, 1.0)
+}
+
+// ---------------------------------------------------------------- radial stops
+
+/// One procedural radial-gradient stop (web `radialTex` CSS rgba stop):
+/// `t` = radial fraction 0..1 from centre, straight rgba in 0..1.
+@derive(Copy)
+pub struct RadialStop {
+    pub t: f64
+    pub r: f64
+    pub g: f64
+    pub b: f64
+    pub a: f64
+}
+
+/// Web Sun glow gradient (`radialTex` 256²): `(0, rgba(255,255,250,1))`,
+/// `(0.14, rgba(255,236,190,.85))`, `(0.36, rgba(255,190,110,.22))`,
+/// `(1, rgba(0,0,0,0))`.
+pub fn sun_glow_stops() -> Vec<RadialStop> {
+    let out = Vec.with_capacity<RadialStop>(4u64)
+    out.push(RadialStop { t: 0.0, r: 1.0, g: 1.0, b: 250.0 / 255.0, a: 1.0 })
+    out.push(RadialStop { t: 0.14, r: 1.0, g: 236.0 / 255.0, b: 190.0 / 255.0, a: 0.85 })
+    out.push(RadialStop { t: 0.36, r: 1.0, g: 190.0 / 255.0, b: 110.0 / 255.0, a: 0.22 })
+    out.push(RadialStop { t: 1.0, r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+    out
+}
+
+/// Web Sun disc gradient (`radialTex` 128²): `(0, rgba(255,252,240,1))`,
+/// `(0.82, rgba(255,240,205,1))`, `(0.96, rgba(255,214,150,.65))`,
+/// `(1, rgba(255,200,120,0))`.
+pub fn sun_disc_stops() -> Vec<RadialStop> {
+    let out = Vec.with_capacity<RadialStop>(4u64)
+    out.push(RadialStop { t: 0.0, r: 1.0, g: 252.0 / 255.0, b: 240.0 / 255.0, a: 1.0 })
+    out.push(RadialStop { t: 0.82, r: 1.0, g: 240.0 / 255.0, b: 205.0 / 255.0, a: 1.0 })
+    out.push(RadialStop { t: 0.96, r: 1.0, g: 214.0 / 255.0, b: 150.0 / 255.0, a: 0.65 })
+    out.push(RadialStop { t: 1.0, r: 1.0, g: 200.0 / 255.0, b: 120.0 / 255.0, a: 0.0 })
+    out
+}
+
+// ---------------------------------------------------------------- point clouds
+
+/// Additive point-cloud buffers in gpu3d `point_cloud` layout: positions
+/// `3n`, colors `4n` linear rgb + composited alpha, sizes `n` pixel
+/// diameters, alphas `n` (length-validated companion; `colors[3]` is the
+/// alpha the shader multiplies).
+pub struct SkyCloud {
+    pub positions: Vec<f32>
+    pub colors: Vec<f32>
+    pub sizes: Vec<f32>
+    pub alphas: Vec<f32>
+    pub count: u64
+}
+
+pub fn sky_cloud_new() -> SkyCloud {
+    SkyCloud {
+        positions: Vec.with_capacity<f32>(0u64),
+        colors: Vec.with_capacity<f32>(0u64),
+        sizes: Vec.with_capacity<f32>(0u64),
+        alphas: Vec.with_capacity<f32>(0u64),
+        count: 0u64
+    }
+}
+
+priv fn sky_cloud_push(mut c: SkyCloud, pos: geom.Vec3, r: f64, g: f64, b: f64, a: f64, size_px: f64) {
+    c.positions.push(pos.x.to_f32())
+    c.positions.push(pos.y.to_f32())
+    c.positions.push(pos.z.to_f32())
+    c.colors.push(r.to_f32())
+    c.colors.push(g.to_f32())
+    c.colors.push(b.to_f32())
+    c.colors.push(a.to_f32())
+    c.sizes.push(size_px.to_f32())
+    c.alphas.push(a.to_f32())
+    c.count += 1u64
+}
+
+/// One sky-direction position at `radius` for horizon `(alt_deg, az_deg)`.
+priv fn sky_pos(alt_deg: f64, az_deg: f64, radius: f64) -> geom.Vec3 {
+    let d = sky.scene.dir_from_alt_az(alt_deg, az_deg)
+    geom.Vec3.new(d.x.to_f64() * radius, d.y.to_f64() * radius, d.z.to_f64() * radius)
+}
+
+/// Appends every element of `b` to `a` (used to fold the body points into one
+/// additive sky cloud).
+pub fn merge_sky_cloud(mut a: SkyCloud, b: SkyCloud) {
+    let i = 0u64
+    while i < b.positions.len() {
+        a.positions.push(b.positions[i])
+        i += 1u64
+    }
+    let i = 0u64
+    while i < b.colors.len() {
+        a.colors.push(b.colors[i])
+        i += 1u64
+    }
+    let i = 0u64
+    while i < b.sizes.len() {
+        a.sizes.push(b.sizes[i])
+        i += 1u64
+    }
+    let i = 0u64
+    while i < b.alphas.len() {
+        a.alphas.push(b.alphas[i])
+        i += 1u64
+    }
+    a.count += b.count
+}
+
+/// Appends the web star point cloud: `n` points at `STAR_SPHERE_RADIUS`,
+/// raw `aColor` converted to linear rgb? The web `STAR_VERT/FRAG` feeds the
+/// `bvColor` triple straight into an HDR additive shader (`vC * a * vB`), so
+/// the port keeps the same numbers as linear colour; alpha `colors[3]` =
+/// `aBright * uFade` (already folded into `StarSpec.bright`), size =
+/// `star_size_px(mag)` (diameter; `2 * radius_px`). Additive contribution =
+/// `rgb * bright * sprite_intensity`.
+pub fn push_star_points(mut c: SkyCloud, stars: [sky.scene.StarSpec]) {
+    let r = sky.scene.STAR_SPHERE_RADIUS
+    for s in stars {
+        let pos = sky_pos(s.alt_deg, s.az_deg, r)
+        sky_cloud_push(
+            mut c, pos,
+            s.rgb.r, s.rgb.g, s.rgb.b,
+            s.bright.to_f64(),
+            s.radius_px.to_f64() * 2.0
+        )
+    }
+}
+
+pub fn star_points(stars: [sky.scene.StarSpec]) -> SkyCloud {
+    let c = sky_cloud_new()
+    push_star_points(mut c, stars)
+    c
+}
+
+/// Appends the Milky Way band points: radius `STAR_SPHERE_RADIUS *
+/// MILKY_RADIUS_FACTOR`, web colour `(0.78, 0.80, 0.86)` (raw linear),
+/// alpha `MilkySpec.bright` (`br * 0.30 * day_fade * 0.9`), size diameter
+/// `2 * radius_px` (`1.6 + u*1.6`).
+pub fn push_milky_points(mut c: SkyCloud, milky: [sky.scene.MilkySpec]) {
+    let r = sky.scene.STAR_SPHERE_RADIUS * sky.scene.MILKY_RADIUS_FACTOR
+    let col = sky.scene.milky_rgb()
+    for m in milky {
+        let pos = sky_pos(m.alt_deg, m.az_deg, r)
+        sky_cloud_push(
+            mut c, pos,
+            col.r, col.g, col.b,
+            m.bright.to_f64(),
+            m.radius_px.to_f64() * 2.0
+        )
+    }
+}
+
+pub fn milky_points(milky: [sky.scene.MilkySpec]) -> SkyCloud {
+    let c = sky_cloud_new()
+    push_milky_points(mut c, milky)
+    c
+}
+
+/// Sun position/scale snapshot extracted from the body field (Copy).
+@derive(Copy)
+pub struct SunInfo {
+    pub visible: bool
+    pub alt_deg: f64
+    pub az_deg: f64
+    pub radius_px: f64
+}
+
+/// Moon position/scale snapshot extracted from the body field (Copy).
+@derive(Copy)
+pub struct MoonInfo {
+    pub visible: bool
+    pub alt_deg: f64
+    pub az_deg: f64
+    pub radius_px: f64
+}
+
+/// Result of scanning `sky.scene.BodySpec` records: additive planet/comet
+/// points plus the Sun/Moon sprite info.
+pub struct SkyBodyBuild {
+    pub points: SkyCloud
+    pub sun: SunInfo
+    pub moon: MoonInfo
+}
+
+/// Scans the body field: planets (`PLANET_SPHERE_FACTOR`) and comets
+/// (`COMET_SPHERE_FACTOR`) become additive points (raw web `planet_color`/
+/// `comet_color` linear, alpha = `bright` incl. planet fade, size diameter
+/// `2 * radius_px`); the Sun and Moon records are returned as `SunInfo` /
+/// `MoonInfo` for their sprites/sphere. Layer flags gate planets/comets.
+pub fn build_body_points(
+    bodies: [sky.scene.BodySpec],
+    planets_on: bool,
+    comets_on: bool
+) -> SkyBodyBuild {
+    let c = sky_cloud_new()
+    let mut_sun = SunInfo { visible: false, alt_deg: 0.0, az_deg: 0.0, radius_px: 0.0 }
+    let mut_moon = MoonInfo { visible: false, alt_deg: 0.0, az_deg: 0.0, radius_px: 0.0 }
+    for b in bodies {
+        match b.kind {
+            .Sun => {
+                mut_sun = SunInfo {
+                    visible: b.visible,
+                    alt_deg: b.alt_deg,
+                    az_deg: b.az_deg,
+                    radius_px: b.radius_px.to_f64()
+                }
+            }
+            .Moon => {
+                mut_moon = MoonInfo {
+                    visible: b.visible,
+                    alt_deg: b.alt_deg,
+                    az_deg: b.az_deg,
+                    radius_px: b.radius_px.to_f64()
+                }
+            }
+            .Planet(_) => {
+                if planets_on && b.visible {
+                    let r = sky.scene.SKY_RADIUS * sky.scene.PLANET_SPHERE_FACTOR
+                    let pos = sky_pos(b.alt_deg, b.az_deg, r)
+                    sky_cloud_push(
+                        mut c, pos,
+                        b.rgb.r, b.rgb.g, b.rgb.b,
+                        b.bright.to_f64(),
+                        b.radius_px.to_f64() * 2.0
+                    )
+                }
+            }
+            .Comet(_) => {
+                if comets_on && b.visible {
+                    let r = sky.scene.SKY_RADIUS * sky.scene.COMET_SPHERE_FACTOR
+                    let pos = sky_pos(b.alt_deg, b.az_deg, r)
+                    sky_cloud_push(
+                        mut c, pos,
+                        b.rgb.r, b.rgb.g, b.rgb.b,
+                        b.bright.to_f64(),
+                        b.radius_px.to_f64() * 2.0
+                    )
+                }
+            }
+        }
+    }
+    SkyBodyBuild { points: c, sun: mut_sun, moon: mut_moon }
+}
+
+/// Sun additive cloud + its HDR glare peak. Layers (all additive HDR point
+/// sprites at the Sun position on `SKY_RADIUS * SUN_SPHERE_FACTOR`):
+/// 3 glow rings from the web `radialTex` glow stops (0.36 / 0.14 / 0 stop,
+/// sizes 1.0 / 0.5 / 0.28 of the 78-unit web glow diameter, colour ×
+/// `SUN_GLOW_HDR_OUT/MID/IN`, alpha = glow opacity 0.9·(1 − cov·0.985) × stop
+/// alpha), the disc (`SUN_DISC_SCALE` web diameter × `SUN_DISC_HDR = 4.0`,
+/// stop 0 colour, alpha 1), and the totality corona (`CORONA_SCALE * moon
+/// radius` diameter × `CORONA_HDR`, alpha 1 only when `eclipse_total`).
+pub struct SunBuild {
+    pub cloud: SkyCloud
+    pub glare_peak: f64
+}
+
+pub fn build_sun_points(
+    sun: SunInfo,
+    coverage: f64,
+    eclipse_total: bool,
+    moon_radius_px: f64
+) -> SunBuild {
+    let c = sky_cloud_new()
+    if !sun.visible {
+        return SunBuild { cloud: c, glare_peak: 0.0 }
+    }
+    let cov = geom.clamp(coverage, 0.0, 1.0)
+    let pos = sky_pos(sun.alt_deg, sun.az_deg, sky.scene.SKY_RADIUS * SUN_DIST_FACTOR)
+    let disc_px = sun.radius_px * 2.0
+    let glow_px = disc_px * (SUN_GLOW_SCALE / SUN_DISC_SCALE)
+    let opacity = 0.9 * (1.0 - cov * 0.985)
+    let glow = sun_glow_stops()
+    let disc = sun_disc_stops()
+    // outer halo (stop 0.36)
+    sky_cloud_push(
+        mut c, pos,
+        glow[2u64].r * SUN_GLOW_HDR_OUT,
+        glow[2u64].g * SUN_GLOW_HDR_OUT,
+        glow[2u64].b * SUN_GLOW_HDR_OUT,
+        opacity * glow[2u64].a,
+        glow_px
+    )
+    // mid halo (stop 0.14)
+    sky_cloud_push(
+        mut c, pos,
+        glow[1u64].r * SUN_GLOW_HDR_MID,
+        glow[1u64].g * SUN_GLOW_HDR_MID,
+        glow[1u64].b * SUN_GLOW_HDR_MID,
+        opacity * glow[1u64].a,
+        glow_px * 0.5
+    )
+    // inner halo (stop 0)
+    sky_cloud_push(
+        mut c, pos,
+        glow[0u64].r * SUN_GLOW_HDR_IN,
+        glow[0u64].g * SUN_GLOW_HDR_IN,
+        glow[0u64].b * SUN_GLOW_HDR_IN,
+        opacity * glow[0u64].a,
+        glow_px * 0.28
+    )
+    // disc (stop 0 colour, HDR > 1)
+    sky_cloud_push(
+        mut c, pos,
+        disc[0u64].r * SUN_DISC_HDR,
+        disc[0u64].g * SUN_DISC_HDR,
+        disc[0u64].b * SUN_DISC_HDR,
+        1.0,
+        disc_px
+    )
+    if eclipse_total && moon_radius_px > 0.0 {
+        sky_cloud_push(
+            mut c, pos,
+            0.96 * CORONA_HDR,
+            0.98 * CORONA_HDR,
+            1.0 * CORONA_HDR,
+            1.0,
+            moon_radius_px * CORONA_SCALE
+        )
+    }
+    SunBuild { cloud: c, glare_peak: SUN_DISC_HDR }
+}
+
+// ---------------------------------------------------------------- Moon
+
+/// Moon world radius from its topocentric distance (km): the web
+/// `moonDist = SKY_R * 0.96; moonR = moonDist * tan(R_MOON / distKm)` —
+/// true angular size on the dome. (`asin` clamp matches `sky.scene.bodies`.)
+pub fn moon_world_radius(moon_dist_km: f64) -> f64 {
+    let ratio = geom.clamp(MOON_RADIUS_KM / moon_dist_km, -1.0, 1.0)
+    sky.scene.SKY_RADIUS * MOON_DIST_FACTOR * std.f64.tan(std.f64.asin(ratio))
+}
+
+/// Moon model matrix: translation to the Moon direction at `SKY_RADIUS *
+/// MOON_DIST_FACTOR` scaled by `moon_world_radius(moon_dist_km)`.
+pub fn moon_model_matrix(moon: MoonInfo, moon_dist_km: f64) -> geom.Mat4 {
+    let r = moon_world_radius(moon_dist_km)
+    let pos = sky_pos(moon.alt_deg, moon.az_deg, sky.scene.SKY_RADIUS * MOON_DIST_FACTOR)
+    let s = geom.Mat4.scale(geom.Vec3.new(r, r, r))
+    geom.Mat4.mul(geom.Mat4.translation(pos), s)
+}
+
+/// Unit UV sphere for the Moon (`SphereGeometry(1, 40, 28)`): 40 longitude ×
+/// 28 latitude bands (1,189 vertices, 2,240 triangles), radius 1, normals =
+/// position, UV `u = lon/40`, `v = lat/28` (gpu3d UV (0,0) = top-left texel,
+/// so v=0 is the north pole). Triangles are wound outward (`oriented_tri`).
+pub fn build_moon_sphere() -> MeshBuf {
+    let m = MeshBuf.new()
+    let lon_n = 40u64
+    let lat_n = 28u64
+    let mut_idx = Vec.with_capacity<u32>((lat_n + 1u64) * (lon_n + 1u64))
+    let iy = 0u64
+    while iy <= lat_n {
+        let theta = (iy.to_f64() / lat_n.to_f64()) * std.f64.PI
+        let y = std.f64.cos(theta)
+        let rr = std.f64.sin(theta)
+        let ix = 0u64
+        while ix <= lon_n {
+            let phi = (ix.to_f64() / lon_n.to_f64()) * sky.scene.TAU
+            let x = rr * std.f64.cos(phi)
+            let z = rr * std.f64.sin(phi)
+            let u = (ix.to_f64() / lon_n.to_f64()).to_f32()
+            let v = (iy.to_f64() / lat_n.to_f64()).to_f32()
+            let idx = m.vertex(x.to_f32(), y.to_f32(), z.to_f32(), x.to_f32(), y.to_f32(), z.to_f32(), u, v)
+            mut_idx.push(idx)
+            ix += 1u64
+        }
+        iy += 1u64
+    }
+    let cols = lon_n + 1u64
+    // Grid vertex indices; indices are appended directly (shared vertices, no
+    // per-triangle vertex duplication). Winding is chosen per triangle so the
+    // face normal points outward (`cross(b-a, c-a) · outward > 0`).
+    let iy2 = 0u64
+    while iy2 < lat_n {
+        let ix2 = 0u64
+        while ix2 < lon_n {
+            let i00 = mut_idx[iy2 * cols + ix2]
+            let i10 = mut_idx[(iy2 + 1u64) * cols + ix2]
+            let i01 = mut_idx[iy2 * cols + ix2 + 1u64]
+            let i11 = mut_idx[(iy2 + 1u64) * cols + ix2 + 1u64]
+            let p00 = geom.Vec3.new(m.positions[i00.to_u64() * 3u64].to_f64(), m.positions[i00.to_u64() * 3u64 + 1u64].to_f64(), m.positions[i00.to_u64() * 3u64 + 2u64].to_f64())
+            let p01 = geom.Vec3.new(m.positions[i01.to_u64() * 3u64].to_f64(), m.positions[i01.to_u64() * 3u64 + 1u64].to_f64(), m.positions[i01.to_u64() * 3u64 + 2u64].to_f64())
+            let p10 = geom.Vec3.new(m.positions[i10.to_u64() * 3u64].to_f64(), m.positions[i10.to_u64() * 3u64 + 1u64].to_f64(), m.positions[i10.to_u64() * 3u64 + 2u64].to_f64())
+            let p11 = geom.Vec3.new(m.positions[i11.to_u64() * 3u64].to_f64(), m.positions[i11.to_u64() * 3u64 + 1u64].to_f64(), m.positions[i11.to_u64() * 3u64 + 2u64].to_f64())
+            // triangle (i00, i10, i11)
+            let n1 = p10.sub(p00).cross(p11.sub(p00))
+            let out1 = p00.add(p11)
+            if n1.dot(out1) >= 0.0 {
+                m.indices.push(i00); m.indices.push(i10); m.indices.push(i11)
+            } else {
+                m.indices.push(i00); m.indices.push(i11); m.indices.push(i10)
+            }
+            // triangle (i00, i11, i01)
+            let n2 = p11.sub(p00).cross(p01.sub(p00))
+            let out2 = p00.add(p01)
+            if n2.dot(out2) >= 0.0 {
+                m.indices.push(i00); m.indices.push(i11); m.indices.push(i01)
+            } else {
+                m.indices.push(i00); m.indices.push(i01); m.indices.push(i11)
+            }
+            ix2 += 1u64
+        }
+        iy2 += 1u64
+    }
+    m
+}
+
+// ---------------------------------------------------------------- line ribbons
+
+/// World-space constellation line ribbons: every consecutive polyline pair
+/// whose endpoints are above `CULL_ALT_RAD` (same rule as
+/// `sky.scene.constellation_lines`) becomes one thin quad on
+/// `LINE_SPHERE_RADIUS`, perpendicular to the segment in the sphere tangent
+/// plane, width `LINE_WIDTH_PX` at the view centre (`radius * fov_rad /
+/// height` world per pixel). Two triangles per segment; unlit draw with
+/// `line_colour_linear()` × `sky.scene.line_alpha`.
+pub fn build_line_ribbons(
+    constellations: [sky.scene.Constellation],
+    observer: geodesy.LatLon,
+    jd: f64,
+    view: sky.scene.View
+) -> MeshBuf {
+    let m = MeshBuf.new()
+    let radius = sky.scene.LINE_SPHERE_RADIUS
+    let half_w = 0.5 * radius * (view.fov_y_deg * sky.scene.DEG / view.height) * LINE_WIDTH_PX
+    for c in constellations {
+        for poly in c.lines {
+            let n = poly.points.len()
+            if n >= 2u64 {
+                let i = 0u64
+                while i + 1u64 < n {
+                    let a = poly.points[i]
+                    let b = poly.points[i + 1u64]
+                    let ha = sky.scene.j2000_alt_az(observer, jd, a.ra_deg, a.dec_deg)
+                    let hb = sky.scene.j2000_alt_az(observer, jd, b.ra_deg, b.dec_deg)
+                    if ha.alt_deg * sky.scene.DEG >= sky.scene.CULL_ALT_RAD
+                        && hb.alt_deg * sky.scene.DEG >= sky.scene.CULL_ALT_RAD {
+                        let da = sky.scene.dir_from_alt_az(ha.alt_deg, ha.az_deg)
+                        let db = sky.scene.dir_from_alt_az(hb.alt_deg, hb.az_deg)
+                        let pa = geom.Vec3.new(da.x.to_f64() * radius, da.y.to_f64() * radius, da.z.to_f64() * radius)
+                        let pb = geom.Vec3.new(db.x.to_f64() * radius, db.y.to_f64() * radius, db.z.to_f64() * radius)
+                        let seg = pb.sub(pa)
+                        let mid = geom.Vec3.normalize(pa.add(pb))
+                        let side0 = geom.Vec3.cross(seg, mid)
+                        if std.f64.sqrt(side0.dot(side0)) > 1.0e-9 {
+                            let side = geom.Vec3.normalize(side0).scale(half_w)
+                            let a0 = pa.sub(side)
+                            let a1 = pa.add(side)
+                            let b0 = pb.sub(side)
+                            let b1 = pb.add(side)
+                            let uv: [f32; 2] = [0.0, 0.0]
+                            m.flat_tri(a0, a1, b1, mid, uv, uv, uv)
+                            m.flat_tri(a0, b1, b0, mid, uv, uv, uv)
+                        }
+                    }
+                    i += 1u64
+                }
+            }
+        }
+    }
+    m
+}
+
+/// Number of line-ribbon segments in `m` (2 triangles per segment).
+pub fn line_ribbon_segments(m: MeshBuf) -> u64 {
+    (m.indices.len() / 3u64) / 2u64
+}
