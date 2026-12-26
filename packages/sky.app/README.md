@@ -692,9 +692,14 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   runs `run_view_bench` (per-view build/wall/GPU ms + fps, recorded in
   `BENCH-VIEWS.md`).
 - **Evidence**: `tests/fixtures/phase7/NOTES.md` (six 1280×880 captures,
-  commands, sha256, bench, regenerated HUD capture hashes); tests **128**
-  (`tests/p7_views_tests.blood` 11 tests: JSON shape, sampling/bake
-  determinism, pose/orbit/camera math, label projection/declutter, QA verbs,
-  GPU Atlas/Milky Way readback + ≥30 fps gate, ViewGpu pump/present/labels/
-  release, committed capture/NOTES hash audit); QA 50/50, 16/16, 18/18,
-  18/18, 60/60; matrix 6/6 byte-identical; fresh-copy sweep green.
+  commands, sha256, bench, before/after polish probes, regenerated HUD
+  capture hashes); Wave 5a.1 polish adds `sky.views` label/chrome layout
+  helpers, readable 356 px info panel, unique switcher codes, honest copy and
+  retuned gpu3d v0.2 star/dust/bake gains (captures `1366b635…` `2fb2ef2d…`
+  `c78a9f88…` `85ecc221…` `d02c4fb8…` `3e42b1cf…`; HUD/matrix captures
+  untouched). Tests **129** (`tests/p7_views_tests.blood` 12 tests: JSON
+  shape, sampling/bake determinism, pose/orbit/camera math, label
+  projection/declutter, QA verbs, polish helpers, GPU Atlas/Milky Way readback
+  + ≥30 fps gate, ViewGpu pump/present/labels/release, committed
+  capture/NOTES hash audit); QA 50/50, 16/16, 18/18, 18/18, 60/60; matrix 6/6
+  byte-identical; fresh-copy sweep green.

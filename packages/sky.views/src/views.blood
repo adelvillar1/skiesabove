@@ -15,6 +15,20 @@ pub const VIEW_SLOT_RAW: u32 = 1u32
 pub const VIEW_PANEL_W: f32 = 1100.0
 pub const VIEW_PANEL_H: f32 = 830.0
 pub const VIEW_SCRIM_A: f32 = 0.66
+/// Parameters & sources panel geometry inside the canvas (px, canvas coords).
+pub const INFO_PANEL_W: f32 = 356.0
+pub const INFO_PANEL_RIGHT: f32 = 14.0
+pub const INFO_PANEL_TOP: f32 = 46.0
+pub const INFO_PANEL_LEFT: f32 = 1098.0 - 14.0 - 356.0
+/// Title block chrome estimate used by label chrome-cull.
+pub const TITLE_CHROME_W: f32 = 486.0
+pub const TITLE_CHROME_H_GALAXY: f32 = 252.0
+pub const TITLE_CHROME_H_MILKY: f32 = 168.0
+/// Label pill/anchor layout (shared by draw and chrome-cull).
+pub const LABEL_DX: f32 = 9.0
+pub const LABEL_UP: f32 = 32.0
+pub const LABEL_H: f32 = 26.0
+pub const LABEL_CHAR_W: f32 = 6.8
 
 pub const VIEW_KIND_GALAXY: u8 = 0u8
 pub const VIEW_KIND_MILKY: u8 = 1u8
@@ -23,8 +37,10 @@ pub const GALAXY_KICKER: str = "GALAXY ATLAS — TEN GALAXIES ON MEASURED STRUCT
 pub const MILKY_KICKER: str = "THE MILKY WAY — A PHYSICAL RECONSTRUCTION"
 pub const MILKY_TITLE: str = "The Milky Way"
 pub const MILKY_EYEBROW: str = "Barred spiral · type SBbc"
-pub const MILKY_SUB: str = "A physical reconstruction — 320,900 stars sampled from measured structural parameters, on a flat 229 km/s rotation curve. Every number is sourced."
-pub const MILKY_METHOD: str = "Stellar positions are rejection-sampled from each component's measured density law. Arms are logarithmic spirals of pitch 13.5° (within the measured 10–14° range), modulated onto an exponential disc. Rotation uses ω(R) = v(R)/R with v(R) = v₀·R/√(R²+1.5²), so the curve is solid-body inside 1.5 kpc and flat outside. The bar-bulge is triaxial at 27° with the measured axis ratios and an X-shaped vertical structure."
+pub const MILKY_SUB: str = "A physical reconstruction — 320,900 stellar and dust points sampled from measured structural parameters, on a flat 229 km/s rotation curve. Measured values are cited; adopted model choices are flagged."
+pub const MILKY_METHOD: str = "Stellar positions are rejection-sampled from each component's measured density law. Arms are logarithmic spirals of pitch 13.5° (within the measured 10–14° range), modulated onto an exponential disc. Rotation uses ω(R) = v(R)/R with v(R) = v₀·R/√(R²+1.5²), so the curve is solid-body inside 1.5 kpc and flat outside. The bar-bulge is triaxial at 27° with the measured axis ratios and an X-shaped vertical structure. The 25 km/s/kpc pattern speed is adopted, not measured."
+pub const GALAXY_UNITS: str = "1 unit = 1 kpc · galactic plane XZ, +Y north · epoch T = 0 (snapshot)"
+pub const MILKY_UNITS: str = "1 unit = 1 kpc · galactic plane XZ, +Y north · epoch T = 0 (snapshot)"
 
 pub const GALAXY_PRESETS: str = "As observed,Face-on,Edge-on,Close-up"
 pub const MILKY_PRESETS: str = "Oblique,Face-on,Edge-on,From the Sun"
@@ -297,4 +313,97 @@ pub fn readout_total_label(kind: u8) -> str {
 }
 pub fn readout_epoch_label(kind: u8) -> str {
     if kind == VIEW_KIND_MILKY { "EPOCH".clone() } else { "MODEL EPOCH".clone() }
+}
+
+// ---------------------------------------------------------------- label layout & copy helpers
+
+/// Axis-aligned box in canvas coordinates.
+@derive(Copy)
+pub struct LabelBox {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32
+}
+
+pub fn LabelBox.of(x: f32, y: f32, w: f32, h: f32) -> LabelBox {
+    LabelBox { x: x, y: y, w: w, h: h }
+}
+
+/// Width estimate for a label pill (text size 11.2 + horizontal padding).
+pub fn label_pill_width(name: str) -> f32 {
+    12.0 + name.len().to_f32() * LABEL_CHAR_W
+}
+
+/// Pill box for an anchor at (x, y): offset up-right by default, up-left when
+/// `left` (so near-panel labels sit left of the right panel instead of under it).
+pub fn label_pill_box(x: f32, y: f32, name: str, left: bool) -> LabelBox {
+    let w = label_pill_width(name)
+    let px = if left { x - LABEL_DX - w } else { x + LABEL_DX }
+    LabelBox.of(px, y - LABEL_UP, w, LABEL_H)
+}
+
+/// Anchor marker box (covers the dot / Sun ring).
+pub fn label_anchor_box(x: f32, y: f32) -> LabelBox {
+    LabelBox.of(x - 6.0, y - 6.0, 12.0, 12.0)
+}
+
+pub fn label_box_hit(a: LabelBox, b: LabelBox, pad: f32) -> bool {
+    a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y
+}
+
+pub fn label_point_in(x: f32, y: f32, b: LabelBox, pad: f32) -> bool {
+    x >= b.x - pad && x <= b.x + b.w + pad && y >= b.y - pad && y <= b.y + b.h + pad
+}
+
+/// True when `b` intersects the modal chrome inside the 1098×828 canvas
+/// (title block, close button, info panel, readout, controls).
+pub fn label_chrome_blocked(b: LabelBox, kind: u8) -> bool {
+    let title_h = if kind == VIEW_KIND_MILKY { TITLE_CHROME_H_MILKY } else { TITLE_CHROME_H_GALAXY }
+    // title block (top-left)
+    if label_box_hit(b, LabelBox.of(14.0, 10.0, TITLE_CHROME_W, title_h), 2.0) { return true }
+    // close button (top-right)
+    if label_box_hit(b, LabelBox.of(1034.0, 8.0, 54.0, 48.0), 2.0) { return true }
+    // parameters & sources panel (right)
+    if label_box_hit(b, LabelBox.of(INFO_PANEL_LEFT, 44.0, 1098.0 - INFO_PANEL_RIGHT - INFO_PANEL_LEFT, 672.0), 2.0) { return true }
+    // readout (bottom-left)
+    if label_box_hit(b, LabelBox.of(14.0, 698.0, 268.0, 124.0), 2.0) { return true }
+    // controls (bottom-right)
+    if label_box_hit(b, LabelBox.of(760.0, 690.0, 334.0, 132.0), 2.0) { return true }
+    false
+}
+
+/// Remove a trailing ` (tag)` from an adopted-row value so the right-column
+/// tag is not duplicated (web data carries e.g. "boxy … (adopted)" + "adopted").
+pub fn strip_tag_suffix(value: str, tag: str) -> str {
+    if tag.len() == 0u64 { return value.clone() }
+    let suffix = " (${tag})"
+    if value.len() > suffix.len() && std.text.ends_with(value, suffix) {
+        return value[0u64..value.len() - suffix.len()].clone()
+    }
+    value.clone()
+}
+
+/// Switcher sub-label: catalog id that differs from the display name; when the
+/// record's code would repeat the name (NGC 1300), fall back to the next
+/// designation part (ESO 547-31); explicit short codes (M83) win.
+pub fn switcher_code(rec: sky.gpu.GalaxyRecord, nm: str) -> str {
+    let mut_code = "".clone()
+    if rec.short.len() > 0u64 && rec.short != nm {
+        mut_code = rec.short.clone()
+    } else {
+        let parts = rec.designation.split(" · ")
+        if parts.len() > 0u64 { mut_code = parts[0u64].clone() }
+    }
+    if mut_code == nm {
+        let parts = rec.designation.split(" · ")
+        if parts.len() > 1u64 {
+            mut_code = parts[1u64].clone()
+        } else if rec.short.len() > 0u64 && rec.short != nm {
+            mut_code = rec.short.clone()
+        } else {
+            mut_code = "".clone()
+        }
+    }
+    mut_code
 }

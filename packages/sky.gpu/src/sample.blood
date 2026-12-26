@@ -38,13 +38,29 @@ pub struct PointSet {
 }
 
 /// Default star alpha gain: matches the web soft Gaussian sprite profile's
-/// integrated light with gpu3d's flat square additive quads (calibrated
-/// against captures: the square covers the same diameter but is uniform, so
-/// the per-point alpha is a fraction of the web vB).
-pub const STAR_GAIN: f64 = 0.30
+/// integrated light with gpu3d's round soft additive sprites (v0.2: flat core
+/// for r <= 0.55 of the quad radius). Calibrated against captures so dense
+/// cores stay below white clipping and sparse points read as fine stars.
+pub const STAR_GAIN: f64 = 0.25
+/// Quad diameter scale applied to web per-star sizes/size-scales: gpu3d v0.2
+/// sprites are full-bright to 55% of the quad radius, so web soft Gaussian
+/// sizes would read ~2x larger; 0.55 puts field stars at ~1-1.5 px apparent
+/// radius and HII highlights at ~2 px.
+pub const STAR_SIZE_SCALE: f64 = 0.55
+/// Hard cap on star sprite diameter (px) after STAR_SIZE_SCALE (HII highlights).
+pub const STAR_MAX_PX: f64 = 5.2
 /// Dust alpha gain for the dark normal-over approximation (one dust point
 /// dims like the web multiplicative min-blend without compounding to black).
-pub const DUST_GAIN: f64 = 0.12
+pub const DUST_GAIN: f64 = 0.16
+/// Maximum per-dust-point alpha (soft lanes, never opaque blobs).
+pub const DUST_MAX_ALPHA: f64 = 0.22
+/// Dust sprite size scale (web diameters on gpu3d round soft sprites).
+pub const DUST_SIZE_SCALE: f64 = 0.62
+
+/// Near-core dust fade: dust lanes are dimmed below `a` and ramp to full at `b`.
+pub fn dust_core_weight(r: f64, a: f64, b: f64) -> f64 {
+    0.30 + 0.70 * smoothstep(a, b, r)
+}
 
 priv struct Sink {
     positions: Vec<f32>,
@@ -76,7 +92,7 @@ priv fn put_star(
     max_px: f64,
     opacity: f64
 ) {
-    let sz = clamp(raw_size * size_scale, 1.0, max_px)
+    let sz = clamp(raw_size * size_scale * STAR_SIZE_SCALE, 1.0, fmin(max_px * STAR_SIZE_SCALE, STAR_MAX_PX))
     let a = clamp(raw_bright * opacity * STAR_GAIN, 0.0, 1.0)
     s.positions.push((std.f64.cos(th) * r).to_f32())
     s.positions.push(h.to_f32())
@@ -107,15 +123,15 @@ priv fn put_star_xyz(mut s: Sink, x: f64, y: f64, z: f64, c: [f64; 3], sz: f64, 
 /// Dust point: kept as raw diameter (drawn with perspective attenuation like
 /// the web dust vertex shader) and dark straight-alpha colour.
 priv fn put_dust(mut s: Sink, r: f64, th: f64, h: f64, raw_size: f64, raw_bright: f64) {
-    let aa = clamp(raw_bright * DUST_GAIN, 0.0, 0.32)
+    let aa = clamp(raw_bright * DUST_GAIN, 0.0, DUST_MAX_ALPHA)
     s.positions.push((std.f64.cos(th) * r).to_f32())
     s.positions.push(h.to_f32())
     s.positions.push((std.f64.sin(th) * r).to_f32())
-    s.colors.push(0.030f32)
-    s.colors.push(0.015f32)
-    s.colors.push(0.006f32)
+    s.colors.push(0.040f32)
+    s.colors.push(0.022f32)
+    s.colors.push(0.010f32)
     s.colors.push(aa.to_f32())
-    s.sizes.push(raw_size.to_f32())
+    s.sizes.push((raw_size * DUST_SIZE_SCALE).to_f32())
     s.alphas.push(aa.to_f32())
     s.n += 1u64
 }
@@ -173,6 +189,16 @@ priv fn galaxy_arm_theta(M: GalaxyModel, k: u64, r: f64) -> f64 {
     let a = M.arms[k]
     let r0 = M.arm_start * a.start
     a.a_deg * DEG - std.f64.ln(fmax(r, r0) / r0) / std.f64.tan(M.arm_pitch * DEG)
+}
+
+/// Continuous log-spiral phase for dust lanes: unlike the web `armTheta`
+/// (which clamps r to r0 and therefore lays an arm as a straight radial ray
+/// inside r0), dust lanes keep winding inward so no radial wedge/sector
+/// forms near the core.
+priv fn galaxy_dust_theta(M: GalaxyModel, k: u64, r: f64) -> f64 {
+    let a = M.arms[k]
+    let r0 = M.arm_start * a.start
+    a.a_deg * DEG - std.f64.ln(fmax(r, 0.02) / r0) / std.f64.tan(M.arm_pitch * DEG)
 }
 
 priv fn galaxy_arm_weight(M: GalaxyModel, r: f64, th: f64, sigma: f64) -> f64 {
@@ -437,10 +463,11 @@ priv fn g_dust(M: GalaxyModel, id: str, mut rng: Rng) -> Sink {
     while i < arm_n {
         let r = exp_r(mut rng, M.thin.hr * 0.95, fmax(0.5, M.arm_start * 0.7), M.rmax * 0.95)
         let k = galaxy_pick_arm(M, mut rng)
-        let th = galaxy_arm_theta(M, k, r) - D.offset + gauss(mut rng) * M.arm_sigma_y * 0.70
+        let th = galaxy_dust_theta(M, k, r) - D.offset + gauss(mut rng) * M.arm_sigma_y * 0.70
         let h = gauss(mut rng) * 0.05
         let dens = 0.35 + 0.65 * std.f64.exp(-std.f64.pow(gauss(mut rng) * 0.5, 2.0))
-        put_dust(mut s, r, th, h, 2.4 + 4.6 * rng.next(), clamp(0.55 + 0.45 * dens, 0.35, 1.0))
+        let w = dust_core_weight(r, M.arm_start * 0.55, M.arm_start * 1.15)
+        put_dust(mut s, r, th, h, 2.0 + 3.6 * rng.next(), clamp(0.55 + 0.45 * dens, 0.35, 1.0) * w)
         i += 1u64
     }
     match D.ring_r {
@@ -450,7 +477,7 @@ priv fn g_dust(M: GalaxyModel, id: str, mut rng: Rng) -> Sink {
                 let r = rr + gauss(mut rng) * D.ring_w
                 let th = rng.next() * TAU
                 let h = gauss(mut rng) * 0.045
-                put_dust(mut s, fmax(0.1, r), th, h, 2.2 + 4.2 * rng.next(), clamp(0.45 + 0.55 * rng.next(), 0.3, 1.0))
+                put_dust(mut s, fmax(0.1, r), th, h, 1.8 + 3.2 * rng.next(), clamp(0.45 + 0.55 * rng.next(), 0.3, 1.0))
                 i2 += 1u64
             }
         },
@@ -465,7 +492,7 @@ priv fn g_dust(M: GalaxyModel, id: str, mut rng: Rng) -> Sink {
                 let th = rng.next() * TAU
                 let dz = match D.disc_z { .Some(v) => v, .None => 0.035 }
                 let h = gauss(mut rng) * dz
-                put_dust(mut s, r, th, h, 2.6 + 4.8 * rng.next(), clamp(0.50 + 0.50 * rng.next(), 0.40, 1.0))
+                put_dust(mut s, r, th, h, 2.0 + 3.6 * rng.next(), clamp(0.50 + 0.50 * rng.next(), 0.40, 1.0))
                 i3 += 1u64
             }
         },
@@ -568,6 +595,12 @@ priv fn mw_arm_theta(model: MilkyModel, k: u64, r: f64) -> f64 {
     a.a_deg * DEG - std.f64.ln(fmax(r, r0) / r0) / std.f64.tan(model.params.arm_pitch)
 }
 
+priv fn mw_dust_theta(model: MilkyModel, k: u64, r: f64) -> f64 {
+    let a = model.arms[k]
+    let r0 = model.params.r_bar * a.start
+    a.a_deg * DEG - std.f64.ln(fmax(r, 0.2) / r0) / std.f64.tan(model.params.arm_pitch)
+}
+
 priv fn mw_arm_weight(model: MilkyModel, r: f64, th: f64, sigma: f64) -> f64 {
     let P = model.params
     let tp = std.f64.tan(P.arm_pitch)
@@ -662,7 +695,7 @@ priv fn m_bar(model: MilkyModel, mut rng: Rng) -> Sink {
         let (c, b0, sz0) = old_star(mut rng, 3600.0, 5000.0, 0.22)
         let edge = std.f64.exp(-std.f64.abs(x) / P.bar_scale)
         let op = model.look.look.bar_opacity
-        put_star(mut s, r, std.f64.atan2(zz, xx), y, c, sz0 * (1.0 + 0.3 * edge), b0 * (0.7 + 0.6 * edge), 1.70, 4.0, op)
+        put_star(mut s, r, std.f64.atan2(zz, xx), y, c, sz0 * (1.0 + 0.3 * edge), b0 * (0.7 + 0.6 * edge) * 1.35, 1.70, 4.0, op)
     }
     s
 }
@@ -828,10 +861,11 @@ priv fn m_dust(model: MilkyModel, mut rng: Rng) -> Sink {
     while i < cap {
         let r = exp_r(mut rng, 3.1, 2.8, 15.0)
         let k = mw_pick_arm(model, mut rng)
-        let th = mw_arm_theta(model, k, r) - 0.13 + gauss(mut rng) * P.arm_sigma_y * 0.70
+        let th = mw_dust_theta(model, k, r) - 0.13 + gauss(mut rng) * P.arm_sigma_y * 0.70
         let h = gauss(mut rng) * 0.05
         let dens = 0.35 + 0.65 * std.f64.exp(-std.f64.pow(gauss(mut rng) * 0.5, 2.0))
-        put_dust(mut s, r, th, h, 2.4 + 4.6 * rng.next(), clamp(0.55 + 0.45 * dens, 0.35, 1.0))
+        let w = dust_core_weight(r, 2.8, 6.0)
+        put_dust(mut s, r, th, h, 2.0 + 3.8 * rng.next(), clamp(0.55 + 0.45 * dens, 0.35, 1.0) * w)
         i += 1u64
     }
     s
@@ -890,8 +924,12 @@ pub fn build_milky_points(model: MilkyModel) -> PointSet {
     let ec = sink_to_cloud(move extras)
     let labels = Vec.with_capacity<LabelWorld>(8)
     for d in model.labels {
-        let x = if d.id == "sun" { sw[0] } else { std.f64.cos(d.th) * d.r }
-        let z = if d.id == "sun" { sw[2] } else { std.f64.sin(d.th) * d.r }
+        // Presentation anchor: the web Central bar label sits at r=3.1 kpc
+        // (62% of the 5 kpc half-length, near the bar-end knot); place it at
+        // 2.5 kpc on the same 27° bar axis so the anchor marks the mid-spine.
+        let rr = if d.id == "bar" { d.r * 0.90 } else { d.r }
+        let x = if d.id == "sun" { sw[0] } else { std.f64.cos(d.th) * rr }
+        let z = if d.id == "sun" { sw[2] } else { std.f64.sin(d.th) * rr }
         labels.push(LabelWorld {
             name: d.name.clone(),
             cls: d.cls.clone(),

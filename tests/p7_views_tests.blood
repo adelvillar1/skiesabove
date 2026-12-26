@@ -425,6 +425,48 @@ test "p7 view QA script parses and QA view verbs/expectations execute" {
         assert qs.passed == mut_expect_n
     }
 }
+// ---------------------------------------------------------------- polish helpers
+
+test "p7 polish helpers: tag suffix, switcher codes, label pill layout" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        assert sky.views.strip_tag_suffix("boxy, 1 : 0.72 : 0.46 scale (adopted)", "adopted") == "boxy, 1 : 0.72 : 0.46 scale"
+        assert sky.views.strip_tag_suffix("none — SA(s)b (NED)", "NED") == "none — SA(s)b"
+        assert sky.views.strip_tag_suffix("no suffix here", "adopted") == "no suffix here"
+        assert sky.views.strip_tag_suffix("(adopted) kept", "adopted") == "(adopted) kept"
+        let cat = sky.gpu.parse_galaxies_json(std.sys.Fs.read_text("../data/gpu/galaxies.json")?)? 
+        let m31 = cat.find("m31".clone()) ?? cat.records[0].clone()
+        assert sky.views.switcher_code(m31.clone(), "Andromeda") == "M31"
+        let ngc = cat.find("ngc1300".clone()) ?? cat.records[6].clone()
+        assert ngc.name == "NGC 1300" && sky.views.switcher_code(ngc, "NGC 1300") == "ESO 547-31"
+        let m83 = cat.find("m83".clone()) ?? cat.records[8].clone()
+        assert sky.views.switcher_code(m83, "Southern Pinwheel") == "M83"
+        let b = sky.views.label_pill_box(500.0, 400.0, "Nucleus".clone(), false)
+        assert b.x == 509.0 && b.y == 368.0 && b.w > 40.0 && b.h == 26.0
+        let bl = sky.views.label_pill_box(728.0, 400.0, "Label".clone(), true)
+        assert bl.x + bl.w == 719.0
+        assert !sky.views.label_chrome_blocked(bl, sky.views.VIEW_KIND_GALAXY)
+        assert sky.views.label_chrome_blocked(sky.views.LabelBox.of(740.0, 100.0, 50.0, 20.0), sky.views.VIEW_KIND_GALAXY)
+        assert sky.views.label_chrome_blocked(sky.views.LabelBox.of(100.0, 40.0, 80.0, 20.0), sky.views.VIEW_KIND_GALAXY)
+        assert !sky.views.label_chrome_blocked(sky.views.LabelBox.of(200.0, 300.0, 70.0, 20.0), sky.views.VIEW_KIND_MILKY)
+        // Milky Way bar label anchor stays on the 27° bar axis, moved to mid-spine
+        // (r = 0.90 × 3.1 = 2.79 kpc, inside the 5 kpc half-length).
+        let mw = sky.gpu.parse_milkyway_json(std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?)? 
+        let pts = sky.gpu.build_milky_points(mw.clone())
+        let bar = pts.labels[2u64]
+        assert bar.name == "Central bar"
+        let rbar = sky.gpu.hypot2(bar.x, bar.z)
+        assert p7_close(rbar, 2.79, 1.0e-3)
+        let th = std.f64.atan2(bar.z, bar.x)
+        assert p7_close(th, mw.params.bar_angle, 1.0e-6)
+        // Face-on bar endpoints (±5 kpc on the same axis) bracket the label anchor.
+        assert p7_close(5.0 * std.f64.cos(mw.params.bar_angle), 4.455, 1.0e-2)
+        // Copy is honest about the measured / adopted split.
+        assert sky.views.MILKY_SUB.contains("320,900") && sky.views.MILKY_SUB.contains("adopted")
+        assert !sky.views.MILKY_SUB.contains("Every number is sourced")
+        assert sky.views.MILKY_METHOD.contains("pattern speed is adopted")
+    }
+}
+
 // ---------------------------------------------------------------- GPU headless
 
 test "p7 GPU Galaxy Atlas: non-empty, centre bright, deterministic, presets differ, >=30 fps" {
@@ -528,14 +570,14 @@ test "p7 committed view captures decode 1280x880, NOTES shas match, untouched sk
             "fixtures/phase7/milkyway_sun.png"
         ]
         let shas: [str; 6] = [
-            "23ecf2da8125c93d686b98f155f2bb279a9b1685c0828ab0276902498a7b27a3",
-            "517a688eb3819d144035e3785f836cee58050e295ace357a1ba01176af871fcf",
-            "b264c5b25fb890a70d7becc27fe6cc0b5020fb9d0ef8e1a2a7960039922587cf",
-            "0f3e2d51449cf9a2f53ed3db27af681e1cc8cb0619cadd927eeb480d4bf0aa38",
-            "7425664d5f0b0e995244d483d8748101cc8dc38a9816c36015ade4a3a00a3743",
-            "95685b421c6747aa6a6e00f79440c2c172cd0e8383c552e8acd8673a6e01ab70"
+            "1366b635330772912624aa68063b52fa6e25ebe6681e398a9e40c1ea46e2c48a",
+            "2fb2ef2d030c0066d5bd6291d3b5623560a478a791ec349cb50b8df660d84261",
+            "c78a9f8895a7b42ca62d40f136f2fbf815b3bad2c4e4c89f5170d9ddd4f846de",
+            "85ecc2216e221decef8b01aa89af1d10016973a67c4d423e6ed851496d217b1a",
+            "d02c4fb89b17ccf406d9728567727eb105ccfb0fce83f9c482baadedf940bdb7",
+            "3e42b1cf6e9faae7abb5d194ec60e6a6465ea0a47379311fc711ed533699ae94"
         ]
-        let sizes: [u64; 6] = [555251, 1046106, 405377, 869647, 1136461, 674132]
+        let sizes: [u64; 6] = [576284, 992878, 437680, 872914, 1125205, 722844]
         let i = 0u64
         while i < 6u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?

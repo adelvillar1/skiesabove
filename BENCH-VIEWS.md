@@ -19,20 +19,21 @@ median wall (`std.perf.now_ns` around `draw_scene`/`end_frame`), median GPU
 
 | View | Points | Build ms | Median wall ms | Median GPU ms | fps |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Galaxy Atlas m31, observed | 207,900 | 178.0 | 3.0 | 2.7 | 328.1 |
-| Galaxy Atlas m51, face-on (incl. 5,200 companion) | 280,350 | 205.0 | 3.0 | 2.5 | 335.0 |
-| Galaxy Atlas ngc1300, edge-on | 229,300 | 205.2 | 2.5 | 2.1 | 399.0 |
-| Milky Way oblique | 320,900 | 200.6 | 3.4 | 3.0 | 292.2 |
-| Milky Way face-on | 320,900 | 200.6 | 3.5 | 3.1 | 286.5 |
-| Milky Way edge-on | 320,900 | 200.6 | 3.4 | 3.0 | 297.3 |
-| Milky Way from the Sun | 320,900 | 200.6 | 3.4 | 3.0 | 297.7 |
+| Galaxy Atlas m31, observed | 207,900 | 169.4 | 4.1 | 3.6 | 241.6 |
+| Galaxy Atlas m51, face-on (incl. 5,200 companion) | 280,350 | 202.8 | 2.7 | 2.3 | 365.4 |
+| Galaxy Atlas ngc1300, edge-on | 229,300 | 195.8 | 2.2 | 1.9 | 454.1 |
+| Milky Way oblique | 320,900 | 196.8 | 3.2 | 2.8 | 312.7 |
+| Milky Way face-on | 320,900 | 196.8 | 3.2 | 2.8 | 316.3 |
+| Milky Way edge-on | 320,900 | 196.8 | 3.1 | 2.7 | 323.8 |
+| Milky Way from the Sun | 320,900 | 196.8 | 2.8 | 2.4 | 360.7 |
 
-Gate: ≥30 fps (≤33.3 ms/frame). Worst view = 3.5 ms wall / 3.1 ms GPU
-(~286 fps), ~9.5× headroom; 280k–321k points cost ~2.1–3.1 ms GPU as
-predicted by the gpu3d bench. Full record point counts are used (no cap);
-scene building is lazy per open/switch and not on the frame path.
-`tests/p7_views_tests.blood` asserts average wall and GPU < 33.3 ms for m31
-(207,900 pts) and Milky Way (320,900 pts) over 12 frames.
+Measured 2026-12-25 after Wave 5a.1 polish (gpu3d v0.2 round soft sprites,
+retuned star/dust sizes+alpha/bake gains; same point counts). Gate: ≥30 fps
+(≤33.3 ms/frame). Worst view = 4.1 ms wall / 3.6 ms GPU (~242 fps), ~8×
+headroom; 208k–321k points cost ~1.9–3.6 ms GPU. Full record point counts are
+used (no cap); scene building is lazy per open/switch and not on the frame
+path. `tests/p7_views_tests.blood` asserts average wall and GPU < 33.3 ms for
+m31 (207,900 pts) and Milky Way (320,900 pts) over 12 frames.
 
 The CPU frame bench for the base sky (day/dusk/night HUD pipeline) remains
 `BENCH.md`; this file covers the Wave 5a GPU view cards only.

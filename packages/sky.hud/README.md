@@ -200,7 +200,9 @@ The top-right cluster shows `SKY`, `LAYERS`, `GALAXIES` (`Msg.OpenGalaxyAtlas`)
 and `MILKY WAY` (`Msg.OpenMilkyWay`) in web order beside the existing panel
 toggles; both open the live GPU view cards hosted by `sky.views` (Solar System
 entry arrives with Wave 5b). The buttons are always available (not part of
-the `SKY_HUD_PICKER` gate).
+the `SKY_HUD_PICKER` gate). Wave 5a.1 (view-card polish: labels, panel copy,
+tuned gpu3d gains) does not touch `sky.hud`, so every HUD-on capture and the
+6/6 golden matrix stay byte-identical.
 
 ## Related tests / evidence
 

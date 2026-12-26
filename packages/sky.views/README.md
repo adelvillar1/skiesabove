@@ -17,9 +17,19 @@ Status: **v0.1.0** (Wave 5a), Blood 0.0.19, macOS arm64. Depends on
 - `src/views.blood` — pure state + transitions:
   - constants `VIEW_W = 1098`, `VIEW_H = 828`, `BAKE_SIZE = 512`,
     `VIEW_SLOT_RAW = 1`, `VIEW_PANEL_W = 1100`, `VIEW_PANEL_H = 830`,
-    `VIEW_SCRIM_A = 0.66`, `VIEW_KIND_GALAXY = 0`, `VIEW_KIND_MILKY = 1`,
-    kicker/title/copy strings (`Galaxy Atlas — ten galaxies on measured
-    structure`, `The Milky Way`, etc.).
+    `VIEW_SCRIM_A = 0.66`, `INFO_PANEL_W = 356`, `INFO_PANEL_RIGHT = 14`,
+    `INFO_PANEL_TOP = 46`, `INFO_PANEL_LEFT = 728`, `TITLE_CHROME_W = 486`,
+    `TITLE_CHROME_H_GALAXY = 252`, `TITLE_CHROME_H_MILKY = 168`,
+    `LABEL_DX = 9`, `LABEL_UP = 32`, `LABEL_H = 26`, `LABEL_CHAR_W = 6.8`,
+    `VIEW_KIND_GALAXY = 0`, `VIEW_KIND_MILKY = 1`, kicker/title/copy strings
+    (`GALAXY_KICKER`, `MILKY_KICKER`, `MILKY_TITLE`, `MILKY_EYEBROW`,
+    `MILKY_SUB`, `MILKY_METHOD` incl. adopted pattern-speed line,
+    `GALAXY_UNITS`/`MILKY_UNITS`).
+  - label/copy helpers: `LabelBox`, `label_pill_width`, `label_pill_box`,
+    `label_anchor_box`, `label_box_hit`, `label_point_in`,
+    `label_chrome_blocked` (title/close/info panel/readout/controls),
+    `strip_tag_suffix` (removes duplicated " (adopted)"/" (NED)"),
+    `switcher_code` (name-differs catalog id; NGC 1300 → ESO 547-31, M83).
   - `ViewState` fields: `open`, `kind`, `galaxy_id`, `preset`, `yaw_deg`,
     `pitch_deg`, `dist`, `roll_rad`, `labels_on`, `dragging`, `rev`, caches
     (`cat`, `milky`, `active_gal`, `active_milky`), `world_labels`, projected
@@ -44,7 +54,9 @@ Status: **v0.1.0** (Wave 5a), Blood 0.0.19, macOS arm64. Depends on
       (records `build_ms`, `built_points`), renders `sky.gpu.draw_scene`, then
       `gpu3d.present_to_window(ctx, rt, window, ViewGpu.slot(), false)` and
       sets `image_ready`; projects labels with `sky.gpu.project_labels` and
-      filters those under UI chrome (`label_blocked_by_chrome`).
+      runs `layout_labels` (anchor not under chrome; pill up-right or
+      up-left near the right panel; rejects pills colliding with chrome,
+      other pills or anchors; sets `ScreenLabel.left`).
     - returns true when texture binding, image or labels changed; callers
       call `scene.invalidate()` and present a frame. Interactive runner flush
       and QA/capture paths call it every turn/step.
@@ -57,17 +69,24 @@ Status: **v0.1.0** (Wave 5a), Blood 0.0.19, macOS arm64. Depends on
   - 1098×828 image of `gpu3d.image_id(slot)` when `gpu_ready`, else a
     "building galaxy scene…/Milky Way…" placeholder; pointer drag orbits
     (`Msg.ViewDown/Move/Up`), wheel zooms (`Msg.ViewWheel`).
-  - title block: kicker, h1 title, designation/eyebrow, sub copy, galaxy
-    switcher grid 5×2 (`Msg.ViewGalaxy`) with names + codes; close ✕ button
-    and `v.key(.Escape, …, Msg.CloseView)`; scrim click closes.
-  - parameters & sources panel: galaxy `MEASURED` rows + `MODEL — ADOPTED`
-    rows (tag gold when `adopted`) + method note + sources; Milky Way 12 HUD
-    rows + METHOD + 7 sources; panel scrolls/clips inside the card height.
-  - labels pills (warm for Sun/Centre/`t`, ink otherwise) at projected
-    `ScreenLabel` positions; readout (`CAMERA RADIUS <d> kpc`, `MODEL
-    EPOCH`/`EPOCH 0 Myr`, `POINTS (SAMPLED)`/`STARS` with commas, NICE scale
-    bar + kpc/ly labels); preset segmented control (`Msg.ViewPreset`),
-    `LABELS` chip (`Msg.ViewSetLabels`), hint; footer credits.
+  - title block: kicker 10.2 px, h1 title 30 px, designation 11 px, eyebrow
+    10.4 px, sub 11.8 px, galaxy switcher grid 5×2 (`Msg.ViewGalaxy`, 88×38
+    tiles, names + unique codes: NGC 1300 → ESO 547-31, M83, etc.); close ✕
+    button and `v.key(.Escape, …, Msg.CloseView)`; scrim click closes.
+  - parameters & sources panel (356 px wide, right 14, top 46, pad 11):
+    galaxy `MEASURED` rows + `MODEL — ADOPTED` rows (values with the
+    duplicated " (tag)" stripped; tag gold when `adopted`/`NED`) + method
+    note 11.4 px + sources 10.2 px; Milky Way 12 HUD rows (adopted tag warm)
+    + METHOD + 7 sources; units/epoch line docked once at panel bottom (no
+    footer strip elsewhere); fonts key 10.8 / value 10.0 / source 9.0.
+  - labels: anchor marker at the projected 3D point (dark halo + 4.8 px ink
+    dot; Sun = 9.6 px warm ring with dark centre + amber pill), 4-step 1.5 px
+    leader, dark pill (bg 0.92, 1 px border, radius 5, pad 6×4) with 11.2 px
+    text offset 9 px right / 32 px up (left-flipped near the right panel).
+  - readout (`CAMERA RADIUS <d> kpc`, `MODEL EPOCH`/`EPOCH 0 Myr`, `POINTS
+    (SAMPLED)`/`STARS` with commas, NICE scale bar + kpc/ly labels); preset
+    segmented control (`Msg.ViewPreset`), `LABELS` chip
+    (`Msg.ViewSetLabels`), hint.
 
 ## App wiring (`sky.app`)
 
@@ -89,8 +108,11 @@ QA script and matrix roots. `SKY_QA_SCRIPT` verbs/expects live in
   backdrop); UI chrome is drawn by `pkg/ui` on top.
 - One view open at a time; opening a card/picker closes it and releases GPU
   resources on the next pump.
-- Labels are DOM-less text boxes positioned in a full-size layer; chrome
-  rectangles are culled conservatively (title/info/readout/controls/footer).
+- Labels are DOM-less text boxes positioned in a full-size layer; layout
+  uses conservative pill-box estimates (title/close/info panel/readout/
+  controls).
+- Panel content is complete without scrolling at 1280×880; label counts per
+  preset 2/2/2 (galaxy) and 6/6/3 (Milky Way) unchanged by the 5a.1 layout.
 - No animation loop: frames render only on state revision changes (orbit,
   zoom, preset, galaxy switch, labels); closed views cost nothing.
 - Tests: `tests/p7_views_tests.blood`; evidence + reproducibility:

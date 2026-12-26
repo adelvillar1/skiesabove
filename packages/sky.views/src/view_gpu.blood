@@ -41,15 +41,58 @@ pub fn ViewGpu.slot() -> ui.ExternalSlot {
     ui.ExternalSlot { raw: VIEW_SLOT_RAW }
 }
 
-priv fn label_blocked_by_chrome(l: sky.gpu.ScreenLabel, kind: u8) -> bool {
-    let title_h = if kind == VIEW_KIND_MILKY { 138.0 } else { 235.0 }
-    if l.x < 530.0 && l.y < title_h { return true }
-    if l.x > 1018.0 && l.y < 52.0 { return true }
-    if l.x > 684.0 && l.y >= 48.0 && l.y < 660.0 { return true }
-    if l.x < 280.0 && l.y > 704.0 { return true }
-    if l.x > 792.0 && l.y > 712.0 { return true }
-    if l.y > 812.0 { return true }
-    false
+/// Place projected labels: keep only anchors not under chrome, offset each
+/// pill up-right (or up-left near the right panel), reject pills that collide
+/// with chrome, other pills or other anchors; priority order is preserved.
+pub fn layout_labels(projected: Vec<sky.gpu.ScreenLabel>, kind: u8) -> Vec<sky.gpu.ScreenLabel> {
+    let out = Vec.with_capacity<sky.gpu.ScreenLabel>(projected.len())
+    let boxes = Vec.with_capacity<sky.views.LabelBox>(projected.len())
+    let dots_x = Vec.with_capacity<f32>(projected.len())
+    let dots_y = Vec.with_capacity<f32>(projected.len())
+    for l in projected {
+        let anchor = sky.views.label_anchor_box(l.x, l.y)
+        if sky.views.label_chrome_blocked(anchor, kind) { continue }
+        let mut_tries = 0u64
+        let mut_ok = false
+        let mut_left = false
+        let mut_chosen = sky.views.LabelBox.of(0.0, 0.0, 0.0, 0.0)
+        while mut_tries < 2u64 && !mut_ok {
+            let left = mut_tries == 1u64
+            let bx = sky.views.label_pill_box(l.x, l.y, l.name.clone(), left)
+            if bx.x >= 4.0 && bx.x + bx.w <= 1094.0 && bx.y >= 4.0 && bx.y + bx.h <= 824.0 {
+                if !sky.views.label_chrome_blocked(bx, kind) {
+                    let mut_hit = false
+                    let bi = 0u64
+                    while bi < boxes.len() {
+                        let pb = boxes[bi]
+                        if sky.views.label_box_hit(bx, pb, 3.0) { mut_hit = true }
+                        if sky.views.label_point_in(l.x, l.y, pb, 5.0) { mut_hit = true }
+                        bi += 1u64
+                    }
+                    let di = 0u64
+                    while di < dots_x.len() {
+                        if sky.views.label_point_in(dots_x[di], dots_y[di], bx, 5.0) { mut_hit = true }
+                        di += 1u64
+                    }
+                    if !mut_hit {
+                        mut_ok = true
+                        mut_left = left
+                        mut_chosen = bx
+                    }
+                }
+            }
+            mut_tries += 1u64
+        }
+        if mut_ok {
+            boxes.push(mut_chosen)
+            dots_x.push(l.x)
+            dots_y.push(l.y)
+            let mut_nl = l.clone()
+            mut_nl.left = mut_left
+            out.push(mut_nl)
+        }
+    }
+    out
 }
 
 /// Pump the view card GPU pipeline for the current state. Returns true when
@@ -212,13 +255,13 @@ pub fn pump(
         let ok = try { gpu3d.present_to_window(ctx, mut window, rt, ViewGpu.slot(), false)? } catch { _ => false }
         gpu.bound = ok
     }
-    // labels
+    // labels (chrome-cull + pill layout in priority order)
     let labels = Vec.with_capacity<sky.gpu.ScreenLabel>(vs.world_labels.len())
     if vs.labels_on {
         let cam = sky.gpu.camera_for_pose(pose, VIEW_W.to_f32() / VIEW_H.to_f32())
         let projected = sky.gpu.project_labels(vs.world_labels.clone(), cam, VIEW_W.to_f32(), VIEW_H.to_f32(), vs.kind == VIEW_KIND_MILKY)
-        for l in projected {
-            if !label_blocked_by_chrome(l, vs.kind) { labels.push(l.clone()) }
+        for l in layout_labels(projected, vs.kind) {
+            labels.push(l.clone())
         }
     }
     vs.labels = labels

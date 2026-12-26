@@ -30,13 +30,25 @@ app state, no `pkg/ui` drawing.
     in `stars`); Milky Way = 296,900 stars + 24,000 dust (total 320,900) +
     286 guide extras (Sun orbit ring 257, spoke 24, Sun core 1, 4 glow
     points; not counted in `total`).
+  - Wave 5a.1 tuning (gpu3d v0.2 round soft sprites): `STAR_GAIN = 0.25`,
+    `STAR_SIZE_SCALE = 0.55`, `STAR_MAX_PX = 5.2`, `DUST_GAIN = 0.16`,
+    `DUST_MAX_ALPHA = 0.22`, `DUST_SIZE_SCALE = 0.62`; dust lanes use a
+    continuous log-spiral phase (`galaxy_dust_theta`/`mw_dust_theta`) with
+    near-core fade (`dust_core_weight`) so no radial wedge forms below the
+    arm anchor radius; Milky Way bar stars get ×1.35 brightness and the
+    Central bar label anchor is 0.90× on the same 27° axis (r=2.79 kpc,
+    mid-spine of the 5 kpc half-length bar).
 - `src/bake.blood`: CPU port of the web `bakeFrag`/`bakeGlow` density-wave
   diffuse emission + dust transmittance:
   - `bake_galaxy(rec, size) -> BakedTextures`
   - `bake_milky(model, size) -> BakedTextures`
   - `BakedTextures { size, emission: Vec<u8>, veil: Vec<u8> }` (RGBA8 sRGB
     row-major; emission includes the dark background; veil is straight alpha)
-  - `bg_linear()`, `aces_tonemap(x)` helpers.
+  - `bg_linear()`, `aces_tonemap(x)`, `arm_ridge_open` helpers.
+  - Tuned gains: `EMIT_GAIN = 0.93`, `BULGE_EMIT_GAIN = 0.85`,
+    `CORE_EMIT_GAIN = 0.65`, `BAR_EMIT_GAIN = 1.45`, `ARM_EMIT_GAIN = 1.12`,
+    `VEIL_GAIN = 0.62`, `VEIL_MAX_ALPHA = 0.55`; dust-lane ridges use
+    `arm_ridge_open` and fade below the arm anchor radius.
 - `src/pose.blood`: pure camera/orbit/projection/HUD math:
   - `Pose { yaw_deg, pitch_deg, dist, roll_rad, fov_deg }` (`fov = 42°`,
     near 0.05, far 2400)
@@ -48,7 +60,8 @@ app state, no `pkg/ui` drawing.
     (exp(dy·0.0012), clamp [-2400, 2400] input; dist clamp 0.8–220 galaxies /
     1.6–135 Milky Way), `camera_for_pose(pose, aspect)`
   - `project_labels(labels, cam, w, h, declutter) -> Vec<ScreenLabel>`
-    (behind-camera/far/margin cull, priority declutter 62×26 px)
+    (behind-camera/far/margin cull, priority declutter 62×26 px; `ScreenLabel`
+    carries `left` for pill placement)
   - `scale_bar(dist, height_px) -> ScaleBar {best_kpc, width_px, ly}`
     (NICE ladder 0.2…40, target 150 px, cap 190 px, ly = kpc × 3261.56),
     `group_digits(n)`, `fixed1(x)`.
@@ -73,14 +86,23 @@ with `ffi.symbols: ["gpu3d_*"]`.
 
 ## Limits / known gpu3d notes
 
-- gpu3d v0.1 has no custom/HDR shaders, bloom, mipmaps or point sprites:
-  stars/dust are flat screen-facing additive quads composited via
-  `colors.a` (the `alphas` argument is length-validated only; this package
-  writes each alpha into both `colors[3]` and `alphas`), the glow is CPU-baked
-  LDR RGBA8, and dust is dark normal-over rather than multiplicative
-  min-blend. `STAR_GAIN = 0.30` / `DUST_GAIN = 0.12` are calibrated against
-  captures to approximate web brightness (documented deviation, not pixel
-  parity).
+- gpu3d v0.2 has round soft additive point sprites (`1 - smoothstep(0.55,1.0,r)`)
+  but no custom/HDR shaders, bloom, mipmaps or per-point softness: this
+  package scales web star sizes by `STAR_SIZE_SCALE = 0.55` (cap 5.2 px) and
+  gains star/dust alpha via `STAR_GAIN = 0.25` / `DUST_GAIN = 0.16`
+  (max dust alpha 0.22); the glow is CPU-baked LDR RGBA8 at 512², and dust
+  is dark normal-over rather than multiplicative min-blend. Measured probes
+  (tests/fixtures/phase7/NOTES.md): white-clip fraction ≤0.028% across all
+  six captures, 48×48 core saturation ≤0.17%, isolated outer-star max bbox
+  3×3 px, M31 face sparse `w>=4px` stars 32.1% → 0%.
+- Sampling port audit (Wave 5a.1): RNG/expR/haloR/gauss/armWeight/pickArm/
+  counts/rotation/pose are faithful to `galaxies-engine.js` and
+  `milky-way.html` (web's dead bar-dust loop mirrored as absent). Deliberate
+  deltas: continuous log-spiral dust lanes (web clamps arm phase at r0 →
+  radial wedges), gpu3d-specific size/alpha/bake gains, Central bar label
+  presentation anchor 0.90×. M31 face "rings" is the web model's own 11°
+  pitch (arms wrap ≈333° over 5–15.5 kpc); Milky Way 4 arms (amps 1/0.32/1/
+  0.32) and the 27° bar are visible.
 - Bake uses `BAKE_SIZE = 512` (web 2048 HalfFloat) because CPU bake + no
   mipmaps; full record point counts are used.
 - Epoch is a T=0 snapshot; rotation curve/pattern-speed math is ported and

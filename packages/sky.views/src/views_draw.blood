@@ -1,20 +1,23 @@
 /// View-card drawing for the Wave 5a GPU views: full-viewport scrim + centred
 /// 1100×830 panel with the live 1098×828 gpu3d image, title block and galaxy
-/// switcher, parameters & sources panel, close ✕ / Esc, labels overlay, HUD
-/// readout + scale bar, preset segmented control, LABELS chip and footer.
+/// switcher, parameters & sources panel, close ✕ / Esc, labels overlay with
+/// anchor dots/leaders, HUD readout + scale bar, preset segmented control and
+/// LABELS chip. Fine print is docked once inside the info panel (no footer).
 namespace sky.views
 
-priv fn c_ink() -> ui.Color { ui.Color.srgb(232u8, 228u8, 218u8, 1.0) }
-priv fn c_dim() -> ui.Color { ui.Color.srgb(154u8, 159u8, 166u8, 1.0) }
-priv fn c_faint() -> ui.Color { ui.Color.srgb(115u8, 120u8, 127u8, 1.0) }
-priv fn c_text_dim() -> ui.Color { ui.Color.srgb(170u8, 174u8, 178u8, 1.0) }
-priv fn c_warm() -> ui.Color { ui.Color.srgb(226u8, 180u8, 141u8, 1.0) }
+priv fn c_ink() -> ui.Color { ui.Color.srgb(238u8, 234u8, 224u8, 1.0) }
+priv fn c_dim() -> ui.Color { ui.Color.srgb(186u8, 191u8, 198u8, 1.0) }
+priv fn c_faint() -> ui.Color { ui.Color.srgb(148u8, 154u8, 162u8, 1.0) }
+priv fn c_text_dim() -> ui.Color { ui.Color.srgb(206u8, 209u8, 214u8, 1.0) }
+priv fn c_warm() -> ui.Color { ui.Color.srgb(230u8, 184u8, 144u8, 1.0) }
 priv fn c_accent() -> ui.Color { ui.Color.srgb(168u8, 200u8, 228u8, 1.0) }
 priv fn c_accent_a(a: f32) -> ui.Color { ui.Color.srgb(168u8, 200u8, 228u8, a) }
-priv fn c_hairline() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 0.13) }
+priv fn c_hairline() -> ui.Color { ui.Color.srgb(255u8, 255u8, 255u8, 0.20) }
 priv fn c_dark() -> ui.Color { ui.Color.srgb(8u8, 11u8, 18u8, 1.0) }
-priv fn c_panel_bg() -> ui.Color { ui.Color.srgb(8u8, 10u8, 16u8, 0.93) }
+priv fn c_panel_bg() -> ui.Color { ui.Color.srgb(8u8, 10u8, 16u8, 0.94) }
 priv fn c_panel_bg_solid() -> ui.Color { ui.Color.srgb(7u8, 9u8, 15u8, 0.98) }
+priv fn c_pill_bg() -> ui.Color { ui.Color.srgb(5u8, 7u8, 12u8, 0.92) }
+priv fn c_label_text() -> ui.Color { ui.Color.srgb(244u8, 240u8, 230u8, 1.0) }
 
 priv fn style_text(mut v: ui.View<sky.hud.Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
     v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, face) })
@@ -76,7 +79,6 @@ pub fn draw_card(mut v: ui.View<sky.hud.Msg>, vs: ViewState, gpu_ready: bool) {
                     draw_close(mut v)
                     draw_readout(mut v, v0.clone())
                     draw_controls(mut v, v0.clone())
-                    draw_footer(mut v, v0.clone())
                 }
                 v.spacer("right", .Fill, .Fixed { pt: 0.0 })
             }
@@ -90,7 +92,7 @@ pub fn draw_card(mut v: ui.View<sky.hud.Msg>, vs: ViewState, gpu_ready: bool) {
 priv fn draw_canvas(mut v: ui.View<sky.hud.Msg>, vs: ViewState, gpu_ready: bool) {
     let pressed = vs.dragging
     let canvas_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(4u8, 6u8, 12u8, 1.0)) })
-    let loading_st = style_text(mut v, 11.0, ui.FACE_MONO, c_dim())
+    let loading_st = style_text(mut v, 11.5, ui.FACE_MONO, c_dim())
     v.col("view_canvas", ui.Box {
         style: canvas_st,
         w: .Fill,
@@ -122,30 +124,83 @@ priv fn draw_canvas(mut v: ui.View<sky.hud.Msg>, vs: ViewState, gpu_ready: bool)
 
 // ---------------------------------------------------------------- labels
 
+/// Absolutely place a fixed-size rounded rect (dot / leader / marker) at
+/// canvas coordinates using the pad + Start/Start zstack wrapper.
+priv fn place_dot(mut v: ui.View<sky.hud.Msg>, key: str, x: f32, y: f32, w: f32, h: f32, st: ui.StyleId) {
+    v.col(key.clone(), ui.Box {
+        w: .Fill,
+        h: .Fill,
+        justify: .Start,
+        align: .Start,
+        pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0, specified: true }
+    }) { mut v =>
+        v.rect("${key}_r", ui.Box { style: st, w: .Fixed { pt: w }, h: .Fixed { pt: h } })
+    }
+}
+
 priv fn draw_labels(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
-    let n = vs.labels.len()
+    let dot_dark_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(4u8, 6u8, 11u8, 0.90)), radius: 4.0 })
+    let dot_ink_st = v.style(ui.Style { bg: .Some(c_label_text()), radius: 2.4 })
+    let sun_ring_st = v.style(ui.Style { bg: .Some(c_warm()), radius: 5.0 })
+    let sun_inner_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(5u8, 7u8, 12u8, 1.0)), radius: 2.2 })
+    let lead_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(238u8, 234u8, 224u8, 0.62)), radius: 0.6 })
+    let lead_sun_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(230u8, 184u8, 144u8, 0.75)), radius: 0.6 })
     let pill_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(6u8, 8u8, 14u8, 0.72)),
-        radius: 3.0,
-        pad: ui.Insets.xy(5.0, 1.5)
+        bg: .Some(c_pill_bg()),
+        border_w: 1.0,
+        border: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.30)),
+        radius: 5.0,
+        pad: ui.Insets.xy(6.0, 4.0)
     })
+    let pill_sun_st = v.style(ui.Style {
+        bg: .Some(c_pill_bg()),
+        border_w: 1.0,
+        border: .Some(ui.Color.srgb(230u8, 184u8, 144u8, 0.85)),
+        radius: 5.0,
+        pad: ui.Insets.xy(6.0, 4.0)
+    })
+    let ink_st = style_text(mut v, 11.2, ui.FACE_MEDIUM, c_label_text())
+    let sun_st = style_text(mut v, 11.2, ui.FACE_SEMIBOLD, c_warm())
+    let n = vs.labels.len()
     let i = 0u64
     while i < n {
         let l = vs.labels[i]
-        let cls = l.cls.clone()
-        let col = if cls == "sun" || cls == "t" { c_warm() } else { c_ink() }
-        let st = style_text(mut v, 9.0, ui.FACE_MONO, col)
-        let lx = l.x + 4.0
-        let ly = l.y - 11.0
+        let is_sun = l.cls == "sun"
+        let box = label_pill_box(l.x, l.y, l.name.clone(), l.left)
+        // leader segment from anchor edge to the nearest pill corner
+        let sx = if l.left { l.x - 2.8 } else { l.x + 2.8 }
+        let sy = l.y - 2.8
+        let tx = if l.left { box.x + box.w - 1.5 } else { box.x + 1.5 }
+        let ty = box.y + box.h - 1.5
+        let lst = if is_sun { lead_sun_st } else { lead_st }
+        let k = 0u64
+        while k < 4u64 {
+            let t = (k.to_f32() + 0.5) / 4.0
+            let px = sx + (tx - sx) * t
+            let py = sy + (ty - sy) * t
+            place_dot(mut v, "view_lbl_${i}_ld_${k}", px - 0.75, py - 0.75, 1.5, 1.5, lst)
+            k += 1u64
+        }
+        // anchor dot (Sun gets a ring marker)
+        place_dot(mut v, "view_lbl_${i}_dot_bg", l.x - 4.2, l.y - 4.2, 8.4, 8.4, dot_dark_st)
+        if is_sun {
+            place_dot(mut v, "view_lbl_${i}_dot_ring", l.x - 4.8, l.y - 4.8, 9.6, 9.6, sun_ring_st)
+            place_dot(mut v, "view_lbl_${i}_dot_in", l.x - 2.2, l.y - 2.2, 4.4, 4.4, sun_inner_st)
+        } else {
+            place_dot(mut v, "view_lbl_${i}_dot", l.x - 2.4, l.y - 2.4, 4.8, 4.8, dot_ink_st)
+        }
+        // pill offset from the anchor (up-right or up-left near chrome)
+        let pst = if is_sun { pill_sun_st } else { pill_st }
+        let tst = if is_sun { sun_st } else { ink_st }
         v.col("view_lbl_${i}", ui.Box {
             w: .Fill,
             h: .Fill,
             justify: .Start,
             align: .Start,
-            pad: ui.Insets { left: lx, top: ly, right: 0.0, bottom: 0.0, specified: true }
+            pad: ui.Insets { left: box.x, top: box.y, right: 0.0, bottom: 0.0, specified: true }
         }) { mut v =>
-            v.row("pill", ui.Box { style: pill_st, w: .Hug, h: .Hug, gap: 0.0 }) { mut v =>
-                v.text("t", l.name.clone(), st)
+            v.row("pill", ui.Box { style: pst, w: .Hug, h: .Hug, gap: 0.0 }) { mut v =>
+                v.text("t", l.name.clone(), tst)
             }
         }
         i += 1u64
@@ -155,11 +210,11 @@ priv fn draw_labels(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
 // ---------------------------------------------------------------- title block
 
 priv fn draw_title_block(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
-    let kicker_st = style_text(mut v, 8.2, ui.FACE_MONO, c_accent())
-    let title_st = style_text(mut v, 29.0, ui.FACE_SEMIBOLD, c_ink())
-    let desig_st = style_text(mut v, 9.8, ui.FACE_MONO, c_dim())
-    let eyebrow_st = style_text(mut v, 8.6, ui.FACE_MONO, c_warm())
-    let sub_st = style_text(mut v, 9.9, ui.FACE_REGULAR, c_dim())
+    let kicker_st = style_text(mut v, 10.2, ui.FACE_MONO, c_accent())
+    let title_st = style_text(mut v, 30.0, ui.FACE_SEMIBOLD, c_ink())
+    let desig_st = style_text(mut v, 11.0, ui.FACE_MONO, c_dim())
+    let eyebrow_st = style_text(mut v, 10.4, ui.FACE_MONO, c_warm())
+    let sub_st = style_text(mut v, 11.8, ui.FACE_REGULAR, c_text_dim())
     v.col("view_title_at", ui.Box {
         w: .Fill,
         h: .Fill,
@@ -167,12 +222,12 @@ priv fn draw_title_block(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
         align: .Start,
         pad: ui.Insets { left: 24.0, top: 16.0, right: 0.0, bottom: 0.0, specified: true }
     }) { mut v =>
-        v.col("view_title", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+        v.col("view_title", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
             if vs.kind == VIEW_KIND_MILKY {
                 v.text("view_kicker", MILKY_KICKER.clone(), kicker_st)
                 v.text("view_title_h1", MILKY_TITLE.clone(), title_st)
                 v.text("view_eyebrow", MILKY_EYEBROW.clone(), eyebrow_st)
-                v.text_box("view_sub", MILKY_SUB.clone(), .Fixed { pt: 460.0 }, .Hug, sub_st)
+                v.text_box("view_sub", MILKY_SUB.clone(), .Fixed { pt: 486.0 }, .Hug, sub_st)
             } else {
                 v.text("view_kicker", GALAXY_KICKER.clone(), kicker_st)
                 match vs.active_gal.clone() {
@@ -181,8 +236,8 @@ priv fn draw_title_block(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
                         v.text("view_title_h1", ttl, title_st)
                         v.text("view_designation", rec.designation.clone(), desig_st)
                         v.text("view_eyebrow", rec.eyebrow.clone(), eyebrow_st)
-                        let sub = "A physical reconstruction — ${sky.gpu.group_digits(vs.total)} sampled points on adopted structural parameters. Measured numbers are sourced."
-                        v.text_box("view_sub", sub, .Fixed { pt: 452.0 }, .Hug, sub_st)
+                        let sub = "A physical reconstruction — ${sky.gpu.group_digits(vs.total)} sampled points on adopted structural parameters. Measured numbers are sourced; adopted model choices are flagged."
+                        v.text_box("view_sub", sub, .Fixed { pt: 458.0 }, .Hug, sub_st)
                         draw_switcher(mut v, vs.clone())
                     }
                     .None => ()
@@ -192,11 +247,6 @@ priv fn draw_title_block(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
     }
 }
 
-priv fn short_code(rec: sky.gpu.GalaxyRecord) -> str {
-    let parts = rec.designation.split(" · ")
-    if parts.len() > 0u64 { parts[0u64].clone() } else { rec.designation.clone() }
-}
-
 priv fn draw_switcher(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
     let cat = match vs.cat.clone() {
         .Some(c) => c,
@@ -204,23 +254,23 @@ priv fn draw_switcher(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
     }
     let n = cat.order.len()
     let normal_st = v.style(ui.Style {
-        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.05)),
-        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.12)),
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.06)),
+        hover_bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.14)),
         border_w: 1.0,
         border: .Some(c_hairline()),
         radius: 4.0,
-        pad: ui.Insets.xy(3.0, 3.0)
+        pad: ui.Insets.xy(5.0, 4.0)
     })
     let on_st = v.style(ui.Style {
-        bg: .Some(c_accent_a(0.20)),
-        hover_bg: .Some(c_accent_a(0.28)),
+        bg: .Some(c_accent_a(0.22)),
+        hover_bg: .Some(c_accent_a(0.30)),
         border_w: 1.0,
-        border: .Some(c_accent_a(0.65)),
+        border: .Some(c_accent_a(0.72)),
         radius: 4.0,
-        pad: ui.Insets.xy(3.0, 3.0)
+        pad: ui.Insets.xy(5.0, 4.0)
     })
-    let name_st = style_text(mut v, 8.2, ui.FACE_MEDIUM, c_ink())
-    let code_st = style_text(mut v, 7.2, ui.FACE_MONO, c_dim())
+    let name_st = style_text(mut v, 10.2, ui.FACE_MEDIUM, c_ink())
+    let code_st = style_text(mut v, 8.6, ui.FACE_MONO, c_dim())
     let cols = 5u64
     let rows = (n + cols - 1u64) / cols
     v.col("view_switcher", ui.Box { w: .Hug, h: .Hug, gap: 4.0 }) { mut v =>
@@ -238,19 +288,16 @@ priv fn draw_switcher(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
                                 let st = if on { on_st } else { normal_st }
                                 v.col("sw_${id}", ui.Box {
                                     style: st,
-                                    w: .Fixed { pt: 82.0 },
-                                    h: .Fixed { pt: 32.0 },
-                                    gap: 0.0,
+                                    w: .Fixed { pt: 88.0 },
+                                    h: .Fixed { pt: 38.0 },
+                                    gap: 1.0,
                                     justify: .Center,
                                     align: .Start
                                 }) { mut v =>
                                     let nm = if rec.name.len() > 0u64 { rec.name.clone() } else if rec.title.len() > 0u64 { rec.title.clone() } else { rec.short.clone() }
-                                    let cd = if rec.short.len() > 0u64 { rec.short.clone() } else { short_code(rec) }
-                                    // M83 carries an explicit short code ("M83") while
-                                    // its display name stays "Southern Pinwheel".
-                                    let cd2 = if nm == cd && rec.title.len() > 0u64 { short_code(rec) } else { cd }
+                                    let cd = switcher_code(rec.clone(), nm.clone())
                                     v.text("sw_name", nm, name_st)
-                                    v.text("sw_code", cd2, code_st)
+                                    v.text("sw_code", cd, code_st)
                                 }
                                 v.on_click(sky.hud.Msg.ViewGalaxy(id.clone()))
                             }
@@ -271,44 +318,51 @@ priv fn info_row(
     mut v: ui.View<sky.hud.Msg>, key: str, k: str, val: str, src: str,
     kst: ui.StyleId, vst: ui.StyleId, sst: ui.StyleId
 ) {
-    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Start }) { mut v =>
-        v.text_box("k", k, .Fixed { pt: 96.0 }, .Hug, kst)
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Start }) { mut v =>
+        v.text_box("k", k, .Fixed { pt: 100.0 }, .Hug, kst)
         v.text_box("v", val, .Fill, .Hug, vst)
-        v.text_box("s", src, .Fixed { pt: 68.0 }, .Hug, sst)
+        v.text_box("s", src, .Fixed { pt: 80.0 }, .Hug, sst)
     }
 }
 
 priv fn draw_info_panel(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
     let panel_st = style_panel(mut v)
-    let hdr_st = style_text(mut v, 8.4, ui.FACE_MONO, c_accent())
-    let sec_st = style_text(mut v, 7.8, ui.FACE_MONO, c_warm())
-    let kst = style_text(mut v, 8.5, ui.FACE_REGULAR, c_ink())
-    let vst = style_text(mut v, 8.4, ui.FACE_MONO, c_ink())
-    let sst = style_text(mut v, 7.5, ui.FACE_MONO, c_dim())
-    let adopted_st = style_text(mut v, 7.5, ui.FACE_MONO, c_warm())
-    let note_st = style_text(mut v, 8.3, ui.FACE_REGULAR, c_text_dim())
-    let src_st = style_text(mut v, 7.7, ui.FACE_REGULAR, c_dim())
+    let hdr_st = style_text(mut v, 10.4, ui.FACE_MONO, c_accent())
+    let sec_st = style_text(mut v, 9.4, ui.FACE_MONO, c_warm())
+    let kst = style_text(mut v, 10.8, ui.FACE_REGULAR, c_ink())
+    let vst = style_text(mut v, 10.0, ui.FACE_MONO, c_ink())
+    let sst = style_text(mut v, 9.0, ui.FACE_MONO, c_dim())
+    let adopted_st = style_text(mut v, 9.0, ui.FACE_MONO, c_warm())
+    let note_st = style_text(mut v, 11.4, ui.FACE_REGULAR, c_text_dim())
+    let src_st = style_text(mut v, 10.2, ui.FACE_REGULAR, c_dim())
+    let unit_st = style_text(mut v, 9.6, ui.FACE_MONO, c_dim())
     v.col("view_info_at", ui.Box {
         w: .Fill,
         h: .Fill,
         justify: .Start,
         align: .End,
-        pad: ui.Insets { left: 0.0, top: 54.0, right: 22.0, bottom: 0.0, specified: true }
+        pad: ui.Insets { left: 0.0, top: INFO_PANEL_TOP, right: INFO_PANEL_RIGHT, bottom: 0.0, specified: true }
     }) { mut v =>
-        v.col("view_info", ui.Box { style: panel_st, w: .Fixed { pt: 372.0 }, h: .Hug, gap: 3.5 }) { mut v =>
+        v.col("view_info", ui.Box { style: panel_st, w: .Fixed { pt: INFO_PANEL_W }, h: .Hug, gap: 3.0 }) { mut v =>
             v.text("info_hdr", "PARAMETERS & SOURCES", hdr_st)
             if vs.kind == VIEW_KIND_MILKY {
                 match vs.active_milky.clone() {
                     .Some(m) => {
                         for row in m.param_rows {
-                            info_row(mut v, "pr_${row.k}", row.k.clone(), row.v.clone(), row.src.clone(), kst, vst, sst)
+                            let is_ad = row.src == "adopted"
+                            let rst = if is_ad { adopted_st } else { sst }
+                            info_row(mut v, "pr_${row.k}", row.k.clone(), row.v.clone(), row.src.clone(), kst, vst, rst)
                         }
                         v.text("method_lbl", "METHOD", sec_st)
                         v.text_box("method_note", "Method. ${MILKY_METHOD}", .Fill, .Hug, note_st)
                         v.text("src_lbl", "SOURCES", sec_st)
+                        let si = 0u64
                         for s in m.sources {
-                            v.text_box("src_${s.len()}", "· ${s}", .Fill, .Hug, src_st)
+                            v.text_box("src_${si}", "· ${s}", .Fill, .Hug, src_st)
+                            si += 1u64
                         }
+                        v.spacer("unit_gap", .Fill, .Fixed { pt: 3.0 })
+                        v.text_box("units_note", MILKY_UNITS.clone(), .Fill, .Hug, unit_st)
                     }
                     .None => ()
                 }
@@ -323,7 +377,8 @@ priv fn draw_info_panel(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
                         let ai = 0u64
                         for row in rec.adopted {
                             let st = if row.tag == "adopted" { adopted_st } else { sst }
-                            info_row(mut v, "a_${ai}", row.label.clone(), row.value.clone(), row.tag.clone(), kst, vst, st)
+                            let val = strip_tag_suffix(row.value.clone(), row.tag.clone())
+                            info_row(mut v, "a_${ai}", row.label.clone(), val, row.tag.clone(), kst, vst, st)
                             ai += 1u64
                         }
                         v.text("method_lbl", "METHOD", sec_st)
@@ -334,6 +389,8 @@ priv fn draw_info_panel(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
                             v.text_box("src_${si}", "· ${s}", .Fill, .Hug, src_st)
                             si += 1u64
                         }
+                        v.spacer("unit_gap", .Fill, .Fixed { pt: 3.0 })
+                        v.text_box("units_note", GALAXY_UNITS.clone(), .Fill, .Hug, unit_st)
                     }
                     .None => ()
                 }
@@ -352,14 +409,14 @@ priv fn draw_close(mut v: ui.View<sky.hud.Msg>) {
         border_w: 1.0,
         border: .Some(c_hairline()),
         radius: 7.0,
-        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(15.0, ui.FACE_MEDIUM)
     })
     v.col("view_close_at", ui.Box {
         w: .Fill,
         h: .Fill,
         justify: .Start,
         align: .End,
-        pad: ui.Insets { left: 0.0, top: 14.0, right: 22.0, bottom: 0.0, specified: true }
+        pad: ui.Insets { left: 0.0, top: 14.0, right: 20.0, bottom: 0.0, specified: true }
     }) { mut v =>
         v.button_box("view_close", "✕", .Fixed { pt: 28.0 }, .Fixed { pt: 28.0 }, st, sky.hud.Msg.CloseView)
     }
@@ -384,9 +441,9 @@ priv fn kpc_label(k: f64) -> str {
 
 priv fn draw_readout(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
     let panel_st = style_panel(mut v)
-    let kst = style_text(mut v, 8.0, ui.FACE_MONO, c_faint())
-    let vst = style_text(mut v, 8.6, ui.FACE_MONO, c_ink())
-    let lbl_st = style_text(mut v, 7.6, ui.FACE_MONO, c_faint())
+    let kst = style_text(mut v, 9.2, ui.FACE_MONO, c_dim())
+    let vst = style_text(mut v, 9.8, ui.FACE_MONO, c_ink())
+    let lbl_st = style_text(mut v, 8.8, ui.FACE_MONO, c_dim())
     let bar = sky.gpu.scale_bar(vs.dist, VIEW_H.to_f32())
     let bar_st = v.style(ui.Style { bg: .Some(c_accent_a(0.55)), radius: 1.0 })
     v.col("view_readout_at", ui.Box {
@@ -394,9 +451,9 @@ priv fn draw_readout(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
         h: .Fill,
         justify: .End,
         align: .Start,
-        pad: ui.Insets { left: 24.0, top: 0.0, right: 0.0, bottom: 26.0, specified: true }
+        pad: ui.Insets { left: 24.0, top: 0.0, right: 0.0, bottom: 22.0, specified: true }
     }) { mut v =>
-        v.col("view_readout", ui.Box { style: panel_st, w: .Fixed { pt: 228.0 }, h: .Hug, gap: 2.0 }) { mut v =>
+        v.col("view_readout", ui.Box { style: panel_st, w: .Fixed { pt: 244.0 }, h: .Hug, gap: 2.5 }) { mut v =>
             readout_row(mut v, "r_rad", "CAMERA RADIUS", "${sky.gpu.fixed1(vs.dist)} kpc", kst, vst)
             readout_row(mut v, "r_t", readout_epoch_label(vs.kind), "0 Myr", kst, vst)
             readout_row(mut v, "r_n", readout_total_label(vs.kind), sky.gpu.group_digits(vs.total), kst, vst)
@@ -420,7 +477,7 @@ priv fn draw_controls(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
         border: .Some(c_hairline()),
         radius: 4.0,
         pad: ui.Insets.xy(8.0, 5.0),
-        font: ui.Font.sized(9.4, ui.FACE_REGULAR)
+        font: ui.Font.sized(10.4, ui.FACE_REGULAR)
     })
     let seg_on = v.style(ui.Style {
         bg: .Some(c_accent_a(0.92)),
@@ -430,7 +487,7 @@ priv fn draw_controls(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
         border: .Some(c_accent()),
         radius: 4.0,
         pad: ui.Insets.xy(8.0, 5.0),
-        font: ui.Font.sized(9.4, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(10.4, ui.FACE_SEMIBOLD)
     })
     let chip_off = v.style(ui.Style {
         bg: .Some(c_panel_bg()),
@@ -440,7 +497,7 @@ priv fn draw_controls(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
         border: .Some(c_hairline()),
         radius: 4.0,
         pad: ui.Insets.xy(8.0, 4.0),
-        font: ui.Font.sized(8.6, ui.FACE_MONO)
+        font: ui.Font.sized(9.6, ui.FACE_MONO)
     })
     let chip_on = v.style(ui.Style {
         bg: .Some(c_accent_a(0.15)),
@@ -450,9 +507,9 @@ priv fn draw_controls(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
         border: .Some(c_accent_a(0.55)),
         radius: 4.0,
         pad: ui.Insets.xy(8.0, 4.0),
-        font: ui.Font.sized(8.6, ui.FACE_MONO)
+        font: ui.Font.sized(9.6, ui.FACE_MONO)
     })
-    let hint_st = style_text(mut v, 7.8, ui.FACE_MONO, c_faint())
+    let hint_st = style_text(mut v, 9.0, ui.FACE_MONO, c_dim())
     let presets = presets_for(vs.kind)
     let labels_on = vs.labels_on
     v.col("view_controls_at", ui.Box {
@@ -460,7 +517,7 @@ priv fn draw_controls(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
         h: .Fill,
         justify: .End,
         align: .End,
-        pad: ui.Insets { left: 0.0, top: 0.0, right: 24.0, bottom: 26.0, specified: true }
+        pad: ui.Insets { left: 0.0, top: 0.0, right: 20.0, bottom: 22.0, specified: true }
     }) { mut v =>
         v.col("view_controls", ui.Box { w: .Hug, h: .Hug, gap: 5.0, align: .End }) { mut v =>
             v.row("view_presets", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
@@ -478,23 +535,5 @@ priv fn draw_controls(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
                 v.button_box("view_labels", "LABELS", .Hug, .Hug, lc_st, sky.hud.Msg.ViewSetLabels(!labels_on))
             }
         }
-    }
-}
-
-priv fn draw_footer(mut v: ui.View<sky.hud.Msg>, vs: ViewState) {
-    let st = style_text(mut v, 7.2, ui.FACE_MONO, c_faint())
-    let txt = if vs.kind == VIEW_KIND_MILKY {
-        "Sources: GRAVITY 2019 · Eilers 2019 · Wegg & Gerhard 2013 · Wegg, Gerhard & Portail 2015 · Pouliasis 2017 · Bland-Hawthorn & Gerhard 2016 · Reid 2019 · 1 unit = 1 kpc · epoch T = 0"
-    } else {
-        "Sources: NED / RC3 and the papers listed above · 1 unit = 1 kpc · galactic plane XZ, +Y north · epoch T = 0"
-    }
-    v.col("view_footer_at", ui.Box {
-        w: .Fill,
-        h: .Fill,
-        justify: .End,
-        align: .Center,
-        pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 7.0, specified: true }
-    }) { mut v =>
-        v.text_box("view_footer", txt, .Fill, .Hug, st)
     }
 }

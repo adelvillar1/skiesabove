@@ -323,7 +323,9 @@ prep only; no UI/render code changes yet):
   notes/inventories and docs/generator guards. All offline, committed files
   only; generators re-run byte-identical in scratch copies.
 
-**Wave 5a is done** (Galaxy Atlas + Milky Way live GPU view cards, 2026-12-25):
+**Wave 5a is done** (Galaxy Atlas + Milky Way live GPU view cards, 2026-12-25;
+**5a.1 polish** same day — gpu3d v0.2 round soft sprites retuned, dust wedge
+fix, honest copy, readable panel, anchored labels):
 
 - `packages/sky.gpu` (v0.1.0) ports `galaxies-engine.js` and
   `milky-way.html`: deterministic point sampling (ten galaxies 184,100–280,350
@@ -332,15 +334,25 @@ prep only; no UI/render code changes yet):
   web `bakeFrag`/`bakeGlow` into 512² RGBA8 emission + veil textures, PA-roll
   pose/presets (`observed/face/edge/close`, `oblique/face/edge/sun`), orbit
   and wheel math with clamps, camera, label projection/declutter/scale bar.
+  5a.1 tuning: `STAR_GAIN 0.25`, `STAR_SIZE_SCALE 0.55`, `STAR_MAX_PX 5.2`,
+  `DUST_GAIN 0.16`, `DUST_MAX_ALPHA 0.22`, `DUST_SIZE_SCALE 0.62`,
+  `EMIT_GAIN 0.93`, bulge/core/bar/arm bake gains, `VEIL_GAIN 0.62` (cap
+  0.55); continuous log-spiral dust lanes (`arm_ridge_open` /
+  `galaxy_dust_theta` / `mw_dust_theta` + near-core fade) instead of radial
+  wedges; Milky Way Central bar label anchor 0.90× on the same 27° axis.
 - `packages/sky.views` (v0.1.0) hosts the live card: 1098×828 `gpu3d` target
   presented through `gpu3d.present_to_window` + `ui.ExternalSlot` raw 1 inside
-  a 1100×830 modal panel (scrim, title block, 10-galaxy switcher, measured/
-  adopted rows + method + sources, close ✕/Esc, labels pills, readout +
-  NICE scale bar, preset segmented control, `LABELS` chip, footer credits).
-  Orbit drag + wheel zoom; lazy build/cache per open or galaxy switch; scene
-  released on close. One modal at a time; sky input gated while open.
+  a 1100×830 modal panel (scrim, title block, 10-galaxy switcher with unique
+  ids e.g. NGC 1300 / ESO 547-31, measured/adopted rows + method + sources
+  docked in a 356 px panel with no duplicate "(adopted)", close ✕/Esc, label
+  pills 11.2 px with anchor dots/leaders and a Sun ring, readout + NICE scale
+  bar, preset segmented control, `LABELS` chip). Labels cull against chrome
+  pill boxes (flip left near the panel). Orbit drag + wheel zoom; lazy
+  build/cache per open or galaxy switch; scene released on close. One modal
+  at a time; sky input gated while open.
 - `sky.hud` top-right cluster gains `GALAXIES` and `MILKY WAY` beside `SKY` /
-  `LAYERS`; the stale `map picker arrives in Phase 5` caption is removed.
+  `LAYERS`; the stale `map picker arrives in Phase 5` caption is removed
+  (5a.1 leaves the HUD untouched — HUD captures byte-identical).
 - QA/env: `msg galaxy_open <id>`, `galaxy_next`, `galaxy_close`,
   `galaxy_observed|face|edge|closeup`, `galaxy_preset N`, `galaxy_orbit dy dp`,
   `galaxy_wheel dy`, `galaxy_labels on|off`, `msg milky_open`,
@@ -349,25 +361,27 @@ prep only; no UI/render code changes yet):
   `view_points`, `view_labels`, `view_label_count`. `SKY_GPU_DIR` overrides
   `data/gpu`; `SKY_VIEW_BENCH=1` prints per-view build/wall/GPU ms + fps.
 - Evidence: `tests/fixtures/phase7/NOTES.md` — six 1280×880 captures
-  (`galaxy_m31_observed.png` `23ecf2da…`, `galaxy_m31_face.png` `517a688e…`,
-  `galaxy_ngc4565_edge.png` `b264c5b2…`, `milkyway_oblique.png` `0f3e2d51…`,
-  `milkyway_face.png` `7425664d…`, `milkyway_sun.png` `95685b42…`), commands,
-  QA `qa_views.script` 60/60, bench `BENCH-VIEWS.md` (all views 2.5–3.5 ms
-  wall / 286–399 fps at 207,900–320,900 points). HUD-on captures were
-  regenerated for the new buttons/caption (`phase4/hud_day.png` `8cff8c0c…`,
+  (`galaxy_m31_observed.png` `1366b635…`, `galaxy_m31_face.png` `2fb2ef2d…`,
+  `galaxy_ngc4565_edge.png` `c78a9f88…`, `milkyway_oblique.png` `85ecc221…`,
+  `milkyway_face.png` `d02c4fb8…`, `milkyway_sun.png` `3e42b1cf…`), before/
+  after pixel probes (white-clip fraction ≤0.028%, core saturation ≤0.17%,
+  star max bbox 5→3 px, dust angular jump 140→70%, pill 48×14→54×19 px),
+  commands, QA `qa_views.script` 60/60, bench `BENCH-VIEWS.md` (all views
+  2.2–4.1 ms wall / 242–454 fps at 207,900–320,900 points). HUD-on captures
+  remain byte-identical from Wave 5a (`phase4/hud_day.png` `8cff8c0c…`,
   `hud_night.png` `13dde633…`, `qa_script_capture.png` `66b4b235…`, matrix
-  6/6 byte-identical `report.json` `fa9081d8…`, `picker_open.png` unchanged
-  `dc7b4bd1…`, `constellation_card.png` `b0343773…`, `located.png` unchanged
+  6/6 byte-identical `report.json` `fa9081d8…`, `picker_open.png`
+  `dc7b4bd1…`, `constellation_card.png` `b0343773…`, `located.png`
   `b0f80248…`); phase2/3 sky-only captures unchanged.
-- Counts: `blood check` ok; tests **128** (`p7_views_tests.blood` 11 tests
-  incl. GPU readback/determinism/timing and pump contract); selftest **87/87**
-  (5 new view checks, repeat-safe without `SKY_STORE_DIR`); QA 50/50, 16/16,
-  18/18, 18/18, 60/60; golden matrix 6/6 PASS byte-identical after baseline
-  regeneration; fresh-copy verification green.
-- Limits: gpu3d v0.1 square additive points (no Gaussian/HDR/bloom/mipmaps),
-  CPU-baked LDR glow, dark normal-over dust approximation, T=0 snapshot (no
-  rotation animation). Documented in `packages/sky.gpu/README.md` /
-  `packages/sky.views/README.md`.
+- Counts: `blood check` ok; tests **129** (`p7_views_tests.blood` 12 tests
+  incl. GPU readback/determinism/timing, pump contract and polish helpers);
+  selftest **87/87** (5 new view checks, repeat-safe without `SKY_STORE_DIR`);
+  QA 50/50, 16/16, 18/18, 18/18, 60/60; golden matrix 6/6 PASS byte-identical
+  after baseline regeneration; fresh-copy verification green.
+- Limits: gpu3d v0.2 round soft additive points (no custom HDR/bloom/mipmaps),
+  CPU-baked 512² LDR glow, dark normal-over dust approximation (≤0.22 alpha,
+  soft veil ≤0.55), T=0 snapshot (no rotation animation). Documented in
+  `packages/sky.gpu/README.md` / `packages/sky.views/README.md`.
 
 ## QA / env hooks (all in `sky.app.main`)
 

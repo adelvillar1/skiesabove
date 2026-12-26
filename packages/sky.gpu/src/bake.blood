@@ -9,6 +9,24 @@ pub fn bg_linear() -> [f64; 3] {
     [0.0018, 0.0022, 0.0048]
 }
 
+/// Global emission gain applied before the ACES fit. The web renders on an
+/// HDR HalfFloat target with a real bloom pass; the CPU-baked LDR plane needs
+/// a lower pre-tonemap level so dense cores keep a warm gradient instead of
+/// clipping to a flat white disc.
+pub const EMIT_GAIN: f64 = 0.93
+/// Bulge and nucleus emission gains (core saturation control).
+pub const BULGE_EMIT_GAIN: f64 = 0.85
+pub const CORE_EMIT_GAIN: f64 = 0.65
+/// Milky Way bar emission boost so the 27° bar reads against the bulge.
+pub const BAR_EMIT_GAIN: f64 = 1.45
+/// Arm emission gain (lets the two grand-design arms + spurs read over the
+/// smooth disc without changing the sampled model).
+pub const ARM_EMIT_GAIN: f64 = 1.12
+/// Veil overlay strength/alpha cap: emission is already multiplied by the
+/// baked transmittance, so the veil adds only a soft brown extinction layer.
+pub const VEIL_GAIN: f64 = 0.62
+pub const VEIL_MAX_ALPHA: f64 = 0.55
+
 /// ACES filmic fit (Narkowicz) used to approximate the web renderer's
 /// ACESFilmicToneMapping + exposure for the baked diffuse light.
 pub fn aces_tonemap(x: f64) -> f64 {
@@ -89,6 +107,14 @@ pub fn fbm3(px: f64, py: f64) -> f64 {
     mut_s / mut_n
 }
 
+/// Continuous open-ended log spiral (no clamp at r0): used for dust lanes so
+/// r < r0 keeps winding inward instead of becoming a radial ray/wedge.
+pub fn arm_ridge_open(th: f64, r: f64, a0: f64, r0: f64, sig: f64, tanp: f64) -> f64 {
+    let sweep = std.f64.ln(fmax(r, r0 * 0.12) / r0) / tanp
+    let d = glsl_mod(th - (a0 - sweep) + PI, TAU) - PI
+    std.f64.exp(-(d * d) / (2.0 * sig * sig))
+}
+
 priv fn arm_ridge(th: f64, r: f64, a0: f64, r0: f64, sig: f64, tanp: f64) -> f64 {
     let sweep = std.f64.ln(fmax(r, r0) / r0) / tanp
     let d = glsl_mod(th - (a0 - sweep) + PI, TAU) - PI
@@ -113,7 +139,7 @@ priv fn emit_pixel(mut out: Vec<u8>, lin: [f64; 3], bg: [f64; 3]) {
 }
 
 priv fn veil_pixel(mut out: Vec<u8>, ext: f64, strength: f64) {
-    let a = clamp(ext * strength, 0.0, 0.90)
+    let a = clamp(ext * strength * VEIL_GAIN, 0.0, VEIL_MAX_ALPHA)
     // linear colour (0.075, 0.045, 0.024) stored sRGB for gpu3d sampling
     out.push(gpu3d.srgb8_from_linear(0.075f32))
     out.push(gpu3d.srgb8_from_linear(0.045f32))
@@ -162,7 +188,7 @@ pub fn bake_galaxy(rec: GalaxyRecord, size: u32) -> BakedTextures {
             for a in M.arms {
                 let ai = arm_ridge(th, r, a.a_deg * DEG, M.arm_start * a.start, M.arm_sigma, tanp)
                 arm_sum += ai * a.amp
-                let ui = arm_ridge(th, r, a.a_deg * DEG - D.offset, M.arm_start * a.start, M.arm_sigma * 0.37, tanp) * a.amp
+                let ui = arm_ridge_open(th, r, a.a_deg * DEG - D.offset, M.arm_start * a.start, M.arm_sigma * 0.37, tanp) * a.amp
                 dust_sum += ui
             }
             let arms = arm_sum * arm_gate
@@ -179,9 +205,9 @@ pub fn bake_galaxy(rec: GalaxyRecord, size: u32) -> BakedTextures {
             let disc = std.f64.exp(-r / B.disc[0]) * B.disc[1] + std.f64.exp(-r / B.disc[2]) * B.disc[3]
             let disc_edge = 1.0 - smoothstep(B.edge[0], B.edge[1], r)
             let mott = 0.80 + 0.40 * fbm3(px * (0.55 * pscale) + 3.1, py * (0.55 * pscale) + 9.2)
-            let mut_er = C.old[0] * (B.bulge_emit * bulge + B.core_emit * core)
-            let mut_eg = C.old[1] * (B.bulge_emit * bulge + B.core_emit * core)
-            let mut_eb = C.old[2] * (B.bulge_emit * bulge + B.core_emit * core)
+            let mut_er = C.old[0] * (B.bulge_emit * BULGE_EMIT_GAIN * bulge + B.core_emit * CORE_EMIT_GAIN * core)
+            let mut_eg = C.old[1] * (B.bulge_emit * BULGE_EMIT_GAIN * bulge + B.core_emit * CORE_EMIT_GAIN * core)
+            let mut_eb = C.old[2] * (B.bulge_emit * BULGE_EMIT_GAIN * bulge + B.core_emit * CORE_EMIT_GAIN * core)
             let de = B.disc_emit * disc * mott * lops
             mut_er += C.old[0] * de
             mut_eg += C.old[1] * de
@@ -211,7 +237,7 @@ pub fn bake_galaxy(rec: GalaxyRecord, size: u32) -> BakedTextures {
                     mut_bar_on = true
                     mut_bar_shape = bar_shape
                     mut_bar_strength = bar.strength
-                    let bar_emit_val = match B.bar_emit { .Some(v) => v, .None => 0.60 } * bar.strength
+                    let bar_emit_val = match B.bar_emit { .Some(v) => v, .None => 0.60 } * bar.strength * BAR_EMIT_GAIN
                     mut_er += C.old[0] * bar_emit_val * bar_shape
                     mut_eg += C.old[1] * bar_emit_val * bar_shape
                     mut_eb += C.old[2] * bar_emit_val * bar_shape
@@ -219,7 +245,7 @@ pub fn bake_galaxy(rec: GalaxyRecord, size: u32) -> BakedTextures {
                 .None => ()
             }
             let arm_gate_s = smoothstep(M.arm_start * 0.6, M.arm_start * 1.8, r)
-            let arm_e = arm_light * (0.55 + 0.45 * arm_gate_s) * B.arm_emit
+            let arm_e = arm_light * (0.55 + 0.45 * arm_gate_s) * B.arm_emit * ARM_EMIT_GAIN
             mut_er += C.arm[0] * arm_e
             mut_eg += C.arm[1] * arm_e
             mut_eb += C.arm[2] * arm_e
@@ -234,7 +260,7 @@ pub fn bake_galaxy(rec: GalaxyRecord, size: u32) -> BakedTextures {
             mut_eg *= de2
             mut_eb *= de2
             // dust optical depth
-            let d_arm = dust_sum * arm_gate
+            let d_arm = dust_sum * arm_gate * smoothstep(M.arm_start * 0.55, M.arm_start * 1.05, r)
             let dpn = fbm3(csx * 5.0 + lr * 2.6, csy * 5.0 + 4.1)
             let dp2 = fbm3(csx * 9.0 + lr * 3.4, csy * 9.0 + 1.7)
             let d_patch = smoothstep(0.40, 0.72, dpn) * (0.55 + 0.55 * dp2)
@@ -261,9 +287,9 @@ pub fn bake_galaxy(rec: GalaxyRecord, size: u32) -> BakedTextures {
             let tg = std.f64.exp(-mut_tau * C.dust[1])
             let tb = std.f64.exp(-mut_tau * C.dust[2])
             // emission * transmittance, exposure + ACES fit, plus background
-            let er = aces_tonemap(mut_er * tr * glow * exposure)
-            let eg = aces_tonemap(mut_eg * tg * glow * exposure)
-            let eb = aces_tonemap(mut_eb * tb * glow * exposure)
+            let er = aces_tonemap(mut_er * tr * glow * exposure * EMIT_GAIN)
+            let eg = aces_tonemap(mut_eg * tg * glow * exposure * EMIT_GAIN)
+            let eb = aces_tonemap(mut_eb * tb * glow * exposure * EMIT_GAIN)
             emit_pixel(mut mut_em, [er, eg, eb], bg)
             let ext = 1.0 - (tr + tg + tb) / 3.0
             veil_pixel(mut mut_ve, ext, veil_strength)
@@ -327,10 +353,10 @@ pub fn bake_milky(model: MilkyModel, size: u32) -> BakedTextures {
             let disc = std.f64.exp(-r / 2.6) * 0.46 + std.f64.exp(-r / 6.2) * 0.12
             let disc_edge = 1.0 - smoothstep(12.5, 17.5, r)
             let mott = 0.80 + 0.40 * fbm3(px * 0.55 + 3.1, py * 0.55 + 9.2)
-            let mut_er = c.old[0] * (bk.bulge_emit * bulge + bk.core_emit * core)
-            let mut_eg = c.old[1] * (bk.bulge_emit * bulge + bk.core_emit * core)
-            let mut_eb = c.old[2] * (bk.bulge_emit * bulge + bk.core_emit * core)
-            let be = match bk.bar_emit { .Some(v) => v, .None => 0.42 }
+            let mut_er = c.old[0] * (bk.bulge_emit * BULGE_EMIT_GAIN * bulge + bk.core_emit * CORE_EMIT_GAIN * core)
+            let mut_eg = c.old[1] * (bk.bulge_emit * BULGE_EMIT_GAIN * bulge + bk.core_emit * CORE_EMIT_GAIN * core)
+            let mut_eb = c.old[2] * (bk.bulge_emit * BULGE_EMIT_GAIN * bulge + bk.core_emit * CORE_EMIT_GAIN * core)
+            let be = match bk.bar_emit { .Some(v) => v, .None => 0.42 } * BAR_EMIT_GAIN
             mut_er += L.c_bar[0] * be * bar
             mut_eg += L.c_bar[1] * be * bar
             mut_eb += L.c_bar[2] * be * bar
@@ -338,7 +364,7 @@ pub fn bake_milky(model: MilkyModel, size: u32) -> BakedTextures {
             mut_er += c.old[0] * dve
             mut_eg += c.old[1] * dve
             mut_eb += c.old[2] * dve
-            let ae = arm_light * (0.60 + 0.40 * smoothstep(3.0, 8.0, r)) * bk.arm_emit
+            let ae = arm_light * (0.60 + 0.40 * smoothstep(3.0, 8.0, r)) * bk.arm_emit * ARM_EMIT_GAIN
             mut_er += c.arm[0] * ae
             mut_eg += c.arm[1] * ae
             mut_eb += c.arm[2] * ae
@@ -353,11 +379,11 @@ pub fn bake_milky(model: MilkyModel, size: u32) -> BakedTextures {
             mut_eg *= de2
             mut_eb *= de2
             let d_off = 0.14
-            let du1 = arm_ridge(th, r, 0.47124 - d_off, 5.00, 0.075, tanp)
-            let du2 = arm_ridge(th, r, 0.47124 + PI - d_off, 4.60, 0.075, tanp)
-            let du3 = arm_ridge(th, r, 2.0420 - d_off, 5.60, 0.095, tanp) * 0.45
-            let du4 = arm_ridge(th, r, 5.1836 - d_off, 5.40, 0.095, tanp) * 0.45
-            let mut_darm = (du1 + du2 + du3 + du4) * arm_gate
+            let du1 = arm_ridge_open(th, r, 0.47124 - d_off, 5.00, 0.075, tanp)
+            let du2 = arm_ridge_open(th, r, 0.47124 + PI - d_off, 4.60, 0.075, tanp)
+            let du3 = arm_ridge_open(th, r, 2.0420 - d_off, 5.60, 0.095, tanp) * 0.45
+            let du4 = arm_ridge_open(th, r, 5.1836 - d_off, 5.40, 0.095, tanp) * 0.45
+            let mut_darm = (du1 + du2 + du3 + du4) * arm_gate * smoothstep(2.6, 5.2, r)
             let dpn = fbm3(csx * 5.0 + lr * 2.6, csy * 5.0 + 4.1)
             let dp2 = fbm3(csx * 9.0 + lr * 3.4, csy * 9.0 + 1.7)
             let d_patch = smoothstep(0.40, 0.72, dpn) * (0.55 + 0.55 * dp2)
@@ -373,9 +399,9 @@ pub fn bake_milky(model: MilkyModel, size: u32) -> BakedTextures {
             let tr = std.f64.exp(-mut_tau * c.dust[0])
             let tg = std.f64.exp(-mut_tau * c.dust[1])
             let tb = std.f64.exp(-mut_tau * c.dust[2])
-            let er = aces_tonemap(mut_er * tr * L.glow * L.exposure)
-            let eg = aces_tonemap(mut_eg * tg * L.glow * L.exposure)
-            let eb = aces_tonemap(mut_eb * tb * L.glow * L.exposure)
+            let er = aces_tonemap(mut_er * tr * L.glow * L.exposure * EMIT_GAIN)
+            let eg = aces_tonemap(mut_eg * tg * L.glow * L.exposure * EMIT_GAIN)
+            let eb = aces_tonemap(mut_eb * tb * L.glow * L.exposure * EMIT_GAIN)
             emit_pixel(mut mut_em, [er, eg, eb], bg)
             let ext = 1.0 - (tr + tg + tb) / 3.0
             veil_pixel(mut mut_ve, ext, L.veil)
