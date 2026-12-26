@@ -22,7 +22,8 @@ pub struct GroundMeshPart {
 }
 
 /// Ground-pass GPU state: context/target/binding, base textures and meshes,
-/// palette gradient textures, OSM/horizon mesh caches, counts and timings.
+/// palette gradient textures, OSM/horizon mesh caches, directional shadow map
+/// state, counts and timings.
 pub struct GroundGpu {
     pub ctx: Option<gpu3d.GpuContext>
     pub target: Option<gpu3d.RenderTarget>
@@ -40,6 +41,19 @@ pub struct GroundGpu {
     pub ridge_near_mesh: Option<gpu3d.Mesh>
     pub trees_mesh: Option<gpu3d.Mesh>
     pub blocks_mesh: Option<gpu3d.Mesh>
+    /// Directional shadow map (Wave 6b.2) when the last pump had shadows on.
+    pub shadow_map: Option<gpu3d.ShadowMap>
+    /// True when `shadow_map` holds a completed depth pass for the stored keys.
+    pub shadow_valid: bool
+    /// True when the last rendered frame enabled sun shadows.
+    pub shadow_enabled: bool
+    pub shadow_sun_alt: f64
+    pub shadow_sun_az: f64
+    pub shadow_terrain: bool
+    pub shadow_osm: bool
+    pub shadow_osm_rev: u64
+    /// GPU time (ms) of the last shadow depth pass.
+    pub shadow_gpu_ms: f64
     pub grad_valid: bool
     pub grad_sun: f64
     pub grad_cov: f64
@@ -108,6 +122,15 @@ pub fn ground_gpu_new() -> GroundGpu {
         ridge_near_mesh: .None,
         trees_mesh: .None,
         blocks_mesh: .None,
+        shadow_map: .None,
+        shadow_valid: false,
+        shadow_enabled: false,
+        shadow_sun_alt: 0.0,
+        shadow_sun_az: 0.0,
+        shadow_terrain: false,
+        shadow_osm: false,
+        shadow_osm_rev: 0u64,
+        shadow_gpu_ms: 0.0,
         grad_valid: false,
         grad_sun: 0.0,
         grad_cov: 0.0,
@@ -214,6 +237,13 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
             release_mesh(g.blocks_mesh, c)
             release_mesh(g.roads_mesh, c)
             release_mesh(g.horizon_mesh, c)
+            match g.shadow_map {
+                .Some(sm) => {
+                    let _ = try { sm.release(c)?; true } catch { _ => false }
+                }
+                .None => ()
+            }
+            g.shadow_map = .None
             g.ground_mesh = .None
             g.ridge_far_mesh = .None
             g.ridge_near_mesh = .None
@@ -246,6 +276,14 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     g.osm_built_rev = 0u64
     g.horizon_built = false
     g.horizon_built_rev = 0u64
+    g.shadow_valid = false
+    g.shadow_enabled = false
+    g.shadow_sun_alt = 0.0
+    g.shadow_sun_az = 0.0
+    g.shadow_terrain = false
+    g.shadow_osm = false
+    g.shadow_osm_rev = 0u64
+    g.shadow_gpu_ms = 0.0
     g.osm_meshes = Vec.new<GroundMeshPart>()
     g.building_count = 0u64
     g.wall_tris = 0u64
@@ -289,7 +327,7 @@ priv fn ensure_base(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> bool needs { gpu
         return true
     }
     let tt0 = std.perf.now_ns()
-    let gt = ground_texture()
+    let gt = ground_texture_soft()
     let ft = facade_texture()
     let wt = window_lights_texture()
     let t1 = upload_tex(ctx, gt, true, true)
@@ -471,6 +509,108 @@ priv fn ensure_horizon(
     true
 }
 
+/// Ensures the directional shadow map (Wave 6b.2) is up to date and bound to
+/// `rt`: creates a `ShadowMap` from the web shadow camera with the current
+/// `sun_dir` when missing or the Sun moved past `SHADOW_SUN_MOVE_DEG`; re-runs
+/// the depth-only pass when the casters changed (terrain trees/blocks and/or
+/// OSM buildings, keyed by layer + `osm_rev`) or the map was just recreated.
+/// Casters: illustrative trees/blocks (when `terrain`), OSM building meshes
+/// (when `osm_on`). Ground/roads/ridges/horizon never cast. Returns false on a
+/// GPU failure.
+priv fn ensure_shadow(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    rt: gpu3d.RenderTarget,
+    sun_alt_deg: f64,
+    sun_az_deg: f64,
+    terrain: bool,
+    osm_on: bool,
+    osm_rev: u64
+) -> bool needs { gpu3d.GpuMetal } {
+    let sun_moved = !g.shadow_valid
+        || std.f64.abs(g.shadow_sun_alt - sun_alt_deg) > SHADOW_SUN_MOVE_DEG
+        || std.f64.abs(geom.shortest_arc(g.shadow_sun_az, sun_az_deg)) > SHADOW_SUN_MOVE_DEG
+    let casters_changed = !g.shadow_valid || g.shadow_terrain != terrain
+        || g.shadow_osm != osm_on || (osm_on && g.shadow_osm_rev != osm_rev)
+    if !sun_moved && !casters_changed {
+        match g.shadow_map {
+            .Some(sm) => {
+                let bound = try { rt.set_shadow(.Some(sm))?; true } catch { _ => false }
+                return bound
+            }
+            .None => return false
+        }
+    }
+    if sun_moved || g.shadow_map is .None {
+        match g.shadow_map {
+            .Some(old) => {
+                let _ = try { old.release(ctx)?; true } catch { _ => false }
+                g.shadow_map = .None
+            }
+            .None => ()
+        }
+        let cfg = shadow_config(sun_dir_world(sun_alt_deg, sun_az_deg))
+        let made: Option<gpu3d.ShadowMap> = try { .Some(ctx.shadow_map(cfg)?) } catch { _ => .None }
+        match made {
+            .Some(sm) => g.shadow_map = .Some(sm),
+            .None => {
+                g.shadow_valid = false
+                return false
+            }
+        }
+    }
+    let sm = match g.shadow_map {
+        .Some(s) => s,
+        .None => return false
+    }
+    let ok = try {
+        sm.begin(ctx)?
+        if terrain {
+            match g.trees_mesh {
+                .Some(m) => {
+                    let o = gpu3d.MeshOpts.default()
+                    o.cast_shadow = true
+                    o.cull_back = false
+                    sm.draw_mesh(ctx, m, o)?
+                }
+                .None => ()
+            }
+            match g.blocks_mesh {
+                .Some(m) => {
+                    let o = gpu3d.MeshOpts.default()
+                    o.cast_shadow = true
+                    o.cull_back = false
+                    sm.draw_mesh(ctx, m, o)?
+                }
+                .None => ()
+            }
+        }
+        if osm_on {
+            for part in g.osm_meshes.view_of() {
+                let o = gpu3d.MeshOpts.default()
+                o.cast_shadow = true
+                o.cull_back = false
+                sm.draw_mesh(ctx, part.mesh, o)?
+            }
+        }
+        sm.end(ctx)?
+        rt.set_shadow(.Some(sm))?
+        true
+    } catch { _ => false }
+    if !ok {
+        g.shadow_valid = false
+        return false
+    }
+    g.shadow_valid = true
+    g.shadow_sun_alt = sun_alt_deg
+    g.shadow_sun_az = sun_az_deg
+    g.shadow_terrain = terrain
+    g.shadow_osm = osm_on
+    g.shadow_osm_rev = osm_rev
+    g.shadow_gpu_ms = sm.gpu_ms_last(ctx)
+    true
+}
+
 /// Pumps the ground pass for the current frame. Returns false when nothing
 /// changed (same dirty key: 0 GPU work) or on failure; true when the target
 /// was re-rendered and the caller must invalidate the pkg/ui scene.
@@ -605,22 +745,51 @@ pub fn ground_pump(
     let ground_amb: [f32; 3] = [1.0, 1.0, 1.0]
     let zero: [f32; 3] = [0.0, 0.0, 0.0]
 
+    // Wave 6b.2: sun shadows while the rendered Sun is above the horizon
+    // (daylight on, alt > 0.5°); dusk/night stay on the unlit ground path with
+    // no shadow pass and no bound shadow map.
+    let shadows_on = shadow_active(sun_alt_deg, daylight)
+    g.shadow_enabled = shadows_on
+    if shadows_on {
+        if !ensure_shadow(mut g, ctx, rt, sun_alt_deg, sun_az_deg, terrain, osm_on, osm_rev) {
+            g.failed = true
+            g.image_ready = false
+            return false
+        }
+    } else {
+        let _ = try { rt.set_shadow(.None)?; true } catch { _ => false }
+    }
+
     let w0 = std.perf.now_ns()
     let tris = 0u64
     let ok = try {
         rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
-        // 1. Ground disc: unlit textured mesh tinted to the ground palette.
+        // 1. Ground disc: unlit palette tint at night/dusk; while shadows are
+        // on it is lit by the three-light rig (palette tint ÷ horizontal light)
+        // and receives the shadow map, with a subtle pre-light horizon blend
+        // toward a darker sage so the far ground meets the dark ridge softly.
         match g.ground_mesh {
             .Some(m) => match g.ground_tex {
                 .Some(tex) => {
                     let o = gpu3d.MeshOpts.default()
                     o.albedo = .Some(tex)
-                    o.tint = light.ground_tint
-                    o.sun_dir = sun_dir
-                    o.sun_color = zero
-                    o.ambient = ground_amb
                     o.cull_back = false
                     o.depth_test = true
+                    if shadows_on {
+                        o.tint = light.ground_tint_lit
+                        o.sun_dir = sun_dir
+                        o.sun_color = light.sun_color
+                        o.ambient = light.ambient
+                        o.hemi = .Some(hemi)
+                        o.fog = .Some(gpu3d.Fog.new_pre_light(light.ground_fog_colour, GROUND_FOG_NEAR_M.to_f32(), GROUND_FOG_FAR_M.to_f32()))
+                        o.receive_shadow = true
+                    } else {
+                        o.tint = light.ground_tint
+                        o.sun_dir = sun_dir
+                        o.sun_color = zero
+                        o.ambient = ground_amb
+                        o.receive_shadow = false
+                    }
                     rt.draw_mesh(m, cam, o)?
                     tris += g.ground_tris
                 }

@@ -213,3 +213,35 @@ decode+bake 221.1 ms, upload 50.8 ms, build 272.0 ms; solar frames wall
 0.6–1.1 ms, GPU 0.3–0.4 ms, 951–1612 fps. `SKY_ART_BENCH=1`: 8-azimuth sweep
 median 18.0 ms total / 0.5 ms GPU, max 20 plates / 623 quads, decoded 53 /
 evicted 29. All within their gates (unchanged by 6b.1; ground path only).
+
+## Wave 6b.2 — shadow pass + ground polish (re-measured 2026-12-26, release build)
+
+Same command and fixture as Wave 6b (`SKY_GROUND_BENCH=1
+SKY_DATA_FIXTURES=tests/fixtures/phase3 SKY_LAYERS=osm,horizon
+SKY_STORE_DIR=$(mktemp -d) /tmp/skyapp`); gpu3d v0.6.0, fixture now 7 buildings
+/ 3010 tris, daytime runs the directional shadow pass (2048² Depth32Float,
+514 caster tris: 364 trees + 72 blocks + 78 buildings) once on the first frame
+and then caches it (the bench only perturbs camera yaw). Three runs:
+
+| Measurement | Run 1 | Run 2 | Run 3 |
+| --- | ---: | ---: | ---: |
+| First frame total | 62.4 ms | 29.8 ms | 29.1 ms |
+| — texture gen+upload (`tex_ms`) | 17.5 | 10.2 | 10.3 |
+| — geometry build+upload (`build_ms`) | 17.6 | 10.3 | 10.4 |
+| — draw wall (`begin_frame`→`end_frame`) / GPU | 2.4 / 0.5 | 1.7 / 0.6 | 1.6 / 0.5 |
+| — shadow depth pass GPU (`shadow_pass_ms`, once) | 0.2 | 0.2 | 0.2 |
+| Day steady (30 frames, 3010 tris): ground wall / GPU | 1.0 / 0.3 ms | 0.8 / 0.3 ms | 0.7 / 0.3 ms |
+| Day steady: upper-sky CPU `build_sky_frame` | 0.9 | 0.6 | 0.6 |
+| Day steady: combined frame / fps | 1.8 ms / 555 | 1.4 ms / 716 | 1.3 ms / 775 |
+| Night steady (shadow off): ground wall / GPU | 0.7 / 0.2 ms | 0.7 / 0.2 ms | 0.3 / 0.1 ms |
+| Night steady: upper-sky CPU | 0.9 | 0.6 | 0.5 |
+| Night steady: combined frame / fps | 1.6 ms / 619 | 1.3 ms / 773 | 0.8 ms / 1203 |
+
+Gate: 60 fps (16 ms) — combined **1.3–1.8 ms day (~555–775 fps)** and
+**0.8–1.6 ms night (~620–1200 fps)**, ~9–12× under budget. The shadow pass
+costs 0.2 ms GPU once per Sun/caster change; day steady wall (0.7–1.0 ms vs
+0.8 in 6b.1) includes the 9-tap PCF sampling in the ground fragment shader and
+stays inside the same band. First frame is 29–62 ms once per session (run 1
+shows a cold-CPU outlier; 29–30 ms typical). gpu3d's own release bench
+(1280×880 points/mesh scenes, no shadow bound) is unchanged: `gate: PASS`
+(`plasma/gpu3d/BENCH.md`).

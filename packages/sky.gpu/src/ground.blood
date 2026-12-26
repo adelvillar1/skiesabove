@@ -52,10 +52,50 @@ pub const ROOF_UV: f32 = 0.001
 /// average `GroundSpec.ground_rgb` on screen, so the ground follows the same
 /// palette as the legacy micro3d fill at day, dusk and night.
 pub const GROUND_TEX_MEAN_LINEAR: [f64; 3] = [0.02515, 0.026633, 0.019693]
-/// Ground tint headroom: the web noise has ±50% linear peaks, so the mean is
-/// set to 93% of the palette (tint × 0.86) to keep the brightest patches under
-/// 255 (legacy flat fill had no peaks).
-pub const GROUND_TINT_GAIN: f64 = 0.86
+/// Ground tint headroom: the web noise has ±50% linear peaks (no mipmaps in
+/// gpu3d, so distant minification aliases those peaks as bright horizontal
+/// bands). The mean is set to `GROUND_TINT_GAIN` of the palette
+/// (measured capture mean ≈ palette × 0.90) and the uploaded texture's linear
+/// contrast is softened by `GROUND_TEX_CONTRAST` around its mean
+/// (`ground_texture_soft`) so near-horizon rows do not blow out.
+pub const GROUND_TINT_GAIN: f64 = 0.83
+/// Linear-contrast multiplier of the uploaded ground texture around its
+/// measured linear mean (1.0 = raw web texture; 0.62 tames the ±50% blotch).
+pub const GROUND_TEX_CONTRAST: f64 = 0.62
+/// Subtle horizon blend on the ground disc (pre-light fog toward a slightly
+/// darker sage in texture-albedo space): near, far in metres and the target
+/// darkening factor at/beyond far. Keeps the bright ground from jumping to
+/// the dark ridge base at the horizon (review-approved soft gradient).
+pub const GROUND_FOG_NEAR_M: f64 = 140.0
+pub const GROUND_FOG_FAR_M: f64 = 800.0
+pub const GROUND_HORIZON_DARKEN: f64 = 0.80
+/// Night road ribbon floor: the legacy road display factor is
+/// `ROAD_NIGHT_FACTOR + (1 - ROAD_NIGHT_FACTOR) * day_amt * dim`
+/// (web 0.12; lifted to 0.17 so the ribbon reads against the night ground).
+pub const ROAD_NIGHT_FACTOR: f64 = 0.17
+/// Shadows are enabled only while the rendered Sun is above this altitude
+/// (degrees) with DAYLIGHT on; at/below it the sun contribution is grazing or
+/// zero and the ground pass renders exactly as before (dusk/night unchanged).
+pub const SHADOW_MIN_SUN_ALT_DEG: f64 = 0.5
+/// Web shadow camera (`viewer.ts`): orthographic ±450 m around the observer,
+/// eye 1000 m toward the Sun (the web directional light position), near 1,
+/// far 1600, 2048² map, bias −0.0004, normal bias 0.06.
+pub const SHADOW_HALF_EXTENT_M: f64 = 450.0
+pub const SHADOW_NEAR_M: f64 = 1.0
+pub const SHADOW_FAR_M: f64 = 1600.0
+pub const SHADOW_LIGHT_DIST_M: f64 = 1000.0
+pub const SHADOW_MAP_SIZE: u64 = 2048
+pub const SHADOW_BIAS: f32 = -0.0004
+pub const SHADOW_NORMAL_BIAS: f32 = 0.06
+/// Slope-scaled bias (gpu3d v0.6.0 `ShadowConfig.slope_bias`): ~1.2 shadow
+/// texels per unit slope for the 2048² map over ±450 m (0.44 m texel / 1599 m
+/// depth range = 0.000275, with margin). Removes self-shadow banding on the
+/// grazing south facades (ndl 0.315 at 13:00) while flat ground adds only a
+/// small pull; web `bias -0.0004` alone left diagonal acne stripes there.
+pub const SHADOW_SLOPE_BIAS: f32 = 0.00035
+/// Shadow pass is re-rendered when the Sun direction moved past this (web
+/// `shadowMap.needsUpdate` threshold 0.02°).
+pub const SHADOW_SUN_MOVE_DEG: f64 = 0.02
 /// Sun gain: linear multiplier for the web `dirLight` (#fff4e0, intensity 2.4
 /// · (1 − cov·0.94) · clamp(dayAmt·1.6, 0, 1)). Three.js MeshStandardMaterial
 /// divides diffuse by π (2.4/π ≈ 0.764); this LDR sRGB8 pass has no ACES
@@ -258,6 +298,38 @@ pub fn ground_texture() -> TexRgba {
     TexRgba { w: w, h: h, rgba: rgba }
 }
 
+/// Ground texture uploaded by the ground pass: `ground_texture()` with its
+/// linear-light contrast compressed around the measured linear mean
+/// `GROUND_TEX_MEAN_LINEAR` by `GROUND_TEX_CONTRAST`
+/// (`l' = mean + (l - mean) * k`, clamped), then re-encoded as sRGB bytes.
+/// gpu3d has no mipmaps, so the web texture's ±50% linear noise peaks alias
+/// into bright horizontal bands at grazing distance; softening the contrast at
+/// upload tames the blotch while keeping the linear mean (and so the palette
+/// tint calibration) unchanged.
+pub fn ground_texture_soft() -> TexRgba {
+    let raw = ground_texture()
+    let w = raw.w
+    let h = raw.h
+    let rgba = Vec.with_capacity<u8>(w * h * 4u64)
+    let n = w * h
+    let i = 0u64
+    while i < n {
+        let at = i * 4u64
+        let r = srgb_to_linear(raw.rgba[at].to_f64() / 255.0)
+        let g = srgb_to_linear(raw.rgba[at + 1u64].to_f64() / 255.0)
+        let b = srgb_to_linear(raw.rgba[at + 2u64].to_f64() / 255.0)
+        let lr = GROUND_TEX_MEAN_LINEAR[0] + (r - GROUND_TEX_MEAN_LINEAR[0]) * GROUND_TEX_CONTRAST
+        let lg = GROUND_TEX_MEAN_LINEAR[1] + (g - GROUND_TEX_MEAN_LINEAR[1]) * GROUND_TEX_CONTRAST
+        let lb = GROUND_TEX_MEAN_LINEAR[2] + (b - GROUND_TEX_MEAN_LINEAR[2]) * GROUND_TEX_CONTRAST
+        rgba.push(byte_from_unit(linear_to_srgb(clamp(lr, 0.0, 1.0))))
+        rgba.push(byte_from_unit(linear_to_srgb(clamp(lg, 0.0, 1.0))))
+        rgba.push(byte_from_unit(linear_to_srgb(clamp(lb, 0.0, 1.0))))
+        rgba.push(255u8)
+        i += 1u64
+    }
+    TexRgba { w: w, h: h, rgba: rgba }
+}
+
 priv fn fill_rect_rgba(
     mut buf: Vec<u8>,
     w: u64,
@@ -425,6 +497,15 @@ pub struct GroundLight {
     pub fog_colour: [f32; 3]
     pub fog_colour_display: sky.scene.Rgb
     pub ground_tint: [f32; 3]
+    /// Ground tint for the lit (shadow-receiving) disc: `ground_tint` divided
+    /// by the horizontal rig light `H0 = ambient + sun_color*sin(alt) +
+    /// hemi_sky`, so a sunlit +Y ground still averages the palette while a
+    /// shadowed pixel falls to `(ambient + hemi_sky) / H0` of it.
+    pub ground_tint_lit: [f32; 3]
+    /// Pre-light fog colour for the ground disc in texture-albedo space:
+    /// `GROUND_TEX_MEAN_LINEAR * GROUND_HORIZON_DARKEN` (after tint/light the
+    /// far ground reads `palette × GROUND_HORIZON_DARKEN`).
+    pub ground_fog_colour: [f32; 3]
     pub road_tint: [f32; 3]
     pub emissive_strength: f32
     pub lit: f64
@@ -444,7 +525,7 @@ pub fn ground_lighting(render_sun_alt_deg: f64, coverage: f64) -> GroundLight {
     let gnd_c = hex_linear("#3a3a30")
     let hemi_k = HEMI_GAIN * spec.day_amt * spec.dim
     let gl = display_linear(spec.ground_rgb)
-    let k = 0.12 + 0.88 * spec.day_amt * spec.dim
+    let k = ROAD_NIGHT_FACTOR + (1.0 - ROAD_NIGHT_FACTOR) * spec.day_amt * spec.dim
     let lit = clamp((1.0 - spec.day_amt) * 1.5, 0.0, 1.0)
     // Horizontal light on the rig (up-facing normal +Y): ambient + sun·sin(alt)
     // + hemi sky. Road ribbons are level, so dividing the legacy road display
@@ -454,6 +535,13 @@ pub fn ground_lighting(render_sun_alt_deg: f64, coverage: f64) -> GroundLight {
     let road_tint_r = srgb_to_linear(road_disp[0]) / std.f64.max(amb_c[0] * amb_k + warm[0] * sun_k * up_sin + sky_c[0] * hemi_k, 1.0e-3)
     let road_tint_g = srgb_to_linear(road_disp[1]) / std.f64.max(amb_c[1] * amb_k + warm[1] * sun_k * up_sin + sky_c[1] * hemi_k, 1.0e-3)
     let road_tint_b = srgb_to_linear(road_disp[2]) / std.f64.max(amb_c[2] * amb_k + warm[2] * sun_k * up_sin + sky_c[2] * hemi_k, 1.0e-3)
+    // Horizontal rig light per channel (the ground disc's +Y normal sees it).
+    let h0_r = std.f64.max(amb_c[0] * amb_k + warm[0] * sun_k * up_sin + sky_c[0] * hemi_k, 1.0e-4)
+    let h0_g = std.f64.max(amb_c[1] * amb_k + warm[1] * sun_k * up_sin + sky_c[1] * hemi_k, 1.0e-4)
+    let h0_b = std.f64.max(amb_c[2] * amb_k + warm[2] * sun_k * up_sin + sky_c[2] * hemi_k, 1.0e-4)
+    let gt_r = gl[0] / GROUND_TEX_MEAN_LINEAR[0] * GROUND_TINT_GAIN
+    let gt_g = gl[1] / GROUND_TEX_MEAN_LINEAR[1] * GROUND_TINT_GAIN
+    let gt_b = gl[2] / GROUND_TEX_MEAN_LINEAR[2] * GROUND_TINT_GAIN
     GroundLight {
         day_amt: spec.day_amt,
         dim: spec.dim,
@@ -463,10 +551,12 @@ pub fn ground_lighting(render_sun_alt_deg: f64, coverage: f64) -> GroundLight {
         hemi_ground: [(gnd_c[0] * hemi_k).to_f32(), (gnd_c[1] * hemi_k).to_f32(), (gnd_c[2] * hemi_k).to_f32()],
         fog_colour: [hz[0].to_f32(), hz[1].to_f32(), hz[2].to_f32()],
         fog_colour_display: spec.horizon_rgb,
-        ground_tint: [
-            (gl[0] / GROUND_TEX_MEAN_LINEAR[0] * GROUND_TINT_GAIN).to_f32(),
-            (gl[1] / GROUND_TEX_MEAN_LINEAR[1] * GROUND_TINT_GAIN).to_f32(),
-            (gl[2] / GROUND_TEX_MEAN_LINEAR[2] * GROUND_TINT_GAIN).to_f32()
+        ground_tint: [gt_r.to_f32(), gt_g.to_f32(), gt_b.to_f32()],
+        ground_tint_lit: [(gt_r / h0_r).to_f32(), (gt_g / h0_g).to_f32(), (gt_b / h0_b).to_f32()],
+        ground_fog_colour: [
+            (GROUND_TEX_MEAN_LINEAR[0] * GROUND_HORIZON_DARKEN).to_f32(),
+            (GROUND_TEX_MEAN_LINEAR[1] * GROUND_HORIZON_DARKEN).to_f32(),
+            (GROUND_TEX_MEAN_LINEAR[2] * GROUND_HORIZON_DARKEN).to_f32()
         ],
         road_tint: [road_tint_r.to_f32(), road_tint_g.to_f32(), road_tint_b.to_f32()],
         emissive_strength: (lit * 0.55).to_f32(),
@@ -492,9 +582,11 @@ fn hex3(hex: str) -> [f32; 3] {
     [c[0].to_f32(), c[1].to_f32(), c[2].to_f32()]
 }
 
-/// Foliage `0x4d6140` and block `0x3d444d` linear RGB (web `buildStructures`).
+/// Foliage `0x4d6140` and block `0x4c5560` linear RGB (web `buildStructures`;
+/// the block tone is lifted from the web `0x3d444d` so the dark block
+/// silhouette separates from the dark navy near ridge in the day capture).
 pub fn foliage_linear() -> [f32; 3] { hex3("#4d6140") }
-pub fn block_linear() -> [f32; 3] { hex3("#3d444d") }
+pub fn block_linear() -> [f32; 3] { hex3("#4c5560") }
 
 // ---------------------------------------------------------------- camera / sun
 
@@ -519,6 +611,37 @@ pub fn camera_for_view(view: sky.scene.View) -> gpu3d.Camera {
 pub fn sun_dir_world(alt_deg: f64, az_deg: f64) -> geom.Vec3 {
     let v = sky.scene.dir_from_alt_az(alt_deg, az_deg)
     geom.Vec3.new(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+}
+
+/// True when the ground pass should cast sun shadows: DAYLIGHT is on and the
+/// rendered Sun sits above `SHADOW_MIN_SUN_ALT_DEG` (0.5°). Below that the sun
+/// term is zero or grazing, so dusk/night render no shadow pass and keep the
+/// unlit ground path (web parity: near-zero dirLight intensity).
+pub fn shadow_active(sun_alt_deg: f64, daylight: bool) -> bool {
+    daylight && sun_alt_deg > SHADOW_MIN_SUN_ALT_DEG
+}
+
+/// Builds the web's directional shadow camera (`src/viewer.ts`): orthographic
+/// ±450 m around the observer (eye = `sun_dir * 1000` m toward the Sun,
+/// looking at the observer), near 1, far 1600, 2048² map, bias −0.0004,
+/// normal bias 0.06. `sun_dir` points toward the Sun.
+pub fn shadow_config(sun_dir: geom.Vec3) -> gpu3d.ShadowConfig {
+    let eye = sun_dir.scale(SHADOW_LIGHT_DIST_M)
+    let up = if std.f64.abs(sun_dir.y) > 0.99 {
+        geom.Vec3.new(0.0, 0.0, -1.0)
+    } else {
+        geom.Vec3.new(0.0, 1.0, 0.0)
+    }
+    let view = geom.Mat4.look_at(eye, geom.Vec3.new(0.0, 0.0, 0.0), up)
+    let half = SHADOW_HALF_EXTENT_M.to_f32()
+    let proj = gpu3d.ortho_projection(half, half, SHADOW_NEAR_M.to_f32(), SHADOW_FAR_M.to_f32())
+    gpu3d.ShadowConfig {
+        light_view_proj: geom.Mat4.mul(proj, view),
+        map_size: SHADOW_MAP_SIZE,
+        bias: SHADOW_BIAS,
+        normal_bias: SHADOW_NORMAL_BIAS,
+        slope_bias: SHADOW_SLOPE_BIAS
+    }
 }
 
 // ---------------------------------------------------------------- geometry

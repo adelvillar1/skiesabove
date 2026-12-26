@@ -906,3 +906,32 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   PNGs regenerated honestly; new hashes in every NOTES; tests 159/159,
   selftest 92/92, QA 50/50 + 16/16 + 18/18 + 18/18 + 60/60 + 54/54 + 34/34 +
   24/24, matrix 6/6 byte-identical (`report.json` unchanged).
+
+### Wave 6b.2 — directional sun shadows + ground polish
+
+- `sky.gpu` v0.5.0 on gpu3d **v0.6.0** (submodule pin tag `v0.6.0`):
+  `ground_pump` runs `ensure_shadow` before the main frame while
+  `shadow_active(sun_alt, daylight)` (DAYLIGHT on and rendered Sun alt > 0.5°):
+  creates a `gpu3d.ShadowMap` from `shadow_config(sun_dir)` (web camera:
+  ortho ±450 m, eye 1000 m toward Sun, near 1, far 1600, 2048², bias −0.0004,
+  normal 0.06, slope_bias 0.00035), renders a depth-only pass for casters
+  (trees/blocks when terrain; OSM building meshes when osm_on; never
+  ground/roads/ridges/horizon), binds it to the ground target, and re-renders
+  only when the Sun moved > 0.02° or the caster set changed (cached; 0.2 ms
+  GPU). Night/dusk skip the pass and call `rt.set_shadow(.None)`. The ground
+  disc (lit path: tint ÷ horizontal light, `receive_shadow`, pre-light horizon
+  blend 140..800 m), roads, buildings, trees and blocks receive shadows; only
+  the sun term is scaled. `GroundGpu` exposes `shadow_map/shadow_valid/
+  shadow_enabled/shadow_sun_alt/shadow_sun_az/shadow_terrain/shadow_osm/
+  shadow_osm_rev/shadow_gpu_ms`; `SKY_GROUND_BENCH` prints `shadow_pass_ms` +
+  `shadow=on|off`.
+- Polish in the same pass: `ground_texture_soft()` uploaded (contrast ×0.62),
+  `GROUND_TINT_GAIN 0.83`, `ROAD_NIGHT_FACTOR 0.17`, block `#4c5560`; OSM
+  fixture adds near street building G (7 buildings / 56 wall / 14 roof tris,
+  78 OSM tris, frame 3010 tris; `overpass_chicago.json` `91375f19…`).
+- Evidence: `tests/fixtures/phase10/enhanced_shadows_osm.png` (09:00 CDT:
+  near building shadow 0.63× sunlit luminance, blue-grey, attached at base,
+  walls free of acne) + before → after probes in `phase10/NOTES.md`; every
+  committed PNG/matrix baseline/QA capture regenerated; tests **162/162**, selftest
+  92/92 twice without store, QA 50/16/18/18/60/54/34/24, matrix 6/6; bench
+  day steady 1.3–1.8 ms combined (555–775 fps), shadow pass 0.2 ms GPU once.

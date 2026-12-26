@@ -185,6 +185,25 @@ def overpass_body():
         },
         {
             "type": "way",
+            "id": 1001007,
+            "tags": {
+                "building": "house",
+                "height": "6.4",
+                "name": "Synthetic House G",
+            },
+            # Near street-front building 23-29 m north-east of the observer
+            # (11 x 6 m footprint, 6.4 m = two 3.2 m storeys tall, 3-4 bays
+            # wide): the fixture had no foreground caster, so the directional
+            # sun shadow (Wave 6b.2) landed only on the horizon rows behind the
+            # towers. Its morning shadow falls west across the visible
+            # foreground ground, its afternoon shadow east, giving the day
+            # ground pass a readable cast shadow for the shadow evidence
+            # capture. Size picked on the facade grid (BAY_M/FLOOR_M 3.2 m) so
+            # the window rows read as a proper two-storey building.
+            "geometry": closed_ring(41.878334, -87.629601, 0.0000270, 0.0000664),
+        },
+        {
+            "type": "way",
             "id": 2002001,
             "tags": {
                 "highway": "residential",

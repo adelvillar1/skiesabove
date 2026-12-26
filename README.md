@@ -1,4 +1,4 @@
-# Skies Above — Blood app (Wave 6b)
+# Skies Above — Blood app (Wave 6b.2)
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, with
 textured/lit ground, illustrative ridges and structures, OSM buildings with
@@ -12,7 +12,7 @@ as git submodules under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`)
 - `packages/sky.scene` — pure micro3d scene builders (stars, Milky Way band, lines, bodies, ground, horizon, OSM)
 - `packages/sky.data` — OSM/terrain/geocode clients, local clock (`tz`) lookups, cache, settings store, assets
 - `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting, top-right `GALAXIES`/`MILKY WAY`/`SOLAR SYSTEM` view entries
-- `packages/sky.gpu` — `gpu3d` scene builders and Wave 6b foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, and the Wave 6b ground pass (`ground.blood` pure ports of ground/facade/window-light textures, three-light rig lighting sun+ambient+hemisphere, ridge/trees/blocks/OSM/horizon geometry; `ground_gpu.blood` runtime on gpu3d v0.5.0 hemisphere ambient + pre-light fog + tint + repeat textures)
+- `packages/sky.gpu` — `gpu3d` scene builders and Wave 6b foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, and the Wave 6b ground pass (`ground.blood` pure ports of ground/facade/window-light textures, three-light rig lighting sun+ambient+hemisphere, ridge/trees/blocks/OSM/horizon geometry; `ground_gpu.blood` runtime on gpu3d v0.6.0 hemisphere ambient + pre-light fog + tint + repeat textures + directional sun shadows via a 2048² depth pass, 3×3 PCF, bias/normal/slope bias)
 - `packages/sky.views` — Wave 5a/5b modal view-card host: `ViewState`, 1098×828 GPU target presented through external texture slot 1, orbit/zoom/presets/tabs/labels/chrome, info panels
 - `packages/sky.app` — entry, runner loop, input, render pipeline, IP locate glue, view pump/QA hooks
 - `tests` — golden captures, fixtures, state/selftest tests
@@ -656,6 +656,45 @@ invented colours:
   (3 runs): combined frame 1.0–1.5 ms (~670–1000 fps), first frame 24–34 ms
   once; view/ART benches re-measured in `BENCH-VIEWS.md`.
 
+**Wave 6b.2 — directional shadows + ground polish DONE (2026-12-26):**
+
+- **gpu3d v0.6.0** (library-first, submodule pin tag `v0.6.0`): directional
+  shadow mapping — `ShadowConfig { light_view_proj, map_size, bias,
+  normal_bias, slope_bias }`, `GpuContext.shadow_map`, `ShadowMap.begin /
+  draw_mesh / end / gpu_ms_last / release`, `RenderTarget.set_shadow`,
+  `MeshOpts.cast_shadow / receive_shadow`, `ortho_projection`; depth-only
+  pass through an orthographic light view-projection, 3×3 manual PCF
+  (10 levels), bias + world normal offset + slope-scaled bias, sun term only,
+  outside frustum lit; 32/32 tests (new slope-bias grazing-plane acne probe),
+  release bench gate PASS, defaults leave v0.1–v0.5 output byte-identical.
+- **Ground-pass sun shadows**: web shadow camera (ortho ±450 m around the
+  observer, eye 1000 m toward the Sun, near 1, far 1600, 2048², bias −0.0004,
+  normal 0.06, `slope_bias 0.00035`); active only when DAYLIGHT is on and the
+  rendered Sun altitude > 0.5° (dusk/night no pass, no bound map); casters =
+  trees/blocks + OSM walls/roofs, receivers = ground/roads/buildings/trees/
+  blocks; re-rendered only when the Sun moves > 0.02° or casters change
+  (cached, 0.2 ms GPU). `slope_bias` removes grazing-wall self-shadow stripes
+  (vision crop: walls clean flat grey, no diagonal banding); shadow attached
+  at the near building's base. New evidence capture
+  `tests/fixtures/phase10/enhanced_shadows_osm.png` (09:00 CDT): near OSM
+  building shadow mean (114,141,136) vs sunlit (208,223,188) → **0.63×**
+  luminance, B/R 1.19 vs 0.91; 13:00 near-zenith keeps shadows behind the
+  buildings; night/dusk renders unchanged.
+- **Ground polish**: day ground `GROUND_TINT_GAIN 0.83` + `ground_texture_soft()`
+  (linear contrast ×0.62) + subtle pre-light horizon blend 140..800 m →
+  channel-≥235 pixels in near-horizon rows 12,009 → 728 (−94 %), foreground
+  mean palette ×0.90; `ROAD_NIGHT_FACTOR 0.17` → night road (3,3,3) →
+  (4,4.7,4.9); blocks `#3d444d → #4c5560` (visible block face (53,62,74) →
+  (67,78,92), +25 % luminance). Fixture gains near street building G (7
+  buildings / 56 walls / 14 roofs / 78 OSM tris; frame 3010 tris;
+  `overpass_chicago.json` `91375f19…`, generator `a22682f8…`).
+- All 40 committed PNGs + matrix baselines + QA captures regenerated honestly
+  (new hashes/sizes in every NOTES; `report.json` unchanged `fa9081d8…`);
+  tests **162/162**, selftest 92/92, QA 50/16/18/18/60/54/34/24, matrix 6/6;
+  bench `SKY_GROUND_BENCH=1` 3 runs: shadow pass 0.2 ms GPU (first frame),
+  day steady 0.7–1.0 ms wall / 0.3 GPU → 1.3–1.8 ms (555–775 fps), night
+  0.8–1.6 ms (619–1203 fps); fresh copy green; gpu3d v0.6.0 32/32 + bench PASS.
+
 ## QA / env hooks (all in `sky.app.main`)
 
 | Env | Purpose |
@@ -663,7 +702,7 @@ invented colours:
 | `SKY_QA=selftest` | headless HUD render + 92 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
 | `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, and Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*` verbs); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
 | `SKY_QA_MATRIX=1` | capture/compare the 6-frame golden matrix (`golden` thresholds + `report.json`); optional `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>` |
-| `SKY_GROUND_BENCH=1` | Wave 6b ground-pass bench: first-frame build + 30 steady day/night frames (wall/GPU ms, upper-sky CPU, combined fps) at 1280×880 (`BENCH-VIEWS.md`) |
+| `SKY_GROUND_BENCH=1` | Wave 6b ground-pass bench: first-frame build (incl. shadow depth pass `shadow_pass_ms`) + 30 steady day/night frames (wall/GPU ms, upper-sky CPU, combined fps, `shadow=on/off`) at 1280×880 (`BENCH-VIEWS.md`) |
 | `SKY_GROUND=legacy` | A/B switch: draw the old micro3d ground/ridge/horizon/OSM triangles instead of the gpu3d ground pass |
 | `SKY_ART_BENCH=1` | Wave 5c ART bench: first-frame lazy decode/upload, 30 cached frames, same-key no-op and 8-azimuth sweep (`BENCH-VIEWS.md`) |
 | `SKY_VIEW_BENCH=1` | Wave 5a/5b per-view bench (galaxy m31/m51/ngc1300, Milky Way 4 presets, Solar overview/Earth/comets + bake breakdown): build, median wall/GPU ms and fps at 1098×828 (`BENCH-VIEWS.md`) |
