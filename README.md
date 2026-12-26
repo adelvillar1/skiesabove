@@ -1,4 +1,4 @@
-# Skies Above — Blood app (Wave 6b.3)
+# Skies Above — Blood app (Wave 6b.4)
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, with
 textured/lit ground, illustrative ridges and structures, OSM buildings with
@@ -12,7 +12,7 @@ as git submodules under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`)
 - `packages/sky.scene` — pure micro3d scene builders (stars, Milky Way band, lines, bodies, ground, horizon, OSM)
 - `packages/sky.data` — OSM/terrain/geocode clients, local clock (`tz`) lookups, cache, settings store, assets
 - `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting, top-right `GALAXIES`/`MILKY WAY`/`SOLAR SYSTEM` view entries
-- `packages/sky.gpu` — `gpu3d` scene builders and Wave 6b foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, and the Wave 6b ground pass (`ground.blood` pure ports of ground/facade/window-light textures, literal web physical lighting rig — all light colours /π-scaled on CPU, horizon-driven hemisphere, linear ground/road material colours; ridge/trees/blocks/OSM/horizon geometry; `ground_gpu.blood` runtime on gpu3d v0.6.0 hemisphere ambient + pre-light fog + tint + repeat textures + directional sun shadows via a 2048² depth pass, 3×3 PCF, bias/normal/slope bias)
+- `packages/sky.gpu` — `gpu3d` scene builders and Wave 6b foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, and the Wave 6b ground pass (`ground.blood` pure ports of ground/facade/window-light textures, literal web physical lighting rig — all light colours /π-scaled on CPU, horizon-driven hemisphere, linear ground/road material colours, raw-linear ground texture upload (`srgb = false`, web NoColorSpace parity); ridge/trees/blocks/OSM/horizon geometry; `ground_gpu.blood` runtime on gpu3d v0.6.0 hemisphere ambient + pre-light fog + tint + repeat textures + directional sun shadows via a 2048² depth pass, 3×3 PCF, bias/normal/slope bias)
 - `packages/sky.views` — Wave 5a/5b modal view-card host: `ViewState`, 1098×828 GPU target presented through external texture slot 1, orbit/zoom/presets/tabs/labels/chrome, info panels
 - `packages/sky.app` — entry, runner loop, input, render pipeline, IP locate glue, view pump/QA hooks
 - `tests` — golden captures, fixtures, state/selftest tests
@@ -728,6 +728,35 @@ display sRGB, raw texture contrast, hemi tracks hz), selftest 92/92, QA
 50/16/18/18/60/54/34/24, matrix 6/6; bench `SKY_GROUND_BENCH=1` 3 runs first
 frame 25.6–32.3 ms, day 1.3–1.6 ms (623–783 fps), night 0.8–1.5 ms
 (671–1210 fps); view/ART benches re-measured in `BENCH-VIEWS.md`.
+
+**Wave 6b.4 — raw-linear ground texture (web colour-space parity) DONE (2026-12-26):**
+`sky.gpu` v0.6.1 (gpu3d stays v0.6.0). The 6b.3 port uploaded the web
+`groundTexture()` as sRGB, but in three r160 a `CanvasTexture` with no
+`colorSpace` is `NoColorSpace` and sampled RAW: the web's ground bytes 32..62
+are **linear** albedo byte/255 (mid albedo 0.118..0.243, mean
+0.1717/0.1772/0.1498), not sRGB-decoded 0.0252/0.0266/0.0197. `ground_gpu`
+now uploads the ground texture `srgb = false` (RGBA8Unorm raw; facade/window
+sRGB uploads and our ridge/horizon sRGB gradient textures unchanged) with the
+6b.3 light-rig formulas untouched. Expected (independent Python) vs measured:
+day 13:00 mean texel **(116,123,105)** → pixel (115,122,103), foreground
+(114.0,120.8,102.7); 09:00 sunlit **(103,111,96)** → (106.7,114.7,99.1), cast
+shadow **(74,85,78)** → (71.7,82.9,76.3) = **0.715** display luminance / 0.498
+linear (Δ ≈ 35 bytes/channel vs 6b.3's 9.6 on near-black); road 13:00/09:00
+(96.8,100.4,103.7)/(86.5,91.7,95.9); Tower A (84.3,95.6,104.4) / side
+(67.6,79.0,87.4) unchanged; dusk **(3,4,4)** measured (3,4,4); night (0,0,0);
+near-horizon ≥235 px 0. Vision: day / day_osm read as coherent mid-tone
+olive/khaki daylight terrain (not crushed, not cream-washed), no pale sliver
+or acne; the 09:00 shadow band reads as a visible darker soft 8-row strip on
+the mid-tone ground (relative contrast formula-faithful: full-daylight hemi
+dominates a 37° Sun); dusk/night remain near-black/black (literal rig under
+LDR sRGB8; no lift invented; night identical to 6b.3). All affected captures
+regenerated honestly: **38 of 40** committed PNGs changed
+(`phase6/constellation_card.png` `847126cd…` and `phase9/art_orion.png`
+`d6d8c6b0…` stayed byte-identical), new sizes/sha256 in every NOTES; matrix
+6/6 byte-identical (`report.json` unchanged `fa9081d8…`); tests **162/162**,
+selftest 92/92, QA 50/16/18/18/60/54/34/24; bench `SKY_GROUND_BENCH=1` first
+frame 24.7–28.1 ms, day 1.3–1.5 ms (677–794 fps), night 0.9–1.4 ms
+(737–1122 fps).
 
 ## QA / env hooks (all in `sky.app.main`)
 

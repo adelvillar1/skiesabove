@@ -330,7 +330,14 @@ priv fn ensure_base(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> bool needs { gpu
     let gt = ground_texture()
     let ft = facade_texture()
     let wt = window_lights_texture()
-    let t1 = upload_tex(ctx, gt, true, true)
+    // Web parity: `groundTexture()` is a CanvasTexture with NO colorSpace
+    // (three r160 NoColorSpace) — its bytes 32..62 are sampled RAW, i.e.
+    // byte/255 used directly as linear albedo (a mid albedo ~0.125..0.243).
+    // Upload it `srgb = false` (RGBA8Unorm) so gpu3d samples it raw too; the
+    // facade / window-light maps ARE sRGB in the web (`SRGBColorSpace`) and
+    // our ridge/horizon gradient textures are our own display-sRGB bytes, so
+    // they stay `srgb = true`.
+    let t1 = upload_tex(ctx, gt, false, true)
     let t2 = upload_tex(ctx, ft, true, true)
     let t3 = upload_tex(ctx, wt, true, true)
     match t1 {
@@ -761,10 +768,12 @@ pub fn ground_pump(
     let tris = 0u64
     let ok = try {
         rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
-        // 1. Ground disc: raw web ground texture (sRGB, repeat-wrapped) × the
-        // web linear material colour (0.86, 0.92, 0.78)*gk, lit at every phase
-        // by the physical three-light rig (sun + ambient + hemisphere, all
-        // /π-scaled on the CPU) and receiving the shadow map while it is on.
+        // 1. Ground disc: raw web ground texture (raw-linear RGBA8Unorm — the
+        // web CanvasTexture has NoColorSpace, so bytes/255 ARE the linear
+        // albedo; repeat-wrapped) × the web linear material colour
+        // (0.86, 0.92, 0.78)*gk, lit at every phase by the physical three-light
+        // rig (sun + ambient + hemisphere, all /π-scaled on the CPU) and
+        // receiving the shadow map while it is on.
         match g.ground_mesh {
             .Some(m) => match g.ground_tex {
                 .Some(tex) => {

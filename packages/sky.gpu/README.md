@@ -5,7 +5,7 @@ and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
 Way and Solar System view cards, the Wave 5c on-sky constellation ART
 overlay, or the Wave 6b enhanced ground pass.
 
-Status: **v0.6.0** (Wave 6b.3 literal web physical lighting rig), Blood 0.0.19, macOS arm64. Depends on
+Status: **v0.6.1** (Wave 6b.4 raw-linear ground texture / web colour-space parity; v0.6.0 Wave 6b.3 literal web physical lighting rig), Blood 0.0.19, macOS arm64. Depends on
 Plasma `geom` v0.2.0, `gpu3d` **v0.6.0** (`allow_ffi: true`), `osmgeo`, `dem`,
 `imaging` (`allow_ffi: true`, ImageIO decode) and `sky.scene` (path dep
 `../sky.scene`, ART/ground geometry) (`ffi.symbols: ["gpu3d_*",
@@ -226,7 +226,11 @@ with `ffi.symbols: ["gpu3d_*"]`.
 Pure ports (`ground.blood`, deterministic, no services):
 
 - Textures: `ground_texture()` (256², web periodic 3-octave noise cells
-  6/18/54, `v=32+n*30`, RGB 0.94/0.97/0.82), `facade_texture()` (256² sRGB
+  6/18/54, `v=32+n*30`, RGB 0.94/0.97/0.82; uploaded RAW-LINEAR
+  `srgb = false` — the web `CanvasTexture` has no `colorSpace` (three r160
+  `NoColorSpace`), so bytes/255 are the linear albedo: byte mean
+  43.79/45.19/38.20, raw-linear mean 0.171726/0.177197/0.149802, not the
+  sRGB-decoded 0.025150/0.026633/0.019693), `facade_texture()` (256² sRGB
   wall `#585f68`, 8×8 panes 0.22/0.24 inset 0.56×0.44 in three tones by
   `(r*11+col*7)%9`, 1 px mullion `#6b727b` at 0.48), `window_lights_texture()`
   (256², 18 lit cells `(r*7+col*13)%11<3`, `#ffc98a`/`#ffe3bd`/`#d7e4ff` ×
@@ -249,8 +253,10 @@ Pure ports (`ground.blood`, deterministic, no services):
     (`#4d6140`), `block_linear` (`#3d444d`, web value restored in 6b.3)
   - `lit_display_rgb(light, tint, albedo_linear, ndl, ny, sun_visible)` — pure
     reference mirror of the gpu3d fragment shader + sRGB encode (no ACES) used
-    by tests: day ground mean texel (44,48,37), shadow (25,31,26), road
-    (99,102,105); dusk (0,1,1), night (0,0,0).
+    by tests with the raw-linear ground mean: day 13:00 ground mean texel
+    (116,123,105), shadowed (74,85,78); day 09:00 lit (103,111,96), shadow
+    (74,85,78); road (99,102,105) / (88,92,97); wall fill (68,77,86) vs shade
+    (52,63,74); dusk (3,4,4); night (0,0,0).
   - shadow config helpers `shadow_active(sun_alt_deg, daylight)` (daylight and
     alt > `SHADOW_MIN_SUN_ALT_DEG` 0.5°) and `shadow_config(sun_dir) ->
     gpu3d.ShadowConfig` (web shadow camera: ortho ±450 m, eye 1000 m toward the
@@ -292,8 +298,9 @@ Runtime (`ground_gpu.blood`):
   blocks when terrain and the OSM building meshes when osm_on; map recreated
   when the Sun moved > 0.02°, depth pass re-run when casters changed, else
   cached and re-bound) → main frame: ground (raw web ground texture uploaded
-  sRGB + repeat, linear `(0.86,0.92,0.78)*gk` tint, lit at EVERY phase by
-  sun + ambient + hemisphere, `receive_shadow = shadows_on`, no fog) → ridges
+  RAW-LINEAR `srgb = false` + repeat, linear `(0.86,0.92,0.78)*gk` tint, lit
+  at EVERY phase by sun + ambient + hemisphere, `receive_shadow = shadows_on`,
+  no fog) → ridges
   (unlit gradients, no fog) → trees/blocks (sun + ambient + `gpu3d.Hemi`, no
   fog) → roads (linear `(0.105,0.110,0.118)*k` tint, sun + ambient + hemi,
   pre-light fog) → OSM buildings (facade albedo + window-lights emissive,
@@ -304,14 +311,16 @@ Runtime (`ground_gpu.blood`):
   shadow map).
 - Tests: `tests/ground_tests.blood` (15 tests: pure texture/lighting/
   structures/geometry/OSM + literal-rig 1/π formulas + expected day/dusk/night
-  display sRGB + raw texture contrast + shadow helpers (gating + light-NDC
-  mapping) + GPU probes for layers, depth ordering, roads, night window
-  lights, release, synthetic box cast shadow + sun-off/dusk gating, app
-  pump/legacy, build_sky_frame, phase10 captures incl. the shadow capture
-  probe). Look decisions/deviations: see `tests/fixtures/phase10/NOTES.md`
-  (literal web rig with 1/π; ground/shadows/roads/buildings all from web
-  formulas — no invented gains; OSM-only pre-light fog 35..520 m;
-  ground/ridges/structures no fog; roofs sample the plain wall texel; LDR
-  sRGB8 without ACES; single directional shadow map (no soft-area
-  lights/cascades/AO), fixed 3×3 PCF, slope-scaled bias; no MSAA/mips; 1×
-  target).
+  display sRGB from the raw-linear ground mean (day (116,123,105), shadow
+  (74,85,78), dusk (3,4,4), night (0,0,0)) + raw texture contrast + shadow
+  helpers (gating + light-NDC mapping) + GPU probes for layers, depth
+  ordering, roads, night window lights, release, synthetic box cast shadow +
+  sun-off/dusk gating, app pump/legacy, build_sky_frame, phase10 captures
+  incl. the shadow capture probe). Look decisions/deviations: see
+  `tests/fixtures/phase10/NOTES.md` (literal web rig with 1/π; raw-linear
+  ground texture upload `srgb = false` matching the web `NoColorSpace`
+  `CanvasTexture`; ground/shadows/roads/buildings all from web formulas — no
+  invented gains; OSM-only pre-light fog 35..520 m; ground/ridges/structures
+  no fog; roofs sample the plain wall texel; LDR sRGB8 without ACES; single
+  directional shadow map (no soft-area lights/cascades/AO), fixed 3×3 PCF,
+  slope-scaled bias; no MSAA/mips; 1× target).

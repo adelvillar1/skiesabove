@@ -284,3 +284,30 @@ upload 51.2 ms, build 278.6 ms; solar frames wall 1.2/0.6/0.6 ms, GPU
 0.3 ms GPU (724 fps), same-key no-op 0, 8-azimuth sweep median 18.7 ms /
 0.4 ms GPU, max 20 plates / 623 quads, decoded 53 / evicted 29, cache 24.
 All within their gates; the ground path is the only consumer of the change.
+
+
+## Wave 6b.4 — raw-linear ground texture (re-measured 2026-12-26, release build)
+
+Same command and fixture as Wave 6b.3 (`SKY_GROUND_BENCH=1
+SKY_DATA_FIXTURES=tests/fixtures/phase3 SKY_LAYERS=osm,horizon
+SKY_STORE_DIR=$(mktemp -d) /tmp/skyapp`); gpu3d v0.6.0, fixture 7 buildings /
+3010 tris, day runs the cached shadow pass. Three runs:
+
+| Measurement | Run 1 | Run 2 | Run 3 |
+| --- | ---: | ---: | ---: |
+| First frame total | 28.1 ms | 26.0 ms | 24.7 ms |
+| — texture gen+upload (`tex_ms`) | 5.8 | 5.7 | 5.6 |
+| — geometry build+upload (`build_ms`) | 5.9 | 5.8 | 5.7 |
+| — draw wall (`begin_frame`→`end_frame`) / GPU | 1.6 / 0.6 | 1.6 / 0.5 | 1.4 / 0.5 |
+| — shadow depth pass GPU (`shadow_pass_ms`, once) | 2.3 | 0.2 | 0.7 |
+| Day steady (30 frames, 3010 tris): ground wall / GPU | 0.9 / 0.3 ms | 0.8 / 0.3 ms | 0.7 / 0.3 ms |
+| Day steady: upper-sky CPU `build_sky_frame` | 0.6 | 0.6 | 0.6 |
+| Day steady: combined frame / fps | 1.5 ms / 677 | 1.4 ms / 718 | 1.3 ms / 794 |
+| Night steady (shadow off): ground wall / GPU | 0.7 / 0.2 ms | 0.6 / 0.2 ms | 0.3 / 0.1 ms |
+| Night steady: upper-sky CPU | 0.6 | 0.6 | 0.6 |
+| Night steady: combined frame / fps | 1.4 ms / 737 | 1.2 ms / 839 | 0.9 ms / 1122 |
+
+Gate: 60 fps (16 ms) — combined **1.3–1.5 ms day (~677–794 fps)** and
+**0.9–1.4 ms night (~737–1122 fps)**, ~10–17× under budget; first frame
+24.7–28.1 ms once per session (same band as 6b.3). The albedo
+colour-space change (`srgb = false`) costs nothing measurable in the shader.

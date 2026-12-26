@@ -972,3 +972,41 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   **162/162**, selftest 92/92, QA 50/16/18/18/60/54/34/24; bench
   `SKY_GROUND_BENCH=1`: first frame 25.6–32.3 ms, day 1.3–1.6 ms (623–783 fps),
   night 0.8–1.5 ms (671–1210 fps).
+
+
+### Wave 6b.4 — raw-linear ground texture (web colour-space parity)
+
+- `sky.gpu` v0.6.1 (gpu3d v0.6.0 unchanged). The 6b.3 port uploaded the web
+  `groundTexture()` as sRGB; in three r160 a `CanvasTexture` with no
+  `colorSpace` is `NoColorSpace` and sampled RAW, so the web's ground bytes
+  32..62 are LINEAR albedo (byte/255, mid albedo 0.118..0.243; mean
+  0.1717/0.1772/0.1498) rather than sRGB-decoded (0.0252/0.0266/0.0197).
+  `ground_gpu.blood` now uploads the ground texture `srgb = false`
+  (RGBA8Unorm raw); the facade/window-light maps remain sRGB (web
+  `SRGBColorSpace`) and our ridge/horizon gradient textures remain sRGB. The
+  6b.3 light-rig formulas (1/π, hz hemisphere, ambient, sun, ground/road
+  tints), geometry, roads, buildings, blocks and shadow map are unchanged.
+- Expected vs measured (independent Python): day 13:00 mean texel
+  (116,123,105) → pixel (115,122,103), foreground mean (114.0,120.8,102.7);
+  09:00 sunlit (103,111,96) → (106.7,114.7,99.1), cast shadow (74,85,78) →
+  (71.7,82.9,76.3) = 0.715 display luminance / 0.498 linear (sum-byte 0.720;
+  Δ ≈ 35 bytes/channel vs 6b.3's 9.6 on near-black); road 13:00 / 09:00
+  (96.8,100.4,103.7) / (86.5,91.7,95.9); Tower A box (84.3,95.6,104.4) / side
+  (67.6,79.0,87.4); block face (45,53,62); dusk (3,4,4); night (0,0,0);
+  near-horizon ≥235 px 0. Shadow reading: the 09:00 shadow band is the same
+  ~8-row strip (rows 748..756, x ~710..935) and now sits on mid-tone ground
+  with ~35-byte contrast (formula-faithful; hemi dominates a 37° Sun).
+- Vision (full frames + crops): `enhanced_day` and `enhanced_day_osm` read as
+  coherent mid-tone olive/khaki daylight terrain — neither black-crushed nor
+  cream-washed, no pale horizon sliver, no facade acne; `enhanced_shadows_osm`
+  shows a darker soft horizontal shadow strip (measurable, visible; thin at
+  25 m without MSAA/contact AO); `enhanced_dusk_osm` ground is dark but
+  non-zero; `enhanced_night` / `enhanced_night_osm` ground is (0,0,0) as in
+  6b.3 (literal rig under LDR sRGB8; parity kept, no lift invented).
+- Evidence: `tests/fixtures/phase10/NOTES.md` Wave 6b.4 section; 38 of 40
+  committed PNGs regenerated honestly (all sizes/sha256 updated in every
+  NOTES; `phase6/constellation_card.png` and `phase9/art_orion.png` stayed
+  byte-identical); matrix 6/6 byte-identical (`report.json` unchanged
+  `fa9081d8…`); tests **162/162**, selftest 92/92, QA
+  50/16/18/18/60/54/34/24; bench `SKY_GROUND_BENCH=1` 3 runs: first frame
+  24.7–28.1 ms, day 1.3–1.5 ms (677–794 fps), night 0.9–1.4 ms (737–1122 fps).
