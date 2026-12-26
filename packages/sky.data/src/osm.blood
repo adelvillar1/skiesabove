@@ -75,15 +75,75 @@ pub fn OsmFailure.message(f: OsmFailure) -> str {
     }
 }
 
+/// Building-kind hint extracted from an Overpass `out tags geom` body: the
+/// way id plus its `building` tag value (the empty string is never stored).
+/// `sky.gpu` consumes these for the facade style/variant/wear policy; the
+/// geometry itself stays in `osmgeo.Geometry`.
+pub struct OsmBuildingKind {
+    pub id: i64
+    pub kind: str
+}
+
 /// Outcome of one OSM load: ready geometry (never `.Unavailable` + geometry).
 pub enum OsmOutcome {
     Ready {
         geometry: osmgeo.Geometry,
         buildings: u64,
         roads: u64,
-        from_cache: bool
+        from_cache: bool,
+        kinds: Vec<OsmBuildingKind>
     }
     Unavailable { failure: OsmFailure }
+}
+
+/// Extracts `{ way id, building tag value }` pairs from an Overpass JSON body.
+/// Only `way` elements with a non-empty string `building` tag are kept;
+/// other tags/elements are ignored. Malformed JSON fails `.Bad`.
+pub fn parse_building_kinds(json_text: str) -> Vec<OsmBuildingKind> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(json_text)
+    let root = std.json.Cursor.new(bytes)
+    let out = Vec.with_capacity<OsmBuildingKind>(32u64)
+    let els_opt = root.get_field("elements")?
+    let .Some(els_root) = els_opt else { return out }
+    let els = els_root
+    let more = true
+    while more {
+        let nxt = els.next_elem()?
+        if nxt is .Some(el) {
+            let kind_opt = el.opt_str("type")?
+            let is_way = match kind_opt { .Some(t) => t == "way", .None => false }
+            if is_way {
+                let id_opt = el.opt_i64("id")?
+                if id_opt is .Some(id) {
+                    let tags_opt = el.opt_field("tags")?
+                    if tags_opt is .Some(tags) {
+                        let building_val: str = ""
+                        let tmore = true
+                        while tmore {
+                            let f_opt = tags.next_field()?
+                            if f_opt is .Some(f) {
+                                let k = f.key_str()?
+                                if k == "building" {
+                                    let v = f.value.as_str()?
+                                    if v.len() > 0u64 {
+                                        building_val = v.clone()
+                                    }
+                                }
+                            } else {
+                                tmore = false
+                            }
+                        }
+                        if building_val.len() > 0u64 {
+                            out.push(OsmBuildingKind { id: id, kind: building_val })
+                        }
+                    }
+                }
+            }
+        } else {
+            more = false
+        }
+    }
+    out
 }
 
 /// Bounding box for an observer and radius (pure `geodesy.bbox_of_radius`).
@@ -205,5 +265,6 @@ priv fn parse_outcome(raw: Vec<u8>, origin: geodesy.LatLon, from_cache: bool) ->
     let buildings = structures.buildings.len()
     let roads = structures.roads.len()
     let geometry = osmgeo.build_geometry(structures, osmgeo.RoadPolicy.default())
-    .Ready { geometry: geometry, buildings: buildings, roads: roads, from_cache: from_cache }
+    let kinds: Vec<OsmBuildingKind> = try { parse_building_kinds(text)? } catch { _ => Vec.new<OsmBuildingKind>() }
+    .Ready { geometry: geometry, buildings: buildings, roads: roads, from_cache: from_cache, kinds: kinds }
 }

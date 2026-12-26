@@ -5,7 +5,8 @@ and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
 Way and Solar System view cards, the Wave 5c on-sky constellation ART
 overlay, or the Wave 6b enhanced ground pass.
 
-Status: **v0.9.0** (Views Stage B animation + showcase migration; v0.8.0
+Status: **v0.10.0** (Wave 8 Phase 3a facade integration; v0.9.0 Views Stage B
+animation + showcase migration; v0.8.0
 Wave 7 Phase 5 HDR look polish + Phase 4 SSAO wiring + Phase 3.1 look
 alignment: window emissive gain 3.0, 8,000-point 3-sprite Milky Way with
 broadest ×48 halo + contrast compression, brightest-star HDR glint (`mag ≤ 2.5`,
@@ -16,9 +17,13 @@ whole-scene HDR: dome `CustomShader`, additive HDR sky/Sun point clouds, Moon
 sphere, line ribbons, shared `Rgba16f` 4× MSAA `depth_readable` target +
 `PostChain` web defaults, slot-3 present; v0.6.1 Wave 6b.4 raw-linear ground
 texture; v0.6.0 Wave 6b.3 literal web physical lighting rig), Blood 0.0.19,
-macOS arm64. Depends on Plasma `geom` v0.2.0, `gpu3d` **v0.9.0**
+macOS arm64. Depends on Plasma `geom` v0.2.0, `gpu3d` **v0.10.0**
 (`allow_ffi: true`; `PointOpts.model`/`CylSpin`, `TargetOpts`, `PostChain`,
-`CustomShader`, `PointCloud`, SSAO `Ao`/`AoPass`/`draw_mesh_depth`/`set_ao`),
+`CustomShader`, `PointCloud`, SSAO `Ao`/`AoPass`/`draw_mesh_depth`/`set_ao`,
+`MeshOpts.alpha_test`/`alpha_cutoff`/`double_sided` available for Phase 3b
+vegetation), **`facade` v0.3.0** (pure dep on geom + png: `styles`,
+`facade_texture_set_wear`, `pick_variant_wear`, `style_spec`, `extra_tint`,
+`CityMesh`/`city_mesh_new`/`add_building`, `wall_fit`, `building_spec`),
 **`showcase` v0.1.0** (`allow_ffi: true`; `PlaqueScene`, `Pose`, `Clock`,
 `SpinParams`, `project_labels`/`spin_labels`), `osmgeo`, `dem`, `imaging`
 (`allow_ffi: true`, ImageIO decode) and `sky.scene` (path dep `../sky.scene`,
@@ -411,12 +416,10 @@ Pure ports (`ground.blood`, deterministic, no services):
   `srgb = false` — the web `CanvasTexture` has no `colorSpace` (three r160
   `NoColorSpace`), so bytes/255 are the linear albedo: byte mean
   43.79/45.19/38.20, raw-linear mean 0.171726/0.177197/0.149802, not the
-  sRGB-decoded 0.025150/0.026633/0.019693), `facade_texture()` (256² sRGB
-  wall `#585f68`, 8×8 panes 0.22/0.24 inset 0.56×0.44 in three tones by
-  `(r*11+col*7)%9`, 1 px mullion `#6b727b` at 0.48), `window_lights_texture()`
-  (256², 18 lit cells `(r*7+col*13)%11<3`, `#ffc98a`/`#ffe3bd`/`#d7e4ff` ×
-  web emissive `0xffb877` baked in linear light; texel (0,0) black),
-  `gradient_texture(low, high)` (1×256).
+  sRGB-decoded 0.025150/0.026633/0.019693), `gradient_texture(low, high)`
+  (1×256). Wave 8 Phase 3a removed the hand-rolled `facade_texture()` /
+  `window_lights_texture()` pair and `osm_tints_linear()`; building surfaces
+  now come from the `facade` library (below).
 - `ground_lighting(render_sun_alt_deg, coverage) -> GroundLight` (v0.6.0: the
   web physical three-light rig reproduced literally; Three.js
   `MeshStandardMaterial` divides diffuse by π, so every light colour is
@@ -452,10 +455,11 @@ Pure ports (`ground.blood`, deterministic, no services):
   diameter), `build_ridge_ring` (240-sample ring → 480 tris with v 0/1),
   `structures_layout` (web LCG seed 20260101: 26 trees + 6 blocks),
   `build_tree_mesh` (364 tris), `build_block_mesh` (72 tris),
-  `build_osm_ground` (facade UVs = Three.js ExtrudeGeometry WorldUVGenerator:
-  `u = x` for east–west walls or `u = -z` for north–south, `v = 1 - height_m`,
-  plus `hash32(id)` phase and 1/25.6 repeat; roof uv (0.001,0.001); roads
-  normal-up; tint groups), `build_horizon_mesh` (DEM curtain, v elevation
+  `build_osm_ground(geo, kinds: [OsmBuildingHint]) -> OsmGround` (Wave 8
+  facade v0.3.0 buildings grouped as `upper`/`front`/`roofs`/`pitched`/
+  `extras` meshes with `facade.add_building`; `OsmStyleInfo` records style,
+  variant, wear, building count and per-style tris; roads normal-up; see the
+  Wave 8 section at the end), `build_horizon_mesh` (DEM curtain, v elevation
   fraction). `camera_for_view`, `sun_dir_world` give the gpu3d camera/sun.
 
 Runtime (`ground_gpu.blood`):
@@ -463,16 +467,18 @@ Runtime (`ground_gpu.blood`):
 - `GROUND_SLOT_RAW = 3`, `ground_slot() -> ui.ExternalSlot`.
 - `GroundGpu` (created empty by `ground_gpu_new()`; `ctx/target/bound`,
   `image_ready`, `failed`, base textures/meshes, gradient textures keyed by
-  `(render_sun_alt, coverage)`, OSM mesh cache keyed by `osm_rev`, horizon
-  mesh cache keyed by `horizon_rev`, counts `ground_tris/ridge_tris/
-  tree_tris/block_tris/building_count/wall_tris/roof_tris/road_tris/
-  horizon_tris/tree_count/block_count/tris_last`, timings `tex_ms/build_ms/
-  wall_ms/gpu_ms`, shadow state `shadow_map/shadow_valid/shadow_enabled/
-  shadow_sun_alt/shadow_sun_az/shadow_terrain/shadow_osm/shadow_osm_rev/
-  shadow_gpu_ms`, last dirty key `r_*`).
+  `(render_sun_alt, coverage)`, facade style GPU sets/`facade_groups` cache
+  keyed by `osm_rev` (+ kinds), horizon mesh cache keyed by `horizon_rev`,
+  counts `ground_tris/ridge_tris/tree_tris/block_tris/building_count/
+  wall_tris/roof_tris/pitched_tris/extra_tris/road_tris/horizon_tris/
+  tree_count/block_count/styles_used/facade_tex_bytes/tris_last`, timings
+  `tex_ms/build_ms/osm_build_ms/wall_ms/gpu_ms`, shadow state `shadow_map/
+  shadow_valid/shadow_enabled/shadow_sun_alt/shadow_sun_az/shadow_terrain/
+  shadow_osm/shadow_osm_rev/shadow_gpu_ms`, last dirty key `r_*`).
 - `ground_pump(g, window, view, sun_alt_deg, sun_az_deg, render_sun_alt_deg,
   coverage, daylight, terrain, osm_on, osm_rev, osm: Option<osmgeo.Geometry>,
-  horizon_on, horizon_rev, horizon: Option<dem.Mesh>) -> bool`: same key →
+  osm_kinds: [OsmBuildingHint], horizon_on, horizon_rev,
+  horizon: Option<dem.Mesh>) -> bool`: same key →
   cheap false no-op; rebuilds base/OSM/horizon only when data revisions change
   (release old meshes first); target cleared transparent each frame; draws
   shadow pass (`ensure_shadow`, only while `shadow_active`: casters = trees +
@@ -484,9 +490,10 @@ Runtime (`ground_gpu.blood`):
   no fog) → ridges
   (unlit gradients, no fog) → trees/blocks (sun + ambient + `gpu3d.Hemi`, no
   fog) → roads (linear `(0.105,0.110,0.118)*k` tint, sun + ambient + hemi,
-  pre-light fog) → OSM buildings (facade albedo + window-lights emissive,
-  white material colour with per-building TINTS mesh tint, sun + ambient +
-  hemi, `Fog.new_pre_light` 35..520 m toward `hz*0.95`) → horizon (gradient +
+  pre-light fog) → OSM facade groups (lazily uploaded per-style wall albedo +
+  wall_lights emissive, storefront albedo + lights, roof/pitched tiles ×
+  `roof_tone`, slot-tinted extras; sun + ambient + hemi, pre-light fog 35..520
+  m toward `hz*0.95`, AO + shadows included) → horizon (gradient +
   gentle haze) with depth; presents once via `present_to_window(..., true)`.
   `ground_release(g, window) -> bool` unbinds/frees everything (including the
   shadow map).
@@ -505,3 +512,92 @@ Runtime (`ground_gpu.blood`):
   no fog; roofs sample the plain wall texel; LDR sRGB8 without ACES; single
   directional shadow map (no soft-area lights/cascades/AO), fixed 3×3 PCF,
   slope-scaled bias; no MSAA/mips; 1× target).
+
+## Wave 8 Phase 3a — facade v0.3.0 procedural buildings (`v0.10.0`)
+
+Wave 8 Phase 3a replaces the hand-rolled OSM wall/roof prisms, the single
+256² grey window-grid `facade_texture()` / `window_lights_texture()` pair and
+the 6-tint palette with **Plasma `facade` v0.3.0** generated buildings. Trees
+(moved to Phase 3b) and the 6 stand-in boxes are intentionally unchanged.
+
+- **Style policy** (`osm_building_style(kind_raw, h, footprint_area, seed)` in
+  `ground.blood`, pure + tested): documented OSM `building` tag first, then
+  height/footprint bands — `civic|school|museum|church|cathedral|library|hall`
+  → `facade.STYLE_CIVIC`; `warehouse|industrial|garage|shed|depot` →
+  `STYLE_WAREHOUSE`; `house|residential|apartments|dwelling` → brick ≤ 8 m,
+  `pick` brick/render 8–20 m (seed parity), render > 20 m;
+  `commercial|office|retail|hotel` → glass ≥ `OSM_TALL_GLASS_H_M` (45 m) else
+  grid; unknown/`yes` → glass ≥ 45 m, grid ≥ `OSM_MID_GRID_H_M` (18 m),
+  warehouse for ≤ 6 m & ≥ `OSM_LARGE_FOOTPRINT_M2` (400 m²), render above
+  `OSM_LOW_RENDER_H_M` (8 m), else brick. Tags are matched lowercase
+  (`ascii_lower`); subsystem string tokens are ignored.
+- **Records + seed**: `OsmBuildingRec { id, x, z, w, d, h, seed }` from
+  `osm_building_records(verts, tris)` (axis-aligned footprint bounds + height);
+  `seed = osm_building_seed(id)` mixes `osmgeo.hash32(id)` (deterministic per
+  way id, independent of iteration order).
+- **Groups**: `facade.city_mesh_new()` + `facade.add_building(mut cm, spec)`
+  per building (spec from `facade.building_spec(x, z, w, d, h, style, variant,
+  seed)`); one `OsmFacadeGroup` per non-empty batch — `OSM_GROUP_UPPER` /
+  `_FRONT` / `_ROOF` / `_PITCHED` per used style and `_EXTRA` per used
+  `facade.extra_tint(slot)` slot (16 slots, flat tint, drawn without a style
+  lookup). Per-style variant/wear come from
+  `facade.pick_variant_wear(style, osm_building_seed(min way id of that
+  style))`, so the choice is deterministic, scene-stable when higher ids are
+  added, and all buildings of a style share one uploaded `TexSet` (the 6-style
+  texture budget). Style seeds are documented per fixture in the phase-3/13
+  NOTES.
+- **Uploads**: `upload_facade_style` lazily uploads the six
+  `facade.facade_texture_set_wear(style, variant, wear)` tiles per used style —
+  wall 1024² sRGB, wall_lights 512², storefront 256×128 + lights, roof 256²,
+  roof_pitched 256² — all `srgb = true`, repeat-wrapped. Exact bytes: a style
+  set is 6,029,312 B; phase-3 and phase-13 fixtures use all six = 36,175,872 B
+  (34.5 MiB, `ground_facade_bytes`); a scene using one style uploads only
+  6,029,312 B. Ground disc texture stays raw-linear. `ensure_osm` releases the
+  previous style textures + groups before rebuilding; `ground_release` /
+  `ground_forget` free them too.
+- **Rendering**: group → material mapping in `draw_facade_groups` — upper walls
+  albedo `wall` + emissive `wall_lights`; storefronts albedo `storefront` +
+  emissive `storefront_lights`; flat roofs `roof`; pitched roofs
+  `roof_pitched`; both roofs tinted by `facade.style_spec(style).roof_tone`
+  (roof PNGs are luminance maps × tone); extras tinted by
+  `facade.extra_tint(slot)`. `cull_back = false`, `ao = ao`,
+  `emissive_strength = light.emissive_strength * HDR_EMISSIVE_GAIN` (gain 3.0
+  on the HDR path; 1.0 on the legacy RGBA8 path), same daylight gating
+  (`clamp((1−day_amt)·1.5,0,1)·0.55`); shadows receive + cast (every group
+  draws into the shadow map with `cast_shadow = true`, depth-tested; shadow
+  map invalidates on `osm_rev`/`osm_kinds` change). Aerial fog stays
+  `Fog.new_pre_light` 35..520 m toward `hz*0.95`.
+- **Counts (phase-3 fixture, 7 buildings)**: 112 wall tris (7 × 4 faces × 2),
+  18 flat+pitched roof tris (10 flat + 8 pitched: house G + garage D), 26,075
+  extras tris, 8 road tris, 1,440 horizon tris; `ground_tris 29,145` (was
+  3,010). Phase-13 25-building fixture: 400 wall, 70 roof (30 flat + 40
+  pitched), 59,168 extras, 16 road tris, `ground_tris 61,146`.
+- **API changes**: `ground_pump` and `sky_hdr_pump` gain `osm_kinds:
+  [OsmBuildingHint]` after `osm`; `sky.data.OsmOutcome.Ready` gains `kinds:
+  Vec<OsmBuildingKind>` parsed by `parse_building_kinds` (`sky.data.osm`).
+  `GroundGpu` gains `facade_styles`, `facade_groups`, `pitched_tris`,
+  `extra_tris`, `styles_used`, `facade_tex_bytes`, `osm_build_ms` and drops
+  `facade_tex`/`windows_tex`/`osm_meshes`.
+- **Bench (phase-3 fixture + horizon, release, 1280×880)**: ground bench first
+  frame 540 ms = tex 6.0 + build 517 (facade tex gen/mesh build 511 ms one-time
+  for 6 styles; previously 47.7 ms with 10-tri prisms); steady day 30 frames
+  median wall 1.0 ms / GPU 0.5 ms, night 1.0 / 0.5 (was ~0.7–1.0 / 0.3 with
+  3,010 tris); shadow pass 0.2 ms cached. Whole-scene HDR bench steady: day
+  3.5 ms wall / 1.0 GPU (before 5.2 / 1.8), dusk 9.4 / 3.9 (before 9.4 / 4.5),
+  night 8.1 / 2.6 (before 12.8 / 6.4); first frame 569–579 ms (previously
+  33–50 ms) — dominated by the 511 ms facade tile generation/upload on first
+  OSM enable. All steady frames remain well under the 16 ms gate.
+- **Tests**: `tests/ground_tests.blood` — style policy & seed determinism,
+  records/build/group/count assertions, lazy upload bytes (36,175,872 B for 6
+  styles), extras without style lookup, AO/shadow/emissive gating, phase13
+  fixture load (25 buildings, heights 5–80 m, footprints 8–40 × 6–28 m, six
+  styles, counts, deterministic, capture hashes/sizes, no clipped pixels) and
+  the phase10/phase13 QA scripts; `tests/ph7_sky_tests.blood` AO contact A/B
+  probe rebuilt around house G; `tests/fixtures/phase13/NOTES.md` documents
+  the synthetic city fixture and captures.
+- **Known libraries/limits**: facade v0.3.0's own `docs/known-issues.md`
+  (texture-first, flat slots, 66+ MiB for all variants; KI-7 roof luminance ×
+  `roof_tone`). This phase uploads only the used style/variant/wear per style.
+  gpu3d v0.10.0 recompiled its mesh shader: two captures with no OSM content
+  (`phase11/hdr_eclipse.png`, `phase9/art_orion.png`) shifted by ≤4/255 and
+  ≤1/255 on 224 and 2 pixels respectively; see the phase-9/11 NOTES.

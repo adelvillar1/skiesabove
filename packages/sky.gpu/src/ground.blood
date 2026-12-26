@@ -37,15 +37,12 @@ pub const HORIZON_FOG_FAR_M: f32 = 4000.0
 pub const STRUCT_SEED: u32 = 20260101
 pub const TREE_COUNT: u64 = 26
 pub const BLOCK_COUNT: u64 = 6
-/// Facade tile metrics (web `BAY_M`, `FLOOR_M`, `TILE_COLS`, `TILE_ROWS`).
-pub const BAY_M: f64 = 3.2
-pub const FLOOR_M: f64 = 3.2
-pub const TILE_COLS: u64 = 8
-pub const TILE_ROWS: u64 = 8
-/// Texture space metres → UV (1 tile = 25.6 m).
-pub const FACADE_REPEAT: f64 = 1.0 / (BAY_M * 8.0)
-/// Plane UV for the plain wall texel used by roofs (top-left texel = wall fill).
-pub const ROOF_UV: f32 = 0.001
+/// Facade style policy thresholds (metres / m²) — documented in the sky.gpu
+/// README (OSM building → facade style mapping).
+pub const OSM_TALL_GLASS_H_M: f64 = 45.0
+pub const OSM_MID_GRID_H_M: f64 = 18.0
+pub const OSM_LOW_RENDER_H_M: f64 = 8.0
+pub const OSM_LARGE_FOOTPRINT_M2: f64 = 400.0
 /// Web `dim = 1 - cov * 0.9` (used by hz, hemisphere intensity, ground gk and
 /// road k) lives in `sky.scene.ground_spec`; the constants below are the
 /// literal multipliers from `src/viewer.ts` / `src/osm.ts`.
@@ -291,124 +288,6 @@ pub fn ground_texture() -> TexRgba {
     TexRgba { w: w, h: h, rgba: rgba }
 }
 
-priv fn fill_rect_rgba(
-    mut buf: Vec<u8>,
-    w: u64,
-    h: u64,
-    x: f64, y: f64, rw: f64, rh: f64,
-    r: u8, g: u8, b: u8
-) -> () {
-    let py = 0u64
-    while py < h {
-        let cy = py.to_f64() + 0.5
-        let px = 0u64
-        while px < w {
-            let cx = px.to_f64() + 0.5
-            if cx >= x && cx < x + rw && cy >= y && cy < y + rh {
-                let at = (py * w + px) * 4u64
-                buf[at] = r
-                buf[at + 1u64] = g
-                buf[at + 2u64] = b
-                buf[at + 3u64] = 255u8
-            }
-            px += 1u64
-        }
-        py += 1u64
-    }
-}
-
-/// Port of `facadeTexture()` (256×256 sRGB): mid-tone wall `#585f68`, an 8×8
-/// grid of window panes (inset 0.22/0.24 of a 32 px cell, 0.56×0.44 size) in
-/// three tones chosen by `(r*11+col*7)%9`, and a 1 px mullion `#6b727b` at
-/// 0.48 of the cell. Axis-aligned fills use the canvas pixel-centre rule.
-pub fn facade_texture() -> TexRgba {
-    let w = 256u64
-    let h = 256u64
-    let rgba = Vec.with_capacity<u8>(w * h * 4u64)
-    for _ in 0..(w * h) {
-        rgba.push(88u8)
-        rgba.push(95u8)
-        rgba.push(104u8)
-        rgba.push(255u8)
-    }
-    let gw = 32.0
-    let gh = 32.0
-    let r = 0u64
-    while r < TILE_ROWS {
-        let col = 0u64
-        while col < TILE_COLS {
-            let v = ((r * 11u64 + col * 7u64) % 9u64).to_u8()
-            if v < 3u8 {
-                fill_rect_rgba(mut rgba, w, h, col.to_f64() * gw + 7.04, r.to_f64() * gh + 7.68, 17.92, 14.08, 147u8, 160u8, 173u8)
-            } else if v < 6u8 {
-                fill_rect_rgba(mut rgba, w, h, col.to_f64() * gw + 7.04, r.to_f64() * gh + 7.68, 17.92, 14.08, 43u8, 48u8, 55u8)
-            } else {
-                fill_rect_rgba(mut rgba, w, h, col.to_f64() * gw + 7.04, r.to_f64() * gh + 7.68, 17.92, 14.08, 51u8, 57u8, 65u8)
-            }
-            col += 1u64
-        }
-        r += 1u64
-    }
-    // Mullions after the panes (web draws the hairline over each pane).
-    let r = 0u64
-    while r < TILE_ROWS {
-        let col = 0u64
-        while col < TILE_COLS {
-            fill_rect_rgba(mut rgba, w, h, col.to_f64() * gw + 15.36, r.to_f64() * gh + 7.68, 1.0, 14.08, 107u8, 114u8, 123u8)
-            col += 1u64
-        }
-        r += 1u64
-    }
-    TexRgba { w: w, h: h, rgba: rgba }
-}
-
-/// Port of `windowLightsTexture()` (256×256): black except lit windows;
-/// window `(r, col)` is on when `((r*7 + col*13) % 11) < 3` with colour
-/// `#ffc98a` / `#ffe3bd` / `#d7e4ff` from `(r*5+col*3)%7`; two panes per cell
-/// (0.26/0.28 of the cell, 0.30×0.30 and 0.16×0.30 at x 0.26/0.58). The web's
-/// emissive colour `0xffb877` is multiplied in linear light and baked into the
-/// bytes so gpu3d's `emissive_map * emissive_strength` matches
-/// `emissive * map * intensity`. Texel (0,0) stays black (roofs sample it).
-pub fn window_lights_texture() -> TexRgba {
-    let w = 256u64
-    let h = 256u64
-    let rgba = Vec.with_capacity<u8>(w * h * 4u64)
-    for _ in 0..(w * h) {
-        rgba.push(0u8)
-        rgba.push(0u8)
-        rgba.push(0u8)
-        rgba.push(255u8)
-    }
-    let er = 1.0
-    let eg = srgb_to_linear(184.0 / 255.0)
-    let eb = srgb_to_linear(119.0 / 255.0)
-    let gw = 32.0
-    let gh = 32.0
-    let r = 0u64
-    while r < TILE_ROWS {
-        let col = 0u64
-        while col < TILE_COLS {
-            let on = ((r * 7u64 + col * 13u64) % 11u64) < 3u64
-            if on {
-                let k = (r * 5u64 + col * 3u64) % 7u64
-                let cr = if k < 4u64 { 255.0 } else if k < 6u64 { 255.0 } else { 215.0 }
-                let cg = if k < 4u64 { 201.0 } else if k < 6u64 { 227.0 } else { 228.0 }
-                let cb = if k < 4u64 { 138.0 } else if k < 6u64 { 189.0 } else { 255.0 }
-                let br = byte_from_unit(linear_to_srgb(srgb_to_linear(cr / 255.0) * er))
-                let bg = byte_from_unit(linear_to_srgb(srgb_to_linear(cg / 255.0) * eg))
-                let bb = byte_from_unit(linear_to_srgb(srgb_to_linear(cb / 255.0) * eb))
-                let x0 = col.to_f64() * gw
-                let y0 = r.to_f64() * gh
-                fill_rect_rgba(mut rgba, w, h, x0 + 8.32, y0 + 8.96, 9.6, 9.6, br, bg, bb)
-                fill_rect_rgba(mut rgba, w, h, x0 + 18.56, y0 + 8.96, 5.12, 9.6, br, bg, bb)
-            }
-            col += 1u64
-        }
-        r += 1u64
-    }
-    TexRgba { w: w, h: h, rgba: rgba }
-}
-
 /// 1×256 vertical gradient texture (row 0 = `low`, row 255 = `high`) in
 /// display sRGB bytes, sampled by ridge/horizon v (0 bottom = low, 1 top =
 /// high). Linear interpolation in display values like the web gradient shader.
@@ -539,18 +418,6 @@ pub fn lit_display_rgb(
         i += 1u64
     }
     mut_out
-}
-
-/// Web TINTS linear RGB palette (six muted wall tints, `#ffffff`..`#dcd9d4`).
-pub fn osm_tints_linear() -> Vec<[f32; 3]> {
-    let out = Vec.with_capacity<[f32; 3]>(6u64)
-    out.push([1.0, 1.0, 1.0])
-    out.push(hex3("#f1ebe3"))
-    out.push(hex3("#e6e0d6"))
-    out.push(hex3("#d9dde2"))
-    out.push(hex3("#e8ddcf"))
-    out.push(hex3("#dcd9d4"))
-    out
 }
 
 fn hex3(hex: str) -> [f32; 3] {
@@ -848,123 +715,409 @@ pub fn build_block_mesh() -> MeshBuf {
     m
 }
 
-// ---------------------------------------------------------------- OSM
+// ---------------------------------------------------------------- OSM / facade
 
-/// One tint-grouped building mesh (buildings share a wall tint palette entry).
-pub struct OsmTintMesh {
-    pub tint: u64
+/// Building-tag hint from the OSM load: way id plus its `building` tag value.
+pub struct OsmBuildingHint {
+    pub id: i64
+    pub kind: str
+}
+
+/// OSM building record derived from the extruded geometry (axis-aligned
+/// footprint bounds around the building's wall/roof triangles, roof height,
+/// deterministic seed from the way id).
+@derive(Copy, Eq)
+pub struct OsmBuildingRec {
+    pub id: i64
+    pub x: f64
+    pub z: f64
+    pub w: f64
+    pub d: f64
+    pub h: f64
+    pub seed: u64
+}
+
+/// Deterministic per-building seed from the OSM way id (stable hash pair).
+pub fn osm_building_seed(id: i64) -> u64 {
+    let h0 = osmgeo.hash32(id).to_u64()
+    let h1 = osmgeo.hash32(id ^ 0x5DEECE66Di64).to_u64()
+    std.u64.wrapping_mul(h0, 1099511628211u64) ^ std.u64.wrapping_mul(h1, 0x9E3779B97F4A7C15u64)
+}
+
+/// Lowercase ASCII copy of `s` (tag matching helper).
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? "".clone()
+}
+
+priv fn kind_is_civic(k: str) -> bool {
+    k == "church" || k == "cathedral" || k == "chapel" || k == "civic" || k == "public"
+        || k == "townhall" || k == "government" || k == "courthouse" || k == "museum"
+        || k == "library" || k == "university" || k == "college" || k == "school"
+        || k == "hospital" || k == "theatre" || k == "community_centre" || k == "mosque"
+        || k == "temple" || k == "synagogue" || k == "place_of_worship"
+}
+
+priv fn kind_is_warehouse(k: str) -> bool {
+    k == "warehouse" || k == "industrial" || k == "garage" || k == "garages" || k == "shed"
+        || k == "hut" || k == "hangar" || k == "factory" || k == "storage" || k == "barn"
+        || k == "depot"
+}
+
+priv fn kind_is_residential(k: str) -> bool {
+    k == "house" || k == "detached" || k == "semidetached_house" || k == "semidetached"
+        || k == "terrace" || k == "residential" || k == "apartments" || k == "flats"
+        || k == "duplex" || k == "bungalow" || k == "dormitory" || k == "dwelling"
+}
+
+priv fn kind_is_commercial(k: str) -> bool {
+    k == "commercial" || k == "office" || k == "retail" || k == "hotel" || k == "shop"
+        || k == "supermarket" || k == "bank" || k == "mall" || k == "motel" || k == "store"
+}
+
+/// Deterministic facade style policy for one OSM building record (Wave 8
+/// Phase 3a):
+/// - civic kinds (`church`, `cathedral`, `civic`, `school`, `hospital`,
+///   `museum`, `library`, ...) → `facade.STYLE_CIVIC`
+/// - industrial/warehouse kinds (`warehouse`, `industrial`, `garage`, `shed`,
+///   `hangar`, `factory`, ...) → `facade.STYLE_WAREHOUSE`
+/// - residential kinds → brick at ≤ 8 m, brick/render (`seed & 1`) at
+///   8..20 m, render above 20 m
+/// - commercial/office kinds → glass at ≥ 45 m, grid below
+/// - unspecified / `yes` / other → glass ≥ 45 m, grid ≥ 18 m, warehouse for
+///   low (≤ 6 m) large-footprint (≥ 400 m²) boxes, render > 8 m, else brick.
+pub fn osm_building_style(kind_raw: str, h: f64, footprint_area: f64, seed: u64) -> u64 {
+    let k = ascii_lower(kind_raw)
+    if kind_is_civic(k) { return facade.STYLE_CIVIC }
+    if kind_is_warehouse(k) { return facade.STYLE_WAREHOUSE }
+    if kind_is_residential(k) {
+        if h <= OSM_LOW_RENDER_H_M { return facade.STYLE_BRICK }
+        if h <= 20.0 {
+            if (seed & 1u64) == 0u64 { return facade.STYLE_BRICK }
+            return facade.STYLE_RENDER
+        }
+        return facade.STYLE_RENDER
+    }
+    if kind_is_commercial(k) {
+        if h >= OSM_TALL_GLASS_H_M { return facade.STYLE_GLASS }
+        return facade.STYLE_GRID
+    }
+    if h >= OSM_TALL_GLASS_H_M { return facade.STYLE_GLASS }
+    if h >= OSM_MID_GRID_H_M { return facade.STYLE_GRID }
+    if h <= 6.0 && footprint_area >= OSM_LARGE_FOOTPRINT_M2 { return facade.STYLE_WAREHOUSE }
+    if h > OSM_LOW_RENDER_H_M { return facade.STYLE_RENDER }
+    facade.STYLE_BRICK
+}
+
+priv struct OsmRecAcc {
+    pub id: i64,
+    pub min_x: f64,
+    pub max_x: f64,
+    pub min_z: f64,
+    pub max_z: f64,
+    pub max_y: f64
+}
+
+/// Groups the OSM building wall/roof triangles by `building_id` and returns
+/// one record per building: axis-aligned footprint bounds (centre `x`/`z`,
+/// width `w` along x, depth `d` along z, clamped ≥ 1 m) and roof height `h`
+/// (clamped ≥ 2 m), in the same tangent-plane metres as `osmgeo.Geometry`
+/// (`x` east, `z` south, `y` up). Roads and triangles with id 0 are ignored;
+/// records keep first-encounter order (deterministic).
+pub fn osm_building_records(verts: [geom.Vec3], tris: [osmgeo.Tri]) -> Vec<OsmBuildingRec> {
+    let accs = Vec.with_capacity<OsmRecAcc>(32u64)
+    for t in tris {
+        let is_building = match t.surface { .Wall => true, .Roof => true, _ => false }
+        if !is_building || t.building_id == 0i64 { continue }
+        let va = verts[t.a.to_u64()]
+        let vb = verts[t.b.to_u64()]
+        let vc = verts[t.c.to_u64()]
+        let mnx = std.f64.min(std.f64.min(va.x, vb.x), vc.x)
+        let mxx = std.f64.max(std.f64.max(va.x, vb.x), vc.x)
+        let mnz = std.f64.min(std.f64.min(va.z, vb.z), vc.z)
+        let mxz = std.f64.max(std.f64.max(va.z, vb.z), vc.z)
+        let mxy = std.f64.max(std.f64.max(va.y, vb.y), vc.y)
+        let found = -1i64
+        let i = 0u64
+        while i < accs.len() {
+            if accs[i].id == t.building_id { found = i.to_i64() }
+            i += 1u64
+        }
+        if found < 0i64 {
+            accs.push(OsmRecAcc { id: t.building_id, min_x: mnx, max_x: mxx, min_z: mnz, max_z: mxz, max_y: mxy })
+        } else {
+            let k = found.to_u64()
+            if mnx < accs[k].min_x { accs[k].min_x = mnx }
+            if mxx > accs[k].max_x { accs[k].max_x = mxx }
+            if mnz < accs[k].min_z { accs[k].min_z = mnz }
+            if mxz > accs[k].max_z { accs[k].max_z = mxz }
+            if mxy > accs[k].max_y { accs[k].max_y = mxy }
+        }
+    }
+    let recs = Vec.with_capacity<OsmBuildingRec>(accs.len())
+    for a in accs.view_of() {
+        let w = std.f64.max(a.max_x - a.min_x, 1.0)
+        let d = std.f64.max(a.max_z - a.min_z, 1.0)
+        let h = std.f64.max(a.max_y, 2.0)
+        recs.push(OsmBuildingRec {
+            id: a.id,
+            x: (a.min_x + a.max_x) * 0.5,
+            z: (a.min_z + a.max_z) * 0.5,
+            w: w,
+            d: d,
+            h: h,
+            seed: osm_building_seed(a.id)
+        })
+    }
+    recs
+}
+
+/// Facade draw-group kinds (`OsmFacadeGroup.kind`).
+pub const OSM_GROUP_UPPER: u64 = 0
+pub const OSM_GROUP_FRONT: u64 = 1
+pub const OSM_GROUP_ROOF: u64 = 2
+pub const OSM_GROUP_PITCHED: u64 = 3
+pub const OSM_GROUP_EXTRA: u64 = 4
+
+/// One batched facade mesh group: `upper`/`front`/`roofs`/`pitched` per style
+/// (`slot` 0) or a tint-only `extras` slot (`style` 0, `slot` 0..15).
+pub struct OsmFacadeGroup {
+    pub kind: u64
+    pub style: u64
+    pub slot: u64
+    pub tris: u64
     pub mesh: MeshBuf
 }
 
-/// Ground-pass OSM geometry: buildings split by wall tint (facade UVs + roof
-/// mapped to the plain wall texel) and one road ribbon mesh.
+/// Per-style facade texture choice + geometry counts for one OSM dataset.
+pub struct OsmStyleInfo {
+    pub style: u64
+    pub variant: u64
+    pub wear: u64
+    pub buildings: u64
+    pub wall_tris: u64
+    pub roof_tris: u64
+    pub pitched_tris: u64
+    pub extra_tris: u64
+}
+
+/// Ground-pass OSM geometry: batched facade building groups (one added
+/// building = fitted walls + storefront band + roof/pitched roof + style
+/// extras) plus one road ribbon mesh.
 pub struct OsmGround {
-    pub buildings: Vec<OsmTintMesh>
+    pub groups: Vec<OsmFacadeGroup>
+    pub styles: Vec<OsmStyleInfo>
     pub roads: MeshBuf
     pub building_count: u64
     pub wall_tris: u64
     pub roof_tris: u64
+    pub pitched_tris: u64
+    pub extra_tris: u64
     pub road_tris: u64
 }
-/// Builds the OSM ground-pass meshes from `osmgeo.Geometry` (local tangent
-/// plane: x east, y up, z south; buildings base y=0, roads lifted 0.05 m).
-/// Every vertex is offset by `GROUND_Y` to sit on the eye-relative ground.
-/// Wall UVs mirror Three.js `ExtrudeGeometry.WorldUVGenerator`
-/// (`generateSideWallUV`) after the web's `rotateX(-PI/2)`: `v = 1 - height_m`
-/// (extrusion depth axis), and `u = x` for walls running east–west
-/// (`|Δz| < |Δx|`) or `u = -z` (the shape's y) for north–south walls; then
-/// `(u + ox, v + oy)` with the per-building `hash32(id)` phase and the web
-/// tile repeat `1/25.6` (`facadeTexture().repeat`). Roofs map to `ROOF_UV`
-/// (plain wall texel), roads carry no UV (tint only, normal up). Triangles
-/// are grouped by `Tri.tint`.
-pub fn build_osm_ground(g: osmgeo.Geometry, tint_count: u64) -> OsmGround {
-    let tc = if tint_count == 0u64 { 1u64 } else { tint_count }
-    let meshes = Vec.with_capacity<OsmTintMesh>(tc)
-    let ti = 0u64
-    while ti < tc {
-        meshes.push(OsmTintMesh { tint: ti, mesh: MeshBuf.new() })
-        ti += 1u64
+
+/// Copies a `facade.MeshBuf` into the ground-pass `MeshBuf`, translating every
+/// vertex by `GROUND_Y` (facade builds on y = 0; the observer eye is 1.6 m
+/// above the ground plane at y = 0).
+pub fn facade_mesh_to_ground(fm: facade.MeshBuf) -> MeshBuf {
+    let out = MeshBuf.new()
+    let y_off = GROUND_Y.to_f32()
+    let n = fm.positions.len()
+    let i = 0u64
+    while i + 2u64 < n {
+        out.positions.push(fm.positions[i])
+        out.positions.push(fm.positions[i + 1u64] + y_off)
+        out.positions.push(fm.positions[i + 2u64])
+        i += 3u64
+    }
+    let ni = 0u64
+    while ni < fm.normals.len() {
+        out.normals.push(fm.normals[ni])
+        ni += 1u64
+    }
+    let ui = 0u64
+    while ui < fm.uvs.len() {
+        out.uvs.push(fm.uvs[ui])
+        ui += 1u64
+    }
+    let ii = 0u64
+    while ii < fm.indices.len() {
+        out.indices.push(fm.indices[ii])
+        ii += 1u64
+    }
+    out
+}
+
+priv fn osm_kind_for(kinds: [OsmBuildingHint], id: i64) -> str {
+    for k in kinds {
+        if k.id == id { return k.kind.clone() }
+    }
+    "".clone()
+}
+
+/// Builds the ground-pass OSM meshes from `osmgeo.Geometry` + building-kind
+/// hints (Wave 8 Phase 3a): every building record gets a `facade` style from
+/// `osm_building_style`, the style's scene variant/wear is picked
+/// deterministically from the folded seeds of that style's buildings
+/// (`facade.pick_variant_wear`), and each building is added with
+/// `facade.add_building` into one `CityMesh`. The resulting meshes are grouped
+/// (`OsmFacadeGroup`) for per-style wall/storefront/roof/pitched draws and
+/// per-slot extras draws. Road ribbons keep the old dark-ribbon path (`x`
+/// east, `z` south, lifted 0.05 m). UVs come from `facade` (bay/floor fit).
+pub fn build_osm_ground(g: osmgeo.Geometry, kinds: [OsmBuildingHint]) -> OsmGround {
+    let recs = osm_building_records(g.verts.view_of(), g.tris.view_of())
+    let style_min_ids = [9223372036854775807i64, 9223372036854775807i64, 9223372036854775807i64, 9223372036854775807i64, 9223372036854775807i64, 9223372036854775807i64]
+    let style_counts = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_wall = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_roof = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_pitched = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_extra = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let variants = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let wears = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let rec_styles = Vec.with_capacity<u64>(recs.len())
+    for r in recs.view_of() {
+        let kind = osm_kind_for(kinds, r.id)
+        let s = osm_building_style(kind, r.h, r.w * r.d, r.seed)
+        let su = if s < facade.STYLE_COUNT { s } else { facade.STYLE_BRICK }
+        // Per-style scene variant/wear: the style's lowest way id seeds
+        // `facade.pick_variant_wear` (every building of a style shares the one
+        // uploaded TexSet to stay within the 6-styles texture budget; the
+        // choice is stable when buildings with higher ids are added).
+        if r.id < style_min_ids[su] {
+            style_min_ids[su] = r.id
+        }
+        style_counts[su] = style_counts[su] + 1u64
+        rec_styles.push(su)
+    }
+    let si = 0u64
+    while si < facade.STYLE_COUNT {
+        if style_counts[si] > 0u64 {
+            let (v, w) = facade.pick_variant_wear(si, osm_building_seed(style_min_ids[si]))
+            variants[si] = v
+            wears[si] = w
+        }
+        si += 1u64
+    }
+    let cm = facade.city_mesh_new()
+    let ri = 0u64
+    while ri < recs.len() {
+        let r = recs[ri]
+        let s = rec_styles[ri]
+        let spec = facade.building_spec(r.x, r.z, r.w, r.d, r.h, s, variants[s], r.seed)
+        let st = facade.add_building(mut cm, spec)
+        style_wall[s] = style_wall[s] + st.wall_tris
+        style_roof[s] = style_roof[s] + st.roof_tris
+        style_pitched[s] = style_pitched[s] + st.pitched_tris
+        style_extra[s] = style_extra[s] + st.extra_tris
+        ri += 1u64
+    }
+    let total_wall = cm.wall_tris
+    let total_roof = cm.roof_tris
+    let total_pitched = cm.pitched_tris
+    let total_extra = cm.extra_tris
+    let styles = Vec.with_capacity<OsmStyleInfo>(facade.STYLE_COUNT)
+    let sj = 0u64
+    while sj < facade.STYLE_COUNT {
+        if style_counts[sj] > 0u64 {
+            styles.push(OsmStyleInfo {
+                style: sj,
+                variant: variants[sj],
+                wear: wears[sj],
+                buildings: style_counts[sj],
+                wall_tris: style_wall[sj],
+                roof_tris: style_roof[sj],
+                pitched_tris: style_pitched[sj],
+                extra_tris: style_extra[sj]
+            })
+        }
+        sj += 1u64
+    }
+    let groups = Vec.with_capacity<OsmFacadeGroup>(40u64)
+    let upper_vec = std.mem.replace(mut cm.upper, Vec.new<facade.MeshBuf>())
+    let sg = 0u64
+    for fm in upper_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_UPPER, style: sg, slot: 0u64, tris: nt, mesh: facade_mesh_to_ground(fm) })
+        }
+        sg += 1u64
+    }
+    let front_vec = std.mem.replace(mut cm.front, Vec.new<facade.MeshBuf>())
+    let sf = 0u64
+    for fm in front_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_FRONT, style: sf, slot: 0u64, tris: nt, mesh: facade_mesh_to_ground(fm) })
+        }
+        sf += 1u64
+    }
+    let roofs_vec = std.mem.replace(mut cm.roofs, Vec.new<facade.MeshBuf>())
+    let sr = 0u64
+    for fm in roofs_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_ROOF, style: sr, slot: 0u64, tris: nt, mesh: facade_mesh_to_ground(fm) })
+        }
+        sr += 1u64
+    }
+    let pitched_vec = std.mem.replace(mut cm.pitched, Vec.new<facade.MeshBuf>())
+    let sp = 0u64
+    for fm in pitched_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_PITCHED, style: sp, slot: 0u64, tris: nt, mesh: facade_mesh_to_ground(fm) })
+        }
+        sp += 1u64
+    }
+    let extras_vec = std.mem.replace(mut cm.extras, Vec.new<facade.MeshBuf>())
+    let ex = 0u64
+    for fm in extras_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_EXTRA, style: 0u64, slot: ex, tris: nt, mesh: facade_mesh_to_ground(fm) })
+        }
+        ex += 1u64
     }
     let roads = MeshBuf.new()
-    let wall_tris = 0u64
-    let roof_tris = 0u64
     let road_tris = 0u64
-    let ids = Vec.with_capacity<i64>(128)
-    for t in g.tris {
-        let va = g.verts[t.a.to_u64()]
-        let vb = g.verts[t.b.to_u64()]
-        let vc = g.verts[t.c.to_u64()]
-        let a = geom.Vec3.new(va.x, va.y + GROUND_Y, va.z)
-        let b = geom.Vec3.new(vb.x, vb.y + GROUND_Y, vb.z)
-        let c = geom.Vec3.new(vc.x, vc.y + GROUND_Y, vc.z)
+    for t in g.tris.view_of() {
         match t.surface {
             .Road => {
+                let va = g.verts[t.a.to_u64()]
+                let vb = g.verts[t.b.to_u64()]
+                let vc = g.verts[t.c.to_u64()]
+                let a = geom.Vec3.new(va.x, va.y + GROUND_Y, va.z)
+                let b = geom.Vec3.new(vb.x, vb.y + GROUND_Y, vb.z)
+                let c = geom.Vec3.new(vc.x, vc.y + GROUND_Y, vc.z)
                 let under = geom.Vec3.new(0.0, 1.0, 0.0)
                 let uv: [f32; 2] = [0.0, 0.0]
                 roads.oriented_tri(a, b, c, under, uv, uv, uv)
                 road_tris += 1u64
             }
-            .Roof => {
-                let up = geom.Vec3.new(0.0, 1.0, 0.0)
-                let uv: [f32; 2] = [ROOF_UV, ROOF_UV]
-                let k = (t.tint.to_u64() % tc)
-                meshes[k].mesh.oriented_tri(a, b, c, up, uv, uv, uv)
-                roof_tris += 1u64
-                add_id(mut ids, t.building_id)
-            }
-            .Wall => {
-                let h = osmgeo.hash32(t.building_id)
-                let ox = ((h & 0xffu32).to_f64() / 255.0) * BAY_M * TILE_COLS.to_f64()
-                let oy = (((h >> 8u32) & 0xffu32).to_f64() / 255.0) * FLOOR_M * TILE_ROWS.to_f64()
-                // ExtrudeGeometry side-wall orientation test on the horizontal
-                // edge (before rotateX the shape y is -z_world).
-                let along_x = std.f64.abs(va.z - vb.z) < std.f64.abs(va.x - vb.x)
-                let um_a = if along_x { va.x } else { -va.z }
-                let um_b = if along_x { vb.x } else { -vb.z }
-                let um_c = if along_x { vc.x } else { -vc.z }
-                let vm_a = 1.0 - va.y
-                let vm_b = 1.0 - vb.y
-                let vm_c = 1.0 - vc.y
-                let ua: [f32; 2] = [((um_a + ox) * FACADE_REPEAT).to_f32(), ((vm_a + oy) * FACADE_REPEAT).to_f32()]
-                let ub: [f32; 2] = [((um_b + ox) * FACADE_REPEAT).to_f32(), ((vm_b + oy) * FACADE_REPEAT).to_f32()]
-                let uc: [f32; 2] = [((um_c + ox) * FACADE_REPEAT).to_f32(), ((vm_c + oy) * FACADE_REPEAT).to_f32()]
-                let n0 = b.sub(a).cross(c.sub(a))
-                let len = std.f64.sqrt(n0.x * n0.x + n0.y * n0.y + n0.z * n0.z)
-                let n = if len > 1.0e-12 { n0.scale(1.0 / len) } else { geom.Vec3.new(1.0, 0.0, 0.0) }
-                let k = (t.tint.to_u64() % tc)
-                meshes[k].mesh.flat_tri(a, b, c, n, ua, ub, uc)
-                wall_tris += 1u64
-                add_id(mut ids, t.building_id)
-            }
-        }
-    }
-    let mut_buildings = Vec.with_capacity<OsmTintMesh>(0u64)
-    for m in move meshes {
-        if m.mesh.indices.len() > 0u64 {
-            mut_buildings.push(m)
+            _ => ()
         }
     }
     OsmGround {
-        buildings: mut_buildings,
+        groups: groups,
+        styles: styles,
         roads: roads,
-        building_count: ids.len(),
-        wall_tris: wall_tris,
-        roof_tris: roof_tris,
+        building_count: recs.len(),
+        wall_tris: total_wall,
+        roof_tris: total_roof,
+        pitched_tris: total_pitched,
+        extra_tris: total_extra,
         road_tris: road_tris
-    }
-}
-
-priv fn id_seen(ids: [i64], id: i64) -> bool {
-    for x in ids {
-        if x == id { return true }
-    }
-    false
-}
-
-priv fn add_id(mut ids: Vec<i64>, id: i64) -> () {
-    if id == 0i64 { return }
-    if !id_seen(ids.view_of(), id) {
-        ids.push(id)
     }
 }
 

@@ -1109,3 +1109,28 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   **94/94** ×2, QA all scripts + phase12, matrix 6/6, phase7/8 11 cards
   regenerated for visible controls (t=0 canvas unchanged), phase12 3 new
   captures; all other PNGs byte-identical.
+
+## Wave 8 Phase 3a — facade buildings + phase13 test city (2026-12-26)
+
+- **Data plumbing:** `OsmLoad.Ready` gains `kinds: Vec<sky.gpu.OsmBuildingHint>`
+  (from `sky.data.OsmOutcome.Ready.kinds`); `state.blood` builds `osm_kinds`
+  and passes `osm_kinds.view_of()` to `sky.gpu.ground_pump` / `sky_hdr_pump`
+  at both pump call sites (legacy ground path + HDR path). `seed_osm_fixture`
+  prefers `overpass_chicago.json`, else `osm_city.json` (phase13).
+- **QA verbs/expects:** `ground_pitched_tris`, `ground_extra_tris`,
+  `ground_styles`, `ground_facade_bytes` (parser + eval in `qa.blood`).
+  `qa_ground.script` 28/28; new `tests/fixtures/phase13/qa_city.script` 23/23.
+- **Bench hook:** `SKY_GROUND_BENCH=1` now sets `app.sky_legacy = true` before
+  the first frame so the first-frame `pump_ground` and the 30 direct legacy
+  `ground_pump` steady frames share one GPU context (the HDR path's shared
+  context owns the ground handles; mixing them crashed the old bench). First
+  frame now prints `osm_build_ms`, `pitched`, `extras`, `styles`,
+  `facade_bytes`.
+- **QA/captures/tests:** all QA scripts re-run (phase4 50, phase5 16, phase6
+  18+18, phase7 60, phase8 54, phase9 34, phase10 28, phase11 20, phase12 30,
+  phase13 23), matrix 6/6 byte-identical, `blood test .` 188/188, selftest
+  94/94 ×2. Changed captures: phase3/10/11 OSM family (`7cf8d397…`,
+  `0ab4c0c3…`, `c6d7396c…`, `f2e48a5f…`, `20dc91bc…`), gpu3d v0.10.0 drift
+  `hdr_eclipse.png` (`05201ae0…`) and `art_orion.png` (`a04b6f8e…`); phase-13
+  `city_{day,dusk,night,closeup}.png`. Details in `tests/fixtures/phase10/`,
+  `phase11/`, `phase13/NOTES.md` and root README.

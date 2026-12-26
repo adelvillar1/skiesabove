@@ -1,11 +1,13 @@
-# Skies Above — Blood app (Wave 7 Phase 5 polish + Views Stages A/B)
+# Skies Above — Blood app (Wave 8 Phase 3a facade buildings + Views Stages A/B)
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, rendered
-through the whole-scene gpu3d v0.9.0 HDR pipeline (dome `CustomShader`,
+through the whole-scene gpu3d v0.10.0 HDR pipeline (dome `CustomShader`,
 additive HDR stars/Milky Way/planets/Sun, lit Moon sphere, constellation
 ribbons, shared `Rgba16f` 4× MSAA ground pass → UnrealBloom + ACES →
 `Srgba8`), with textured/lit ground, illustrative ridges and structures, OSM
-buildings with facade + lit-window textures, the real horizon, and live
+buildings rendered as facade v0.3.0 procedural buildings (per-style wall,
+storefront, roof/pitched tiles, extras, lit-window emissive maps), the real
+horizon, and live
 `gpu3d` modal view cards for the Galaxy Atlas and Milky Way. Consumes the
 pinned Plasma libraries as git submodules under `plasma/` (`pkg/ui` v0.0.19 is
 locked in `package.lock`). `SKY_SKY=legacy` restores the Wave 6b micro3d-sky +
@@ -17,7 +19,7 @@ RGBA8 ground path for A/B.
 - `packages/sky.scene` — pure micro3d scene builders (stars, Milky Way band, lines, bodies, ground, horizon, OSM)
 - `packages/sky.data` — OSM/terrain/geocode clients, local clock (`tz`) lookups, cache, settings store, assets
 - `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting, top-right `GALAXIES`/`MILKY WAY`/`SOLAR SYSTEM` view entries
-- `packages/sky.gpu` — `gpu3d` scene builders and the main-scene foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, the Wave 6b ground pass (`ground.blood` pure ports of ground/facade/window-light textures, literal web physical lighting rig — all light colours /π-scaled on CPU, horizon-driven hemisphere, linear ground/road material colours, raw-linear ground texture upload (`srgb = false`, web NoColorSpace parity); ridge/trees/blocks/OSM/horizon geometry; `ground_gpu.blood` runtime + directional sun shadows via a 2048² depth pass, 3×3 PCF, bias/normal/slope bias) and **Wave 7 Phase 3 whole-scene HDR** (`sky_gpu.blood` DOME_FRAG MSL `CustomShader`, additive HDR star/Milky Way/planet/comet/Sun point clouds with web sizes/brightness, Moon 40×28 lit textured sphere at true angular size, constellation line ribbons, ACES calibration helpers; `sky_hdr.blood` `SkyGpu` runtime owning the `Rgba16f` 4× MSAA `depth_readable` target, shared ground draws, `PostChain` bloom+ACES → `Srgba8` on slot 3) on gpu3d v0.8.0
+- `packages/sky.gpu` — `gpu3d` scene builders and the main-scene foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, the Wave 6b ground pass (ground texture + literal web physical lighting rig — all light colours /π-scaled on CPU, horizon-driven hemisphere, linear ground/road material colours, raw-linear ground texture upload (`srgb = false`, web NoColorSpace parity); ridge/trees/blocks/horizon geometry; Wave 8 Phase 3a facade v0.3.0 procedural OSM buildings: style policy, 16-slot extras, per-style 1024²/512²/256×128/256² tile uploads, groups + `draw_facade_groups`; `ground_gpu.blood` runtime + directional sun shadows via a 2048² depth pass, 3×3 PCF, bias/normal/slope bias) and **Wave 7 Phase 3 whole-scene HDR** (`sky_gpu.blood` DOME_FRAG MSL `CustomShader`, additive HDR star/Milky Way/planet/comet/Sun point clouds with web sizes/brightness, Moon 40×28 lit textured sphere at true angular size, constellation line ribbons, ACES calibration helpers; `sky_hdr.blood` `SkyGpu` runtime owning the `Rgba16f` 4× MSAA `depth_readable` target, shared ground draws, `PostChain` bloom+ACES → `Srgba8` on slot 3) on gpu3d v0.10.0
 - `packages/sky.views` — Wave 5a/5b modal view-card host: `ViewState`, 1098×828 GPU target presented through external texture slot 1, orbit/zoom/presets/tabs/labels/chrome, info panels
 - `packages/sky.app` — entry, runner loop, input, render pipeline, IP locate glue, view pump/QA hooks
 - `tests` — golden captures, fixtures, state/selftest tests
@@ -28,6 +30,7 @@ RGBA8 ground path for A/B.
 - `scripts/gen_art_assets.py` — copies the 89 constellation `card.webp` illustrations into `data/art/cards/`, the 89 on-sky `sky.webp` plates into `data/art/sky/`, and emits `data/art/art.json` + `data/art/NOTES.md` (provenance + sha256 tables, 8,898,912 card bytes + 9,537,064 sky bytes)
 - `scripts/gen_phase1_fixtures.mjs` — regenerates `tests/fixtures/phase1_parity.json` from `~/Projects/skiesabove`
 - `scripts/gen_phase3_fixtures.py` — regenerates `tests/fixtures/phase3/*` (synthetic Overpass body + terrarium tiles, offline, deterministic)
+- `tests/fixtures/phase13/gen_city.py` — generates `tests/fixtures/phase13/osm_city.json` (deterministic 25-building / 4-road synthetic facade test city, offline; see `tests/fixtures/phase13/NOTES.md`)
 - `scripts/gen_phase5_fixtures.py` — regenerates `tests/fixtures/phase5/tiles/*` (synthetic 256×256 OSM-pattern tile PNGs for the map picker, offline, deterministic)
 - `scripts/gen_time_fixtures.mjs` — regenerates `tests/fixtures/phase6/local_stamp_cases.json` (JS `Intl` local civil-clock parity: 168 zone cases + 50 LMT cases)
 
@@ -1031,12 +1034,107 @@ Vision-driven polish on the HDR path only (legacy `SKY_SKY=legacy` and
   the web; t=0 identical. 850 ms preset easing and Components toggles remain
   deferred (per the views plan).
 
+## Wave 8 Phase 3a — facade v0.3.0 buildings + phase13 test city DONE (2026-12-26)
+
+The ground pass's hand-rolled OSM wall/roof prisms, single 256² grey
+window-grid texture (`facade_texture()`/`window_lights_texture()`) and 6-tint
+palette are replaced with **Plasma `facade` v0.3.0** procedural buildings.
+Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
+
+- **Pins:** `plasma/gpu3d` → **v0.10.0** (`15f60af`; `MeshOpts.alpha_test/
+  alpha_cutoff/double_sided` for Phase 3b, defaults identical; all app mesh
+  options use `.default()` so no literal breaks); new submodule
+  `plasma/facade` → **v0.3.0** (`10e4c30`, 53 tests, pure deps geom+png);
+  `showcase` v0.1.0 and `viewcard` v0.1.1 unchanged. `sky.gpu/package.blood`
+  adds `Dep { name: "facade" }` (no FFI/symbol change).
+- **Style policy (pure `sky.gpu.osm_building_style`):** tags win first
+  (`civic/school/museum/church/cathedral/library/hall` → civic;
+  `warehouse/industrial/garage/shed/depot` → warehouse;
+  `house/residential/apartments/dwelling` → brick ≤8 m, brick/render tie
+  8–20 m by seed parity, render >20 m; `commercial/office/retail/hotel` →
+  glass ≥45 m else grid), then unknown/`yes` by height/footprint (glass ≥45 m,
+  grid ≥18 m, warehouse ≤6 m & ≥400 m², render >8 m, else brick). Building
+  records carry `seed = osm_building_seed(way id)`; per-style variant/wear use
+  `facade.pick_variant_wear(style, seed(min way id in that style))` so every
+  building of a style shares one uploaded `TexSet` (6-style budget) and the
+  choice is deterministic/order-independent. Phase-3 fixture: glass 2, grid 1,
+  warehouse 1 (pitched), render 1, civic 1, brick 1 (pitched) — all six styles
+  = 36,175,872 B of facade textures (34.5 MiB); phase-13 fixture: brick 6,
+  render 3, glass 3, grid 5, warehouse 4, civic 4 (25 buildings).
+- **Ground rebuild:** `sky.gpu.ground` builds a `facade.CityMesh` per scene
+  (`OsmGround { groups, styles, roads, building_count, wall_tris, roof_tris,
+  pitched_tris, extra_tris, road_tris }`; `OsmFacadeGroup` kinds upper/front/
+  roof/pitched/extra; `OsmStyleInfo` style/variant/wear/buildings/tris).
+  `sky.data.OsmOutcome.Ready` gains `kinds` (Overpass `building` tag per way
+  id via `parse_building_kinds`), threaded through `sky.app.state` into
+  `ground_pump`/`sky_hdr_pump` as `osm_kinds: [OsmBuildingHint]`.
+- **Rendering/upload:** `ground_gpu.ensure_osm` uploads lazily only the used
+  style sets (wall 1024² sRGB, wall_lights 512², storefront 256×128 + lights,
+  roof/pitched 256²; sRGB + repeat) and releases old groups/textures on
+  rebuild; `draw_facade_groups` maps upper→wall+wall_lights, front→storefront
+  +lights, roofs→roof × `roof_tone`, pitched→roof_pitched × `roof_tone`,
+  extras→`facade.extra_tint(slot)` (no style lookup). Emissive uses the same
+  day/dusk/night gating × `HDR_EMISSIVE_GAIN` 3.0; shadows cast+receive and AO
+  (`MeshOpts.ao`) include every facade group; aerial pre-light fog unchanged.
+- **Counts:** phase-3 fixture 7 buildings → 112 wall, 18 flat+pitched roof tris
+  (10 flat + 8 pitched), 26,075 extras, 8 road tris, 1,440 horizon →
+  `ground_tris 29,145` (was 3,010). Phase-13 25-building city → 400 wall,
+  70 roof (30 flat + 40 pitched), 59,168 extras, 16 road tris →
+  `ground_tris 61,146`.
+- **Phase 13 fixture + captures:** new `tests/fixtures/phase13/` —
+  `gen_city.py` (deterministic synthetic Overpass table), `osm_city.json`
+  (25 buildings 8–40 m × 6–28 m footprints, 5–80 m heights, six styles, 4
+  roads), `NOTES.md` (provenance, table, style mapping, hashes, commands) and
+  four 1280×880 captures `city_day.png`, `city_dusk.png`, `city_night.png`,
+  `city_closeup.png` (+ `qa_city.script` 23/23). `sky.data.seed_osm_fixture`
+  falls back to `osm_city.json` when `overpass_chicago.json` is absent; phase-3
+  fixture/captures are unchanged for older scenes.
+- **Changed captures (all recaptured with documented commands):**
+  `phase3/chicago_osm_horizon.png` = `phase10/enhanced_day_osm.png` =
+  `phase11/hdr_day_osm.png` → `7cf8d397…` (632,038 B); `enhanced_night_osm` =
+  `hdr_night_osm` → `0ab4c0c3…` (285,789 B); `enhanced_dusk_osm` →
+  `c6d7396c…` (539,565 B); `enhanced_shadows_osm` → `f2e48a5f…` (622,766 B);
+  `phase10/qa_ground_capture.png` → `20dc91bc…` (677,861 B). Two non-OSM
+  captures drifted only from the gpu3d v0.10.0 shader recompile (proven by an
+  A/B build of `bd7b643` + gpu3d v0.10.0): `phase11/hdr_eclipse.png` →
+  `05201ae0…` (224 Sun-disc pixels ≤4/255) and `phase9/art_orion.png` →
+  `a04b6f8e…` (2 corner pixels Δ1). Everything else (phase2, phase4 HUD +
+  matrix 6/6, phase5, phase6, phase7, phase8, phase9 others, phase11 others,
+  phase12) stayed byte-identical. Reference hashes: `SKY_AO=off` day PNG
+  unchanged `52de9fb4…`, day_osm `a33be8c4…`; legacy day/night unchanged
+  `fabce25f…`/`08eb891e…`, legacy day_osm `9a40f55e…`.
+- **QA/tests:** `qa_ground.script` updated (28/28: adds pitched/extras/styles/
+  facade_bytes expects; `ground_tris 29145`), new phase13 `qa_city.script`
+  23/23; `qa_hdr` verbs gained `ground_pitched_tris`, `ground_extra_tris`,
+  `ground_styles`, `ground_facade_bytes`. Existing QA scripts unchanged and
+  passing: phase4 50/50, phase5 16/16, phase6 card 18/18 + locate 18/18,
+  phase7 60/60, phase8 54/54, phase9 34/34, phase10 28/28, phase11 20/20,
+  phase12 30/30, phase13 23/23; matrix 6/6 byte-identical. `blood test .` →
+  **188/188** (187 baseline + new phase13 test; ground/ph7/p3/p4/p6/p7/art
+  capture-hash & pixel probes updated); selftest **94/94**; `blood check` ok.
+- **Bench (1280×880, release):** ground bench first frame 540 ms (tex 6.0 +
+  build 517; facade tile gen/build 511 ms one-time for 6 styles) vs 47.7 ms
+  before; steady 30 frames phase-3 fixture day 1.0 ms wall / 0.5 ms GPU
+  (night 1.0 / 0.5); phase-13 city day 1.5 / 0.9 ms. Whole-scene HDR bench
+  steady day 3.5 ms wall / 1.0 GPU (before 5.2 / 1.8), dusk 9.4 / 3.9 (before
+  9.4 / 4.5), night 8.1 / 2.6 (before 12.8 / 6.4); first frame ~570 ms
+  (before 33–50 ms) — one-time facade generation/upload, all steady frames
+  under 16 ms. `SKY_GROUND_BENCH` steady mode now forces the legacy-sky path
+  so the first frame and steady `ground_pump` calls share one GPU context
+  (the HDR shared context owns ground handles otherwise).
+- **Limits/friction:** facade v0.3.0 known issues (texture-first, flat slots,
+  66+ MiB for all variants; KI-7 roof tones) — only used style/variant/wear is
+  uploaded; all 6 styles in a scene = 34.5 MiB / ~0.5 s one-time. gpu3d v0.10.0
+  README claims "exact v0.9.0 hashes" for its tests, but the app's non-OSM
+  eclipse/art captures shifted by tiny rounding (documented above). Trees and
+  the 6 stand-in boxes are unchanged (Phase 3b).
+
 ## QA / env hooks (all in `sky.app.main`)
 
 | Env | Purpose |
 | --- | --- |
 | `SKY_QA=selftest` | headless HUD render + 94 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
-| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*`, Stage B `view_play`/`view_time`/`view_diff`/`view_speed`/`view_now` and expects `view_playing`/`view_diff`/`solar_speed`/`spin_myr`/`solar_jd`/`diff_mix`, and Wave 7 `sky_hdr_ready`/`sky_points`/`sky_lines`/`sky_glare`/`post_bloom`/`post_ao`/`sky_engine` verbs; the driver pumps the ground/HDR pass after each action); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
+| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*`, Stage B `view_play`/`view_time`/`view_diff`/`view_speed`/`view_now` and expects `view_playing`/`view_diff`/`solar_speed`/`spin_myr`/`solar_jd`/`diff_mix`, Wave 7 `sky_hdr_ready`/`sky_points`/`sky_lines`/`sky_glare`/`post_bloom`/`post_ao`/`sky_engine`, and Wave 8 ground verbs `ground_pitched_tris`/`ground_extra_tris`/`ground_styles`/`ground_facade_bytes`; the driver pumps the ground/HDR pass after each action); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
 | `SKY_QA_MATRIX=1` | capture/compare the 6-frame golden matrix (`golden` thresholds + `report.json`); optional `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>` |
 | `SKY_GROUND_BENCH=1` | Wave 6b ground-pass bench: first-frame build (incl. shadow depth pass `shadow_pass_ms`) + 30 steady day/night frames (wall/GPU ms, upper-sky CPU, combined fps, `shadow=on/off`) at 1280×880 (`BENCH-VIEWS.md`) |
 | `SKY_HDR_BENCH=1` | Wave 7 whole-scene HDR bench: first-frame build (context, targets, dome MSL compile, Moon decode/upload, ground + shadow, AO pass) + 30 steady day/dusk/night frames (wall/GPU ms, scene GPU, prepass/AO GPU, post GPU) at 1280×880 (`BENCH-VIEWS.md`) |
@@ -1058,7 +1156,7 @@ Vision-driven polish on the HDR path only (legacy `SKY_SKY=legacy` and
 | `SKY_CAPTURE_PNG=<path>` | headless `golden.capture_png` capture; optional `SKY_CAPTURE_JD=<jd>`, `SKY_CAPTURE_SIZE=WxH`, Wave 7 look overrides `SKY_CAPTURE_YAW=<deg>` + `SKY_CAPTURE_PITCH=<deg>`, and Wave 7 Phase 5 capture-only `SKY_CAPTURE_FOV=<deg>` (`View.fov_y_deg`, bypasses model clamp; used for zoomed `hdr_eclipse`) |
 | `SKY_BENCH=1` | CPU bench for day/dusk/night frames (`SKY_BENCH_ITERS=<n>`) |
 | `SKY_LAYERS=osm,horizon,art,…` | initial layers ON at startup (loads on demand; `art` lazily parses sharp `data/art/art.json` + decodes visible plates) |
-| `SKY_DATA_FIXTURES=<dir>` | seed fixture cache from committed Overpass/terrarium files (forces offline) |
+| `SKY_DATA_FIXTURES=<dir>` | seed fixture cache from committed Overpass/terrarium files (forces offline); phase-3 dir uses `overpass_chicago.json` + terrain tiles, `tests/fixtures/phase13` uses the synthetic `osm_city.json` (25-building facade test city, no terrain needed for OSM-only captures) |
 | `SKY_OFFLINE=1` | deny network transport (cache-only) |
 | `SKY_STORE_DIR=<dir>` | store/cache/app-support override |
 | `SKY_ASSETS_DIR=<dir>` / `SKY_JD=<jd>` | asset dir (default `data/assets`) / interactive start instant |

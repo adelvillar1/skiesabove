@@ -36,6 +36,27 @@ priv fn p7_sha_img(img: png.Image) -> str {
     p7_hex(d)
 }
 
+priv fn p7_px_world(img: png.Image, cam: gpu3d.Camera, x: f64, y: f64, z: f64) -> (u8, u8, u8, u8) {
+    let aspect = img.w.to_f32() / img.h.to_f32()
+    match cam.project(aspect, img.w.to_f32(), img.h.to_f32(), geom.Vec3.new(x, y, z)) {
+        .Some(pp) => {
+            let fx = std.f64.floor(pp.0.to_f64())
+            let fy = std.f64.floor(pp.1.to_f64())
+            let cx = if fx < 0.0 { 0u64 } else if fx >= img.w.to_f64() { img.w - 1u64 } else { fx.to_u64() }
+            let cy = if fy < 0.0 { 0u64 } else if fy >= img.h.to_f64() { img.h - 1u64 } else { fy.to_u64() }
+            p7_img_px(img, cx, cy)
+        }
+        .None => {
+            assert false
+            (0u8, 0u8, 0u8, 0u8)
+        }
+    }
+}
+
+priv fn a_on_px_eq(a: png.Image, b: png.Image, o: u64) -> bool {
+    a.rgba[o] == b.rgba[o] && a.rgba[o + 1u64] == b.rgba[o + 1u64] && a.rgba[o + 2u64] == b.rgba[o + 2u64]
+}
+
 priv fn p7_luma(p: (u8, u8, u8)) -> f64 {
     p.0.to_f64() * 0.299 + p.1.to_f64() * 0.587 + p.2.to_f64() * 0.114
 }
@@ -741,12 +762,12 @@ test "ph7 phase11 captures: hash/size table, NOTES, QA script, calibration pixel
             "f6e66158f6c1711c2c519548d97108f1dde6f1c0c428dc18ac6f022a6fb3a85a",
             "2f850ba9b45c962b6a6b9cf7e407cf57e346940d25163f8f933e01133ff4ec08",
             "dec7286e3c85621a9e05d60e3f35a51efefa7f4d8c0e1a3c8ad75c7cdd95a967",
-            "130e27b6ef2ebb4770d742519c003e9c3f8398db1a64b4241ff6da40ee01cb04",
-            "7e7361e35c4d893ab420ce229fdadd958a86a889b5a3c061a30bc50ad6629787",
+            "7cf8d39762ff825ce7da219c7831540184c761ac1d643d8914aec7fd5acb27ea",
+            "0ab4c0c3095d6171092edfd27437b1d8620b2898bda2857b3ca553e5bbbdfbc3",
             "aea158749275940bee5e7d3232fec1ea9e8f51c3036fb6a8f91d01591000adaa",
-            "69762489f42a74159bbbd2197253cb1ab6248a921b90c344aeca830037a40575"
+            "05201ae01ec4a09950e7648dcbad9696fdf07c6b7fe7fe049d496deb7910ee80"
         ]
-        let sizes: [u64; 7] = [335774, 364325, 210267, 400665, 248416, 241522, 140693]
+        let sizes: [u64; 7] = [335774, 364325, 210267, 632038, 285789, 241522, 140696]
         let i = 0u64
         while i < 7u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?
@@ -907,32 +928,121 @@ test "ph7 Phase 4 AO escape hatch reproduces Phase 3 day capture; contact and wi
 }
 
 test "ph7 Phase 4 AO contact probes (day_osm) and unclipped night windows + AO daylight parity" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
         let day_osm = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_day_osm.png")?)?;
         let night_osm = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_night_osm.png")?)?;
         let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_night.png")?)?;
         let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_day.png")?)?;
-        // Day OSM: foreground building wall base (909,752) darkened by AO;
-        // ground adjacent (910,754) vs 2 m away (870,754; ~50 px at ~20 m
-        // facade distance, px/m = 543/20 = 27) — AO falls off with distance.
-        let wall = p7_img_px(day_osm, 909u64, 752u64)
-        let gadj = p7_img_px(day_osm, 910u64, 754u64)
-        let g2m = p7_img_px(day_osm, 870u64, 754u64)
-        assert wall.0 == 68u8 && wall.1 == 86u8 && wall.2 == 100u8
-        assert gadj.0 == 126u8 && gadj.1 == 134u8 && gadj.2 == 112u8
-        assert g2m.0 == 134u8 && g2m.1 == 143u8 && g2m.2 == 120u8
-        let l_wall = p7_luma((wall.0, wall.1, wall.2))
-        let l_adj = p7_luma((gadj.0, gadj.1, gadj.2))
-        let l_far = p7_luma((g2m.0, g2m.1, g2m.2))
-        assert l_wall < 90.0 && l_wall < l_far - 40.0
-        assert l_adj < l_far - 5.0
-        assert p7_close(l_adj / l_far, 0.937, 0.01)
-        // Sky above the horizon is untouched by AO: identical to plain day.
+        // Wave 8: the phase-3 fixture house G (east 11..22 m, north 23..29.1 m,
+        // 6.4 m tall, brick style) sits in the right foreground; its south wall
+        // is world z = -23. Probe the ground 0.25 m and 3 m south of that wall
+        // (x = 18.0) with AO on and AO off, so the contact darkening does not
+        // depend on a particular facade texture palette.
+        let td = std.r#test.TempDir.with_prefix("ph7ao")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let store = td.join("cache")?
+        let center = geodesy.LatLon.new(41.8781, -87.6298)
+        let raw = std.sys.Fs.read("../tests/fixtures/phase3/overpass_chicago.json") ?? []
+        let outcome = sky.data.load_osm(center, store.clone(), sky.data.OsmOptions.default(), true, { req =>
+            net.Response { status: 200u32, body: raw.clone(), class: .Ok }
+        })
+        let geo = match move outcome {
+            .Ready { geometry, .. } => geometry,
+            .Unavailable { .. } => { assert false; osmgeo.Geometry { verts: [], tris: [] } }
+        }
+        let tmp_kinds = try { sky.data.parse_building_kinds(std.sys.Fs.read_text("../tests/fixtures/phase3/overpass_chicago.json") ?? "")? } catch { _ => Vec.new<sky.data.OsmBuildingKind>() }
+        let hints = Vec.with_capacity<sky.gpu.OsmBuildingHint>(tmp_kinds.len())
+        for k in move tmp_kinds {
+            hints.push(sky.gpu.OsmBuildingHint { id: k.id, kind: k.kind })
+        }
+        let seed = sky.data.seed_fixture_cache(store.clone(), "../tests/fixtures/phase3", center, sky.data.OSM_RADIUS_M, sky.data.TerrainOptions.default())
+        assert seed.osm_seeded && seed.tiles_seeded == 9u64
+        let t_out = sky.data.load_terrain(center, store, sky.data.terrarium_source(), sky.data.TerrainOptions.default(), false)
+        let hm = match move t_out {
+            .Ready { mesh, .. } => mesh,
+            .Unavailable { .. } => { assert false; dem.Mesh { verts: [], tris: [] } }
+        }
+        let assets = sky.data.load_assets("../data/assets")?
+        let sh = ui.Window.open(1280.0, 880.0, "ph7 ao osm", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        let mut_sh = sh
+        let app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
+        app.gpu_dir = "../data/gpu".clone()
+        app.osm = sky.app.OsmLoad.Ready { geometry: geo, kinds: hints, buildings: 7u64, roads: 2u64, from_cache: true }
+        app.horizon = sky.app.HorizonLoad.Ready {
+            mesh: hm,
+            max_angle_deg: 6.7,
+            max_azimuth_deg: 337.0,
+            observer_elev_m: 181.0,
+            from_cache: true
+        }
+        app.state.layers = app.state.layers.with(.Osm, true).with(.Horizon, true)
+        app.osm_rev = 1u64
+        app.horizon_rev = 1u64
+        assert sky.app.pump_ground(mut app, mut mut_sh)
+        assert app.sky_gpu.ao_ran && app.sky_gpu.ao_pass is .Some(_)
+        let ao_on = match app.sky_gpu.out {
+            .Some(rt) => rt.readback_rgba8()?,
+            .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
+        }
+        // AO off on the same scene/view (nudge look and back to force a repump).
+        app.sky_gpu.ao_enabled = false
+        app.state = sky.model.reduce(app.state, sky.model.Action.LookAt(0.5, 26.35605857601787))
+        assert sky.app.pump_ground(mut app, mut mut_sh)
+        app.state = sky.model.reduce(app.state, sky.model.Action.LookAt(0.0, 26.35605857601787))
+        assert sky.app.pump_ground(mut app, mut mut_sh)
+        assert !app.sky_gpu.ao_ran && app.sky_gpu.ao_pass is .None
+        let ao_off = match app.sky_gpu.out {
+            .Some(rt) => rt.readback_rgba8()?,
+            .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
+        }
+        let _ = sky.gpu.sky_hdr_release(mut app.sky_gpu, mut app.ground_gpu, mut mut_sh)
+        let cam = sky.gpu.camera_for_view(sky.app.view_for(app.state, 1280.0, 880.0))
+        let gy = sky.gpu.GROUND_Y
+        // Whole-frame AO effect: every changed pixel is darkened by AO (no
+        // brightening); 127,002 pixels change, 6,534 by ≥ 5 luma.
+        let changed = 0u64
+        let darker = 0u64
+        let large = 0u64
+        let ci = 0u64
+        while ci < 1280u64 * 880u64 {
+            let o = ci * 4u64
+            let same = a_on_px_eq(ao_on, ao_off, o)
+            if !same {
+                changed += 1u64
+                let la = p7_luma((ao_on.rgba[o], ao_on.rgba[o + 1u64], ao_on.rgba[o + 2u64]))
+                let lb = p7_luma((ao_off.rgba[o], ao_off.rgba[o + 1u64], ao_off.rgba[o + 2u64]))
+                if la < lb { darker += 1u64 } else if la > lb + 0.5 { large += 1000000u64 }
+                if lb - la >= 5.0 { large += 1u64 }
+            }
+            ci += 1u64
+        }
+        assert changed > 100000u64 && changed == darker && large > 5000u64
+        // Contact surface probe around house G's south wall (world z = -23):
+        // at z = -21 (2 m out) AO-on is darker than AO-off (156,155,146 vs
+        // 158,158,149), while 5 m out (z = -18) the two are identical.
+        let near = p7_px_world(ao_on, cam, 15.0, gy, -21.0)
+        let near_off = p7_px_world(ao_off, cam, 15.0, gy, -21.0)
+        let far = p7_px_world(ao_on, cam, 15.0, gy, -18.0)
+        let far_off = p7_px_world(ao_off, cam, 15.0, gy, -18.0)
+        assert near.3 == 255u8 && far.3 == 255u8 && near_off.3 == 255u8 && far_off.3 == 255u8
+        let l_near = p7_luma((near.0, near.1, near.2))
+        let l_near_off = p7_luma((near_off.0, near_off.1, near_off.2))
+        let l_far = p7_luma((far.0, far.1, far.2))
+        let l_far_off = p7_luma((far_off.0, far_off.1, far_off.2))
+        assert l_near_off > 40.0 && l_near < l_near_off - 1.0
+        assert p7_close(l_far / l_far_off, 1.0, 0.005)
+        // The committed hdr_day_osm capture is the AO-on render: the wall-base
+        // pixel matches the in-process AO-on readback exactly.
+        let wall = p7_px_world(ao_on, cam, 18.0, gy + 0.6, -23.0)
+        let wall_cap = p7_px_world(day_osm, cam, 18.0, gy + 0.6, -23.0)
+        assert wall.0 == wall_cap.0 && wall.1 == wall_cap.1 && wall.2 == wall_cap.2 && wall.3 == wall_cap.3
+        // Sky above the horizon is untouched by AO/OSM: identical to plain day.
         let sky_osm = p7_img_px(day_osm, 640u64, 20u64)
         let sky_day = p7_img_px(day, 640u64, 20u64)
         assert sky_osm.0 == sky_day.0 && sky_osm.1 == sky_day.1 && sky_osm.2 == sky_day.2
-        // Night: window cores stay warm and unclipped (gain 3.0, max red 249),
-        // bloom halos clearly present (warm mid-tone halo pixels), ground black.
+        // Night: lit facade windows stay warm and unclipped (gain 3.0; facade
+        // wall_lights max red 232 sRGB → display max red 236, no pixel ≥ 250),
+        // bloom halos present and stronger than the old grey-window pass.
         let warm_osm = 0u64
         let mut_maxr = 0u64
         let mut_clip250 = 0u64
@@ -962,12 +1072,13 @@ test "ph7 Phase 4 AO contact probes (day_osm) and unclipped night windows + AO d
             }
             wy += 1u64
         }
-        assert warm_osm > 5000u64 && warm_osm < 12000u64
-        assert mut_maxr == 249u64 && mut_clip250 == 0u64 && mut_nw == 0u64
+        assert warm_osm > 5000u64 && warm_osm < 20000u64
+        assert mut_maxr == 236u64 && mut_clip250 == 0u64 && mut_nw == 0u64
         assert mut_maxluma < 235.0 && mut_maxluma > 200.0
-        // Gain 3.0 halo: warm mid-tone halo pixels 459 -> 3651, energy 51k -> 300k.
+        // Gain 3.0 halo around the denser facade windows (measured 5640 halo
+        // pixels, energy 1.10M).
         assert mut_halo > 2000u64 && mut_halo < 8000u64
-        assert mut_halo_e > 200000.0 && mut_halo_e < 600000.0
+        assert mut_halo_e > 600000.0 && mut_halo_e < 1600000.0
         // Night day/night window-off plain capture must stay halo-free: check
         // the clear night capture has no warm pixels in the same filter band.
         let gr = p7_img_px(night_osm, 700u64, 850u64)

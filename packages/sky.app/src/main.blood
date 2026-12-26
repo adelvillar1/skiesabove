@@ -641,9 +641,10 @@ priv fn ground_bench_case(
             print_out("ground bench ${label}: first pump failed\n")
             return 1u8
         }
-        print_out("ground bench ${label} first: total_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} tex_ms=${sky.gpu.fixed1(app.ground_gpu.tex_ms)} build_ms=${sky.gpu.fixed1(app.ground_gpu.build_ms)} draw_wall_ms=${sky.gpu.fixed1(app.ground_gpu.wall_ms)} gpu_ms=${sky.gpu.fixed1(app.ground_gpu.gpu_ms)} shadow_pass_ms=${sky.gpu.fixed1(app.ground_gpu.shadow_gpu_ms)} shadow=${if app.ground_gpu.shadow_enabled { "on" } else { "off" }} tris=${app.ground_gpu.tris_last} buildings=${app.ground_gpu.building_count} roads=${app.ground_gpu.road_tris} walls=${app.ground_gpu.wall_tris} roofs=${app.ground_gpu.roof_tris} horizon_tris=${app.ground_gpu.horizon_tris} trees=${app.ground_gpu.tree_count} blocks=${app.ground_gpu.block_count}\n")
+        print_out("ground bench ${label} first: total_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} tex_ms=${sky.gpu.fixed1(app.ground_gpu.tex_ms)} build_ms=${sky.gpu.fixed1(app.ground_gpu.build_ms)} osm_build_ms=${sky.gpu.fixed1(app.ground_gpu.osm_build_ms)} draw_wall_ms=${sky.gpu.fixed1(app.ground_gpu.wall_ms)} gpu_ms=${sky.gpu.fixed1(app.ground_gpu.gpu_ms)} shadow_pass_ms=${sky.gpu.fixed1(app.ground_gpu.shadow_gpu_ms)} shadow=${if app.ground_gpu.shadow_enabled { "on" } else { "off" }} tris=${app.ground_gpu.tris_last} buildings=${app.ground_gpu.building_count} roads=${app.ground_gpu.road_tris} walls=${app.ground_gpu.wall_tris} roofs=${app.ground_gpu.roof_tris} pitched=${app.ground_gpu.pitched_tris} extras=${app.ground_gpu.extra_tris} styles=${app.ground_gpu.styles_used} facade_bytes=${app.ground_gpu.facade_tex_bytes} horizon_tris=${app.ground_gpu.horizon_tris} trees=${app.ground_gpu.tree_count} blocks=${app.ground_gpu.block_count}\n")
     }
     let n = 30u64
+    let no_kinds: Vec<sky.gpu.OsmBuildingHint> = Vec.new<sky.gpu.OsmBuildingHint>()
     let walls = Vec.with_capacity<u64>(n)
     let gpus = Vec.with_capacity<u64>(n)
     let totals = Vec.with_capacity<u64>(n)
@@ -664,6 +665,7 @@ priv fn ground_bench_case(
             osm_on,
             app.osm_rev,
             .None,
+            no_kinds.view_of(),
             horizon_on,
             app.horizon_rev,
             .None
@@ -697,6 +699,11 @@ priv fn run_ground_bench(assets: sky.data.Assets, cfg: DataConfig) -> u8 needs {
     }
     let mut_sh = sh
     let app = prepare_app(DEFAULT_JD, assets.clone(), 1280.0, 880.0, cfg, false)
+    // The ground bench measures the RGBA8 gpu3d ground pass directly
+    // (`ground_pump`); force the legacy-sky A/B path so the first frame and
+    // the steady `ground_pump` calls share one GPU context (the default HDR
+    // path's shared context owns the ground resources otherwise).
+    app.sky_legacy = true
     let rc_day = ground_bench_case(mut app, mut mut_sh, assets.clone(), "day", DEFAULT_JD, true)
     if rc_day != 0u8 { return rc_day }
     let rc_night = ground_bench_case(mut app, mut mut_sh, assets, "night", NIGHT_JD, false)

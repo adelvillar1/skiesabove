@@ -21,6 +21,7 @@ pub enum OsmLoad {
     Idle
     Ready {
         geometry: osmgeo.Geometry,
+        kinds: Vec<sky.gpu.OsmBuildingHint>,
         buildings: u64,
         roads: u64,
         from_cache: bool
@@ -317,10 +318,15 @@ pub fn load_osm_data(mut app: AppState, cfg: DataConfig) -> () needs { std.sys.F
     let outcome = sky.data.load_osm(center, cache_root, opts, cfg.allow_network, { req => net.get(req) })
     app.osm_rev += 1u64
     match outcome {
-        .Ready { geometry, buildings, roads, from_cache } => {
+        .Ready { geometry, buildings, roads, from_cache, kinds } => {
             app.status_osm = osm_ready_status(buildings, roads, opts.radius_m)
+            let hints = Vec.with_capacity<sky.gpu.OsmBuildingHint>(kinds.len())
+            for k in move kinds {
+                hints.push(sky.gpu.OsmBuildingHint { id: k.id, kind: k.kind })
+            }
             app.osm = OsmLoad.Ready {
                 geometry: geometry,
+                kinds: hints,
                 buildings: buildings,
                 roads: roads,
                 from_cache: from_cache
@@ -1484,6 +1490,14 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
         } else {
             .None
         }
+        let osm_kinds: Vec<sky.gpu.OsmBuildingHint> = if need_osm {
+            match app.osm {
+                .Ready { kinds, .. } => kinds.clone(),
+                _ => Vec.new<sky.gpu.OsmBuildingHint>()
+            }
+        } else {
+            Vec.new<sky.gpu.OsmBuildingHint>()
+        }
         let horizon_opt: Option<dem.Mesh> = if need_horizon {
             match app.horizon {
                 .Ready { mesh, .. } => .Some(mesh.clone()),
@@ -1505,6 +1519,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
             osm_on,
             app.osm_rev,
             osm_opt,
+            osm_kinds.view_of(),
             horizon_on,
             app.horizon_rev,
             horizon_opt
@@ -1558,6 +1573,14 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
     } else {
         .None
     }
+    let osm_kinds: Vec<sky.gpu.OsmBuildingHint> = if need_osm {
+        match app.osm {
+            .Ready { kinds, .. } => kinds.clone(),
+            _ => Vec.new<sky.gpu.OsmBuildingHint>()
+        }
+    } else {
+        Vec.new<sky.gpu.OsmBuildingHint>()
+    }
     let horizon_opt: Option<dem.Mesh> = if need_horizon {
         match app.horizon {
             .Ready { mesh, .. } => .Some(mesh.clone()),
@@ -1600,6 +1623,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
         osm_on,
         app.osm_rev,
         osm_opt,
+        osm_kinds.view_of(),
         horizon_on,
         app.horizon_rev,
         horizon_opt
