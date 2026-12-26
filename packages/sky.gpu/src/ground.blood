@@ -1,0 +1,888 @@
+/// Enhanced main-sky ground pass (Wave 6b): pure Blood ports of the web
+/// ground/facade/window-light textures, day-phase lighting, illustrative
+/// ridge rings, the 26 cone trees + 6 box blocks (`buildStructures`), OSM
+/// building prisms with facade UVs/roof mapping and the DEM horizon mesh.
+///
+/// Everything here is deterministic and pure (no services, no GPU); the
+/// runtime in `ground_gpu.blood` uploads these buffers to `gpu3d` and draws
+/// them into a transparent ground-pass target. Reference sources:
+/// `src/scene/textures.ts` (`groundTexture`), `src/scene/earth.ts`
+/// (`buildRange`, `buildStructures`), `src/osm.ts` (`facadeTexture`,
+/// `windowLightsTexture`, `buildOsmGeometry`, `applyAerialFade`),
+/// `src/horizon.ts` (`buildHorizonMesh`) and `src/viewer.ts` (lighting).
+namespace sky.gpu
+
+/// Ground disc radius in metres (web `CircleGeometry(radius, 96)`).
+pub const GROUND_RADIUS_M: f64 = 1400.0
+/// Ground disc azimuth segments (web 96).
+pub const GROUND_SEGMENTS: u64 = 96
+/// Eye height above the ground plane in metres (web `EYE_HEIGHT = 1.6`).
+pub const EYE_HEIGHT_M: f64 = 1.6
+/// World y of the ground plane (eye at the origin).
+pub const GROUND_Y: f64 = -1.6
+/// Ground texture repeats across the disc diameter (web `repeat.set(90, 90)`).
+pub const GROUND_REPEAT: f64 = 90.0
+/// Azimuth samples per illustrative ridge ring in the GPU pass (web 720/600;
+/// 240 keeps the silhouette smooth at a modest triangle count).
+pub const RIDGE_AZ_GPU: u64 = 240
+/// OSM aerial fade distances in metres (web `FADE_NEAR` / `FADE_FAR`).
+pub const FOG_NEAR_M: f32 = 35.0
+pub const FOG_FAR_M: f32 = 520.0
+/// DEM horizon haze (gentle: the curtain sits ~1250 m out).
+pub const HORIZON_FOG_NEAR_M: f32 = 300.0
+pub const HORIZON_FOG_FAR_M: f32 = 4000.0
+/// Illustrative structures seed and counts (web `buildStructures`).
+pub const STRUCT_SEED: u32 = 20260101
+pub const TREE_COUNT: u64 = 26
+pub const BLOCK_COUNT: u64 = 6
+/// Facade tile metrics (web `BAY_M`, `FLOOR_M`, `TILE_COLS`, `TILE_ROWS`).
+pub const BAY_M: f64 = 3.2
+pub const FLOOR_M: f64 = 3.2
+pub const TILE_COLS: u64 = 8
+pub const TILE_ROWS: u64 = 8
+/// Texture space metres → UV (1 tile = 25.6 m).
+pub const FACADE_REPEAT: f64 = 1.0 / (BAY_M * 8.0)
+/// Plane UV for the plain wall texel used by roofs (top-left texel = wall fill).
+pub const ROOF_UV: f32 = 0.001
+/// Calibration: the web ground texture is very dark (sRGB ~32..62, linear
+/// mean ~0.024); this gain normalises it so the textured ground averages the
+/// ground palette colour after lighting.
+pub const GROUND_ALBEDO_GAIN: f64 = 26.0
+/// Aerial haze for the illustrative trees/blocks (gentle: the web applies its
+/// 35..520 m OSM fade only to real structures; the full fade would erase all
+/// six far blocks into the horizon).
+pub const STRUCT_FOG_NEAR_M: f32 = 600.0
+pub const STRUCT_FOG_FAR_M: f32 = 3200.0
+/// Directional sun gain (linear light sum on a sun-facing surface ≈ 1.0).
+pub const SUN_GAIN: f64 = 0.70
+/// Night skyglow floor (linear RGB) and horizon-colour fill gain (ambient).
+pub const AMBIENT_FLOOR: [f64; 3] = [0.14, 0.17, 0.22]
+pub const AMBIENT_HZ_GAIN: f64 = 0.22
+
+/// Raw RGBA8 texture bytes (row-major, top-left origin) plus dimensions.
+pub struct TexRgba {
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
+/// Packed triangle mesh buffers ready for `GpuContext.mesh`.
+pub struct MeshBuf {
+    pub positions: Vec<f32>
+    pub normals: Vec<f32>
+    pub uvs: Vec<f32>
+    pub indices: Vec<u32>
+}
+
+pub fn MeshBuf.new() -> MeshBuf {
+    MeshBuf {
+        positions: Vec.with_capacity<f32>(0u64),
+        normals: Vec.with_capacity<f32>(0u64),
+        uvs: Vec.with_capacity<f32>(0u64),
+        indices: Vec.with_capacity<u32>(0u64)
+    }
+}
+
+/// Number of triangles in the buffer.
+pub fn MeshBuf.tris(m: MeshBuf) -> u64 {
+    m.indices.len() / 3u64
+}
+
+/// Appends one vertex with explicit normal/uv and returns its index.
+pub fn MeshBuf.vertex(
+    mut m: MeshBuf,
+    x: f32, y: f32, z: f32,
+    nx: f32, ny: f32, nz: f32,
+    u: f32, v: f32
+) -> u32 {
+    let i = (m.positions.len() / 3u64).to_u32()
+    m.positions.push(x)
+    m.positions.push(y)
+    m.positions.push(z)
+    m.normals.push(nx)
+    m.normals.push(ny)
+    m.normals.push(nz)
+    m.uvs.push(u)
+    m.uvs.push(v)
+    i
+}
+
+/// Appends a triangle from explicit vertices (flat-shaded by the given normal).
+pub fn MeshBuf.flat_tri(
+    mut m: MeshBuf,
+    a: geom.Vec3, b: geom.Vec3, c: geom.Vec3,
+    n: geom.Vec3,
+    ua: [f32; 2], ub: [f32; 2], uc: [f32; 2]
+) -> () {
+    let ia = m.vertex(a.x.to_f32(), a.y.to_f32(), a.z.to_f32(), n.x.to_f32(), n.y.to_f32(), n.z.to_f32(), ua[0], ua[1])
+    let ib = m.vertex(b.x.to_f32(), b.y.to_f32(), b.z.to_f32(), n.x.to_f32(), n.y.to_f32(), n.z.to_f32(), ub[0], ub[1])
+    let ic = m.vertex(c.x.to_f32(), c.y.to_f32(), c.z.to_f32(), n.x.to_f32(), n.y.to_f32(), n.z.to_f32(), uc[0], uc[1])
+    m.indices.push(ia)
+    m.indices.push(ib)
+    m.indices.push(ic)
+}
+
+/// Appends a flat triangle whose winding/normal is forced to agree with
+/// `desired`: the face normal is `normalize(cross(b-a, c-a))` (flipping `b`/`c`
+/// and their UVs when it points away from `desired`).
+pub fn MeshBuf.oriented_tri(
+    mut m: MeshBuf,
+    a: geom.Vec3, b: geom.Vec3, c: geom.Vec3,
+    desired: geom.Vec3,
+    ua: [f32; 2], ub: [f32; 2], uc: [f32; 2]
+) -> () {
+    let n0 = b.sub(a).cross(c.sub(a))
+    let mut_b = b
+    let mut_c = c
+    let mut_ub = ub
+    let mut_uc = uc
+    let mut_n = n0
+    if n0.dot(desired) < 0.0 {
+        mut_b = c
+        mut_c = b
+        mut_ub = uc
+        mut_uc = ub
+        mut_n = n0.scale(-1.0)
+    }
+    let len = std.f64.sqrt(mut_n.x * mut_n.x + mut_n.y * mut_n.y + mut_n.z * mut_n.z)
+    let n = if len > 1.0e-12 { mut_n.scale(1.0 / len) } else { desired }
+    m.flat_tri(a, mut_b, mut_c, n, ua, mut_ub, mut_uc)
+}
+
+// ---------------------------------------------------------------- colour helpers
+
+/// Display-referred sRGB channel (0..1) → linear light (IEC 61966-2-1).
+pub fn srgb_to_linear(c: f64) -> f64 {
+    let x = clamp(c, 0.0, 1.0)
+    if x <= 0.04045 { x / 12.92 } else { std.f64.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+/// Linear light → display-referred sRGB channel (clamped 0..1).
+pub fn linear_to_srgb(v: f64) -> f64 {
+    let c = clamp(v, 0.0, 1.0)
+    if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055 }
+}
+
+/// Clamped rounded byte from a display-referred 0..1 channel (NaN → 0).
+pub fn byte_from_unit(v: f64) -> u8 {
+    if v != v { return 0u8 }
+    let s = std.f64.round(v * 255.0)
+    if s <= 0.0 { 0u8 } else if s >= 255.0 { 255u8 } else { s.to_u8() }
+}
+
+/// Display `sky.scene.Rgb` → linear light f64 triple.
+pub fn display_linear(rgb: sky.scene.Rgb) -> [f64; 3] {
+    [srgb_to_linear(rgb.r), srgb_to_linear(rgb.g), srgb_to_linear(rgb.b)]
+}
+
+// ---------------------------------------------------------------- textures
+
+/// Web `hash2`: `frac(sin(x*127.1 + y*311.7) * 43758.5453)`.
+fn hash2(x: f64, y: f64) -> f64 {
+    let s = std.f64.sin(x * 127.1 + y * 311.7) * 43758.5453
+    s - std.f64.floor(s)
+}
+
+fn vnoise2(x: f64, y: f64) -> f64 {
+    let xi = std.f64.floor(x)
+    let yi = std.f64.floor(y)
+    let xf = x - xi
+    let yf = y - yi
+    let u = xf * xf * (3.0 - 2.0 * xf)
+    let v = yf * yf * (3.0 - 2.0 * yf)
+    let a = hash2(xi, yi)
+    let b = hash2(xi + 1.0, yi)
+    let c = hash2(xi, yi + 1.0)
+    let d = hash2(xi + 1.0, yi + 1.0)
+    let top = a + (b - a) * u
+    let bot = c + (d - c) * u
+    top + (bot - top) * v
+}
+
+priv fn wrap_mod(n: i64, per: i64) -> f64 {
+    (((n % per) + per) % per).to_f64()
+}
+
+/// Periodic value noise (`pnoise` in `textures.ts`): lattice indices wrap at
+/// `per`, so a 256² tile repeats seamlessly.
+fn pnoise(x: f64, y: f64, per: i64) -> f64 {
+    let xi = std.f64.floor(x).to_i64()
+    let yi = std.f64.floor(y).to_i64()
+    let xf = x - xi.to_f64()
+    let yf = y - yi.to_f64()
+    let u = xf * xf * (3.0 - 2.0 * xf)
+    let v = yf * yf * (3.0 - 2.0 * yf)
+    let a = hash2(wrap_mod(xi, per), wrap_mod(yi, per))
+    let b = hash2(wrap_mod(xi + 1i64, per), wrap_mod(yi, per))
+    let c = hash2(wrap_mod(xi, per), wrap_mod(yi + 1i64, per))
+    let d = hash2(wrap_mod(xi + 1i64, per), wrap_mod(yi + 1i64, per))
+    let top = a + (b - a) * u
+    let bot = c + (d - c) * u
+    top + (bot - top) * v
+}
+
+/// Port of `groundTexture()` (256×256): periodic three-octave noise (cells
+/// 6/18/54, weights 0.52/0.30/0.18), `v = 32 + n*30`, RGB `(0.94, 0.97, 0.82)`
+/// times `v`, opaque. JS `ImageData` channel assignment rounds to nearest.
+pub fn ground_texture() -> TexRgba {
+    let w = 256u64
+    let h = 256u64
+    let rgba = Vec.with_capacity<u8>(w * h * 4u64)
+    let py = 0u64
+    while py < h {
+        let px = 0u64
+        while px < w {
+            let fx = px.to_f64()
+            let fy = py.to_f64()
+            let n = pnoise(fx * 6.0 / 256.0, fy * 6.0 / 256.0, 6i64) * 0.52
+                + pnoise(fx * 18.0 / 256.0, fy * 18.0 / 256.0, 18i64) * 0.30
+                + pnoise(fx * 54.0 / 256.0, fy * 54.0 / 256.0, 54i64) * 0.18
+            let v = 32.0 + n * 30.0
+            rgba.push(byte_from_unit(v * 0.94 / 255.0))
+            rgba.push(byte_from_unit(v * 0.97 / 255.0))
+            rgba.push(byte_from_unit(v * 0.82 / 255.0))
+            rgba.push(255u8)
+            px += 1u64
+        }
+        py += 1u64
+    }
+    TexRgba { w: w, h: h, rgba: rgba }
+}
+
+priv fn fill_rect_rgba(
+    mut buf: Vec<u8>,
+    w: u64,
+    h: u64,
+    x: f64, y: f64, rw: f64, rh: f64,
+    r: u8, g: u8, b: u8
+) -> () {
+    let py = 0u64
+    while py < h {
+        let cy = py.to_f64() + 0.5
+        let px = 0u64
+        while px < w {
+            let cx = px.to_f64() + 0.5
+            if cx >= x && cx < x + rw && cy >= y && cy < y + rh {
+                let at = (py * w + px) * 4u64
+                buf[at] = r
+                buf[at + 1u64] = g
+                buf[at + 2u64] = b
+                buf[at + 3u64] = 255u8
+            }
+            px += 1u64
+        }
+        py += 1u64
+    }
+}
+
+/// Port of `facadeTexture()` (256×256 sRGB): mid-tone wall `#585f68`, an 8×8
+/// grid of window panes (inset 0.22/0.24 of a 32 px cell, 0.56×0.44 size) in
+/// three tones chosen by `(r*11+col*7)%9`, and a 1 px mullion `#6b727b` at
+/// 0.48 of the cell. Axis-aligned fills use the canvas pixel-centre rule.
+pub fn facade_texture() -> TexRgba {
+    let w = 256u64
+    let h = 256u64
+    let rgba = Vec.with_capacity<u8>(w * h * 4u64)
+    for _ in 0..(w * h) {
+        rgba.push(88u8)
+        rgba.push(95u8)
+        rgba.push(104u8)
+        rgba.push(255u8)
+    }
+    let gw = 32.0
+    let gh = 32.0
+    let r = 0u64
+    while r < TILE_ROWS {
+        let col = 0u64
+        while col < TILE_COLS {
+            let v = ((r * 11u64 + col * 7u64) % 9u64).to_u8()
+            if v < 3u8 {
+                fill_rect_rgba(mut rgba, w, h, col.to_f64() * gw + 7.04, r.to_f64() * gh + 7.68, 17.92, 14.08, 147u8, 160u8, 173u8)
+            } else if v < 6u8 {
+                fill_rect_rgba(mut rgba, w, h, col.to_f64() * gw + 7.04, r.to_f64() * gh + 7.68, 17.92, 14.08, 43u8, 48u8, 55u8)
+            } else {
+                fill_rect_rgba(mut rgba, w, h, col.to_f64() * gw + 7.04, r.to_f64() * gh + 7.68, 17.92, 14.08, 51u8, 57u8, 65u8)
+            }
+            col += 1u64
+        }
+        r += 1u64
+    }
+    // Mullions after the panes (web draws the hairline over each pane).
+    let r = 0u64
+    while r < TILE_ROWS {
+        let col = 0u64
+        while col < TILE_COLS {
+            fill_rect_rgba(mut rgba, w, h, col.to_f64() * gw + 15.36, r.to_f64() * gh + 7.68, 1.0, 14.08, 107u8, 114u8, 123u8)
+            col += 1u64
+        }
+        r += 1u64
+    }
+    TexRgba { w: w, h: h, rgba: rgba }
+}
+
+/// Port of `windowLightsTexture()` (256×256): black except lit windows;
+/// window `(r, col)` is on when `((r*7 + col*13) % 11) < 3` with colour
+/// `#ffc98a` / `#ffe3bd` / `#d7e4ff` from `(r*5+col*3)%7`; two panes per cell
+/// (0.26/0.28 of the cell, 0.30×0.30 and 0.16×0.30 at x 0.26/0.58). The web's
+/// emissive colour `0xffb877` is multiplied in linear light and baked into the
+/// bytes so gpu3d's `emissive_map * emissive_strength` matches
+/// `emissive * map * intensity`. Texel (0,0) stays black (roofs sample it).
+pub fn window_lights_texture() -> TexRgba {
+    let w = 256u64
+    let h = 256u64
+    let rgba = Vec.with_capacity<u8>(w * h * 4u64)
+    for _ in 0..(w * h) {
+        rgba.push(0u8)
+        rgba.push(0u8)
+        rgba.push(0u8)
+        rgba.push(255u8)
+    }
+    let er = 1.0
+    let eg = srgb_to_linear(184.0 / 255.0)
+    let eb = srgb_to_linear(119.0 / 255.0)
+    let gw = 32.0
+    let gh = 32.0
+    let r = 0u64
+    while r < TILE_ROWS {
+        let col = 0u64
+        while col < TILE_COLS {
+            let on = ((r * 7u64 + col * 13u64) % 11u64) < 3u64
+            if on {
+                let k = (r * 5u64 + col * 3u64) % 7u64
+                let cr = if k < 4u64 { 255.0 } else if k < 6u64 { 255.0 } else { 215.0 }
+                let cg = if k < 4u64 { 201.0 } else if k < 6u64 { 227.0 } else { 228.0 }
+                let cb = if k < 4u64 { 138.0 } else if k < 6u64 { 189.0 } else { 255.0 }
+                let br = byte_from_unit(linear_to_srgb(srgb_to_linear(cr / 255.0) * er))
+                let bg = byte_from_unit(linear_to_srgb(srgb_to_linear(cg / 255.0) * eg))
+                let bb = byte_from_unit(linear_to_srgb(srgb_to_linear(cb / 255.0) * eb))
+                let x0 = col.to_f64() * gw
+                let y0 = r.to_f64() * gh
+                fill_rect_rgba(mut rgba, w, h, x0 + 8.32, y0 + 8.96, 9.6, 9.6, br, bg, bb)
+                fill_rect_rgba(mut rgba, w, h, x0 + 18.56, y0 + 8.96, 5.12, 9.6, br, bg, bb)
+            }
+            col += 1u64
+        }
+        r += 1u64
+    }
+    TexRgba { w: w, h: h, rgba: rgba }
+}
+
+/// 1×256 vertical gradient texture (row 0 = `low`, row 255 = `high`) in
+/// display sRGB bytes, sampled by ridge/horizon v (0 bottom = low, 1 top =
+/// high). Linear interpolation in display values like the web gradient shader.
+pub fn gradient_texture(low: sky.scene.Rgb, high: sky.scene.Rgb) -> TexRgba {
+    let h = 256u64
+    let rgba = Vec.with_capacity<u8>(h * 4u64)
+    let i = 0u64
+    while i < h {
+        let t = i.to_f64() / 255.0
+        let r = low.r + (high.r - low.r) * t
+        let g = low.g + (high.g - low.g) * t
+        let b = low.b + (high.b - low.b) * t
+        rgba.push(byte_from_unit(r))
+        rgba.push(byte_from_unit(g))
+        rgba.push(byte_from_unit(b))
+        rgba.push(255u8)
+        i += 1u64
+    }
+    TexRgba { w: 1u64, h: h, rgba: rgba }
+}
+
+// ---------------------------------------------------------------- lighting
+
+/// Day-phase lighting and tints for the ground pass, derived from the same
+/// `sky.scene.GroundSpec` palette the sky uses (no new colours):
+/// - `sun_color = srgb(0xfff4e0) * SUN_GAIN * clamp(day_amt*1.6,0,1) * (1 - cov*0.94)`
+/// - `ambient = AMBIENT_FLOOR + horizon_linear * AMBIENT_HZ_GAIN`
+/// - `fog_colour = horizon_linear` (aerial fade target; the horizon palette)
+/// - `ground_tint = ground_linear * GROUND_ALBEDO_GAIN`
+/// - `road_tint = (0.105k, 0.110k, 0.118k)` linear, `k = 0.12 + 0.88*day_amt*dim`
+/// - `emissive_strength = clamp((1 - day_amt)*1.5, 0, 1) * 0.55`
+pub struct GroundLight {
+    pub day_amt: f64
+    pub dim: f64
+    pub sun_color: [f32; 3]
+    pub ambient: [f32; 3]
+    pub fog_colour: [f32; 3]
+    pub fog_colour_display: sky.scene.Rgb
+    pub ground_tint: [f32; 3]
+    pub road_tint: [f32; 3]
+    pub emissive_strength: f32
+    pub lit: f64
+    pub ground_rgb: sky.scene.GroundSpec
+}
+
+pub fn ground_lighting(render_sun_alt_deg: f64, coverage: f64) -> GroundLight {
+    let spec = sky.scene.ground_spec(render_sun_alt_deg, coverage)
+    let cov = clamp(coverage, 0.0, 1.0)
+    let hz = display_linear(spec.horizon_rgb)
+    let sun_on = clamp(spec.day_amt * 1.6, 0.0, 1.0) * (1.0 - cov * 0.94)
+    let warm = hex_linear("#fff4e0")
+    let sun_k = SUN_GAIN * sun_on
+    let amb_r = AMBIENT_FLOOR[0] + hz[0] * AMBIENT_HZ_GAIN
+    let amb_g = AMBIENT_FLOOR[1] + hz[1] * AMBIENT_HZ_GAIN
+    let amb_b = AMBIENT_FLOOR[2] + hz[2] * AMBIENT_HZ_GAIN
+    let gl = display_linear(spec.ground_rgb)
+    let k = 0.12 + 0.88 * spec.day_amt * spec.dim
+    let lit = clamp((1.0 - spec.day_amt) * 1.5, 0.0, 1.0)
+    GroundLight {
+        day_amt: spec.day_amt,
+        dim: spec.dim,
+        sun_color: [(warm[0] * sun_k).to_f32(), (warm[1] * sun_k).to_f32(), (warm[2] * sun_k).to_f32()],
+        ambient: [amb_r.to_f32(), amb_g.to_f32(), amb_b.to_f32()],
+        fog_colour: [hz[0].to_f32(), hz[1].to_f32(), hz[2].to_f32()],
+        fog_colour_display: spec.horizon_rgb,
+        ground_tint: [
+            (gl[0] * GROUND_ALBEDO_GAIN).to_f32(),
+            (gl[1] * GROUND_ALBEDO_GAIN).to_f32(),
+            (gl[2] * GROUND_ALBEDO_GAIN).to_f32()
+        ],
+        road_tint: [(0.105 * k).to_f32(), (0.110 * k).to_f32(), (0.118 * k).to_f32()],
+        emissive_strength: (lit * 0.55).to_f32(),
+        lit: lit,
+        ground_rgb: spec
+    }
+}
+
+/// Web TINTS linear RGB palette (six muted wall tints, `#ffffff`..`#dcd9d4`).
+pub fn osm_tints_linear() -> Vec<[f32; 3]> {
+    let out = Vec.with_capacity<[f32; 3]>(6u64)
+    out.push([1.0, 1.0, 1.0])
+    out.push(hex3("#f1ebe3"))
+    out.push(hex3("#e6e0d6"))
+    out.push(hex3("#d9dde2"))
+    out.push(hex3("#e8ddcf"))
+    out.push(hex3("#dcd9d4"))
+    out
+}
+
+fn hex3(hex: str) -> [f32; 3] {
+    let c = hex_linear(hex)
+    [c[0].to_f32(), c[1].to_f32(), c[2].to_f32()]
+}
+
+/// Foliage `0x4d6140` and block `0x3d444d` linear RGB (web `buildStructures`).
+pub fn foliage_linear() -> [f32; 3] { hex3("#4d6140") }
+pub fn block_linear() -> [f32; 3] { hex3("#3d444d") }
+
+// ---------------------------------------------------------------- camera / sun
+
+/// gpu3d camera matching a `sky.scene.View`: eye at the origin (observer),
+/// looking along the horizon direction `(az = yaw, alt = pitch)` with the
+/// same vertical FOV and near/far as the micro3d sky camera.
+pub fn camera_for_view(view: sky.scene.View) -> gpu3d.Camera {
+    let fwd = sky.scene.dir_from_alt_az(view.pitch_deg, view.yaw_deg)
+    let eye = geom.Vec3.new(0.0, 0.0, 0.0)
+    let target = geom.Vec3.new(fwd.x.to_f64(), fwd.y.to_f64(), fwd.z.to_f64())
+    gpu3d.Camera.new(
+        eye,
+        target,
+        geom.Vec3.new(0.0, 1.0, 0.0),
+        (view.fov_y_deg * DEG).to_f32(),
+        0.5,
+        6000.0
+    )
+}
+
+/// World-space unit direction toward the Sun at horizon `(alt_deg, az_deg)`.
+pub fn sun_dir_world(alt_deg: f64, az_deg: f64) -> geom.Vec3 {
+    let v = sky.scene.dir_from_alt_az(alt_deg, az_deg)
+    geom.Vec3.new(v.x.to_f64(), v.y.to_f64(), v.z.to_f64())
+}
+
+// ---------------------------------------------------------------- geometry
+
+/// Ground disc: 96-segment fan at `GROUND_Y`, normal +Y, UVs tiled at web
+/// `repeat = 90` across the 2800 m diameter (one tile = 31.11 m). Wrapped
+/// sampling tiles it without seams.
+pub fn build_ground_disc() -> MeshBuf {
+    let m = MeshBuf.new()
+    let y = GROUND_Y
+    let r = GROUND_RADIUS_M
+    let tile_m = 2.0 * r / GROUND_REPEAT
+    let c = geom.Vec3.new(0.0, y, 0.0)
+    let uc: [f32; 2] = [0.0, 0.0]
+    let i = 0u64
+    while i < GROUND_SEGMENTS {
+        let a0 = i.to_f64() / GROUND_SEGMENTS.to_f64() * TAU
+        let a1 = (i + 1u64).to_f64() / GROUND_SEGMENTS.to_f64() * TAU
+        // az measured from north clockwise → +X east, −Z north
+        let p0 = geom.Vec3.new(std.f64.sin(a0) * r, y, -std.f64.cos(a0) * r)
+        let p1 = geom.Vec3.new(std.f64.sin(a1) * r, y, -std.f64.cos(a1) * r)
+        let u0: [f32; 2] = [(p0.x / tile_m).to_f32(), (p0.z / tile_m).to_f32()]
+        let u1: [f32; 2] = [(p1.x / tile_m).to_f32(), (p1.z / tile_m).to_f32()]
+        m.oriented_tri(c, p1, p0, geom.Vec3.new(0.0, 1.0, 0.0), uc, u1, u0)
+        i += 1u64
+    }
+    m
+}
+
+/// Illustrative ridge curtain ring: one quad per azimuth segment from
+/// `base_y = GROUND_Y` to the profile height `radius*tan(elev)`, UV bottom
+/// `v = 0` (low colour) to top `v = 1` (high colour).
+pub fn build_ridge_ring(pts: [sky.scene.RidgePoint], radius_m: f64, base_y: f64) -> MeshBuf {
+    let m = MeshBuf.new()
+    let n = pts.len()
+    if n == 0u64 { return m }
+    let r = radius_m
+    let i = 0u64
+    while i < n {
+        let j = (i + 1u64) % n
+        let p = pts[i]
+        let q = pts[j]
+        let a0 = p.az_deg * DEG
+        let a1 = q.az_deg * DEG
+        let x0 = std.f64.sin(a0) * r
+        let z0 = -std.f64.cos(a0) * r
+        let x1 = std.f64.sin(a1) * r
+        let z1 = -std.f64.cos(a1) * r
+        let h0 = r * std.f64.tan(p.elev_deg * DEG)
+        let h1 = r * std.f64.tan(q.elev_deg * DEG)
+        let b0 = geom.Vec3.new(x0, base_y, z0)
+        let b1 = geom.Vec3.new(x1, base_y, z1)
+        let t0 = geom.Vec3.new(x0, h0, z0)
+        let t1 = geom.Vec3.new(x1, h1, z1)
+        let ub0: [f32; 2] = [0.5, 0.0]
+        let ub1: [f32; 2] = [0.5, 0.0]
+        let ut0: [f32; 2] = [0.5, 1.0]
+        let ut1: [f32; 2] = [0.5, 1.0]
+        let up = geom.Vec3.new(0.0, 1.0, 0.0)
+        m.oriented_tri(b0, b1, t1, up, ub0, ub1, ut1)
+        m.oriented_tri(b0, t1, t0, up, ub0, ut1, ut0)
+        i += 1u64
+    }
+    m
+}
+
+/// Structures layout item (web `buildStructures`): centre `(x, z)` in metres
+/// from the eye, height `h`, footprint width `w` × depth `d`, yaw `rot` (rad).
+pub struct StructItem {
+    pub x: f64
+    pub z: f64
+    pub h: f64
+    pub w: f64
+    pub d: f64
+    pub rot: f64
+}
+
+/// Deterministic illustrative structures: 26 cone trees (radius 170..470 m,
+/// height 13..30 m, scale 0.30h) and 6 box blocks (radius 520..950 m, height
+/// 26..60 m, width 12..28 m, depth w*(0.7..1.3)), LCG seed 20260101
+/// (`rs = (rs*1664525 + 1013904223) mod 2^32`, rnd = rs / 2^32).
+pub struct StructuresLayout {
+    pub trees: Vec<StructItem>
+    pub blocks: Vec<StructItem>
+}
+
+pub fn structures_layout() -> StructuresLayout {
+    let trees = Vec.with_capacity<StructItem>(TREE_COUNT)
+    let blocks = Vec.with_capacity<StructItem>(BLOCK_COUNT)
+    let rs = STRUCT_SEED
+    let i = 0u64
+    while i < TREE_COUNT {
+        rs = std.u32.wrapping_add(std.u32.wrapping_mul(rs, 1664525u32), 1013904223u32)
+        let a = (rs.to_f64() / 4294967296.0) * TAU
+        rs = std.u32.wrapping_add(std.u32.wrapping_mul(rs, 1664525u32), 1013904223u32)
+        let r = 170.0 + std.f64.pow(rs.to_f64() / 4294967296.0, 0.75) * 300.0
+        rs = std.u32.wrapping_add(std.u32.wrapping_mul(rs, 1664525u32), 1013904223u32)
+        let h = 13.0 + std.f64.pow(rs.to_f64() / 4294967296.0, 1.5) * 17.0
+        rs = std.u32.wrapping_add(std.u32.wrapping_mul(rs, 1664525u32), 1013904223u32)
+        let rot = (rs.to_f64() / 4294967296.0) * TAU
+        trees.push(StructItem {
+            x: std.f64.cos(a) * r,
+            z: std.f64.sin(a) * r,
+            h: h,
+            w: h * 0.30,
+            d: h * 0.30,
+            rot: rot
+        })
+        i += 1u64
+    }
+    let i = 0u64
+    while i < BLOCK_COUNT {
+        rs = std.u32.wrapping_add(std.u32.wrapping_mul(rs, 1664525u32), 1013904223u32)
+        let a = (rs.to_f64() / 4294967296.0) * TAU
+        rs = std.u32.wrapping_add(std.u32.wrapping_mul(rs, 1664525u32), 1013904223u32)
+        let r = 520.0 + (rs.to_f64() / 4294967296.0) * 430.0
+        rs = std.u32.wrapping_add(std.u32.wrapping_mul(rs, 1664525u32), 1013904223u32)
+        let h = 26.0 + std.f64.pow(rs.to_f64() / 4294967296.0, 1.3) * 34.0
+        rs = std.u32.wrapping_add(std.u32.wrapping_mul(rs, 1664525u32), 1013904223u32)
+        let w = 12.0 + (rs.to_f64() / 4294967296.0) * 16.0
+        rs = std.u32.wrapping_add(std.u32.wrapping_mul(rs, 1664525u32), 1013904223u32)
+        let rot = (rs.to_f64() / 4294967296.0) * TAU
+        rs = std.u32.wrapping_add(std.u32.wrapping_mul(rs, 1664525u32), 1013904223u32)
+        let d = w * (0.7 + (rs.to_f64() / 4294967296.0) * 0.6)
+        blocks.push(StructItem {
+            x: std.f64.cos(a) * r,
+            z: std.f64.sin(a) * r,
+            h: h,
+            w: w,
+            d: d,
+            rot: rot
+        })
+        i += 1u64
+    }
+    StructuresLayout { trees: trees, blocks: blocks }
+}
+
+/// Rotates local `(x, z)` by yaw `rot` (three.js rotation.y) and maps into
+/// world with scale and translation.
+fn struct_point(item: StructItem, lx: f64, ly: f64, lz: f64) -> geom.Vec3 {
+    let c = std.f64.cos(item.rot)
+    let s = std.f64.sin(item.rot)
+    let sx = lx * item.w
+    let sy = ly * item.h
+    let sz = lz * item.d
+    let rx = sx * c + sz * s
+    let rz = -sx * s + sz * c
+    geom.Vec3.new(item.x + rx, (item.h * 0.5 - EYE_HEIGHT_M) + sy, item.z + rz)
+}
+
+/// Illustrative trees: 26 seven-sided cones (radius 1, height 1 scaled to
+/// `0.30h × h`), flat-shaded with outward side normals and base caps, based
+/// on the ground plane (`GROUND_Y`).
+pub fn build_tree_mesh() -> MeshBuf {
+    let m = MeshBuf.new()
+    let layout = structures_layout()
+    let segs = 7u64
+    for item in layout.trees {
+        let apex = struct_point(item, 0.0, 0.5, 0.0)
+        let base_c = struct_point(item, 0.0, -0.5, 0.0)
+        let i = 0u64
+        while i < segs {
+            let a0 = i.to_f64() / segs.to_f64() * TAU
+            let a1 = (i + 1u64).to_f64() / segs.to_f64() * TAU
+            let b0 = struct_point(item, std.f64.cos(a0), -0.5, std.f64.sin(a0))
+            let b1 = struct_point(item, std.f64.cos(a1), -0.5, std.f64.sin(a1))
+            let mid = (a0 + a1) * 0.5
+            // outward-ish normal for the side face (radial + up)
+            let rc = std.f64.cos(item.rot)
+            let rs = std.f64.sin(item.rot)
+            let dx = std.f64.cos(mid)
+            let dz = std.f64.sin(mid)
+            let nx = dx * rc + dz * rs
+            let nz = -dx * rs + dz * rc
+            let side_n = geom.Vec3.new(nx, 1.0, nz)
+            let uv: [f32; 2] = [0.0, 0.0]
+            m.oriented_tri(b0, apex, b1, side_n, uv, uv, uv)
+            let down = geom.Vec3.new(0.0, -1.0, 0.0)
+            m.oriented_tri(base_c, b0, b1, down, uv, uv, uv)
+            i += 1u64
+        }
+    }
+    m
+}
+
+/// Illustrative blocks: 6 boxes (`w × h × d`) rotated by yaw, based on the
+/// ground plane, flat-shaded outward per face.
+pub fn build_block_mesh() -> MeshBuf {
+    let m = MeshBuf.new()
+    let layout = structures_layout()
+    let uv: [f32; 2] = [0.0, 0.0]
+    for item in layout.blocks {
+        // local corners: 0..7 = (x,y,z) signs in [-0.5, 0.5]
+        let p = item
+        let c000 = struct_point(p, -0.5, -0.5, -0.5)
+        let c100 = struct_point(p, 0.5, -0.5, -0.5)
+        let c110 = struct_point(p, 0.5, 0.5, -0.5)
+        let c010 = struct_point(p, -0.5, 0.5, -0.5)
+        let c001 = struct_point(p, -0.5, -0.5, 0.5)
+        let c101 = struct_point(p, 0.5, -0.5, 0.5)
+        let c111 = struct_point(p, 0.5, 0.5, 0.5)
+        let c011 = struct_point(p, -0.5, 0.5, 0.5)
+        let rc = std.f64.cos(p.rot)
+        let rs = std.f64.sin(p.rot)
+        let ex = geom.Vec3.new(rc, 0.0, -rs)       // local +X
+        let ez = geom.Vec3.new(rs, 0.0, rc)        // local +Z
+        let ey = geom.Vec3.new(0.0, 1.0, 0.0)
+        let nx = ex.scale(-1.0)
+        let nz = ez.scale(-1.0)
+        // +Z face
+        m.oriented_tri(c001, c101, c111, ez, uv, uv, uv)
+        m.oriented_tri(c001, c111, c011, ez, uv, uv, uv)
+        // -Z face
+        m.oriented_tri(c100, c000, c010, nz, uv, uv, uv)
+        m.oriented_tri(c100, c010, c110, nz, uv, uv, uv)
+        // +X face
+        m.oriented_tri(c101, c100, c110, ex, uv, uv, uv)
+        m.oriented_tri(c101, c110, c111, ex, uv, uv, uv)
+        // -X face
+        m.oriented_tri(c000, c001, c011, nx, uv, uv, uv)
+        m.oriented_tri(c000, c011, c010, nx, uv, uv, uv)
+        // +Y face
+        m.oriented_tri(c011, c111, c110, ey, uv, uv, uv)
+        m.oriented_tri(c011, c110, c010, ey, uv, uv, uv)
+        // -Y face
+        m.oriented_tri(c000, c100, c101, geom.Vec3.new(0.0, -1.0, 0.0), uv, uv, uv)
+        m.oriented_tri(c000, c101, c001, geom.Vec3.new(0.0, -1.0, 0.0), uv, uv, uv)
+    }
+    m
+}
+
+// ---------------------------------------------------------------- OSM
+
+/// One tint-grouped building mesh (buildings share a wall tint palette entry).
+pub struct OsmTintMesh {
+    pub tint: u64
+    pub mesh: MeshBuf
+}
+
+/// Ground-pass OSM geometry: buildings split by wall tint (facade UVs + roof
+/// mapped to the plain wall texel) and one road ribbon mesh.
+pub struct OsmGround {
+    pub buildings: Vec<OsmTintMesh>
+    pub roads: MeshBuf
+    pub building_count: u64
+    pub wall_tris: u64
+    pub roof_tris: u64
+    pub road_tris: u64
+}
+/// Builds the OSM ground-pass meshes from `osmgeo.Geometry` (local tangent
+/// plane: x east, y up, z south; buildings base y=0, roads lifted 0.05 m).
+/// Every vertex is offset by `GROUND_Y` to sit on the eye-relative ground.
+/// Wall UVs mirror Three.js `ExtrudeGeometry.WorldUVGenerator`
+/// (`generateSideWallUV`) after the web's `rotateX(-PI/2)`: `v = 1 - height_m`
+/// (extrusion depth axis), and `u = x` for walls running east–west
+/// (`|Δz| < |Δx|`) or `u = -z` (the shape's y) for north–south walls; then
+/// `(u + ox, v + oy)` with the per-building `hash32(id)` phase and the web
+/// tile repeat `1/25.6` (`facadeTexture().repeat`). Roofs map to `ROOF_UV`
+/// (plain wall texel), roads carry no UV (tint only, normal up). Triangles
+/// are grouped by `Tri.tint`.
+pub fn build_osm_ground(g: osmgeo.Geometry, tint_count: u64) -> OsmGround {
+    let tc = if tint_count == 0u64 { 1u64 } else { tint_count }
+    let meshes = Vec.with_capacity<OsmTintMesh>(tc)
+    let ti = 0u64
+    while ti < tc {
+        meshes.push(OsmTintMesh { tint: ti, mesh: MeshBuf.new() })
+        ti += 1u64
+    }
+    let roads = MeshBuf.new()
+    let wall_tris = 0u64
+    let roof_tris = 0u64
+    let road_tris = 0u64
+    let ids = Vec.with_capacity<i64>(128)
+    for t in g.tris {
+        let va = g.verts[t.a.to_u64()]
+        let vb = g.verts[t.b.to_u64()]
+        let vc = g.verts[t.c.to_u64()]
+        let a = geom.Vec3.new(va.x, va.y + GROUND_Y, va.z)
+        let b = geom.Vec3.new(vb.x, vb.y + GROUND_Y, vb.z)
+        let c = geom.Vec3.new(vc.x, vc.y + GROUND_Y, vc.z)
+        match t.surface {
+            .Road => {
+                let under = geom.Vec3.new(0.0, 1.0, 0.0)
+                let uv: [f32; 2] = [0.0, 0.0]
+                roads.oriented_tri(a, b, c, under, uv, uv, uv)
+                road_tris += 1u64
+            }
+            .Roof => {
+                let up = geom.Vec3.new(0.0, 1.0, 0.0)
+                let uv: [f32; 2] = [ROOF_UV, ROOF_UV]
+                let k = (t.tint.to_u64() % tc)
+                meshes[k].mesh.oriented_tri(a, b, c, up, uv, uv, uv)
+                roof_tris += 1u64
+                add_id(mut ids, t.building_id)
+            }
+            .Wall => {
+                let h = osmgeo.hash32(t.building_id)
+                let ox = ((h & 0xffu32).to_f64() / 255.0) * BAY_M * TILE_COLS.to_f64()
+                let oy = (((h >> 8u32) & 0xffu32).to_f64() / 255.0) * FLOOR_M * TILE_ROWS.to_f64()
+                // ExtrudeGeometry side-wall orientation test on the horizontal
+                // edge (before rotateX the shape y is -z_world).
+                let along_x = std.f64.abs(va.z - vb.z) < std.f64.abs(va.x - vb.x)
+                let um_a = if along_x { va.x } else { -va.z }
+                let um_b = if along_x { vb.x } else { -vb.z }
+                let um_c = if along_x { vc.x } else { -vc.z }
+                let vm_a = 1.0 - va.y
+                let vm_b = 1.0 - vb.y
+                let vm_c = 1.0 - vc.y
+                let ua: [f32; 2] = [((um_a + ox) * FACADE_REPEAT).to_f32(), ((vm_a + oy) * FACADE_REPEAT).to_f32()]
+                let ub: [f32; 2] = [((um_b + ox) * FACADE_REPEAT).to_f32(), ((vm_b + oy) * FACADE_REPEAT).to_f32()]
+                let uc: [f32; 2] = [((um_c + ox) * FACADE_REPEAT).to_f32(), ((vm_c + oy) * FACADE_REPEAT).to_f32()]
+                let n0 = b.sub(a).cross(c.sub(a))
+                let len = std.f64.sqrt(n0.x * n0.x + n0.y * n0.y + n0.z * n0.z)
+                let n = if len > 1.0e-12 { n0.scale(1.0 / len) } else { geom.Vec3.new(1.0, 0.0, 0.0) }
+                let k = (t.tint.to_u64() % tc)
+                meshes[k].mesh.flat_tri(a, b, c, n, ua, ub, uc)
+                wall_tris += 1u64
+                add_id(mut ids, t.building_id)
+            }
+        }
+    }
+    let mut_buildings = Vec.with_capacity<OsmTintMesh>(0u64)
+    for m in move meshes {
+        if m.mesh.indices.len() > 0u64 {
+            mut_buildings.push(m)
+        }
+    }
+    OsmGround {
+        buildings: mut_buildings,
+        roads: roads,
+        building_count: ids.len(),
+        wall_tris: wall_tris,
+        roof_tris: roof_tris,
+        road_tris: road_tris
+    }
+}
+
+priv fn id_seen(ids: [i64], id: i64) -> bool {
+    for x in ids {
+        if x == id { return true }
+    }
+    false
+}
+
+priv fn add_id(mut ids: Vec<i64>, id: i64) -> () {
+    if id == 0i64 { return }
+    if !id_seen(ids.view_of(), id) {
+        ids.push(id)
+    }
+}
+
+// ---------------------------------------------------------------- horizon
+
+/// DEM horizon curtain in ground-pass form: vertices as-is (eye frame, metres),
+/// flat normals from winding, UV `v = (y - min_y) / (max_y - min_y)` so the
+/// 1×256 gradient maps rock (low) → snow (high).
+pub fn build_horizon_mesh(m: dem.Mesh) -> MeshBuf {
+    let out = MeshBuf.new()
+    let n = m.verts.len()
+    if n == 0u64 { return out }
+    let min_y = m.verts[0].y
+    let max_y = m.verts[0].y
+    for v in m.verts {
+        if v.y < min_y { min_y = v.y }
+        if v.y > max_y { max_y = v.y }
+    }
+    let span = max_y - min_y
+    let nt = m.tris.len()
+    let i = 0u64
+    while i + 2u64 < nt {
+        let a = m.tris[i].to_u64()
+        let b = m.tris[i + 1u64].to_u64()
+        let c = m.tris[i + 2u64].to_u64()
+        if a < n && b < n && c < n {
+            let va = m.verts[a]
+            let vb = m.verts[b]
+            let vc = m.verts[c]
+            let pa = geom.Vec3.new(va.x, va.y, va.z)
+            let pb = geom.Vec3.new(vb.x, vb.y, vb.z)
+            let pc = geom.Vec3.new(vc.x, vc.y, vc.z)
+            let ua: [f32; 2] = [0.5, horizon_v(va.y, min_y, span)]
+            let ub: [f32; 2] = [0.5, horizon_v(vb.y, min_y, span)]
+            let uc: [f32; 2] = [0.5, horizon_v(vc.y, min_y, span)]
+            let up = geom.Vec3.new(0.0, 1.0, 0.0)
+            out.oriented_tri(pa, pb, pc, up, ua, ub, uc)
+        }
+        i += 3u64
+    }
+    out
+}
+
+priv fn horizon_v(y: f64, min_y: f64, span: f64) -> f32 {
+    if span > 1.0e-9 {
+        clamp((y - min_y) / span, 0.0, 1.0).to_f32()
+    } else {
+        0.0
+    }
+}

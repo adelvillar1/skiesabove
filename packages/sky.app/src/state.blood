@@ -109,6 +109,15 @@ pub struct AppState {
     /// Wave 5c on-sky ART layer GPU runtime (context/target/plate LRU cache +
     /// lazy `art.json` catalog; created empty, no GPU work while ART is off).
     pub art_gpu: sky.gpu.ArtGpu,
+    /// Wave 6b enhanced ground-pass GPU runtime (textures, ground/ridge/
+    /// structures/OSM/horizon meshes, transparent target, external slot raw 3).
+    pub ground_gpu: sky.gpu.GroundGpu,
+    /// Wave 6b A/B switch: `SKY_GROUND=legacy` keeps the micro3d ground tris.
+    pub ground_legacy: bool,
+    /// Data revision counters bumped whenever OSM/horizon loads change (the
+    /// ground pass rebuilds its meshes only when these change).
+    pub osm_rev: u64,
+    pub horizon_rev: u64,
     /// Root directory of `data/gpu` (set once in `prepare_app`).
     pub gpu_dir: str,
     /// Root directory of `data/assets` (set once in `prepare_app`).
@@ -171,6 +180,10 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         views: sky.views.ViewState.closed(),
         view_gpu: sky.views.ViewGpu.new(),
         art_gpu: sky.gpu.art_gpu_new(),
+        ground_gpu: sky.gpu.ground_gpu_new(),
+        ground_legacy: false,
+        osm_rev: 0u64,
+        horizon_rev: 0u64,
         gpu_dir: "data/gpu".clone(),
         assets_dir: "data/assets".clone()
     }
@@ -288,6 +301,7 @@ pub fn load_osm_data(mut app: AppState, cfg: DataConfig) -> () needs { std.sys.F
     let opts = sky.data.OsmOptions.default()
     app.status_osm = OSM_STATUS_LOADING.clone()
     let outcome = sky.data.load_osm(center, cache_root, opts, cfg.allow_network, { req => net.get(req) })
+    app.osm_rev += 1u64
     match outcome {
         .Ready { geometry, buildings, roads, from_cache } => {
             app.status_osm = osm_ready_status(buildings, roads, opts.radius_m)
@@ -315,6 +329,7 @@ pub fn load_horizon_data(mut app: AppState, cfg: DataConfig) -> () needs { std.s
     let opts = sky.data.TerrainOptions.default()
     app.status_horizon = TERRAIN_STATUS_LOADING.clone()
     let outcome = sky.data.load_terrain(center, cache_root, source, opts, cfg.allow_network)
+    app.horizon_rev += 1u64
     match outcome {
         .Ready { mesh, max_angle_deg, max_azimuth_deg, observer_elev_m, from_cache, .. } => {
             app.status_horizon = horizon_ready_status(max_angle_deg, max_azimuth_deg, observer_elev_m)
@@ -1380,6 +1395,76 @@ pub fn pump_art(mut app: AppState, mut window: ui.Window) -> bool needs {
         coverage,
         app.state.layers.daylight,
         mut window
+    )
+}
+
+/// Pump the Wave 6b enhanced ground pass for the current state into `window`.
+/// Only passes OSM/horizon geometry when the layer is on and the data revision
+/// differs from the built one (the GPU caches meshes until the data changes).
+/// Returns true when the ground-pass image was (re)rendered or released.
+pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
+    gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost
+} {
+    if app.ground_legacy {
+        return sky.gpu.ground_release(mut app.ground_gpu, mut window)
+    }
+    let view = view_for(app.state, app.width.to_f64(), app.height.to_f64())
+    let obs = app.state.observer
+    let jd = app.state.time.jd
+    let sky_st = astro.sky_state(astro.Observer { lat_deg: obs.lat_deg, lon_deg: obs.lon_deg }, jd)
+    let sun_alt_deg = sky_st.sun.alt_rad / astro.DEG
+    let sun_az_deg = sky_st.sun.az_rad / astro.DEG
+    let coverage = match sky_st.solar {
+        .Some(e) => if e.visible { geom.clamp(e.coverage, 0.0, 1.0) } else { 0.0 },
+        .None => 0.0
+    }
+    let daylight = app.state.layers.daylight
+    let render_sun_alt = if daylight { sun_alt_deg } else { sky.app.SUN_OFF_ALT_DEG }
+    let layers = app.state.layers
+    let osm_ready = match app.osm {
+        .Ready { .. } => true,
+        _ => false
+    }
+    let horizon_ready = match app.horizon {
+        .Ready { .. } => true,
+        _ => false
+    }
+    let osm_on = layers.osm && osm_ready
+    let horizon_on = layers.horizon && horizon_ready
+    let need_osm = osm_on && (!app.ground_gpu.osm_built || app.ground_gpu.osm_built_rev != app.osm_rev)
+    let need_horizon = horizon_on && (!app.ground_gpu.horizon_built || app.ground_gpu.horizon_built_rev != app.horizon_rev)
+    let osm_opt: Option<osmgeo.Geometry> = if need_osm {
+        match app.osm {
+            .Ready { geometry, .. } => .Some(geometry.clone()),
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    let horizon_opt: Option<dem.Mesh> = if need_horizon {
+        match app.horizon {
+            .Ready { mesh, .. } => .Some(mesh.clone()),
+            _ => .None
+        }
+    } else {
+        .None
+    }
+    sky.gpu.ground_pump(
+        mut app.ground_gpu,
+        mut window,
+        view,
+        sun_alt_deg,
+        sun_az_deg,
+        render_sun_alt,
+        coverage,
+        daylight,
+        layers.terrain,
+        osm_on,
+        app.osm_rev,
+        osm_opt,
+        horizon_on,
+        app.horizon_rev,
+        horizon_opt
     )
 }
 

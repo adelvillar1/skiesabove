@@ -1,9 +1,10 @@
-# Skies Above — Blood app (Wave 6a)
+# Skies Above — Blood app (Wave 6b)
 
-Native macOS `pkg/ui` app: the sky above an observer at an instant, with OSM
-buildings, the real horizon, and live `gpu3d` modal view cards for the Galaxy
-Atlas and Milky Way. Consumes the pinned Plasma libraries as git submodules
-under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`).
+Native macOS `pkg/ui` app: the sky above an observer at an instant, with
+textured/lit ground, illustrative ridges and structures, OSM buildings with
+facade + lit-window textures, the real horizon, and live `gpu3d` modal view
+cards for the Galaxy Atlas and Milky Way. Consumes the pinned Plasma libraries
+as git submodules under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`).
 
 ## Layout
 
@@ -11,7 +12,7 @@ under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`).
 - `packages/sky.scene` — pure micro3d scene builders (stars, Milky Way band, lines, bodies, ground, horizon, OSM)
 - `packages/sky.data` — OSM/terrain/geocode clients, local clock (`tz`) lookups, cache, settings store, assets
 - `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting, top-right `GALAXIES`/`MILKY WAY`/`SOLAR SYSTEM` view entries
-- `packages/sky.gpu` — Wave 5a/5b `gpu3d` scene builders: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free
+- `packages/sky.gpu` — `gpu3d` scene builders and Wave 6b foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, and the Wave 6b ground pass (`ground.blood` pure ports of ground/facade/window-light textures, day-phase lighting, ridge/trees/blocks/OSM/horizon geometry; `ground_gpu.blood` runtime on gpu3d v0.4.0 fog/tint/repeat textures)
 - `packages/sky.views` — Wave 5a/5b modal view-card host: `ViewState`, 1098×828 GPU target presented through external texture slot 1, orbit/zoom/presets/tabs/labels/chrome, info panels
 - `packages/sky.app` — entry, runner loop, input, render pipeline, IP locate glue, view pump/QA hooks
 - `tests` — golden captures, fixtures, state/selftest tests
@@ -572,6 +573,42 @@ x), tests **148** (one new test), QA 50/50 + 16/16 + 18/18 + 18/18 + 60/60 +
 54/54 + 34/34, matrix 6/6 byte-identical; fresh rsync copy `blood check` ok +
 all green.
 
+**Wave 6b — enhanced main-sky ground pass DONE (2026-12-26):** the micro3d
+flat ground/ridge/horizon/OSM triangles are replaced by a **gpu3d ground
+pass** (library-first: **gpu3d v0.4.0**, submodule pin tag `v0.4.0`, adds
+per-mesh linear `tint`, `Fog { colour, near, far }` smoothstep aerial fog by
+eye distance and repeat-addressed `texture_wrapped`; uniform block 68 → 96
+floats, 28/28 tests). The pass renders into a transparent-cleared 1280×880
+RGBA8 sRGB target with depth and is presented on external slot raw 3 between
+ART (raw 2) and the HUD — compositing is now `sky_upper → ART → gpu3d ground
+pass → labels/HUD` (`build_sky_frame` submits no micro3d `ground_tris`; legacy
+fallback `SKY_GROUND=legacy` keeps the old path). Contents: lit textured
+ground disc (web `groundTexture`, palette tint, 96 tris), gradient ridge rings
+(240 samples each, 960 tris), 26 cone trees + 6 blocks (web `buildStructures`
+LCG, 436 tris), OSM buildings with `ExtrudeGeometry` facade UVs + window-light
+emissive map driven by sun altitude + 35..520 m aerial fade (fixture: 6
+buildings, 48 wall + 12 roof tris, 2 roads = 8 tris), DEM horizon curtain with
+elevation gradient (fixture 1440 tris) = **3000 tris**. Day-phase lighting,
+fog colour and tints derive from the existing `sky.scene.GroundSpec` palette
+(no invented colours); look deviations (no shadows/MSAA/mipmaps, neutral
+ground fill, gentle structure haze, LDR sRGB8, roofs on plain wall texel) are
+documented in `packages/sky.gpu/README.md` and
+`tests/fixtures/phase10/NOTES.md`. QA adds `ground_ready`, `ground_tris`,
+`ground_buildings`, `ground_road_tris`, `ground_wall_tris`, `ground_roof_tris`,
+`ground_horizon_tris`, `ground_trees`, `ground_blocks` expectations and
+`tests/fixtures/phase10/qa_ground.script` **24/24**; captures
+`tests/fixtures/phase10/enhanced_{day,night,day_osm,night_osm,dusk_osm}.png`
++ 3 QA captures; every affected HUD/matrix/phase capture was regenerated
+honestly (new hash tables in each NOTES; matrix 6/6 byte-identical after
+baseline refill, `report.json` unchanged `fa9081d8…`). Bench
+`SKY_GROUND_BENCH=1` (1280×880 fixture OSM): first frame 27–28 ms once,
+steady ground wall 0.7 ms day / 0.4–0.6 ms night, GPU 0.1–0.2 ms, upper sky
+0.6 ms → **1.0–1.4 ms combined (~700–1000 fps)**, far under 16 ms.
+Counts: tests **158/158**, selftest **92/92** (twice, no store), QA 50/50 +
+16/16 + 18/18 + 18/18 + 60/60 + 54/54 + 34/34 + **24/24** (phase10), matrix
+6/6; fresh rsync copy `blood check` ok + all green; gpu3d v0.4.0 fresh copy
+28/28 + release bench PASS.
+
 ## QA / env hooks (all in `sky.app.main`)
 
 | Env | Purpose |
@@ -579,6 +616,8 @@ all green.
 | `SKY_QA=selftest` | headless HUD render + 92 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
 | `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, and Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*` verbs); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
 | `SKY_QA_MATRIX=1` | capture/compare the 6-frame golden matrix (`golden` thresholds + `report.json`); optional `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>` |
+| `SKY_GROUND_BENCH=1` | Wave 6b ground-pass bench: first-frame build + 30 steady day/night frames (wall/GPU ms, upper-sky CPU, combined fps) at 1280×880 (`BENCH-VIEWS.md`) |
+| `SKY_GROUND=legacy` | A/B switch: draw the old micro3d ground/ridge/horizon/OSM triangles instead of the gpu3d ground pass |
 | `SKY_ART_BENCH=1` | Wave 5c ART bench: first-frame lazy decode/upload, 30 cached frames, same-key no-op and 8-azimuth sweep (`BENCH-VIEWS.md`) |
 | `SKY_VIEW_BENCH=1` | Wave 5a/5b per-view bench (galaxy m31/m51/ngc1300, Milky Way 4 presets, Solar overview/Earth/comets + bake breakdown): build, median wall/GPU ms and fps at 1098×828 (`BENCH-VIEWS.md`) |
 | `SKY_GPU_DIR=<dir>` | root of `data/gpu` (default `data/gpu` or `../data/gpu`) |

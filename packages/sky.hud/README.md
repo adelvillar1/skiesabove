@@ -268,3 +268,12 @@ button and regenerated every HUD-on capture and the 6/6 matrix baselines
   pixel probe vs `phase2/chicago_night.png`, gold dot pixel) and all HUD
   captures regenerated (hashes in each phase `NOTES.md`); phase2/3 sky-only
   captures stay byte-identical; matrix `report.json` unchanged.
+
+
+## Wave 6b — ground-pass compositing note
+
+The HUD is unchanged; the new gpu3d ground pass is drawn as an image node
+(`ground_img`, external slot raw 3) between the ART overlay and the labels/
+HUD, so the HUD, gauges, panels, cards and drawers still paint on top of the
+enhanced terrain/structures/buildings. HUD captures were recaptured because
+the foreground behind the HUD changed (see `tests/fixtures/phase4/NOTES.md`).

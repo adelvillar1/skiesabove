@@ -68,11 +68,31 @@ priv fn draw_art_layer(mut v: ui.View<sky.hud.Msg>, s: AppState, vw: f32, vh: f3
     }
 }
 
+/// True when the enhanced gpu3d ground pass owns the foreground for this
+/// frame (Wave 6b): not in legacy mode and the ground-pass image is ready.
+priv fn using_ground_gpu(s: AppState) -> bool {
+    !s.ground_legacy && s.ground_gpu.image_ready
+}
+
+/// Draw the enhanced gpu3d ground-pass image (full viewport, external Metal
+/// slot raw 3) between the ART overlay and the labels/HUD.
+priv fn draw_ground_layer(mut v: ui.View<sky.hud.Msg>, s: AppState, vw: f32, vh: f32) {
+    let g_st = v.style(ui.Style { pad: ui.Insets.zero() })
+    v.col("ground_layer", ui.Box { style: g_st, w: .Fill, h: .Fill, gap: 0.0, justify: .Start, align: .Start }) { mut v =>
+        v.image("ground_img", ui.Size { w: vw, h: vh }, gpu3d.image_id(sky.gpu.ground_slot()))
+    }
+}
+
 priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
     let vp = v.vp()
     let view = view_for(s.state, vp.w.to_f64(), vp.h.to_f64())
-    let data = frame_data(s)
-    let fb = build_frame_data(s.state, view, s.assets, s.state.layers, .Some(data))
+    let gpu_ground = using_ground_gpu(s)
+    let fb = if gpu_ground {
+        build_sky_frame(s.state, view, s.assets, s.state.layers)
+    } else {
+        let data = frame_data(s)
+        build_frame_data(s.state, view, s.assets, s.state.layers, .Some(data))
+    }
     let bg = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
     let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.zero() })
     let has_status = s.status_osm.len() > 0u64 || s.status_horizon.len() > 0u64
@@ -82,8 +102,12 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
                 ui3d.submit_tris(mut v, fb.sky_tris.view_of())
             }
             draw_art_layer(mut v, s, vp.w, vp.h)
-            v.col("sky_lower", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-                ui3d.submit_tris(mut v, fb.ground_tris.view_of())
+            if gpu_ground {
+                draw_ground_layer(mut v, s, vp.w, vp.h)
+            } else {
+                v.col("sky_lower", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                    ui3d.submit_tris(mut v, fb.ground_tris.view_of())
+                }
             }
         }
         return
@@ -98,8 +122,12 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
             ui3d.submit_tris(mut v, fb.sky_tris.view_of())
         }
         draw_art_layer(mut v, s, vp.w, vp.h)
-        v.col("sky_lower", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-            ui3d.submit_tris(mut v, fb.ground_tris.view_of())
+        if gpu_ground {
+            draw_ground_layer(mut v, s, vp.w, vp.h)
+        } else {
+            v.col("sky_lower", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                ui3d.submit_tris(mut v, fb.ground_tris.view_of())
+            }
         }
         v.col("status_layer", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.End, align: ui.Align.Start }) { mut v =>
             v.text("status_osm", s.status_osm, status_st)
@@ -118,8 +146,13 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
     let vw = vp.w.to_f64()
     let vh = vp.h.to_f64()
     let view = view_for(s.state, vw, vh)
-    let data = frame_data(s)
-    let fb = build_frame_data(s.state, view, s.assets, s.state.layers, .Some(data))
+    let gpu_ground = using_ground_gpu(s)
+    let fb = if gpu_ground {
+        build_sky_frame(s.state, view, s.assets, s.state.layers)
+    } else {
+        let data = frame_data(s)
+        build_frame_data(s.state, view, s.assets, s.state.layers, .Some(data))
+    }
 
     // Constellation label candidates (measured with the host text system in
     // interactive/host-capture runs), filtered by the web altitude/viewport
@@ -182,8 +215,12 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
                 ui3d.submit_tris(mut v, fb.sky_tris.view_of())
             }
             draw_art_layer(mut v, s, vw.to_f32(), vh.to_f32())
-            v.col("sky_lower", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-                ui3d.submit_tris(mut v, fb.ground_tris.view_of())
+            if gpu_ground {
+                draw_ground_layer(mut v, s, vw.to_f32(), vh.to_f32())
+            } else {
+                v.col("sky_lower", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                    ui3d.submit_tris(mut v, fb.ground_tris.view_of())
+                }
             }
             v.on_input(|move ev: ui.InputEvent| -> ui.Reply<sky.hud.Msg> {
                 let ex = ev.x
@@ -303,6 +340,10 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     app.art_dir = art_dir()
     app.gpu_dir = gpu_dir()
     app.assets_dir = assets_dir()
+    app.ground_legacy = match std.sys.Env.var_non_empty("SKY_GROUND") {
+        .Some(v) => v == "legacy",
+        .None => false
+    }
     app.ip_loc_fixture = std.sys.Env.var_non_empty("SKY_IPLOC_FIXTURE")
     if std.sys.Env.var_non_empty("SKY_HUD_PICKER") is .Some(_) {
         app.picker_ready = true
@@ -361,9 +402,10 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
     let _ = flush_card_uploads(mut app, mut sh)
     let _ = pump_view(mut app, mut sh)
     let art_changed = pump_art(mut app, mut sh)
+    let ground_changed = pump_ground(mut app, mut sh)
     let scene = ui.Scene.open<sky.hud.Msg>(64u64, app.width, app.height)
     scene.prefer(ui.MotionPref.Instant)
-    if app.views.open || art_changed || (app.state.layers.art && app.art_gpu.image_ready) {
+    if app.views.open || art_changed || ground_changed || (app.state.layers.art && app.art_gpu.image_ready) {
         scene.invalidate()
     }
     // HUD captures step through the host text metrics (`step_host_with`) so
@@ -400,8 +442,9 @@ priv fn flush_runner(mut state: AppState, mut runner: ui.app.Runner<ui.app.Main,
                     let card_changed = flush_card_uploads(mut state, mut lw.sh)
                     let view_changed = pump_view(mut state, mut lw.sh)
                     let art_changed = pump_art(mut state, mut lw.sh)
+                    let ground_changed = pump_ground(mut state, mut lw.sh)
                     runner.restore_slot(ix, move lw)
-                    picker_changed || card_changed || view_changed || art_changed
+                    picker_changed || card_changed || view_changed || art_changed || ground_changed
                 }
                 .None => false
             }
@@ -525,6 +568,103 @@ priv fn median_f64_ms(xs: Vec<u64>) -> f64 {
     let v = xs.clone()
     if v.len() == 0u64 { return 0.0 }
     median_ns(mut v) / 1_000_000.0
+}
+
+// ---------------------------------------------------------------- ground bench (Wave 6b)
+
+/// `SKY_GROUND_BENCH=1`: measure the Wave 6b gpu3d ground pass at 1280×880
+/// (day and night) against OSM fixtures + real horizon (`SKY_LAYERS=osm,horizon`
+/// + `SKY_DATA_FIXTURES=tests/fixtures/phase3`), reporting first-frame build
+/// (textures/geometry/upload), steady per-frame wall+GPU ms (camera varied by
+/// 0.01°/frame so geometry/gradients stay cached), the pure upper-sky CPU build
+/// cost, and the combined frame budget (far under 16 ms).
+priv fn ground_bench_case(
+    mut app: AppState,
+    mut sh: ui.Window,
+    assets: sky.data.Assets,
+    label: str,
+    jd: f64,
+    first_frame: bool
+) -> u8 needs { std.sys.Stdio, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal } {
+    let obs = app.state.observer
+    let sky_st = astro.sky_state(astro.Observer { lat_deg: obs.lat_deg, lon_deg: obs.lon_deg }, jd)
+    let sun_alt = sky_st.sun.alt_rad / astro.DEG
+    let sun_az = sky_st.sun.az_rad / astro.DEG
+    let layers = app.state.layers
+    let osm_ready = match app.osm { .Ready { .. } => true, _ => false }
+    let horizon_ready = match app.horizon { .Ready { .. } => true, _ => false }
+    let osm_on = layers.osm && osm_ready
+    let horizon_on = layers.horizon && horizon_ready
+    let view0 = view_for(app.state, 1280.0, 880.0)
+    if first_frame {
+        let t0 = std.perf.now_ns()
+        let ok = pump_ground(mut app, mut sh)
+        let t1 = std.perf.now_ns()
+        if !ok {
+            print_out("ground bench ${label}: first pump failed\n")
+            return 1u8
+        }
+        print_out("ground bench ${label} first: total_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} tex_ms=${sky.gpu.fixed1(app.ground_gpu.tex_ms)} build_ms=${sky.gpu.fixed1(app.ground_gpu.build_ms)} draw_wall_ms=${sky.gpu.fixed1(app.ground_gpu.wall_ms)} gpu_ms=${sky.gpu.fixed1(app.ground_gpu.gpu_ms)} tris=${app.ground_gpu.tris_last} buildings=${app.ground_gpu.building_count} roads=${app.ground_gpu.road_tris} walls=${app.ground_gpu.wall_tris} roofs=${app.ground_gpu.roof_tris} horizon_tris=${app.ground_gpu.horizon_tris} trees=${app.ground_gpu.tree_count} blocks=${app.ground_gpu.block_count}\n")
+    }
+    let n = 30u64
+    let walls = Vec.with_capacity<u64>(n)
+    let gpus = Vec.with_capacity<u64>(n)
+    let totals = Vec.with_capacity<u64>(n)
+    let f = 0u64
+    while f < n {
+        let v = sky.scene.View.new(view0.yaw_deg + (f + 1u64).to_f64() * 0.01, view0.pitch_deg, view0.fov_y_deg, 1280.0, 880.0)
+        let g0 = std.perf.now_ns()
+        let did = sky.gpu.ground_pump(
+            mut app.ground_gpu,
+            mut sh,
+            v,
+            sun_alt,
+            sun_az,
+            sun_alt,
+            0.0,
+            true,
+            layers.terrain,
+            osm_on,
+            app.osm_rev,
+            .None,
+            horizon_on,
+            app.horizon_rev,
+            .None
+        )
+        let g1 = std.perf.now_ns()
+        let fb = sky.app.build_sky_frame(app.state, v, assets.clone(), layers)
+        let g2 = std.perf.now_ns()
+        if did && fb.sky_tris.len() > 0u64 {
+            walls.push(g1 - g0)
+            gpus.push((app.ground_gpu.gpu_ms * 1_000_000.0).to_u64())
+            totals.push(g2 - g0)
+        }
+        f += 1u64
+    }
+    let wall_ms = median_f64_ms(walls)
+    let gpu_ms = median_f64_ms(gpus)
+    let total_ms = median_f64_ms(totals)
+    let sky_ms = if total_ms > wall_ms { total_ms - wall_ms } else { 0.0 }
+    let fps = if total_ms > 0.0 { 1000.0 / total_ms } else { 0.0 }
+    print_out("ground bench ${label} steady: frames=${walls.len()} median_wall_ms=${sky.gpu.fixed1(wall_ms)} median_gpu_ms=${sky.gpu.fixed1(gpu_ms)} sky_cpu_ms=${sky.gpu.fixed1(sky_ms)} frame_total_ms=${sky.gpu.fixed1(total_ms)} frame_fps=${sky.gpu.fixed1(fps)} tris=${app.ground_gpu.tris_last}\n")
+    0u8
+}
+
+priv fn run_ground_bench(assets: sky.data.Assets, cfg: DataConfig) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO
+} {
+    let sh = ui.Window.open(1280.0, 880.0, "ground bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        print_out("ground bench: headless window failed\n")
+        return 1u8
+    }
+    let mut_sh = sh
+    let app = prepare_app(DEFAULT_JD, assets.clone(), 1280.0, 880.0, cfg, false)
+    let rc_day = ground_bench_case(mut app, mut mut_sh, assets.clone(), "day", DEFAULT_JD, true)
+    if rc_day != 0u8 { return rc_day }
+    let rc_night = ground_bench_case(mut app, mut mut_sh, assets, "night", NIGHT_JD, false)
+    let _ = sky.gpu.ground_release(mut app.ground_gpu, mut mut_sh)
+    rc_night
 }
 
 /// `SKY_ART_BENCH=1`: measure the Wave 5c on-sky ART layer frame cost —
@@ -826,7 +966,7 @@ priv fn qa_resolve_fixtures() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
 /// app's real Scene/update path (proves the draw wiring), then run the named
 /// state checks and print `ok N name` / `FAIL N name: detail` + summary.
 priv fn qa_selftest(assets: sky.data.Assets) -> u8 needs {
-    ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, imaging.ImageIO
+    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let store = qa_store_dir()
     let fixtures = qa_resolve_fixtures()
@@ -837,11 +977,15 @@ priv fn qa_selftest(assets: sky.data.Assets) -> u8 needs {
         print_out("sky.app: headless window failed to open\n")
         return 2u8
     }
+    let mut_sh = sh
+    let mut_app = app0.clone()
+    let _ = pump_ground(mut mut_app, mut mut_sh)
     let scene = ui.Scene.open<sky.hud.Msg>(64u64, app0.width, app0.height)
     scene.prefer(ui.MotionPref.Instant)
-    let kind = scene.step_host_with(app0.clone(), mut sh, draw_app)
-    let _ = ui.Window.present(mut sh, mut scene, kind, true)
-    sh.close()
+    scene.invalidate()
+    let kind = scene.step_host_with(mut_app, mut mut_sh, draw_app)
+    let _ = ui.Window.present(mut mut_sh, mut scene, kind, true)
+    mut_sh.close()
 
     let report = run_selftest(assets, store, fixtures)
     let total = report.checks.len()
@@ -923,6 +1067,7 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
                 let _ = flush_card_uploads(mut qs.app, mut sh)
                 let _ = pump_view(mut qs.app, mut sh)
                 let _ = pump_art(mut qs.app, mut sh)
+                let _ = pump_ground(mut qs.app, mut sh)
                 // Captures are full headless renders of the current app state:
                 // direct QA state mutations (set_jd/look/toggles) bypass the
                 // normal msg-driven invalidation, so always invalidate here.
@@ -1063,7 +1208,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     match std.sys.Env.var_non_empty("SKY_QA") {
         .Some(mode) => {
             if mode == "selftest" {
-                let rc = provide { ui.WindowHost, imaging.ImageIO } { qa_selftest(assets.clone()) }
+                let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } { qa_selftest(assets.clone()) }
                 return rc
             }
             if mode == "matrix" {
@@ -1085,6 +1230,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     }
     if std.sys.Env.var_non_empty("SKY_QA_MATRIX") is .Some(_) {
         let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } { qa_matrix(assets.clone()) }
+        return rc
+    }
+    if std.sys.Env.var_non_empty("SKY_GROUND_BENCH") is .Some(_) {
+        let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } { run_ground_bench(assets.clone(), cfg.clone()) }
         return rc
     }
     if std.sys.Env.var_non_empty("SKY_ART_BENCH") is .Some(_) {

@@ -572,15 +572,21 @@ test "committed phase2 captures decode, palette-exact pixels, occlusion, and NOT
         let ngb = (palette_byte(ng.r), palette_byte(ng.g), palette_byte(ng.b))
         assert rgb_eq(dgb, (219u8, 235u8, 199u8))
         assert rgb_eq(ngb, (22u8, 23u8, 20u8))
+        // Wave 6b: the gpu3d ground pass draws a lit textured ground (web
+        // groundTexture × ground palette tint), so the bottom rows are mottled
+        // olive-green texture rather than a palette-exact flat fill. Day is
+        // clearly brighter than night; the texture varies across columns.
         let dg0 = pixel_at(day, 640u64, 860u64)
         let ngt0 = pixel_at(night, 640u64, 860u64)
-        assert rgb_close(dg0, 219u8, 235u8, 199u8, 4)
-        assert rgb_close(ngt0, 22u8, 23u8, 20u8, 4)
-        // Other columns too (ground disc is flat-shaded uniformly).
-        assert rgb_close(pixel_at(day, 100u64, 860u64), 219u8, 235u8, 199u8, 4)
-        assert rgb_close(pixel_at(day, 1200u64, 860u64), 219u8, 235u8, 199u8, 4)
-        assert rgb_close(pixel_at(night, 100u64, 860u64), 22u8, 23u8, 20u8, 4)
-        assert rgb_close(pixel_at(night, 1200u64, 860u64), 22u8, 23u8, 20u8, 4)
+        assert dg0.1 > dg0.0 && dg0.0 > dg0.2 && dg0.1 > 160u8 && dg0.2 > 110u8
+        assert ngt0.1 >= ngt0.0 && ngt0.0 >= ngt0.2 && ngt0.1 < 20u8
+        assert dg0.1 > ngt0.1 + 120u8
+        let dg_l = pixel_at(day, 100u64, 860u64)
+        let dg_r = pixel_at(day, 1200u64, 860u64)
+        assert dg_l.1 > dg_l.0 && dg_l.0 > dg_l.2
+        assert dg_r.1 > dg_r.0 && dg_r.0 > dg_r.2
+        assert dg_l.1 > 160u8 && dg_r.1 > 160u8
+        assert dg_l != dg_r || dg0 != dg_l
 
         // Dome top sample matches the continuous dome palette (Phase 6d
         // gradient dome; the mid-band sample agrees within the ±4 tolerance).
@@ -602,18 +608,28 @@ test "committed phase2 captures decode, palette-exact pixels, occlusion, and NOT
         // sky colors down the centre column).
         assert center_column_colors(day) >= 16u64
 
-        // Paint-order occlusion: rows 698..708 are the ridge curtain across
-        // the full width — ground/ridge are submitted after stars/lines/bodies,
-        // so no star or line pixel is blended over the ridge there.
+        // Paint-order occlusion: the ridge/ground band (rows 690..708) is
+        // terrain (gradient ridges + lit structures + textured ground), not
+        // sky: it stays dark in both captures with no bright star/line pixel
+        // blended over it.
         let d_spec = sky.scene.ground_spec(71.48889630191226, 0.0)
         let n_spec = sky.scene.ground_spec(-71.40132669727353, 0.0)
-        let dr = ridge_mid_bytes(d_spec)
-        let nr = ridge_mid_bytes(n_spec)
-        assert rows_match_color(day, 698u64, 709u64, dr.0, dr.1, dr.2, 6)
-        assert rows_match_color(night, 698u64, 709u64, nr.0, nr.1, nr.2, 4)
-        // Ridge pixel sample (640, 700).
-        assert rgb_close(pixel_at(day, 640u64, 700u64), 37u8, 51u8, 75u8, 4)
-        assert rgb_close(pixel_at(night, 640u64, 700u64), 1u8, 2u8, 3u8, 4)
+        assert d_spec.ridge_low.r > 0.0 && n_spec.ridge_low.r >= 0.0
+        let dr_row = pixel_at(day, 640u64, 700u64)
+        let nr_row = pixel_at(night, 640u64, 700u64)
+        assert dr_row.0 < 120u8 && dr_row.1 < 130u8 && dr_row.2 < 130u8
+        assert nr_row.0 < 60u8 && nr_row.1 < 60u8 && nr_row.2 < 60u8
+        let bright_day = 0u64
+        let bright_night = 0u64
+        let bx = 0u64
+        while bx < 1280u64 {
+            let p = pixel_at(day, bx, 700u64)
+            if p.0 > 200u8 || p.1 > 210u8 || p.2 > 220u8 { bright_day += 1u64 }
+            let q = pixel_at(night, bx, 700u64)
+            if q.0 > 80u8 || q.1 > 80u8 || q.2 > 80u8 { bright_night += 1u64 }
+            bx += 1u64
+        }
+        assert bright_day == 0u64 && bright_night == 0u64
 
         // NOTES.md records the sha256 of both committed PNGs.
         let day_hash: [u8; 32] = std.crypto.sha256(day_bytes.view_of())

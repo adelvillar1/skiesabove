@@ -265,3 +265,14 @@ gating, and dome 48×32 facet counts. `tests/p6d_dome_gradient_tests.blood`
 `sun_relative_az`/`dusk_glow_rel` semantics, altitude continuity and
 sun-relative dusk asymmetry) and the app dome's `Face.with_gradient` corner
 inks → `ui3d` `TriInst.ink_a/b/c` mapping.
+
+
+## Wave 6b — enhanced ground pass and the legacy fallback
+
+The palette (`ground_spec`, ridge profiles `illustrative_ridge` /
+`illustrative_ridge_near`, horizon mesh adapter) and `sky.model` remain the
+single source of colours/geometry for the main sky. The Wave 6b gpu3d ground
+pass (`sky.gpu` `ground.blood`) consumes the same `GroundSpec` palette and
+ridge profiles (240 azimuth samples); the micro3d ground/ridge/horizon/OSM
+triangles in `sky.app`'s `frame_data`/`build_frame_data` are kept only for
+the `SKY_GROUND=legacy` fallback and the pure frame tests.

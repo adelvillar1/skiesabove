@@ -142,3 +142,44 @@ free-corner quads (8×8 cells each); the worst sweep view is 20 plates / 623
 quads. First-use decode of 15 sky.webp plates is 55–66 ms once per session
 (cached, LRU cap 24, never at boot because ART defaults off like the web
 `gArt`). Full per-line output is in `tests/fixtures/phase9/NOTES.md`.
+
+
+## Wave 6b — enhanced gpu3d ground pass (measured 2026-12-26, release build)
+
+Command (from the repo root, headless 1280×880, fixture OSM + real horizon):
+
+```sh
+SKY_GROUND_BENCH=1 SKY_DATA_FIXTURES=tests/fixtures/phase3 \
+  SKY_LAYERS=osm,horizon SKY_STORE_DIR=$(mktemp -d) /tmp/skyapp
+```
+
+The pass renders the lit textured ground disc (96 tris), 240-sample far/near
+gradient ridge rings (960 tris), 26 cone trees + 6 blocks (436 tris), the
+fixture OSM buildings (48 wall + 12 roof tris), 2 roads (8 tris) and the DEM
+horizon curtain (1440 tris) = **3000 tris** into a 1280×880 transparent RGBA8
+sRGB target presented on external slot raw 3. Steady frames vary the camera
+yaw by 0.01°/frame so geometry/gradients stay cached (same-key pump is a no-op
+with 0 GPU work).
+
+| Measurement | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| First frame total (3 textures + 3 gradients + 8 meshes + upload + draw) | 28.4 ms | 26.6 ms |
+| — texture gen+upload (`tex_ms`, 3×256² generated once) | 6.3 | 5.7 |
+| — geometry build+upload (`build_ms`) | 6.4 | 5.8 |
+| — draw wall (`begin_frame`→`end_frame`) | 5.5 | 3.9 |
+| — GPU time (`gpu_ms_last`) | 0.5 | 0.5 |
+| Day steady frame (3000 tris): ground wall / GPU | 0.7 / 0.1 ms | 0.7 / 0.2 ms |
+| Day steady: upper-sky CPU `build_sky_frame` (sky alone) | 0.6 ms | 0.6 ms |
+| Day steady: combined frame / fps | 1.3 ms / 754 | 1.3 ms / 791 |
+| Night steady frame: ground wall / GPU | 0.4 / 0.1 ms | 0.6 / 0.2 ms |
+| Night steady: upper-sky CPU | 0.6 ms | 0.6 ms |
+| Night steady: combined frame / fps | 1.0 ms / 1039 | 1.2 ms / 804 |
+
+Gate: 60 fps (16 ms). Sky alone (upper-sky CPU build) is ~0.6 ms; the gpu3d
+ground pass adds 0.4–0.9 ms wall (0.1–0.2 ms GPU), so the combined frame is
+**1.0–1.4 ms (~700–1000 fps)** — ~11× under the 16 ms budget. The first-frame
+27–28 ms is one-time per session (texture generation + mesh build/upload);
+night's gradient-texture swap is a one-off ~1 ms inside the first night frame
+(30-frame median excludes it). Per-line output is recorded in
+`~/.hermes/plans/2026-12-25_175428-gpu3d-wave5.md` and
+`tests/fixtures/phase10/NOTES.md`.

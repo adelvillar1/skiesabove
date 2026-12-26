@@ -1,17 +1,18 @@
-# sky.gpu — Galaxy Atlas, Milky Way, Solar System and on-sky ART GPU scenes
+# sky.gpu — Galaxy Atlas, Milky Way, Solar System, on-sky ART and ground pass scenes
 
 Use when a Blood app wants the Wave 5 `gpu3d` scene builders, runtime pump
 and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
-Way and Solar System view cards, or the Wave 5c on-sky constellation ART
-overlay.
+Way and Solar System view cards, the Wave 5c on-sky constellation ART
+overlay, or the Wave 6b enhanced ground pass.
 
-Status: **v0.3.0** (Wave 5c), Blood 0.0.19, macOS arm64. Depends on Plasma
-`geom` v0.2.0, `gpu3d` **v0.3.0** (`allow_ffi: true`), `imaging` (`allow_ffi:
-true`, ImageIO decode) and `sky.scene` (path dep `../sky.scene`, ART geometry)
-(`ffi.symbols: ["gpu3d_*", "plasma_decode_*"]`; headless usage also provides
-`gpu3d.GpuMetal` + `imaging.ImageIO`, and `ui.WindowHost`/`ui.MacUnsafeHost`
-for `art_pump` presentation). No window creation, no app state, no `pkg/ui`
-drawing.
+Status: **v0.4.0** (Wave 6b), Blood 0.0.19, macOS arm64. Depends on Plasma
+`geom` v0.2.0, `gpu3d` **v0.4.0** (`allow_ffi: true`), `osmgeo`, `dem`,
+`imaging` (`allow_ffi: true`, ImageIO decode) and `sky.scene` (path dep
+`../sky.scene`, ART/ground geometry) (`ffi.symbols: ["gpu3d_*",
+"plasma_decode_*"]`; headless usage also provides `gpu3d.GpuMetal` +
+`imaging.ImageIO`, and `ui.WindowHost`/`ui.MacUnsafeHost` for
+`art_pump`/`ground_pump` presentation). No window creation, no app state, no
+`pkg/ui` drawing.
 
 ## Source map / API
 
@@ -218,3 +219,60 @@ with `ffi.symbols: ["gpu3d_*"]`.
 - Wave 5c uses gpu3d v0.3.0: `QuadBlend.Screen` premultiplied fix also
   improves this package's solar halo quads (`draw_halo_quad` in
   `solar_scene.blood`); Phase-8 captures were regenerated accordingly.
+
+
+## Wave 6b — enhanced ground pass (`v0.4.0`, `src/ground.blood` + `src/ground_gpu.blood`)
+
+Pure ports (`ground.blood`, deterministic, no services):
+
+- Textures: `ground_texture()` (256², web periodic 3-octave noise cells
+  6/18/54, `v=32+n*30`, RGB 0.94/0.97/0.82), `facade_texture()` (256² sRGB
+  wall `#585f68`, 8×8 panes 0.22/0.24 inset 0.56×0.44 in three tones by
+  `(r*11+col*7)%9`, 1 px mullion `#6b727b` at 0.48), `window_lights_texture()`
+  (256², 18 lit cells `(r*7+col*13)%11<3`, `#ffc98a`/`#ffe3bd`/`#d7e4ff` ×
+  web emissive `0xffb877` baked in linear light; texel (0,0) black),
+  `gradient_texture(low, high)` (1×256).
+- `ground_lighting(render_sun_alt_deg, coverage) -> GroundLight`: sun
+  (`#fff4e0` linear × `SUN_GAIN=0.70` × `clamp(day_amt*1.6,0,1)` ×
+  `(1-cov*0.94)`), ambient (`[0.14,0.17,0.22]` floor + horizon-linear × 0.22),
+  fog colour = linear horizon palette, ground tint = ground palette × 26,
+  road tint = `(0.105k,0.110k,0.118k)` linear `k=0.12+0.88·day_amt·dim`,
+  emissive strength `clamp((1-day_amt)*1.5,0,1)*0.55`, plus palette tint
+  accessors (`osm_tints_linear`, `foliage_linear`, `block_linear`).
+- Geometry builders returning `MeshBuf` (`positions/normals/uvs/indices`):
+  `build_ground_disc` (96 tris, radius 1400 m, y −1.6, UV 90 repeats across
+  diameter), `build_ridge_ring` (240-sample ring → 480 tris with v 0/1),
+  `structures_layout` (web LCG seed 20260101: 26 trees + 6 blocks),
+  `build_tree_mesh` (364 tris), `build_block_mesh` (72 tris),
+  `build_osm_ground` (facade UVs = Three.js ExtrudeGeometry WorldUVGenerator:
+  `u = x` for east–west walls or `u = -z` for north–south, `v = 1 - height_m`,
+  plus `hash32(id)` phase and 1/25.6 repeat; roof uv (0.001,0.001); roads
+  normal-up; tint groups), `build_horizon_mesh` (DEM curtain, v elevation
+  fraction). `camera_for_view`, `sun_dir_world` give the gpu3d camera/sun.
+
+Runtime (`ground_gpu.blood`):
+
+- `GROUND_SLOT_RAW = 3`, `ground_slot() -> ui.ExternalSlot`.
+- `GroundGpu` (created empty by `ground_gpu_new()`; `ctx/target/bound`,
+  `image_ready`, `failed`, base textures/meshes, gradient textures keyed by
+  `(render_sun_alt, coverage)`, OSM mesh cache keyed by `osm_rev`, horizon
+  mesh cache keyed by `horizon_rev`, counts `ground_tris/ridge_tris/
+  tree_tris/block_tris/building_count/wall_tris/roof_tris/road_tris/
+  horizon_tris/tree_count/block_count/tris_last`, timings `tex_ms/build_ms/
+  wall_ms/gpu_ms`, last dirty key `r_*`).
+- `ground_pump(g, window, view, sun_alt_deg, sun_az_deg, render_sun_alt_deg,
+  coverage, daylight, terrain, osm_on, osm_rev, osm: Option<osmgeo.Geometry>,
+  horizon_on, horizon_rev, horizon: Option<dem.Mesh>) -> bool`: same key →
+  cheap false no-op; rebuilds base/OSM/horizon only when data revisions change
+  (release old meshes first); target cleared transparent each frame; draws
+  ground → ridges → trees/blocks (terrain) → roads → OSM buildings → horizon
+  with depth; presents once via `present_to_window(..., true)`.
+  `ground_release(g, window) -> bool` unbinds/frees everything.
+- Tests: `tests/ground_tests.blood` (10 tests: pure texture/lighting/
+  structures/geometry/OSM + GPU probes for layers, depth ordering, roads,
+  night window lights, release, app pump/legacy, build_sky_frame, phase10
+  captures). Look decisions/deviations: see `tests/fixtures/phase10/NOTES.md`
+  (neutral ground fill 0.55/0.58/0.62 + 45% sun so night/dusk terrain stays
+  visible; illustrative structures haze 600..3200 m vs web no-fog; OSM fog
+  35..520 m exact; roofs sample plain wall texel; LDR sRGB8; no shadows/
+  MSAA/mips; 1× target).

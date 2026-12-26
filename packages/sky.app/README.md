@@ -859,3 +859,32 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   `SKY_STORE_DIR`, QA 50/50 + 16/16 + 18/18 + 18/18 + 60/60 + 54/54 + 34/34,
   matrix 6/6 byte-identical; fresh rsync copy `blood check` ok.
 
+
+
+## Wave 6b — enhanced gpu3d ground pass (main-sky foreground)
+
+- `AppState` gains `ground_gpu: sky.gpu.GroundGpu`, `ground_legacy: bool`
+  (`SKY_GROUND=legacy`), `osm_rev` / `horizon_rev` (bumped on every OSM /
+  horizon load outcome; the ground pass rebuilds meshes only when a revision
+  changes). `pump_ground(app, window) -> bool` derives the view, sun
+  altitude/azimuth, solar coverage and layer flags, passes OSM/horizon
+  geometry only when their layer is on and the revision differs from the
+  built cache, and calls `sky.gpu.ground_pump`; legacy mode calls
+  `ground_release`.
+- Draw order: `sky_upper` (micro3d) → `draw_art_layer` (gpu3d slot raw 2) →
+  `draw_ground_layer` (gpu3d slot raw 3, `ground_img`) → status/card/HUD.
+  When the ground pass owns the foreground, `build_sky_frame` submits only
+  the upper sky (`ground_tris` empty); legacy/fallback draws `ground_tris`.
+- Pumps run in `capture_once`, the interactive `flush_runner`, the scripted
+  QA capture branch and `qa_selftest`; the scene is invalidated when the
+  ground pass renders/releases.
+- QA expectations: `ground_ready`, `ground_tris`, `ground_buildings`,
+  `ground_road_tris`, `ground_wall_tris`, `ground_roof_tris`,
+  `ground_horizon_tris`, `ground_trees`, `ground_blocks`; phase10
+  `qa_ground.script` 24/24. Env `SKY_GROUND_BENCH=1` runs the ground bench
+  (`BENCH-VIEWS.md`); `SKY_GROUND=legacy` is the A/B fallback to micro3d
+  ground tris.
+- Evidence: `tests/fixtures/phase10/` (five clean 1280×880 captures + three
+  QA captures + NOTES), all affected HUD/matrix/view/solar/art captures
+  regenerated with updated hashes in their NOTES; matrix 6/6 byte-identical;
+  tests 158/158, selftest 92/92.
