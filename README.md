@@ -1,4 +1,4 @@
-# Skies Above — Blood app (Wave 6b.2)
+# Skies Above — Blood app (Wave 6b.3)
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, with
 textured/lit ground, illustrative ridges and structures, OSM buildings with
@@ -12,7 +12,7 @@ as git submodules under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`)
 - `packages/sky.scene` — pure micro3d scene builders (stars, Milky Way band, lines, bodies, ground, horizon, OSM)
 - `packages/sky.data` — OSM/terrain/geocode clients, local clock (`tz`) lookups, cache, settings store, assets
 - `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting, top-right `GALAXIES`/`MILKY WAY`/`SOLAR SYSTEM` view entries
-- `packages/sky.gpu` — `gpu3d` scene builders and Wave 6b foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, and the Wave 6b ground pass (`ground.blood` pure ports of ground/facade/window-light textures, three-light rig lighting sun+ambient+hemisphere, ridge/trees/blocks/OSM/horizon geometry; `ground_gpu.blood` runtime on gpu3d v0.6.0 hemisphere ambient + pre-light fog + tint + repeat textures + directional sun shadows via a 2048² depth pass, 3×3 PCF, bias/normal/slope bias)
+- `packages/sky.gpu` — `gpu3d` scene builders and Wave 6b foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, and the Wave 6b ground pass (`ground.blood` pure ports of ground/facade/window-light textures, literal web physical lighting rig — all light colours /π-scaled on CPU, horizon-driven hemisphere, linear ground/road material colours; ridge/trees/blocks/OSM/horizon geometry; `ground_gpu.blood` runtime on gpu3d v0.6.0 hemisphere ambient + pre-light fog + tint + repeat textures + directional sun shadows via a 2048² depth pass, 3×3 PCF, bias/normal/slope bias)
 - `packages/sky.views` — Wave 5a/5b modal view-card host: `ViewState`, 1098×828 GPU target presented through external texture slot 1, orbit/zoom/presets/tabs/labels/chrome, info panels
 - `packages/sky.app` — entry, runner loop, input, render pipeline, IP locate glue, view pump/QA hooks
 - `tests` — golden captures, fixtures, state/selftest tests
@@ -694,6 +694,40 @@ invented colours:
   bench `SKY_GROUND_BENCH=1` 3 runs: shadow pass 0.2 ms GPU (first frame),
   day steady 0.7–1.0 ms wall / 0.3 GPU → 1.3–1.8 ms (555–775 fps), night
   0.8–1.6 ms (619–1203 fps); fresh copy green; gpu3d v0.6.0 32/32 + bench PASS.
+
+**Wave 6b.3 — literal web physical lighting rig DONE (2026-12-26):**
+`sky.gpu` v0.6.0 reproduces the web's three.js rig literally (gpu3d v0.6.0
+unchanged — its shader is `albedo*tint*(ambient + sun·ndl + hemi_lerp)` with
+no /π, so every light colour is pre-scaled by `LIGHT_INV_PI = 1/π` on the
+CPU): sun `#fff4e0·2.4·(1−cov·0.94)·clamp(day_amt·1.6,0,1)/π`, ambient
+`#223044·(0.10+0.38·(1−day_amt))/π`, hemisphere colours = the web's LINEAR
+`hz = GroundSpec.horizon_rgb` (sky `hz·2.4·day_amt·dim/π`, ground
+`hz·(0.55,0.55,0.50)·2.4·day_amt·dim/π`), fog `hz·0.95`. Ground = raw web dark
+ground texture uploaded sRGB + repeat × linear `(0.86,0.92,0.78)·gk`
+(`gk = 0.10+0.90·day_amt·dim`), lit at every phase (dropped the ×26/palette
+mapping, `ground_texture_soft` contrast reduction, `GROUND_TINT_GAIN` and the
+pre-light horizon blend); roads linear `(0.105,0.110,0.118)·k`
+(`k = 0.12+0.88·day_amt·dim`, `ROAD_NIGHT_FACTOR` dropped); blocks `#3d444d`
+(web value restored); buildings white material colour with per-building TINTS
+mesh tints; hemi on ground/trees/blocks/roads/buildings. Expected day ground
+(independent Python, mean texel at Sun 71.49°) **(44,48,37)** dark olive
+(measured capture pixel (43,47,36), foreground mean (42.6,46.3,35.5)); 09:00
+lit (39,43,33) measured (41.1,45.5,35.4), cast shadow (25,31,26) measured
+(23.8,29.1,24.2) → **0.63×** display luminance (linear 0.56), B/R 1.015 vs
+0.86; day road (99,102,105) measured (96.8,100.4,103.7); tower A south/north
+sun-vs-shade (68,77,86)/(52,63,74); no ≥235 channel pixels in near-horizon
+rows (was 728/12,009); dusk/night ground follow via gk/lights (dusk ~(1,1,1),
+night (0,0,0) in this LDR pass; web ACES would also crush them). Shadow stays
+0.63× because the web's full-daylight hemi (2.4·hz/π ≈ 0.46–0.66) dominates a
+37° Sun (ndl 0.606 → sun 0.35–0.46) — reported, no invented gains. Ridge
+palette unchanged; vision reads the day near ridge coherent/dark (not too
+bright vs the dark ground). All 40 committed PNGs regenerated honestly
+(new sizes/sha256 in every NOTES; `report.json` unchanged `fa9081d8…`);
+tests **162/162** (new pure rig tests incl. 1/π, expected day/dusk/night
+display sRGB, raw texture contrast, hemi tracks hz), selftest 92/92, QA
+50/16/18/18/60/54/34/24, matrix 6/6; bench `SKY_GROUND_BENCH=1` 3 runs first
+frame 25.6–32.3 ms, day 1.3–1.6 ms (623–783 fps), night 0.8–1.5 ms
+(671–1210 fps); view/ART benches re-measured in `BENCH-VIEWS.md`.
 
 ## QA / env hooks (all in `sky.app.main`)
 

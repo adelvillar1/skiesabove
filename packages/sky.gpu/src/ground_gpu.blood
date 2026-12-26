@@ -327,7 +327,7 @@ priv fn ensure_base(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> bool needs { gpu
         return true
     }
     let tt0 = std.perf.now_ns()
-    let gt = ground_texture_soft()
+    let gt = ground_texture()
     let ft = facade_texture()
     let wt = window_lights_texture()
     let t1 = upload_tex(ctx, gt, true, true)
@@ -729,19 +729,16 @@ pub fn ground_pump(
     let light = ground_lighting(render_sun_alt_deg, coverage)
     let cam = camera_for_view(view)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
-    // Web parity: aerial fade (35..520 m) only on OSM buildings and roads
-    // (`applyAerialFade`, pre-light order in v0.5.0); the ground disc, ridges
-    // and illustrative trees/blocks carry no fog.
+    // Web parity: aerial fade (35..520 m, uHaze = hz*0.95 linear) only on OSM
+    // buildings and roads (`applyAerialFade`, pre-light order in v0.5.0); the
+    // ground disc, ridges and illustrative trees/blocks carry no fog.
     let fog = gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
     let hfog = gpu3d.Fog.new(light.fog_colour, HORIZON_FOG_NEAR_M, HORIZON_FOG_FAR_M)
     let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
     let tints = osm_tints_linear()
     let foliage = foliage_linear()
     let blockc = block_linear()
-    // The ground disc is drawn "unlit" at ambient [1,1,1]: `ground_tint` is
-    // the palette divided by the texture's linear mean, so the textured disc
-    // averages `GroundSpec.ground_rgb` like the legacy micro3d fill instead of
-    // double-darkening the already day-phased palette.
+    // Unlit surfaces (ridges/horizon gradient textures) draw at ambient 1.
     let ground_amb: [f32; 3] = [1.0, 1.0, 1.0]
     let zero: [f32; 3] = [0.0, 0.0, 0.0]
 
@@ -764,32 +761,23 @@ pub fn ground_pump(
     let tris = 0u64
     let ok = try {
         rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
-        // 1. Ground disc: unlit palette tint at night/dusk; while shadows are
-        // on it is lit by the three-light rig (palette tint ÷ horizontal light)
-        // and receives the shadow map, with a subtle pre-light horizon blend
-        // toward a darker sage so the far ground meets the dark ridge softly.
+        // 1. Ground disc: raw web ground texture (sRGB, repeat-wrapped) × the
+        // web linear material colour (0.86, 0.92, 0.78)*gk, lit at every phase
+        // by the physical three-light rig (sun + ambient + hemisphere, all
+        // /π-scaled on the CPU) and receiving the shadow map while it is on.
         match g.ground_mesh {
             .Some(m) => match g.ground_tex {
                 .Some(tex) => {
                     let o = gpu3d.MeshOpts.default()
                     o.albedo = .Some(tex)
+                    o.tint = light.ground_tint
+                    o.sun_dir = sun_dir
+                    o.sun_color = light.sun_color
+                    o.ambient = light.ambient
+                    o.hemi = .Some(hemi)
+                    o.receive_shadow = shadows_on
                     o.cull_back = false
                     o.depth_test = true
-                    if shadows_on {
-                        o.tint = light.ground_tint_lit
-                        o.sun_dir = sun_dir
-                        o.sun_color = light.sun_color
-                        o.ambient = light.ambient
-                        o.hemi = .Some(hemi)
-                        o.fog = .Some(gpu3d.Fog.new_pre_light(light.ground_fog_colour, GROUND_FOG_NEAR_M.to_f32(), GROUND_FOG_FAR_M.to_f32()))
-                        o.receive_shadow = true
-                    } else {
-                        o.tint = light.ground_tint
-                        o.sun_dir = sun_dir
-                        o.sun_color = zero
-                        o.ambient = ground_amb
-                        o.receive_shadow = false
-                    }
                     rt.draw_mesh(m, cam, o)?
                     tris += g.ground_tris
                 }
@@ -881,6 +869,9 @@ pub fn ground_pump(
             match g.facade_tex {
                 .Some(ftex) => match g.windows_tex {
                     .Some(wtex) => {
+                        // Web building material: white base colour (`0xffffff`)
+                        // with per-building TINTS vertex colours; the port
+                        // carries each building's tint as its mesh tint.
                         for part in g.osm_meshes.view_of() {
                             let o = gpu3d.MeshOpts.default()
                             o.albedo = .Some(ftex)

@@ -245,3 +245,42 @@ stays inside the same band. First frame is 29–62 ms once per session (run 1
 shows a cold-CPU outlier; 29–30 ms typical). gpu3d's own release bench
 (1280×880 points/mesh scenes, no shadow bound) is unchanged: `gate: PASS`
 (`plasma/gpu3d/BENCH.md`).
+
+## Wave 6b.3 — literal web physical lighting rig (re-measured 2026-12-26, release build)
+
+Same command and fixture as Wave 6b (`SKY_GROUND_BENCH=1
+SKY_DATA_FIXTURES=tests/fixtures/phase3 SKY_LAYERS=osm,horizon
+SKY_STORE_DIR=$(mktemp -d) /tmp/skyapp`); gpu3d v0.6.0, fixture 7 buildings /
+3010 tris, day runs the cached shadow pass. Three runs:
+
+| Measurement | Run 1 | Run 2 | Run 3 |
+| --- | ---: | ---: | ---: |
+| First frame total | 32.3 ms | 25.6 ms | 28.2 ms |
+| — texture gen+upload (`tex_ms`) | 6.9 | 5.7 | 5.7 |
+| — geometry build+upload (`build_ms`) | 7.1 | 5.8 | 5.8 |
+| — draw wall (`begin_frame`→`end_frame`) / GPU | 1.7 / 0.6 | 1.7 / 0.6 | 1.5 / 0.5 |
+| — shadow depth pass GPU (`shadow_pass_ms`, once) | 0.2 | 0.2 | 0.2 |
+| Day steady (30 frames, 3010 tris): ground wall / GPU | 0.9 / 0.3 ms | 0.7 / 0.3 ms | 0.7 / 0.3 ms |
+| Day steady: upper-sky CPU `build_sky_frame` | 0.7 | 0.6 | 0.6 |
+| Day steady: combined frame / fps | 1.6 ms / 624 | 1.3 ms / 750 | 1.3 ms / 784 |
+| Night steady (shadow off): ground wall / GPU | 0.7 / 0.2 ms | 0.4 / 0.1 ms | 0.3 / 0.1 ms |
+| Night steady: upper-sky CPU | 0.7 | 0.6 | 0.6 |
+| Night steady: combined frame / fps | 1.5 ms / 671 | 1.0 ms / 1004 | 0.8 ms / 1210 |
+
+Gate: 60 fps (16 ms) — combined **1.3–1.6 ms day (~620–780 fps)** and
+**0.8–1.5 ms night (~670–1210 fps)**, ~10–12× under budget; first frame
+25.6–32.3 ms once per session (same band as 6b.2). The lighting-rig change
+costs nothing measurable in the shader.
+
+Same release build (re-measured once): `SKY_VIEW_BENCH=1
+SKY_STORE_DIR=$(mktemp -d)` — galaxy m31 207,900 pts build 167.1 ms,
+wall 3.1 ms / GPU 2.5 ms, 326 fps; m51 280,350 pts wall 2.9 / 2.3 ms, 341 fps;
+ngc1300 229,300 pts wall 2.6 / 1.9 ms, 391 fps; Milky Way 320,900 pts build
+190.5 ms, wall 3.4/3.1/3.1/2.7 ms, GPU 2.9/2.8/2.7/2.4 ms, 291–366 fps; solar
+bake sun 36.9 ms / surfaces 81.3 ms / halo 8.2 ms, decode+bake 227.3 ms,
+upload 51.2 ms, build 278.6 ms; solar frames wall 1.2/0.6/0.6 ms, GPU
+0.7/0.3/0.3 ms, 806/1619/1573 fps. `SKY_ART_BENCH=1`: first frame 79.0 ms
+(decode 49.8, upload 2.3, plates 15 / 590 quads), cached frame 1.4 ms wall /
+0.3 ms GPU (724 fps), same-key no-op 0, 8-azimuth sweep median 18.7 ms /
+0.4 ms GPU, max 20 plates / 623 quads, decoded 53 / evicted 29, cache 24.
+All within their gates; the ground path is the only consumer of the change.

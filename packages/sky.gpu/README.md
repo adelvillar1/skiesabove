@@ -5,7 +5,7 @@ and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
 Way and Solar System view cards, the Wave 5c on-sky constellation ART
 overlay, or the Wave 6b enhanced ground pass.
 
-Status: **v0.5.0** (Wave 6b.2 directional sun shadows + ground polish), Blood 0.0.19, macOS arm64. Depends on
+Status: **v0.6.0** (Wave 6b.3 literal web physical lighting rig), Blood 0.0.19, macOS arm64. Depends on
 Plasma `geom` v0.2.0, `gpu3d` **v0.6.0** (`allow_ffi: true`), `osmgeo`, `dem`,
 `imaging` (`allow_ffi: true`, ImageIO decode) and `sky.scene` (path dep
 `../sky.scene`, ART/ground geometry) (`ffi.symbols: ["gpu3d_*",
@@ -232,28 +232,34 @@ Pure ports (`ground.blood`, deterministic, no services):
   (256², 18 lit cells `(r*7+col*13)%11<3`, `#ffc98a`/`#ffe3bd`/`#d7e4ff` ×
   web emissive `0xffb877` baked in linear light; texel (0,0) black),
   `gradient_texture(low, high)` (1×256).
-- `ground_lighting(render_sun_alt_deg, coverage) -> GroundLight` (v0.4.1: the
-  web three-light rig): sun (`#fff4e0` linear × `SUN_GAIN=1.83` ×
-  `clamp(day_amt*1.6,0,1)` × `(1-cov*0.94)`), ambient (`#223044` linear ×
-  `0.10 + 0.38·(1-day_amt)`), hemisphere (`#8fa9c8`/`#3a3a30` linear ×
-  `HEMI_GAIN=1.83` × `day_amt·dim`), fog colour = linear horizon palette,
-  `ground_tint = palette linear ÷ GROUND_TEX_MEAN_LINEAR (0.02515, 0.026633,
-  0.019693) × GROUND_TINT_GAIN 0.86`, `road_tint = legacy road display colour
-  (0.105k, 0.110k, 0.118k) as linear ÷ the rig's horizontal light`,
-  `emissive_strength = clamp((1-day_amt)*1.5,0,1)*0.55`, plus palette tint
-  accessors (`osm_tints_linear`, `foliage_linear`, `block_linear`).
-  v0.5.0 (Wave 6b.2): `ground_texture_soft()` (linear contrast
-  `GROUND_TEX_CONTRAST = 0.62` around the measured linear mean, mean
-  preserved; uploaded by the ground pass), `GROUND_TINT_GAIN 0.83`,
-  `GroundLight.ground_tint_lit` (tint ÷ horizontal rig light `H0` so a lit
-  ground reads palette × ≈0.9 and shadowed pixels fall to `(ambient +
-  hemi_sky)/H0`), `GroundLight.ground_fog_colour` (pre-light horizon blend
-  140..800 m toward `mean × 0.80`), `ROAD_NIGHT_FACTOR 0.17`, block `#4c5560`;
-  shadow config helpers `shadow_active(sun_alt_deg, daylight)` (daylight and
-  alt > `SHADOW_MIN_SUN_ALT_DEG` 0.5°) and `shadow_config(sun_dir) ->
-  gpu3d.ShadowConfig` (web shadow camera: ortho ±450 m, eye 1000 m toward the
-  Sun, near 1, far 1600, 2048², `bias -0.0004`, `normal_bias 0.06`,
-  `slope_bias 0.00035`; re-render threshold `SHADOW_SUN_MOVE_DEG` 0.02°).
+- `ground_lighting(render_sun_alt_deg, coverage) -> GroundLight` (v0.6.0: the
+  web physical three-light rig reproduced literally; Three.js
+  `MeshStandardMaterial` divides diffuse by π, so every light colour is
+  pre-scaled by `LIGHT_INV_PI = 1/π` on the CPU for gpu3d's no-/π shader):
+  - sun `hex_linear(#fff4e0) × 2.4 × (1-cov·0.94) × clamp(day_amt·1.6,0,1) / π`
+  - ambient `hex_linear(#223044) × (0.10 + 0.38·(1-day_amt)) / π`
+  - hemisphere colours are the web's LINEAR `hz = GroundSpec.horizon_rgb`
+    (`hzR = (0.012 + 0.588·day_amt)·dim`, etc.): sky `hz × 2.4·day_amt·dim / π`,
+    ground `hz·(0.55,0.55,0.50) × 2.4·day_amt·dim / π`
+  - `fog_colour = hz × 0.95` (web `uHaze`, linear, OSM-only aerial fade)
+  - `ground_tint = (0.86, 0.92, 0.78) × gk` LINEAR, `gk = 0.10 + 0.90·day_amt·dim`
+  - `road_tint = (0.105, 0.110, 0.118) × k` LINEAR, `k = 0.12 + 0.88·day_amt·dim`
+  - `emissive_strength = clamp((1-day_amt)·1.5,0,1)·0.55`
+  - palette tint accessors `osm_tints_linear` (6 web TINTS), `foliage_linear`
+    (`#4d6140`), `block_linear` (`#3d444d`, web value restored in 6b.3)
+  - `lit_display_rgb(light, tint, albedo_linear, ndl, ny, sun_visible)` — pure
+    reference mirror of the gpu3d fragment shader + sRGB encode (no ACES) used
+    by tests: day ground mean texel (44,48,37), shadow (25,31,26), road
+    (99,102,105); dusk (0,1,1), night (0,0,0).
+  - shadow config helpers `shadow_active(sun_alt_deg, daylight)` (daylight and
+    alt > `SHADOW_MIN_SUN_ALT_DEG` 0.5°) and `shadow_config(sun_dir) ->
+    gpu3d.ShadowConfig` (web shadow camera: ortho ±450 m, eye 1000 m toward the
+    Sun, near 1, far 1600, 2048², `bias -0.0004`, `normal_bias 0.06`,
+    `slope_bias 0.00035`; re-render threshold `SHADOW_SUN_MOVE_DEG` 0.02°).
+  - Removed in 6b.3: `SUN_GAIN`/`HEMI_GAIN`/`AMBIENT_GAIN` exposure calibration,
+    `GROUND_TINT_GAIN`/`GROUND_TEX_MEAN_LINEAR`/`GROUND_TEX_CONTRAST`,
+    `ground_texture_soft()`, `GroundLight.ground_tint_lit`/`ground_fog_colour`,
+    `GROUND_FOG_*`/`GROUND_HORIZON_DARKEN`, `ROAD_NIGHT_FACTOR`.
 - Geometry builders returning `MeshBuf` (`positions/normals/uvs/indices`):
   `build_ground_disc` (96 tris, radius 1400 m, y −1.6, UV 90 repeats across
   diameter), `build_ridge_ring` (240-sample ring → 480 tris with v 0/1),
@@ -285,25 +291,27 @@ Runtime (`ground_gpu.blood`):
   shadow pass (`ensure_shadow`, only while `shadow_active`: casters = trees +
   blocks when terrain and the OSM building meshes when osm_on; map recreated
   when the Sun moved > 0.02°, depth pass re-run when casters changed, else
-  cached and re-bound) → main frame: ground (lit by sun + ambient + hemi with
-  `receive_shadow` and the pre-light horizon fog while shadows are on; unlit
-  palette tint at night/dusk) → ridges (unlit gradients, no fog) → trees/blocks
-  (sun + ambient + `gpu3d.Hemi`, no fog) → roads (legacy ribbon tint, sun +
-  ambient + hemi, pre-light fog) → OSM buildings (facade albedo +
-  window-lights emissive, sun + ambient + hemi, `Fog.new_pre_light` 35..520 m)
-  → horizon (gradient + gentle haze) with depth; presents once via
-  `present_to_window(..., true)`. `ground_release(g, window) -> bool`
-  unbinds/frees everything (including the shadow map).
-- Tests: `tests/ground_tests.blood` (14 tests: pure texture/lighting/
-  structures/geometry/OSM + ground-texture mean/headroom + soft-texture mean/
-  span + shadow helpers (gating + light-NDC mapping) + GPU probes for layers,
-  depth ordering, roads, night window lights, release, synthetic box cast
-  shadow + sun-off/dusk gating, app pump/legacy, build_sky_frame, phase10
-  captures incl. the shadow capture probe). Look decisions/deviations: see
-  `tests/fixtures/phase10/NOTES.md` (tri-light rig calibrated to 2.4·2.4/π
-  for the LDR sRGB8 pass; ground lit with palette ÷ horizontal light while
-  shadows are on and unlit at night/dusk; soft texture contrast ×0.62; OSM-only
-  pre-light fog 35..520 m; ground/ridges/structures no fog; roofs sample the
-  plain wall texel; LDR sRGB8; single directional shadow map (no soft-area
+  cached and re-bound) → main frame: ground (raw web ground texture uploaded
+  sRGB + repeat, linear `(0.86,0.92,0.78)*gk` tint, lit at EVERY phase by
+  sun + ambient + hemisphere, `receive_shadow = shadows_on`, no fog) → ridges
+  (unlit gradients, no fog) → trees/blocks (sun + ambient + `gpu3d.Hemi`, no
+  fog) → roads (linear `(0.105,0.110,0.118)*k` tint, sun + ambient + hemi,
+  pre-light fog) → OSM buildings (facade albedo + window-lights emissive,
+  white material colour with per-building TINTS mesh tint, sun + ambient +
+  hemi, `Fog.new_pre_light` 35..520 m toward `hz*0.95`) → horizon (gradient +
+  gentle haze) with depth; presents once via `present_to_window(..., true)`.
+  `ground_release(g, window) -> bool` unbinds/frees everything (including the
+  shadow map).
+- Tests: `tests/ground_tests.blood` (15 tests: pure texture/lighting/
+  structures/geometry/OSM + literal-rig 1/π formulas + expected day/dusk/night
+  display sRGB + raw texture contrast + shadow helpers (gating + light-NDC
+  mapping) + GPU probes for layers, depth ordering, roads, night window
+  lights, release, synthetic box cast shadow + sun-off/dusk gating, app
+  pump/legacy, build_sky_frame, phase10 captures incl. the shadow capture
+  probe). Look decisions/deviations: see `tests/fixtures/phase10/NOTES.md`
+  (literal web rig with 1/π; ground/shadows/roads/buildings all from web
+  formulas — no invented gains; OSM-only pre-light fog 35..520 m;
+  ground/ridges/structures no fog; roofs sample the plain wall texel; LDR
+  sRGB8 without ACES; single directional shadow map (no soft-area
   lights/cascades/AO), fixed 3×3 PCF, slope-scaled bias; no MSAA/mips; 1×
   target).

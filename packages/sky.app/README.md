@@ -935,3 +935,40 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   committed PNG/matrix baseline/QA capture regenerated; tests **162/162**, selftest
   92/92 twice without store, QA 50/16/18/18/60/54/34/24, matrix 6/6; bench
   day steady 1.3–1.8 ms combined (555–775 fps), shadow pass 0.2 ms GPU once.
+
+### Wave 6b.3 — literal web physical lighting rig (ground pass)
+
+- `sky.gpu` v0.6.0 (gpu3d v0.6.0 unchanged): `ground_lighting` now reproduces
+  `src/viewer.ts` / `src/osm.ts` literally — every light colour is pre-scaled
+  by `LIGHT_INV_PI = 1/π` on the CPU (Three.js `MeshStandardMaterial` BRDF;
+  gpu3d's shader has no /π): sun `#fff4e0·2.4·(1−cov·0.94)·clamp(day_amt·1.6,0,1)/π`,
+  ambient `#223044·(0.10+0.38·(1−day_amt))/π`, hemisphere colours = the web's
+  LINEAR `GroundSpec.horizon_rgb` `hz` (sky `hz·2.4·day_amt·dim/π`, ground
+  `hz·(0.55,0.55,0.50)·2.4·day_amt·dim/π`), OSM fog `hz·0.95`. Ground material
+  = raw web dark ground texture (uploaded sRGB, repeat) × linear
+  `(0.86,0.92,0.78)·gk` (`gk = 0.10+0.90·day_amt·dim`) — the ×26/palette tint
+  mapping, `ground_texture_soft` contrast compression, `GROUND_TINT_GAIN` and
+  the pre-light horizon blend are removed; `ground_tint_lit`, `SUN_GAIN`,
+  `HEMI_GAIN`, `AMBIENT_GAIN`, `ROAD_NIGHT_FACTOR` and `GROUND_TEX_MEAN_LINEAR`
+  are gone. Roads use linear `(0.105,0.110,0.118)·k` (`k = 0.12+0.88·day_amt·dim`);
+  blocks revert to web `#3d444d`; facade material colour is white with the
+  per-building TINTS carried as mesh tints. The ground disc is drawn lit
+  (sun + ambient + hemisphere) at every phase and receives shadows while
+  `shadows_on`; hemi is applied to ground/trees/blocks/roads/buildings.
+- Expected vs measured (independent Python calculation): day 13:00 mean texel
+  (44,48,37) dark olive → measured pixel (43,47,36), foreground mean
+  (42.6,46.3,35.5); 09:00 shadow capture lit (39,43,33)/(41.1,45.5,35.4),
+  shadow (25,31,26)/(23.8,29.1,24.2) = **0.63×** display luminance (linear
+  0.56), B/R 1.015 vs 0.86; day road (99,102,105)/(96.8,100.4,103.7); Tower A
+  fill shade (52,63,74); dusk mean texel (0,1,1) / measured ground (0.6,1,1);
+  night (0,0,0)/(0,0,0). Near-horizon ≥235 pixels 728 → 0.
+- Shadow ratio stays 0.63× because the web's full-daylight hemisphere
+  (2.4·hz/π ≈ 0.46–0.66) dominates a 37° Sun (ndl 0.606 → 0.35–0.46); reported
+  as formula-faithful, no invented gain. Ridge palette unchanged; vision reads
+  the day near ridge coherent, not too bright vs the dark ground.
+- Evidence: `tests/fixtures/phase10/NOTES.md` Wave 6b.3 section; all 40
+  committed PNGs regenerated honestly with new sizes/sha256 in every NOTES;
+  matrix 6/6 byte-identical (`report.json` unchanged `fa9081d8…`); tests
+  **162/162**, selftest 92/92, QA 50/16/18/18/60/54/34/24; bench
+  `SKY_GROUND_BENCH=1`: first frame 25.6–32.3 ms, day 1.3–1.6 ms (623–783 fps),
+  night 0.8–1.5 ms (671–1210 fps).
