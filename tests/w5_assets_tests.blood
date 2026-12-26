@@ -1,0 +1,1016 @@
+/// Phase W5 data/assets tests: committed GPU data (`data/gpu/*`), Galaxy Atlas
+/// records, Milky Way + Solar System model JSON, and on-sky art geometry/sky
+/// plates (`data/art/art.json`, `data/art/sky/*.sky.webp`) are present, offline
+/// and match the source values/notes. All tests read committed files only.
+namespace sky.tests
+
+priv fn w5_hex(d: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for x in d {
+        let hi = (x >> 4u8).to_u64()
+        let lo = (x & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    out.to_str() ?? "".clone()
+}
+
+priv fn w5_sha(bytes: [u8]) -> str {
+    w5_hex(std.crypto.sha256(bytes))
+}
+
+priv fn w5_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+test "w5 textures: 17 images + manifest.json copied, manifest sha256/bytes parity" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../data/gpu/textures/manifest.json")?
+        let mbytes = std.bytes.of_str(raw)
+        let manifest = std.json.Cursor.new(mbytes)
+        assert manifest.field("license")?.as_str()?.contains("CC BY 4.0")
+        assert manifest.field("source")?.as_str()? == "Solar System Scope — Solar Textures"
+        let files = manifest.field("files")?
+        assert files.kind()? is .Array
+        let cur = files
+        let count = 0u64
+        let saw_earth = false
+        let saw_ring = false
+        let saw_backdrop = false
+        while true {
+            let nxt = cur.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(entry) {
+                let file = entry.field("file")?.as_str()?
+                let expect_sha = entry.field("sha256")?.as_str()?
+                let expect_bytes = entry.field("bytes")?.as_u64()?
+                let data = std.sys.Fs.read("../data/gpu/textures/${file}")?
+                assert data.len() == expect_bytes
+                assert w5_sha(data.view_of()) == expect_sha
+                if file == "earth.jpg" {
+                    saw_earth = true
+                    assert expect_bytes == 463087u64
+                    assert expect_sha == "767ee1dc6eb3802699bfccf6f264880f8acd0b80de3191cd24984fe279b07b7c"
+                }
+                if file == "saturn_ring.png" { saw_ring = true }
+                if file == "stars_milky_way.jpg" { saw_backdrop = true }
+                count += 1
+            }
+        }
+        assert count == 17u64
+        assert saw_earth && saw_ring && saw_backdrop
+        // manifest.json itself was copied verbatim (8,082 bytes).
+        let mfull = std.sys.Fs.read("../data/gpu/textures/manifest.json")?
+        assert mfull.len() == 8082
+    }
+}
+
+test "w5 textures: NOTES sha256 table matches copied files and NOTICE credits verified" {
+    provide { std.sys.Host } {
+        let notes = std.sys.Fs.read_text("../data/gpu/NOTES.md")?
+        assert notes.contains("Source commit: `325081940767f255e9494a2159c35fa00e8d3603`")
+        assert notes.contains("- Counts: **17** images + `manifest.json` (18 files) = 8747786 bytes")
+        assert notes.contains("## NOTICE verification")
+        assert notes.contains("No NOTICE edit was required for Wave 5")
+        assert notes.contains("Solar System Scope")
+        assert notes.contains("CC BY 4.0")
+        assert notes.contains("KyleGough/solar-system")
+        assert notes.contains("PolyForm Noncommercial License 1.0.0")
+        assert notes.contains("JPL Small-Body Database")
+        assert notes.contains("Constellation illustrations")
+        assert notes.contains("**Wave 5a — view card host")
+        assert notes.contains("**Wave 5b — Solar System card")
+        assert notes.contains("**Wave 5c — on-sky art plates")
+        // Compute every copied texture hash and require it in the NOTES table.
+        let raw = std.sys.Fs.read_text("../data/gpu/textures/manifest.json")?
+        let mbytes = std.bytes.of_str(raw)
+        let manifest = std.json.Cursor.new(mbytes)
+        let cur = manifest.field("files")?
+        let count = 0u64
+        while true {
+            let nxt = cur.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(entry) {
+                let file = entry.field("file")?.as_str()?
+                let data = std.sys.Fs.read("../data/gpu/textures/${file}")?
+                let sha = w5_sha(data.view_of())
+                assert notes.contains(sha)
+                assert notes.contains("| `${file}` | ${entry.field("bytes")?.as_u64()?} | `${sha}` |")
+                count += 1
+            }
+        }
+        assert count == 17u64
+        let mdata = std.sys.Fs.read("../data/gpu/textures/manifest.json")?
+        assert notes.contains(w5_sha(mdata.view_of()))
+    }
+}
+
+test "w5 galaxies.json: 10 records, order, measured/adopted rows and known values" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../data/gpu/galaxies.json")?
+        let gbytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(gbytes)
+        assert root.field("count")?.as_u64()? == 10u64
+        let order = root.field("order")?
+        assert order.kind()? is .Array
+        assert order.index(0)?.as_str()? == "m31"
+        assert order.index(1)?.as_str()? == "m33"
+        assert order.index(3)?.as_str()? == "m104"
+        assert order.index(9)?.as_str()? == "m64"
+        let sampled = root.field("sampled_points")?
+        assert sampled.field("m31")?.as_u64()? == 207900u64
+        assert sampled.field("m104")?.as_u64()? == 233420u64
+        assert sampled.kind()? is .Object
+
+        let galaxies = root.field("galaxies")?
+        assert galaxies.kind()? is .Array
+        let cur = galaxies
+        let count = 0u64
+        let saw_m31 = false
+        let saw_m104 = false
+        while true {
+            let nxt = cur.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(entry) {
+                let gid = entry.field("id")?.as_str()?
+                assert !gid.is_empty()
+                assert sampled.field(gid)?.as_u64()? > 100000u64
+                assert !entry.field("name")?.as_str()?.is_empty()
+                assert !entry.field("designation")?.as_str()?.is_empty()
+                assert !entry.field("constellation")?.as_str()?.is_empty()
+                assert !entry.field("eyebrow")?.as_str()?.is_empty()
+                assert !entry.field("title")?.as_str()?.is_empty()
+                assert !entry.field("note")?.as_str()?.is_empty()
+
+                let measured = entry.field("measured")?
+                assert measured.kind()? is .Array
+                let mc = measured
+                let mcount = 0u64
+                while true {
+                    let mn = mc.next_elem()?
+                    if mn is .None { break }
+                    if mn is .Some(row) {
+                        assert !row.field("k")?.as_str()?.is_empty()
+                        assert !row.field("v")?.as_str()?.is_empty()
+                        assert !row.field("src")?.as_str()?.is_empty()
+                        mcount += 1
+                    }
+                }
+                assert mcount >= 6u64
+
+                let adopted = entry.field("adopted")?
+                assert adopted.kind()? is .Array
+                let ac = adopted
+                let acount = 0u64
+                while true {
+                    let an = ac.next_elem()?
+                    if an is .None { break }
+                    if an is .Some(row) {
+                        assert !row.index(0)?.as_str()?.is_empty()
+                        assert !row.index(1)?.as_str()?.is_empty()
+                        assert !row.index(2)?.as_str()?.is_empty()
+                        acount += 1
+                    }
+                }
+                assert acount >= 4u64
+
+                let sources = entry.field("sources")?
+                assert sources.kind()? is .Array
+                let sc = sources
+                let scount = 0u64
+                while true {
+                    let sn = sc.next_elem()?
+                    if sn is .None { break }
+                    if sn is .Some(s) {
+                        assert !s.as_str()?.is_empty()
+                        scount += 1
+                    }
+                }
+                assert scount >= 2u64
+
+                let model = entry.field("model")?
+                assert model.field("seed")?.as_u64()? > 0u64
+                assert model.field("Rmax")?.as_f64()? > 0.0
+                assert model.field("counts")?.kind()? is .Object
+                assert model.field("arms")?.kind()? is .Array
+                assert model.field("look")?.kind()? is .Object
+                assert model.field("bake")?.kind()? is .Object
+                assert model.field("colors")?.kind()? is .Object
+                assert model.field("views")?.kind()? is .Object
+
+                if gid == "m31" {
+                    saw_m31 = true
+                    assert entry.field("name")?.as_str()? == "Andromeda"
+                    assert entry.field("designation")?.as_str()? == "M31 · NGC 224"
+                    assert w5_close(model.field("inclination")?.as_f64()?, 77.0, 1.0e-9)
+                    assert w5_close(model.field("pa")?.as_f64()?, 35.0, 1.0e-9)
+                    assert model.field("seed")?.as_u64()? == 310131u64
+                    let counts = model.field("counts")?
+                    assert counts.field("bulge")?.as_u64()? == 42000u64
+                    assert counts.field("thin")?.as_u64()? == 92000u64
+                    assert counts.field("dust")?.as_u64()? == 16000u64
+                    // distance row text
+                    let mcur = entry.field("measured")?
+                    let saw_dist = false
+                    while true {
+                        let mn = mcur.next_elem()?
+                        if mn is .None { break }
+                        if mn is .Some(row) {
+                            if row.field("k")?.as_str()? == "Distance" {
+                                saw_dist = true
+                                assert row.field("v")?.as_str()? == "785 ± 25 kpc"
+                                assert row.field("src")?.as_str()? == "Chemin+ 2009"
+                            }
+                        }
+                    }
+                    assert saw_dist
+                }
+                if gid == "m104" {
+                    saw_m104 = true
+                    assert entry.field("name")?.as_str()? == "Sombrero"
+                    assert entry.field("designation")?.as_str()? == "M104 · NGC 4594"
+                    assert w5_close(model.field("inclination")?.as_f64()?, 84.0, 1.0e-9)
+                    assert w5_close(model.field("pa")?.as_f64()?, 90.0, 1.0e-9)
+                    let counts = model.field("counts")?
+                    assert counts.field("bulge")?.as_u64()? == 90000u64
+                    let mcur = entry.field("measured")?
+                    let saw_dist = false
+                    let saw_inc = false
+                    while true {
+                        let mn = mcur.next_elem()?
+                        if mn is .None { break }
+                        if mn is .Some(row) {
+                            if row.field("k")?.as_str()? == "Distance" {
+                                saw_dist = true
+                                assert row.field("v")?.as_str()? == "9.55 ± 0.13 ± 0.31 Mpc"
+                                assert row.field("src")?.as_str()? == "McQuinn+ 2016"
+                            }
+                            if row.field("k")?.as_str()? == "Inclination" {
+                                saw_inc = true
+                                assert row.field("v")?.as_str()? == "84°"
+                                assert row.field("src")?.as_str()? == "Rubin+ 1985"
+                            }
+                        }
+                    }
+                    assert saw_dist && saw_inc
+                }
+                count += 1
+            }
+        }
+        assert count == 10u64
+        assert saw_m31 && saw_m104
+    }
+}
+
+test "w5 milkyway_model.json: COUNTS sum, params/rotation, views, labels and HUD rows" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?
+        let mbytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(mbytes)
+        let counts = root.field("counts")?
+        assert counts.field("bulge")?.as_u64()? == 34000u64
+        assert counts.field("bar")?.as_u64()? == 26000u64
+        assert counts.field("thin")?.as_u64()? == 145000u64
+        assert counts.field("thick")?.as_u64()? == 26000u64
+        assert counts.field("halo")?.as_u64()? == 11000u64
+        assert counts.field("young")?.as_u64()? == 34000u64
+        assert counts.field("open")?.as_u64()? == 9800u64
+        assert counts.field("glob")?.as_u64()? == 9600u64
+        assert counts.field("hii")?.as_u64()? == 1500u64
+        assert counts.field("dust")?.as_u64()? == 24000u64
+        let sum = 34000u64 + 26000u64 + 145000u64 + 26000u64 + 11000u64 + 34000u64 + 9800u64 + 9600u64 + 1500u64 + 24000u64
+        assert sum == 320900u64
+        assert root.field("counts_total")?.as_u64()? == sum
+        assert root.field("seed")?.as_u64()? == 20260817u64
+
+        let params = root.field("params")?
+        assert w5_close(params.field("R0")?.as_f64()?, 8.178, 1.0e-12)
+        assert w5_close(params.field("vFlat")?.as_f64()?, 229.0, 1.0e-12)
+        assert w5_close(params.field("rCore")?.as_f64()?, 1.5, 1.0e-12)
+        assert w5_close(params.field("omegaP")?.as_f64()?, 25.0, 1.0e-12)
+        assert w5_close(params.field("barAngle")?.as_f64()?, 0.47123889803846897, 1.0e-12)
+        assert w5_close(params.field("armPitch")?.as_f64()?, 0.23561944901923448, 1.0e-12)
+        assert w5_close(params.field("sunTheta")?.as_f64()?, 3.141592653589793, 1.0e-12)
+        assert w5_close(params.field("barHalf")?.as_f64()?, 5.0, 1.0e-12)
+        assert w5_close(params.field("barScale")?.as_f64()?, 1.85, 1.0e-12)
+        assert w5_close(params.field("bulgeMax")?.as_f64()?, 2.5, 1.0e-12)
+        assert w5_close(params.field("thinHR")?.as_f64()?, 2.6, 1.0e-12)
+        assert w5_close(params.field("thinHZ")?.as_f64()?, 0.30, 1.0e-12)
+        assert w5_close(params.field("thickHR")?.as_f64()?, 2.0, 1.0e-12)
+        assert w5_close(params.field("thickHZ")?.as_f64()?, 0.90, 1.0e-12)
+        assert w5_close(params.field("armSigma")?.as_f64()?, 0.200, 1.0e-12)
+        assert w5_close(params.field("armSigmaY")?.as_f64()?, 0.150, 1.0e-12)
+        assert w5_close(params.field("rBar")?.as_f64()?, 5.0, 1.0e-12)
+        assert w5_close(params.field("sunH")?.as_f64()?, 0.0055, 1.0e-12)
+        assert w5_close(params.field("Rmax")?.as_f64()?, 16.0, 1.0e-12)
+        assert w5_close(params.field("haloR")?.as_f64()?, 30.0, 1.0e-12)
+        assert w5_close(params.field("K")?.as_f64()?, 0.0010227, 1.0e-12)
+        let bs = params.field("bulgeScale")?
+        assert bs.index(0)?.as_f64()? == 0.70
+        assert bs.index(1)?.as_f64()? == 0.441
+        assert bs.index(2)?.as_f64()? == 0.182
+        assert root.field("param_expressions")?.field("barAngle")?.as_str()? == "27 * DEG"
+        assert root.field("param_expressions")?.field("sunTheta")?.as_str()? == "Math.PI"
+
+        let rotation = root.field("rotation")?
+        assert w5_close(rotation.field("vFlat")?.as_f64()?, 229.0, 1.0e-12)
+        assert w5_close(rotation.field("K")?.as_f64()?, 0.0010227, 1.0e-12)
+        assert rotation.field("vcirc_formula")?.as_str()?.contains("vFlat * r")
+        assert rotation.field("omega_formula")?.as_str()?.contains("vCirc(r) / max(r, 0.08)")
+
+        let arms = root.field("arms")?
+        assert arms.kind()? is .Array
+        assert arms.index(0)?.field("name")?.as_str()? == "Scutum–Centaurus"
+        assert arms.index(0)?.field("a")?.as_u64()? == 27u64
+        assert w5_close(arms.index(0)?.field("amp")?.as_f64()?, 1.0, 1.0e-12)
+        assert arms.index(1)?.field("name")?.as_str()? == "Norma"
+        assert arms.index(3)?.field("name")?.as_str()? == "Sagittarius–Carina"
+        assert arms.index(3)?.field("a")?.as_u64()? == 297u64
+
+        let views = root.field("views")?
+        let oblique = views.field("oblique")?
+        assert w5_close(oblique.field("p")?.index(0)?.as_f64()?, 21.0, 1.0e-12)
+        assert w5_close(oblique.field("p")?.index(1)?.as_f64()?, 14.5, 1.0e-12)
+        assert w5_close(oblique.field("p")?.index(2)?.as_f64()?, 23.5, 1.0e-12)
+        assert w5_close(views.field("face")?.field("p")?.index(1)?.as_f64()?, 40.0, 1.0e-12)
+        assert w5_close(views.field("edge")?.field("p")?.index(2)?.as_f64()?, 25.0, 1.0e-12)
+        assert w5_close(views.field("sun")?.field("p")?.index(0)?.as_f64()?, -8.178, 1.0e-12)
+        let buttons = root.field("view_buttons")?
+        assert buttons.index(0)?.field("id")?.as_str()? == "oblique"
+        assert buttons.index(0)?.field("label")?.as_str()? == "Oblique"
+        assert buttons.index(3)?.field("id")?.as_str()? == "sun"
+        assert buttons.index(3)?.field("label")?.as_str()? == "From the Sun"
+
+        let labels = root.field("labels")?
+        let lc = labels
+        let lcount = 0u64
+        let saw_sun_label = false
+        let saw_bar_label = false
+        while true {
+            let ln = lc.next_elem()?
+            if ln is .None { break }
+            if ln is .Some(lbl) {
+                let lid = lbl.field("id")?.as_str()?
+                assert !lbl.field("name")?.as_str()?.is_empty()
+                if lid == "sun" {
+                    saw_sun_label = true
+                    assert w5_close(lbl.field("r")?.as_f64()?, 8.178, 1.0e-12)
+                    assert w5_close(lbl.field("th")?.as_f64()?, 3.141592653589793, 1.0e-12)
+                    assert w5_close(lbl.field("h")?.as_f64()?, 0.0055, 1.0e-12)
+                }
+                if lid == "bar" {
+                    saw_bar_label = true
+                    assert w5_close(lbl.field("r")?.as_f64()?, 3.1, 1.0e-12)
+                    assert w5_close(lbl.field("th")?.as_f64()?, 0.47123889803846897, 1.0e-12)
+                    assert w5_close(lbl.field("h")?.as_f64()?, 0.14, 1.0e-12)
+                }
+                lcount += 1
+            }
+        }
+        assert lcount == 8u64
+        assert saw_sun_label && saw_bar_label
+
+        let rows = root.field("param_rows")?
+        assert rows.kind()? is .Array
+        assert rows.index(0)?.index(0)?.as_str()? == "R₀  Sun–centre"
+        assert rows.index(0)?.index(1)?.as_str()? == "8.178 kpc"
+        assert rows.index(0)?.index(2)?.as_str()? == "GRAVITY 2019"
+        assert rows.index(11)?.index(0)?.as_str()? == "Pattern speed Ω_p"
+        assert rows.index(11)?.index(1)?.as_str()? == "25 km/s/kpc"
+        assert rows.index(11)?.index(2)?.as_str()? == "adopted"
+        let rc = rows
+        let row_count = 0u64
+        while true {
+            let rn = rc.next_elem()?
+            if rn is .None { break }
+            if rn is .Some(_) { row_count += 1 }
+        }
+        assert row_count == 12u64
+        let srcs = root.field("sources")?
+        let sc = srcs
+        let scount = 0u64
+        while true {
+            let sn = sc.next_elem()?
+            if sn is .None { break }
+            if sn is .Some(_) { scount += 1 }
+        }
+        assert scount == 7u64
+        let look = root.field("look")?
+        assert w5_close(look.field("exposure")?.as_f64()?, 0.72, 1.0e-12)
+        assert w5_close(look.field("bloom")?.index(0)?.as_f64()?, 0.09, 1.0e-12)
+        assert w5_close(look.field("bloom")?.index(1)?.as_f64()?, 0.40, 1.0e-12)
+        assert w5_close(look.field("bloom")?.index(2)?.as_f64()?, 1.16, 1.0e-12)
+        assert w5_close(look.field("opacity")?.field("thin")?.as_f64()?, 0.085, 1.0e-12)
+        let src = root.field("source")?
+        assert src.field("line_count")?.as_u64()? == 1848u64
+        let ranges = src.field("line_ranges")?
+        assert ranges.field("counts")?.index(0)?.as_u64()? == 366u64
+        assert ranges.field("counts")?.index(1)?.as_u64()? == 377u64
+    }
+}
+
+test "w5 solar_system_model.json: bodies complete, elements, constants and belts" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?
+        let sbytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(sbytes)
+        let src = root.field("source")?
+        assert src.field("line_count")?.as_u64()? == 2109u64
+
+        let constants = root.field("constants")?
+        assert constants.field("SUN_R")?.as_u64()? == 695700u64
+        assert w5_close(constants.field("AU_KM")?.as_f64()?, 149597870.7, 1.0e-6)
+        assert w5_close(constants.field("JD_1950")?.as_f64()?, 2433282.5, 1.0e-9)
+        assert w5_close(constants.field("JD_2050")?.as_f64()?, 2469807.5, 1.0e-9)
+        assert w5_close(constants.field("JD_J2000")?.as_f64()?, 2451545.0, 1.0e-9)
+        assert w5_close(constants.field("K_GAUSS")?.as_f64()?, 0.01720209895, 1.0e-12)
+        assert constants.field("COMET_PATH_N")?.as_u64()? == 480u64
+        assert constants.field("ORBIT_N")?.as_u64()? == 420u64
+        assert constants.field("BASE_DAYS_PER_SEC")?.as_u64()? == 6u64
+        assert constants.field("COMET_RCAP")?.as_u64()? == 260u64
+        assert constants.field("SPHERE_SEGMENTS")?.field("width")?.as_u64()? == 64u64
+        assert constants.field("SPHERE_SEGMENTS")?.field("height")?.as_u64()? == 44u64
+
+        let sun = root.field("sun")?
+        assert sun.field("name")?.as_str()? == "Sun"
+        assert sun.field("kind")?.as_str()? == "sun"
+        assert sun.field("colour")?.as_str()? == "#ffd9a0"
+        assert sun.field("R")?.as_u64()? == 695700u64
+        assert w5_close(sun.field("rotP")?.as_f64()?, 25.38, 1.0e-9)
+        assert w5_close(sun.field("tilt")?.as_f64()?, 7.25, 1.0e-9)
+
+        let planets = root.field("planets")?
+        assert planets.kind()? is .Array
+        let pc = planets
+        let pcount = 0u64
+        let saw_earth = false
+        let saw_mercury = false
+        let saw_neptune = false
+        while true {
+            let pn = pc.next_elem()?
+            if pn is .None { break }
+            if pn is .Some(p) {
+                let name = p.field("name")?.as_str()?
+                assert !p.field("kind")?.as_str()?.is_empty()
+                assert !p.field("colour")?.as_str()?.is_empty()
+                assert p.field("R")?.as_f64()? > 0.0
+                assert p.field("orbP")?.as_f64()? > 0.0
+                assert p.field("a")?.index(0)?.as_f64()? > 0.0
+                if pcount == 0u64 {
+                    assert name == "Mercury"
+                    saw_mercury = true
+                    assert w5_close(p.field("a")?.index(0)?.as_f64()?, 0.38709927, 1.0e-12)
+                    assert w5_close(p.field("a")?.index(1)?.as_f64()?, 0.00000037, 1.0e-12)
+                    assert w5_close(p.field("e")?.index(0)?.as_f64()?, 0.20563593, 1.0e-12)
+                    assert w5_close(p.field("R")?.as_f64()?, 2440.53, 1.0e-9)
+                }
+                if name == "Earth" {
+                    saw_earth = true
+                    assert w5_close(p.field("R")?.as_f64()?, 6378.1366, 1.0e-9)
+                    assert w5_close(p.field("rotP")?.as_f64()?, 0.99726968, 1.0e-12)
+                    assert w5_close(p.field("orbP")?.as_f64()?, 1.0000174, 1.0e-12)
+                    assert w5_close(p.field("tilt")?.as_f64()?, 23.44, 1.0e-12)
+                    assert w5_close(p.field("a")?.index(0)?.as_f64()?, 1.00000261, 1.0e-12)
+                    assert w5_close(p.field("e")?.index(0)?.as_f64()?, 0.01671123, 1.0e-12)
+                    assert w5_close(p.field("L")?.index(0)?.as_f64()?, 100.46457166, 1.0e-9)
+                    assert p.field("colour")?.as_str()? == "#4a7fb5"
+                    assert p.field("kind")?.as_str()? == "earth"
+                }
+                if name == "Saturn" {
+                    assert w5_close(p.field("R")?.as_f64()?, 60268.0, 1.0e-9)
+                    assert w5_close(p.field("rotP")?.as_f64()?, 0.44401, 1.0e-12)
+                    assert w5_close(p.field("tilt")?.as_f64()?, 26.73, 1.0e-12)
+                }
+                if name == "Neptune" {
+                    saw_neptune = true
+                    assert w5_close(p.field("R")?.as_f64()?, 24764.0, 1.0e-9)
+                    assert w5_close(p.field("a")?.index(0)?.as_f64()?, 30.06992276, 1.0e-9)
+                }
+                assert name != "Draco"
+                pcount += 1
+            }
+        }
+        assert pcount == 8u64
+        assert saw_mercury && saw_earth && saw_neptune
+
+        let pluto = root.field("pluto")?
+        assert pluto.field("name")?.as_str()? == "Pluto"
+        assert pluto.field("kind")?.as_str()? == "pluto"
+        assert w5_close(pluto.field("R")?.as_f64()?, 1188.3, 1.0e-9)
+        assert w5_close(pluto.field("rotP")?.as_f64()?, -6.3872, 1.0e-12)
+        assert w5_close(pluto.field("orbP")?.as_f64()?, 247.92065, 1.0e-9)
+        assert w5_close(pluto.field("a")?.index(0)?.as_f64()?, 39.6, 1.0e-9)
+        assert w5_close(pluto.field("e")?.index(0)?.as_f64()?, 0.252, 1.0e-9)
+        assert w5_close(pluto.field("M0deg")?.as_f64()?, 14.77, 1.0e-9)
+
+        let moons = root.field("moons")?
+        assert moons.kind()? is .Array
+        let mc = moons
+        let mcount = 0u64
+        let saw_luna = false
+        let saw_titan = false
+        while true {
+            let mn = mc.next_elem()?
+            if mn is .None { break }
+            if mn is .Some(m) {
+                let name = m.field("name")?.as_str()?
+                if mcount == 0u64 {
+                    assert name == "Luna"
+                    saw_luna = true
+                    assert m.field("host")?.as_str()? == "Earth"
+                    assert m.field("aKm")?.as_u64()? == 384400u64
+                    assert w5_close(m.field("P")?.as_f64()?, 27.3217, 1.0e-9)
+                    assert w5_close(m.field("R")?.as_f64()?, 1737.4, 1.0e-9)
+                }
+                if name == "Titan" {
+                    saw_titan = true
+                    assert m.field("host")?.as_str()? == "Saturn"
+                }
+                assert name != "Draco"
+                mcount += 1
+            }
+        }
+        assert mcount == 6u64
+        assert saw_luna && saw_titan
+
+        let belts = root.field("belts")?
+        assert belts.kind()? is .Array
+        let asteroid = belts.index(0)?
+        assert asteroid.field("name")?.as_str()? == "Asteroid belt"
+        assert asteroid.field("count")?.as_u64()? == 14000u64
+        assert w5_close(asteroid.field("rMin")?.as_f64()?, 2.06, 1.0e-12)
+        assert w5_close(asteroid.field("rMax")?.as_f64()?, 3.28, 1.0e-12)
+        assert w5_close(asteroid.field("thick")?.as_f64()?, 0.22, 1.0e-12)
+        assert asteroid.field("colour")?.as_str()? == "#8f8371"
+        let kuiper = belts.index(1)?
+        assert kuiper.field("name")?.as_str()? == "Kuiper belt"
+        assert kuiper.field("count")?.as_u64()? == 7000u64
+        assert w5_close(kuiper.field("rMin")?.as_f64()?, 30.0, 1.0e-12)
+        assert w5_close(kuiper.field("rMax")?.as_f64()?, 50.0, 1.0e-12)
+        assert kuiper.field("colour")?.as_str()? == "#7286aa"
+        let bcur = belts
+        let bcount = 0u64
+        while true {
+            let bn = bcur.next_elem()?
+            if bn is .None { break }
+            if bn is .Some(_) { bcount += 1 }
+        }
+        assert bcount == 2u64
+
+        let comets = root.field("comets")?
+        assert comets.field("count")?.as_u64()? == 10u64
+        assert comets.field("asset")?.as_str()? == "data/assets/comets.json"
+        assert comets.field("source_file")?.as_str()? == "public/views/comets-data.js"
+    }
+}
+
+test "w5 solar_system_model.json: prebake inventory (functions, surfaces, clouds, maps)" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?
+        let sbytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(sbytes)
+        let prebake = root.field("prebake")?
+
+        let fns = prebake.field("functions")?
+        assert fns.kind()? is .Array
+        let fcur = fns
+        let fcount = 0u64
+        let saw_make_surface = false
+        let saw_make_sun = false
+        let saw_make_clouds = false
+        let saw_craters = false
+        let saw_corona = false
+        while true {
+            let nxt = fcur.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(f) {
+                let name = f.field("name")?.as_str()?
+                let lo = f.field("lines")?.index(0)?.as_u64()?
+                let hi = f.field("lines")?.index(1)?.as_u64()?
+                assert hi >= lo
+                assert lo > 500u64
+                let calls = f.field("fbm_calls")?
+                assert calls.kind()? is .Array
+                if name == "makeSurface" {
+                    saw_make_surface = true
+                    assert lo == 583u64 && hi == 729u64
+                    let cc = calls
+                    let ccount = 0u64
+                    let saw_earth_fbm = false
+                    let saw_sun_octave = false
+                    while true {
+                        let cn = cc.next_elem()?
+                        if cn is .None { break }
+                        if cn is .Some(s) {
+                            if s.as_str()? == "fbm(seed, u + wx, v + wy, 7, 5)" { saw_earth_fbm = true }
+                            if s.as_str()? == "fbm(seed + 32, u, v, 5, 30)" { saw_sun_octave = true }
+                            ccount += 1
+                        }
+                    }
+                    assert ccount == 17u64
+                    assert saw_earth_fbm && saw_sun_octave
+                    let crc = f.field("craters_calls")?
+                    assert crc.kind()? is .Array
+                    let saw_map_craters = false
+                    let saw_bump_craters = false
+                    let ccur = crc
+                    while true {
+                        let cn = ccur.next_elem()?
+                        if cn is .None { break }
+                        if cn is .Some(s) {
+                            if s.as_str()?.contains("Math.round(W / 6)") { saw_map_craters = true }
+                            if s.as_str()?.contains("Math.round(W / 9)") { saw_bump_craters = true }
+                        }
+                    }
+                    assert saw_map_craters && saw_bump_craters
+                }
+                if name == "makeSunTexture" {
+                    saw_make_sun = true
+                    assert f.field("fbm_calls")?.index(0)?.as_str()? == "fbm(seed, u, v, 4, 48)"
+                    assert f.field("fbm_calls")?.index(1)?.as_str()? == "fbm(seed + 9, u, v, 3, 6)"
+                }
+                if name == "makeClouds" {
+                    saw_make_clouds = true
+                    assert f.field("fbm_calls")?.index(0)?.as_str()? == "fbm(seed + 2, u, v, 3, 5)"
+                }
+                if name == "craters" { saw_craters = true }
+                if name == "sunCoronaTexture" {
+                    saw_corona = true
+                    assert lo == 966u64 && hi == 1005u64
+                }
+                fcount += 1
+            }
+        }
+        assert fcount == 9u64
+        assert saw_make_surface && saw_make_sun && saw_make_clouds && saw_craters && saw_corona
+
+        let sun = prebake.field("sun")?
+        assert sun.field("baker")?.as_str()? == "makeSunTexture"
+        assert sun.field("seed")?.as_u64()? == 63132u64
+        assert sun.field("w")?.as_u64()? == 1024u64
+        assert sun.field("h")?.as_u64()? == 512u64
+
+        let surfaces = prebake.field("surfaces")?
+        let scur = surfaces
+        let scount = 0u64
+        let saw_mercury = false
+        let saw_mars = false
+        let saw_earth = false
+        let saw_pluto = false
+        while true {
+            let nxt = scur.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(s) {
+                let name = s.field("name")?.as_str()?
+                assert s.field("w")?.as_u64()? == 640u64
+                assert s.field("h")?.as_u64()? == 320u64
+                if name == "Mercury" {
+                    saw_mercury = true
+                    assert s.field("kind")?.as_str()? == "rock"
+                    assert s.field("seed")?.as_u64()? == 2936u64
+                    let bump = s.field("with_bump")?.as_bool()?
+                    assert bump
+                    assert s.field("craters_map")?.as_u64()? == 107u64
+                    assert s.field("craters_bump")?.as_u64()? == 71u64
+                }
+                if name == "Mars" {
+                    saw_mars = true
+                    assert s.field("kind")?.as_str()? == "mars"
+                    assert s.field("seed")?.as_u64()? == 50948u64
+                    assert s.field("with_bump")?.as_bool()?
+                    assert s.field("craters_map")?.as_u64()? == 30u64
+                    assert s.field("craters_bump")?.as_u64()? == 0u64
+                }
+                if name == "Earth" {
+                    saw_earth = true
+                    assert s.field("kind")?.as_str()? == "earth"
+                    assert s.field("seed")?.as_u64()? == 83086u64
+                    let bump = s.field("with_bump")?.as_bool()?
+                    assert !bump
+                }
+                if name == "Pluto" {
+                    saw_pluto = true
+                    assert s.field("kind")?.as_str()? == "pluto"
+                    assert s.field("seed")?.as_u64()? == 58903u64
+                    assert s.field("craters_map")?.as_u64()? == 107u64
+                }
+                scount += 1
+            }
+        }
+        assert scount == 9u64
+        assert saw_mercury && saw_mars && saw_earth && saw_pluto
+
+        let moons = prebake.field("moons")?
+        let mcur = moons
+        let mcount = 0u64
+        let saw_luna = false
+        while true {
+            let nxt = mcur.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(m) {
+                assert m.field("w")?.as_u64()? == 320u64
+                assert m.field("h")?.as_u64()? == 160u64
+                assert m.field("with_bump")?.as_bool()?
+                assert m.field("craters_map")?.as_u64()? == 53u64
+                assert m.field("craters_bump")?.as_u64()? == 36u64
+                if m.field("name")?.as_str()? == "Luna" {
+                    saw_luna = true
+                    assert m.field("host")?.as_str()? == "Earth"
+                    assert m.field("seed")?.as_u64()? == 86276u64
+                }
+                mcount += 1
+            }
+        }
+        assert mcount == 6u64
+        assert saw_luna
+
+        let clouds = prebake.field("clouds")?
+        assert clouds.field("baker")?.as_str()? == "makeClouds"
+        assert clouds.field("seed")?.as_u64()? == 83091u64
+        assert clouds.field("w")?.as_u64()? == 640u64
+        assert clouds.field("h")?.as_u64()? == 320u64
+
+        let photo = prebake.field("photo_maps")?
+        let albedo = photo.field("albedo")?
+        assert albedo.index(0)?.as_str()? == "sun.jpg"
+        assert albedo.index(3)?.as_str()? == "earth.jpg"
+        assert albedo.index(9)?.as_str()? == "moon.jpg"
+        let ac = albedo
+        let acount = 0u64
+        while true {
+            let nxt = ac.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(_) { acount += 1 }
+        }
+        assert acount == 10u64
+        let extras = photo.field("extras")?
+        let ec = extras
+        let ecount = 0u64
+        while true {
+            let nxt = ec.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(s) { ecount += 1 }
+        }
+        assert ecount == 7u64
+        assert photo.field("nominal_names")?.index(0)?.as_str()? == "Sun"
+        assert photo.field("nominal_names")?.index(9)?.as_str()? == "Moon"
+    }
+}
+
+test "w5 art.json: 89 records, catalogue parity and Orion/Andromeda geometry" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../data/art/art.json")?
+        let abytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(abytes)
+        assert root.field("count")?.as_u64()? == 89u64
+        assert root.field("sky_count")?.as_u64()? == 89u64
+        let colours = root.field("star_colours")?
+        assert colours.index(0)?.as_str()? == "#b8d4ff"
+        assert colours.index(6)?.as_str()? == "#ffb27d"
+        let src = root.field("source")?
+        assert src.field("line_counts")?.field("src/constellation-art-layer.ts")?.as_u64()? == 361u64
+        assert src.field("files")?.field("src/constellation-art.ts")?.as_str()?.is_empty() == false
+
+        let records = root.field("constellations")?
+        let cur = records
+        let count = 0u64
+        let saw_orion = false
+        let saw_andromeda = false
+        let saw_bootes = false
+        while true {
+            let nxt = cur.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(rec) {
+                let name = rec.field("name")?.as_str()?
+                assert !name.is_empty()
+                assert !rec.field("slug")?.as_str()?.is_empty()
+                assert !rec.field("abbr")?.as_str()?.is_empty()
+                assert !rec.field("cls")?.as_str()?.is_empty()
+                assert !rec.field("wash")?.as_str()?.is_empty()
+                let width = rec.field("width")?.as_u64()?
+                let height = rec.field("height")?.as_u64()?
+                assert width > 0u64 && height > 0u64
+                let view = rec.field("view")?
+                assert view.field("ra")?.as_f64()? != 0.0 || view.field("ra")?.as_f64()? == 0.0
+                assert view.field("W")?.as_u64()? == width
+                assert view.field("H")?.as_u64()? == height
+                assert view.field("bw")?.as_f64()? > 0.0
+                assert view.field("bh")?.as_f64()? > 0.0
+                let stars = rec.field("stars")?
+                assert stars.kind()? is .Array
+                let sc = stars
+                let star_count = 0u64
+                while true {
+                    let sn = sc.next_elem()?
+                    if sn is .None { break }
+                    if sn is .Some(star) {
+                        assert star.kind()? is .Array
+                        let _ = star.index(0)?.as_f64()?
+                        let _ = star.index(1)?.as_f64()?
+                        let _ = star.index(2)?.as_f64()?
+                        let _ = star.index(3)?.as_f64()?
+                        let _ = star.index(4)?.as_f64()?
+                        star_count += 1
+                    }
+                }
+                assert star_count > 0u64
+                let strokes = rec.field("strokes")?
+                assert strokes.kind()? is .Array
+                assert strokes.index(0)?.kind()? is .Array
+
+                if name == "Orion" {
+                    saw_orion = true
+                    assert rec.field("slug")?.as_str()? == "orion"
+                    assert rec.field("abbr")?.as_str()? == "Ori"
+                    assert rec.field("cls")?.as_str()? == "character"
+                    assert rec.field("wash")?.as_str()? == "#e8d7b3"
+                    assert width == 450u64 && height == 680u64
+                    assert w5_close(view.field("ra")?.as_f64()?, 81.65388, 1.0e-9)
+                    assert w5_close(view.field("dec")?.as_f64()?, 6.51003, 1.0e-9)
+                    assert w5_close(view.field("x0")?.as_f64()?, -0.23523, 1.0e-9)
+                    assert w5_close(view.field("y0")?.as_f64()?, -0.35015, 1.0e-9)
+                    assert w5_close(view.field("bw")?.as_f64()?, 0.4351, 1.0e-9)
+                    assert w5_close(view.field("bh")?.as_f64()?, 0.65701, 1.0e-9)
+                    assert view.field("W")?.as_u64()? == 450u64
+                    assert view.field("H")?.as_u64()? == 680u64
+                    assert star_count == 41u64
+                    let st = strokes
+                    let stroke_count = 0u64
+                    while true {
+                        let sn = st.next_elem()?
+                        if sn is .None { break }
+                        if sn is .Some(_) { stroke_count += 1 }
+                    }
+                    assert stroke_count == 4u64
+                }
+                if name == "Andromeda" {
+                    saw_andromeda = true
+                    assert rec.field("slug")?.as_str()? == "andromeda"
+                    assert width == 680u64 && height == 530u64
+                    assert star_count == 29u64
+                    assert w5_close(view.field("ra")?.as_f64()?, 7.72965, 1.0e-9)
+                    assert w5_close(view.field("dec")?.as_f64()?, 38.6721, 1.0e-9)
+                }
+                if name == "Boötes" {
+                    saw_bootes = true
+                    assert rec.field("slug")?.as_str()? == "bootes"
+                }
+                count += 1
+            }
+        }
+        assert count == 89u64
+        assert saw_orion && saw_andromeda && saw_bootes
+    }
+}
+
+test "w5 art sky plates: 89 sky.webp files match art.json + NOTES sha256 table" {
+    provide { std.sys.Host } {
+        let raw = std.sys.Fs.read_text("../data/art/art.json")?
+        let abytes = std.bytes.of_str(raw)
+        let root = std.json.Cursor.new(abytes)
+        let notes = std.sys.Fs.read_text("../data/art/NOTES.md")?
+        assert notes.contains("## On-sky constellation art geometry (`art.json`) and sky plates (`sky/`)")
+        assert notes.contains("- Source commit: `325081940767f255e9494a2159c35fa00e8d3603`")
+        assert notes.contains("- Cards: **89** (`card.webp`, one per constellation)")
+        assert notes.contains("- Total bytes: **8898912**")
+        assert notes.contains("- Sky plates: **89** (`<slug>.sky.webp`) = **9537064** bytes;")
+        let ash = w5_sha(abytes.view_of())
+        assert notes.contains(ash)
+
+        let sky = root.field("sky_files")?
+        assert sky.kind()? is .Array
+        let cur = sky
+        let count = 0u64
+        let total = 0u64
+        let saw_orion = false
+        let saw_andromeda = false
+        let saw_bootes = false
+        while true {
+            let nxt = cur.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(file_row) {
+                let file = file_row.field("file")?.as_str()?
+                let expect_bytes = file_row.field("bytes")?.as_u64()?
+                let expect_sha = file_row.field("sha256")?.as_str()?
+                let w = file_row.field("w")?.as_u64()?
+                let h = file_row.field("h")?.as_u64()?
+                let data = std.sys.Fs.read("../data/art/sky/${file}")?
+                assert data.len() == expect_bytes
+                assert w5_sha(data.view_of()) == expect_sha
+                assert w > 0u64 && h > 0u64
+                assert notes.contains("| `${file}` | ${file_row.field("name")?.as_str()?} | ${w}×${h} | ${expect_bytes} | `${expect_sha}` |")
+                total += expect_bytes
+                if file == "orion.sky.webp" {
+                    saw_orion = true
+                    assert expect_bytes == 139606u64
+                    assert expect_sha == "2367c9b7a8aed2dba410ff5118c9e2d83eff0bb21b2d1c3541d4608acf8233c8"
+                    assert w == 480u64 && h == 720u64
+                }
+                if file == "andromeda.sky.webp" {
+                    saw_andromeda = true
+                    assert expect_bytes == 100440u64
+                    assert file_row.field("slug")?.as_str()? == "andromeda"
+                }
+                if file == "bootes.sky.webp" {
+                    saw_bootes = true
+                    assert expect_bytes == 116450u64
+                }
+                count += 1
+            }
+        }
+        assert count == 89u64
+        assert total == 9537064u64
+        assert root.field("sky_total_bytes")?.as_u64()? == total
+        assert saw_orion && saw_andromeda && saw_bootes
+    }
+}
+
+test "w5 NOTES: generated asset hashes and engine/sampling inventories" {
+    provide { std.sys.Host } {
+        let notes = std.sys.Fs.read_text("../data/gpu/NOTES.md")?
+        let g = std.sys.Fs.read("../data/gpu/galaxies.json")?
+        let m = std.sys.Fs.read("../data/gpu/milkyway_model.json")?
+        let s = std.sys.Fs.read("../data/gpu/solar_system_model.json")?
+        let gsha = w5_sha(g.view_of())
+        let msha = w5_sha(m.view_of())
+        let ssha = w5_sha(s.view_of())
+        assert notes.contains("| `data/gpu/galaxies.json` | ${g.len()} | `${gsha}` |")
+        assert notes.contains("| `data/gpu/milkyway_model.json` | ${m.len()} | `${msha}` |")
+        assert notes.contains("| `data/gpu/solar_system_model.json` | ${s.len()} | `${ssha}` |")
+
+        // Source commit + per-file source hashes.
+        assert notes.contains("56da9ea5e4736e756d7184d6b97031ec3a68d1b29a96db69848eb266f069361e")
+        assert notes.contains("61cbd0b2309da030d5568ddf3c2efee70f5abda6ebcefebb46d40125c9358aad")
+        assert notes.contains("25187ae51579338c2f6771e4cbe717924d18ec71038fa1f2ffa1d91acf3538a8")
+        assert notes.contains("c1fe6f04ad95ed5b8201a046307294bd59540c2424f8bfd67be4838b02567722")
+        assert notes.contains("9671fcfb31f32812f5c39b995d01e568a07cb1624c0fb3fa2bb2edb2fa34b2cb")
+
+        // Galaxy Atlas engine inventory + Milky Way sampling inventory names.
+        assert notes.contains("`buildBulge`")
+        assert notes.contains("`buildBar`")
+        assert notes.contains("`buildThin`")
+        assert notes.contains("`buildDust`")
+        assert notes.contains("`buildCompanion`")
+        assert notes.contains("`armWeight`")
+        assert notes.contains("`armTheta`")
+        assert notes.contains("`expR`")
+        assert notes.contains("`haloR`")
+        assert notes.contains("`pickArm`")
+        assert notes.contains("`bakeFrag`")
+        assert notes.contains("`bakeGlow`")
+        assert notes.contains("`dustVeil`") || notes.contains("`VEIL_FRAG`")
+        assert notes.contains("`poseFor`")
+        assert notes.contains("`setView`")
+        assert notes.contains("`renderParams`")
+        assert notes.contains("| 668–705 | `bakeGlow` | function | baked-texture |")
+        assert notes.contains("| 757–848 | `buildScene` | function | scene/glow+veil+layers |")
+        assert notes.contains("| 849–868 | `poseFor` | function | camera/pose |")
+        assert notes.contains("| 417–444 | `buildBulge` | function | sampling/component |")
+        assert notes.contains("| 1140–1179 | `bakeGlow` | function | baked-texture |")
+        assert notes.contains("| 1428–1438 | `LABEL_DEFS` | const | hud/labels |")
+
+        // Solar System prebake inventory names + boot notes.
+        assert notes.contains("`makeSurface`")
+        assert notes.contains("`makeClouds`")
+        assert notes.contains("`makeSunTexture`")
+        assert notes.contains("`sunCoronaTexture`")
+        assert notes.contains("`gridFor`")
+        assert notes.contains("`noise2`")
+        assert notes.contains("| `makeSunTexture` | 760–867 |")
+        assert notes.contains("| `makeSurface` | 583–729 |")
+        assert notes.contains("fbm(seed, u + wx, v + wy, 7, 5)")
+        assert notes.contains("## Determinism")
+        assert notes.contains("byte-identical")
+    }
+}
+
+test "w5 docs and generators: README layout, offline generator guards" {
+    provide { std.sys.Host } {
+        let readme = std.sys.Fs.read_text("../README.md")?
+        assert readme.contains("data/gpu")
+        assert readme.contains("data/art/sky")
+        assert readme.contains("gen_gpu_assets.py")
+        assert readme.contains("art.json")
+        assert readme.contains("Wave 5")
+
+        let gpu = std.sys.Fs.read_text("../scripts/gen_gpu_assets.py")?
+        assert gpu.contains("no network access")
+        assert gpu.contains("LiteralParser")
+        assert gpu.contains("eval_numeric_expr")
+        assert gpu.contains("json_identical")
+        assert gpu.contains("out_dir / \"NOTES.md\"")
+        assert !gpu.contains("urllib")
+        assert !gpu.contains("requests.")
+        assert !gpu.contains("datetime")
+
+        let art = std.sys.Fs.read_text("../scripts/gen_art_assets.py")?
+        assert art.contains("CONSTELLATION_ART")
+        assert art.contains("ART_STAR_COLOURS")
+        assert art.contains("sky.webp")
+        assert art.contains("LiteralParser")
+        assert art.contains("data/art/sky")
+        assert !art.contains("urllib")
+        assert !art.contains("datetime")
+    }
+}

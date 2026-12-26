@@ -12,8 +12,11 @@ submodules under `plasma/` (`pkg/ui` v0.0.19 is locked in `package.lock`).
 - `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting
 - `packages/sky.app` — entry, runner loop, input, render pipeline, IP locate glue, QA hooks
 - `tests` — golden captures, fixtures, state/selftest tests
+- `data/gpu/` — Wave 5 GPU data assets (`scripts/gen_gpu_assets.py`): `textures/` (17 Solar System Scope maps + `manifest.json`, 18 files / 8,747,786 bytes, verbatim), `galaxies.json` (10 Galaxy Atlas records from `galaxies-data.js`), `milkyway_model.json` (COUNTS/P/ARMS/rotation/LOOK/VIEWS/labels/HUD rows + line ranges), `solar_system_model.json` (8 planets + Pluto + Sun + 6 moons, belts, constants, prebake inventory), `NOTES.md` (provenance sha256 tables, engine/sampling/prebake inventories, Wave 5a/5b/5c port notes)
+- `data/art/` — `cards/` (Phase 6b 89 `card.webp`), `art.json` (W5c: 89 `CONSTELLATION_ART` records from `src/constellation-art.ts` + 89 sky-plate entries), `sky/` (89 `<slug>.sky.webp` plates, 9,537,064 bytes), `NOTES.md` (sha256 tables + layer convention notes)
 - `scripts/gen_assets.py` — regenerates `data/assets/*` from `~/Projects/skiesabove`
-- `scripts/gen_art_assets.py` — copies the 89 constellation `card.webp` illustrations into `data/art/cards/` and emits `data/art/NOTES.md` (provenance + sha256 table, 8,898,912 bytes)
+- `scripts/gen_gpu_assets.py` — regenerates `data/gpu/*` (textures + galaxies/milkyway/solar-system model JSON + NOTES) from `~/Projects/skiesabove` offline (safe literal parser, deterministic)
+- `scripts/gen_art_assets.py` — copies the 89 constellation `card.webp` illustrations into `data/art/cards/`, the 89 on-sky `sky.webp` plates into `data/art/sky/`, and emits `data/art/art.json` + `data/art/NOTES.md` (provenance + sha256 tables, 8,898,912 card bytes + 9,537,064 sky bytes)
 - `scripts/gen_phase1_fixtures.mjs` — regenerates `tests/fixtures/phase1_parity.json` from `~/Projects/skiesabove`
 - `scripts/gen_phase3_fixtures.py` — regenerates `tests/fixtures/phase3/*` (synthetic Overpass body + terrarium tiles, offline, deterministic)
 - `scripts/gen_phase5_fixtures.py` — regenerates `tests/fixtures/phase5/tiles/*` (synthetic 256×256 OSM-pattern tile PNGs for the map picker, offline, deterministic)
@@ -287,6 +290,35 @@ horizon → osm`; committed synthetic fixtures + fixture-driven capture
 - **Accepted limits refreshed**: dome banding is fixed; what remains is
   faceted dome silhouette (48×32), untextured flat ridge curtains/ground, and
   the seeded Milky Way approximation (see phase2 NOTES accepted stylization).
+
+**Wave 5 data assets prepared (2026-12-25)** (GPU 3D `gpu3d` wave — data/assets
+prep only; no UI/render code changes yet):
+
+- `scripts/gen_gpu_assets.py` (Python stdlib, offline, safe literal parser —
+  no JS execution) emits `data/gpu/`: `textures/` = 17 Solar System Scope maps
+  + `manifest.json` copied verbatim from `public/lib/textures` (18 files,
+  8,747,786 bytes; all 17 maps are consumed by W5b Solar System, none by W5a);
+  `galaxies.json` = 10 Galaxy Atlas records preserved field-for-field from
+  `galaxies-data.js` (measured/adopted rows, sources, notes, models; m31
+  207,900 sampled points, m104 233,420); `milkyway_model.json` = COUNTS
+  (10 components, sum 320,900), P/ARMS/rotation, LOOK, VIEWS, 8 labels, 12
+  HUD param rows, 7 sources, line ranges; `solar_system_model.json` = Sun +
+  8 planets + Pluto + 6 moons + 2 belts + constants + boot prebake inventory
+  (17 procedural surfaces: seeds, sizes, fbm octave calls, crater counts);
+  `NOTES.md` = provenance sha256 tables, galaxy-engine / Milky Way sampling
+  inventories and W5b/W5c port notes. `NOTICE.md` already carried all
+  required credits (verified; no edit needed).
+- `scripts/gen_art_assets.py` extended: parses `src/constellation-art.ts`
+  (`CONSTELLATION_ART` 89 records + `ART_STAR_COLOURS`) into `data/art/art.json`
+  and copies 89 `<slug>.sky.webp` plates (9,537,064 bytes) into `data/art/sky/`;
+  `data/art/NOTES.md` gains the geometry/layer notes + per-file sha256 table
+  (card assets unchanged, byte-identical).
+- Tests: `tests/w5_assets_tests.blood` (10 tests; total **117**) cover texture
+  manifest/sha parity, NOTES sha tables, galaxy record/known values, Milky Way
+  counts/params/views/labels/HUD rows, Solar System bodies/belts/constants,
+  prebake inventory, art records/Orion geometry, 89 sky plates with hashes,
+  notes/inventories and docs/generator guards. All offline, committed files
+  only; generators re-run byte-identical in scratch copies.
 
 ## QA / env hooks (all in `sky.app.main`)
 

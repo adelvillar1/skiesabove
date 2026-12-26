@@ -25,12 +25,25 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gen_assets import (  # noqa: E402  (safe JS literal parsing, no execution)
+    GenError as AssetsGenError,
+    LiteralParser,
+    check_json_types,
+    json_identical,
+    strip_js_comments,
+)
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SOURCE = Path("/Users/alejandrodelvillar/Projects/skiesabove")
 DEFAULT_CONSTELLATIONS = REPO_ROOT / "data" / "assets" / "constellations.json"
 DEFAULT_OUT = REPO_ROOT / "data" / "art"
 EXPECTED_CARDS = 89
+EXPECTED_ART = 89
+EXPECTED_SKY = 89
 SLUG_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
+ART_VIEW_KEYS = ("ra", "dec", "x0", "y0", "bw", "bh", "W", "H")
+ART_RECORD_KEYS = ("name", "slug", "abbr", "cls", "wash", "width", "height", "view", "stars", "strokes")
 
 
 class GenError(Exception):
@@ -120,6 +133,204 @@ def load_catalogue(path: Path) -> list[dict]:
     return rows
 
 
+def extract_export_const(stripped: str, name: str):
+    """Parse ``export const NAME [: Type] = <literal> [as const];``."""
+    pattern = re.compile(
+        r"(?<![A-Za-z0-9_$])export\s+const\s+" + re.escape(name) + r"(?![A-Za-z0-9_$])\s*(?::[^=]+)?=\s*"
+    )
+    match = pattern.search(stripped)
+    require(match is not None, f"declaration 'export const {name}' not found")
+    parser = LiteralParser(stripped, match.end())
+    value = parser.parse_value()
+    parser.skip_ws()
+    if stripped[parser.i : parser.i + 8] == "as const":
+        parser.i += 8
+        parser.skip_ws()
+    require(
+        parser.i < len(stripped) and stripped[parser.i] == ";",
+        f"expected ';' after the initializer of {name}",
+    )
+    return value
+
+
+def is_num(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def load_art_geometry(source_dir: Path, rows: list[dict]) -> dict:
+    ts_path = source_dir / "src" / "constellation-art.ts"
+    layer_path = source_dir / "src" / "constellation-art-layer.ts"
+    require(ts_path.is_file(), f"constellation art source not found: {ts_path}")
+    require(layer_path.is_file(), f"constellation art layer not found: {layer_path}")
+    ts_text = ts_path.read_text(encoding="utf-8")
+    stripped = strip_js_comments(ts_text)
+    colours = extract_export_const(stripped, "ART_STAR_COLOURS")
+    require(
+        isinstance(colours, list)
+        and len(colours) == 7
+        and all(isinstance(c, str) and c.startswith("#") for c in colours),
+        f"unexpected ART_STAR_COLOURS: {colours!r}",
+    )
+    table = extract_export_const(stripped, "CONSTELLATION_ART")
+    require(isinstance(table, dict), "CONSTELLATION_ART must be an object")
+    require(
+        len(table) == EXPECTED_ART,
+        f"CONSTELLATION_ART has {len(table)} records; expected {EXPECTED_ART}",
+    )
+    catalogue_names = [row["name"] for row in rows]
+    require(
+        list(table.keys()) == catalogue_names,
+        "CONSTELLATION_ART keys/order differ from the constellation catalogue",
+    )
+    by_slug = {row["slug"]: row["name"] for row in rows}
+    records: list[dict] = []
+    seen_slugs: set[str] = set()
+    for name, rec in table.items():
+        require(isinstance(rec, dict), f"art record {name!r} is not an object")
+        require(
+            list(rec.keys()) == list(ART_RECORD_KEYS),
+            f"art record {name!r} keys differ from {ART_RECORD_KEYS}: {list(rec.keys())}",
+        )
+        require(rec["name"] == name, f"art record key {name!r} != name {rec['name']!r}")
+        slug = rec["slug"]
+        require(
+            isinstance(slug, str) and SLUG_RE.fullmatch(slug) is not None,
+            f"{name}: invalid slug {slug!r}",
+        )
+        require(slug not in seen_slugs, f"duplicate art slug {slug!r}")
+        seen_slugs.add(slug)
+        require(
+            by_slug.get(slug) == name,
+            f"{name}: slug {slug!r} does not match the catalogue art mapping",
+        )
+        for field in ("abbr", "cls", "wash"):
+            require(isinstance(rec[field], str) and rec[field] != "", f"{name}: bad {field}")
+        for field in ("width", "height"):
+            require(
+                isinstance(rec[field], int)
+                and not isinstance(rec[field], bool)
+                and rec[field] > 0,
+                f"{name}: bad {field}",
+            )
+        view = rec["view"]
+        require(
+            isinstance(view, dict) and list(view.keys()) == list(ART_VIEW_KEYS),
+            f"{name}: view keys differ from {ART_VIEW_KEYS}",
+        )
+        for key in ART_VIEW_KEYS:
+            require(is_num(view[key]), f"{name}: view.{key} is not a number")
+        require(
+            view["W"] == rec["width"] and view["H"] == rec["height"],
+            f"{name}: view W/H differ from width/height",
+        )
+        stars = rec["stars"]
+        require(
+            isinstance(stars, list) and len(stars) > 0,
+            f"{name}: stars must be a non-empty array",
+        )
+        for star in stars:
+            require(
+                isinstance(star, list) and len(star) == 5 and all(is_num(v) for v in star),
+                f"{name}: bad star entry {star!r}",
+            )
+        strokes = rec["strokes"]
+        require(
+            isinstance(strokes, list) and len(strokes) > 0,
+            f"{name}: strokes must be a non-empty array",
+        )
+        for poly in strokes:
+            require(isinstance(poly, list) and len(poly) >= 1, f"{name}: empty stroke polyline")
+            for pt in poly:
+                require(
+                    isinstance(pt, list) and len(pt) == 2 and all(is_num(v) for v in pt),
+                    f"{name}: bad stroke point {pt!r}",
+                )
+        records.append(rec)
+    layer_text = layer_path.read_text(encoding="utf-8")
+    return {
+        "colours": colours,
+        "records": records,
+        "ts_sha": sha256_hex(ts_path.read_bytes()),
+        "layer_sha": sha256_hex(layer_path.read_bytes()),
+        "ts_lines": len(ts_text.splitlines()),
+        "layer_lines": len(layer_text.splitlines()),
+    }
+
+
+def load_sky_plates(
+    source_dir: Path, rows: list[dict]
+) -> tuple[dict[str, bytes], list[dict], int]:
+    art_src_dir = source_dir / "public" / "lib" / "constellation-art"
+    require(art_src_dir.is_dir(), f"source art directory not found: {art_src_dir}")
+    plates: dict[str, bytes] = {}
+    table: list[dict] = []
+    catalogue_slugs = {row["slug"] for row in rows}
+    source_skies = list(art_src_dir.glob("*.sky.webp"))
+    extra = sorted(
+        p.name[: -len(".sky.webp")] for p in source_skies if p.name[: -len(".sky.webp")] not in catalogue_slugs
+    )
+    require(not extra, f"unreferenced source sky plates: {extra}")
+    for row in rows:
+        slug = row["slug"]
+        src = art_src_dir / f"{slug}.sky.webp"
+        require(src.is_file(), f"missing source sky plate: {src}")
+        data = src.read_bytes()
+        w, h, kind = webp_header_dims(data)
+        plates[slug] = data
+        table.append(
+            {
+                "name": row["name"],
+                "slug": slug,
+                "file": f"{slug}.sky.webp",
+                "bytes": len(data),
+                "sha256": sha256_hex(data),
+                "w": w,
+                "h": h,
+                "kind": kind,
+            }
+        )
+    require(len(table) == EXPECTED_SKY, f"expected {EXPECTED_SKY} sky plates, found {len(table)}")
+    return plates, table, sum(row["bytes"] for row in table)
+
+
+def build_art_json(
+    source_dir: Path,
+    source_commit: str,
+    geometry: dict,
+    sky_table: list[dict],
+    sky_total: int,
+) -> bytes:
+    payload = {
+        "source": {
+            "repository": str(source_dir),
+            "commit": source_commit,
+            "files": {
+                "src/constellation-art.ts": geometry["ts_sha"],
+                "src/constellation-art-layer.ts": geometry["layer_sha"],
+            },
+            "line_counts": {
+                "src/constellation-art.ts": geometry["ts_lines"],
+                "src/constellation-art-layer.ts": geometry["layer_lines"],
+            },
+            "notes": (
+                "CONSTELLATION_ART + ART_STAR_COLOURS parsed from src/constellation-art.ts "
+                "(generated by the reference repo's scripts/build-constellation-art.mjs); "
+                "sky plates copied from public/lib/constellation-art/<slug>.sky.webp"
+            ),
+        },
+        "star_colours": geometry["colours"],
+        "count": len(geometry["records"]),
+        "constellations": geometry["records"],
+        "sky_count": len(sky_table),
+        "sky_total_bytes": sky_total,
+        "sky_files": sky_table,
+    }
+    check_json_types(payload, "art.json")
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    json_identical(json.loads(text), payload, "art.json")
+    return text.encode("utf-8")
+
+
 def build_art(source_dir: Path, catalogue_path: Path, out_dir: Path) -> dict:
     art_src_dir = source_dir / "public" / "lib" / "constellation-art"
     require(art_src_dir.is_dir(), f"source art directory not found: {art_src_dir}")
@@ -151,7 +362,20 @@ def build_art(source_dir: Path, catalogue_path: Path, out_dir: Path) -> dict:
         )
     total_bytes = sum(len(b) for b in cards.values())
     source_commit = read_git_commit(source_dir)
-    notes = build_notes(source_dir, source_commit, table, total_bytes, skipped)
+    geometry = load_art_geometry(source_dir, rows)
+    sky_plates, sky_table, sky_total = load_sky_plates(source_dir, rows)
+    art_bytes = build_art_json(source_dir, source_commit, geometry, sky_table, sky_total)
+    notes = build_notes(
+        source_dir,
+        source_commit,
+        table,
+        total_bytes,
+        skipped,
+        geometry,
+        sky_table,
+        sky_total,
+        art_bytes,
+    )
     return {
         "cards": cards,
         "notes": notes,
@@ -159,6 +383,11 @@ def build_art(source_dir: Path, catalogue_path: Path, out_dir: Path) -> dict:
         "total_bytes": total_bytes,
         "source_commit": source_commit,
         "skipped": skipped,
+        "geometry": geometry,
+        "sky_plates": sky_plates,
+        "sky_table": sky_table,
+        "sky_total": sky_total,
+        "art_bytes": art_bytes,
     }
 
 
@@ -171,6 +400,10 @@ def build_notes(
     table: list[dict],
     total_bytes: int,
     skipped: list[str],
+    geometry: dict,
+    sky_table: list[dict],
+    sky_total: int,
+    art_bytes: bytes,
 ) -> str:
     lines = [
         "# Skies Above constellation card illustrations",
@@ -239,6 +472,54 @@ def build_notes(
         "valid RIFF/WEBP image. Destination card files not referenced by the",
         "catalogue are removed.",
         "",
+        "## On-sky constellation art geometry (`art.json`) and sky plates (`sky/`)",
+        "",
+        "Emitted by the same script from the same recorded source commit; the card",
+        "section above is unchanged.",
+        "",
+        f"- Geometry source: `src/constellation-art.ts` ({geometry['ts_lines']} lines,",
+        f"  sha256 `{geometry['ts_sha']}`), generated in the reference repo by",
+        "  `scripts/build-constellation-art.mjs`; parsed with the safe literal parser",
+        "  (comment-stripped, no JS execution). All 89 `CONSTELLATION_ART` records are",
+        "  preserved field-for-field in catalogue order: `name`, `slug`, `abbr`,",
+        "  `cls`, `wash`, `width`, `height`, `view {ra, dec, x0, y0, bw, bh, W, H}`,",
+        "  `stars [[raDeg, decDeg, radiusSvgUnits, colourIndex, halo], ...]`,",
+        "  `strokes [polyline [[raDeg, decDeg], ...], ...]`.",
+        "  `star_colours` holds the 7 `ART_STAR_COLOURS` entries.",
+        "- View is the exact gnomonic tangent-plane projection used by the SVG:",
+        "  centre `(ra, dec)` in J2000 degrees, bounds `x0/y0` and size `bw/bh` in",
+        "  radians (x east-left, y north-up), `W/H` the SVG pixel box.",
+        "- Layering reference: `src/constellation-art-layer.ts` ("
+        + f"{geometry['layer_lines']} lines, sha256 `{geometry['layer_sha']}`)",
+        "  loads the runtime table and plates lazily; builds an 8×8 tangent-plane",
+        "  cell grid (`ART_GRID = 8`); draws the whole plate with one affine transform",
+        "  when the four projected outer corners fit within `AFFINE_ERR_PX = 3` px,",
+        "  otherwise cell by cell; composites with canvas `screen` blend at alpha",
+        "  `0.90 × clamp(labelFade, 0.04, 1)`; culls below horizon (`alt < -0.02`) and",
+        "  behind the camera, and skips constellations with no visible star.",
+        "- Source plates: `public/lib/constellation-art/<slug>.sky.webp` — the",
+        "  transparent projection layers (luminous warm ivory-gold line art on a black",
+        "  field, keyed to alpha and WebP-compressed in the reference repo).",
+        f"- Sky plates: **{len(sky_table)}** (`<slug>.sky.webp`) = **{sky_total}** bytes;",
+        "  copied byte-for-byte (dest sha256 == source sha256), RIFF/WEBP alpha",
+        "  (single-frame VP8X with alpha, lossy); dimensions are card size × 720/1100",
+        "  convention (long edge 720 px).",
+        f"- `art.json`: **{len(art_bytes)}** bytes, sha256 `{sha256_hex(art_bytes)}`;",
+        f"  `count` **{len(geometry['records'])}**, `sky_count` **{len(sky_table)}**.",
+        "",
+        "| File (`data/art/sky/…`) | Constellation | Size (px) | Bytes | sha256 |",
+        "| --- | --- | ---: | ---: | --- |",
+    ]
+    for row in sky_table:
+        lines.append(
+            f"| `{row['file']}` | {row['name']} | {row['w']}×{row['h']} | "
+            f"{row['bytes']} | `{row['sha256']}` |"
+        )
+    lines += [
+        "",
+        "Regenerate the cards, `art.json` and the sky plates with the same command:",
+        "`python3 scripts/gen_art_assets.py`.",
+        "",
     ]
     return "\n".join(lines)
 
@@ -256,11 +537,13 @@ def main(argv: list[str] | None = None) -> int:
     catalogue_path = args.constellations.resolve()
     out_dir = args.out.resolve()
     cards_dir = out_dir / "cards"
+    sky_dir = out_dir / "sky"
 
     try:
         require(source_dir.is_dir(), f"source directory not found: {source_dir}")
         result = build_art(source_dir, catalogue_path, out_dir)
         cards_dir.mkdir(parents=True, exist_ok=True)
+        sky_dir.mkdir(parents=True, exist_ok=True)
         wanted = {f"{slug}.card.webp" for slug in result["cards"]}
         for stale in sorted(cards_dir.glob("*.card.webp")):
             if stale.name not in wanted:
@@ -269,8 +552,22 @@ def main(argv: list[str] | None = None) -> int:
             dest = cards_dir / f"{slug}.card.webp"
             if not dest.is_file() or dest.read_bytes() != data:
                 dest.write_bytes(data)
-        (out_dir / "NOTES.md").write_text(result["notes"], encoding="utf-8")
-    except GenError as exc:
+        wanted_sky = {f"{slug}.sky.webp" for slug in result["sky_plates"]}
+        for stale in sorted(sky_dir.glob("*.sky.webp")):
+            if stale.name not in wanted_sky:
+                stale.unlink()
+        for slug, data in result["sky_plates"].items():
+            dest = sky_dir / f"{slug}.sky.webp"
+            if not dest.is_file() or dest.read_bytes() != data:
+                dest.write_bytes(data)
+        art_path = out_dir / "art.json"
+        if not art_path.is_file() or art_path.read_bytes() != result["art_bytes"]:
+            art_path.write_bytes(result["art_bytes"])
+        notes_path = out_dir / "NOTES.md"
+        notes_bytes = result["notes"].encode("utf-8")
+        if not notes_path.is_file() or notes_path.read_bytes() != notes_bytes:
+            notes_path.write_bytes(notes_bytes)
+    except (GenError, AssetsGenError) as exc:
         print(f"gen_art_assets: error: {exc}", file=sys.stderr)
         return 1
     except OSError as exc:
@@ -280,6 +577,10 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"gen_art_assets: wrote {len(result['cards'])} cards to {cards_dir} "
         f"(total {result['total_bytes']} bytes, skipped {len(result['skipped'])})"
+    )
+    print(
+        f"gen_art_assets: wrote {len(result['sky_plates'])} sky plates to {sky_dir} "
+        f"(total {result['sky_total']} bytes) + art.json ({len(result['art_bytes'])} bytes)"
     )
     print(f"gen_art_assets: source commit {result['source_commit']}")
     print(

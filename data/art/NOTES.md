@@ -143,3 +143,132 @@ The generator fails loudly if any of the 89 catalogue `info.art` slugs has
 no source card, if a slug is duplicated/malformed, or if the card is not a
 valid RIFF/WEBP image. Destination card files not referenced by the
 catalogue are removed.
+
+## On-sky constellation art geometry (`art.json`) and sky plates (`sky/`)
+
+Emitted by the same script from the same recorded source commit; the card
+section above is unchanged.
+
+- Geometry source: `src/constellation-art.ts` (42 lines,
+  sha256 `dcc4555779a215d4caf4b4e129dad7dad1e46b7f153933671cc88ebc25a6d796`), generated in the reference repo by
+  `scripts/build-constellation-art.mjs`; parsed with the safe literal parser
+  (comment-stripped, no JS execution). All 89 `CONSTELLATION_ART` records are
+  preserved field-for-field in catalogue order: `name`, `slug`, `abbr`,
+  `cls`, `wash`, `width`, `height`, `view {ra, dec, x0, y0, bw, bh, W, H}`,
+  `stars [[raDeg, decDeg, radiusSvgUnits, colourIndex, halo], ...]`,
+  `strokes [polyline [[raDeg, decDeg], ...], ...]`.
+  `star_colours` holds the 7 `ART_STAR_COLOURS` entries.
+- View is the exact gnomonic tangent-plane projection used by the SVG:
+  centre `(ra, dec)` in J2000 degrees, bounds `x0/y0` and size `bw/bh` in
+  radians (x east-left, y north-up), `W/H` the SVG pixel box.
+- Layering reference: `src/constellation-art-layer.ts` (361 lines, sha256 `fda78979f2bfd16407f02a7f1f857f805e4f8b0901b0dc3aa5acc97aa4a82ee1`)
+  loads the runtime table and plates lazily; builds an 8×8 tangent-plane
+  cell grid (`ART_GRID = 8`); draws the whole plate with one affine transform
+  when the four projected outer corners fit within `AFFINE_ERR_PX = 3` px,
+  otherwise cell by cell; composites with canvas `screen` blend at alpha
+  `0.90 × clamp(labelFade, 0.04, 1)`; culls below horizon (`alt < -0.02`) and
+  behind the camera, and skips constellations with no visible star.
+- Source plates: `public/lib/constellation-art/<slug>.sky.webp` — the
+  transparent projection layers (luminous warm ivory-gold line art on a black
+  field, keyed to alpha and WebP-compressed in the reference repo).
+- Sky plates: **89** (`<slug>.sky.webp`) = **9537064** bytes;
+  copied byte-for-byte (dest sha256 == source sha256), RIFF/WEBP alpha
+  (single-frame VP8X with alpha, lossy); dimensions are card size × 720/1100
+  convention (long edge 720 px).
+- `art.json`: **249711** bytes, sha256 `1705889b4cdec14e4577646981e20600ada4f1522b5aa6150af208dda6d5112a`;
+  `count` **89**, `sky_count` **89**.
+
+| File (`data/art/sky/…`) | Constellation | Size (px) | Bytes | sha256 |
+| --- | --- | ---: | ---: | --- |
+| `andromeda.sky.webp` | Andromeda | 720×561 | 100440 | `778e18d0919893209d89c264ba444e53a4b25c26d474722cb876f359839fcec2` |
+| `antlia.sky.webp` | Antlia | 720×480 | 67542 | `908739bb356d212592d204d084a6247d0ec1e9b43e939a53f559fffe471e3f40` |
+| `apus.sky.webp` | Apus | 720×480 | 82862 | `8dedbbdbe52dc7bd7e47c36c873ef147510b066eaab2f1f18a954744a8107f66` |
+| `aquarius.sky.webp` | Aquarius | 720×480 | 117808 | `3f8f886d85e4e24c464bed448b67bd25dd958faca499d72d4c276a79e55cedae` |
+| `aquila.sky.webp` | Aquila | 623×720 | 137100 | `a7328cff3a65af0e28b1a8a9be31ebef99d4f5e4f0209df747ec2fb33db2400c` |
+| `ara.sky.webp` | Ara | 480×720 | 88296 | `640bb2364c30e5cdaff54527770e950e6666bbfc9bbd593bf1f55f7841a00851` |
+| `aries.sky.webp` | Aries | 720×480 | 87632 | `081fc1841ce29fefb8e25a9f9e81e49b1e5dd927519abad470f7bfb0025d03d7` |
+| `auriga.sky.webp` | Auriga | 480×720 | 98572 | `b54ce15f48197fea094b6b3ea35816ec372ca5860106c39e1893b437577253fb` |
+| `bootes.sky.webp` | Boötes | 480×720 | 116450 | `4d032388f16c26a145a9c115a29fbcf84d525f708f410e4e148c1293fe1b0fbf` |
+| `caelum.sky.webp` | Caelum | 493×720 | 58632 | `dfe4d399047bf2af66ee80981fb343e1dc2d8f555f69805f04e4e57bce19f5aa` |
+| `camelopardalis.sky.webp` | Camelopardalis | 497×720 | 88358 | `3b2eeb05285eab7a9bbf69e3988b41fa9df27e1ba0c08d444e73325100fde2bb` |
+| `cancer.sky.webp` | Cancer | 480×720 | 95572 | `f9a5f179f350423cae25426d9c8771be381306a9e946c6f2bc9f8eef9131edd0` |
+| `canes-venatici.sky.webp` | Canes Venatici | 720×516 | 73536 | `7a2d7a96474be53a1a0da83b1ef9b0392c7767f24c791c57a2291ab1fbf733d6` |
+| `canis-major.sky.webp` | Canis Major | 553×720 | 92096 | `6a614516597ad91c856d03b8b797d5b250b2e3a7cbab81b8a3f1a633ec5c1e6b` |
+| `canis-minor.sky.webp` | Canis Minor | 710×720 | 81844 | `e3dfc79a6f324d7d79c056352101b49bcad31f3bd331f2a710e1b856ff5fbe8c` |
+| `capricornus.sky.webp` | Capricornus | 720×480 | 113240 | `8e177ddde821173d7a02dcea36efccdd0af31e928bfddb059c9fc1f954ca4ebb` |
+| `carina.sky.webp` | Carina | 720×480 | 108988 | `2abfc0c87eb14b48720d8c249fc9c904c1e460599d823b12120c6e22ae7a38d0` |
+| `cassiopeia.sky.webp` | Cassiopeia | 720×480 | 86536 | `5afd1e2d693b6d9b19e0175c236c9ab8fdee5e02ce9270e565d64b0c0345dc80` |
+| `centaurus.sky.webp` | Centaurus | 720×522 | 101442 | `fc9f129c927ed7e5485e80fee5e66487aa242ef95f92d7da8eef63a9c7b3abc0` |
+| `cepheus.sky.webp` | Cepheus | 490×720 | 102662 | `365c784bdb1e9f6b95324b25a01122d1cddee8314dd6abb59462a7fc6f7ade43` |
+| `cetus.sky.webp` | Cetus | 720×504 | 143404 | `e7bc98cda370f29d3847bbb8d63ba759e6e663bc52b67b19c3b080441d2477b0` |
+| `chamaeleon.sky.webp` | Chamaeleon | 720×480 | 88818 | `955bc05395e04392e7211d8ee381742e393a3ee3bb6e64de17aba633b21fd52e` |
+| `circinus.sky.webp` | Circinus | 527×720 | 43702 | `85400764975c5ac0c7550880563a6c32517a45a2c4ea4b1a118739b13d615222` |
+| `columba.sky.webp` | Columba | 720×628 | 101480 | `c978b7ea9a552a680c0d47c7e50e44469776bfe03e3e8a5365e5b2f24721fd1a` |
+| `coma-berenices.sky.webp` | Coma Berenices | 654×720 | 99488 | `4b2ecf4e54aa3764ec5312a8c37085d46607659332e3474b35ce51a61e3ec272` |
+| `corona-austrina.sky.webp` | Corona Austrina | 720×672 | 146890 | `f7288f4176553b5263c825890582599cee6b4618d4ae3c86c521206d5824217e` |
+| `corona-borealis.sky.webp` | Corona Borealis | 720×523 | 59104 | `7ff71e975fc4cb6885bfcf253519a750f63deadce5538d970583f29705e6627c` |
+| `corvus.sky.webp` | Corvus | 521×720 | 125534 | `8950abdf4244d9b5f657fd4d853345854d5fb5a2f6dcd08503028b879ff8f15c` |
+| `crater.sky.webp` | Crater | 720×702 | 114636 | `e143cf116abad8e7cb1f1d67d919950074a26b2bd39e68c2881e52e7039e9fd5` |
+| `crux.sky.webp` | Crux | 500×720 | 58184 | `fa7be0b468f6dcd3d0c64aee10bda2ef6d767970dad6506af606d877bafda40c` |
+| `cygnus.sky.webp` | Cygnus | 629×720 | 125306 | `3e01ce54d950d19aa728676bc79acac31ca3ca18b1a566869d706993c362a406` |
+| `delphinus.sky.webp` | Delphinus | 487×720 | 68362 | `c62209d8b443c5c820001f7764ee14da157c3afe54a8e8efe592519d3f842f49` |
+| `dorado.sky.webp` | Dorado | 681×720 | 125572 | `512fce358dc3bb892ee9cf63cdccadcb51a4d6991721223e85938cc4a8fce809` |
+| `draco.sky.webp` | Draco | 707×720 | 166788 | `a8355b150ddbe984663251749ca1462251036a80ed5371f613820032ea7d7c77` |
+| `equuleus.sky.webp` | Equuleus | 480×720 | 60830 | `1450689f740e128ec02045915e616405707bf8f748481d12b315bcfd9e3c7c14` |
+| `eridanus.sky.webp` | Eridanus | 517×720 | 105978 | `3c2707ba12b95a652225c25c68a85ec74b4a90c60133444a0520475e198f7ef7` |
+| `fornax.sky.webp` | Fornax | 720×480 | 106338 | `e8816b8cba2438e8a7f28daee824057256408f8589bcd1b344c873cffc33c640` |
+| `gemini.sky.webp` | Gemini | 720×673 | 166220 | `a2510ac2535742ca113413e6664a85eb23afb87ebc42882637b6627e0d921936` |
+| `grus.sky.webp` | Grus | 547×720 | 87028 | `68572b35a6caeb2139a715df289965dec353957455f089d9142ed727921f793b` |
+| `hercules.sky.webp` | Hercules | 605×720 | 125098 | `a6bf0327f53812eae20802f88ef9d76621f3d50e436bce829230cfd6ff17c4f8` |
+| `horologium.sky.webp` | Horologium | 600×720 | 105900 | `1a6b7740aaab4e8598402fcb2dc811a67622610be1da49a73ba718717438ccb4` |
+| `hydra.sky.webp` | Hydra | 720×480 | 72096 | `289c08e92d003498498c8bcc33113913683847536301f2c4c860994d340df435` |
+| `hydrus.sky.webp` | Hydrus | 508×720 | 81142 | `95869fbef282488048d264d4176f908866f5f367ae16e9d852a5b9ad3faaf69a` |
+| `indus.sky.webp` | Indus | 720×655 | 112188 | `0f15adf670c09970b3ad5ae65fe1436c4651a840948aa9a25eff8513e48924d1` |
+| `lacerta.sky.webp` | Lacerta | 480×720 | 74930 | `54eebe79da7346317d274e10b6e689b537da0fdf14cce97b474ff76f9b14d66a` |
+| `leo.sky.webp` | Leo | 720×480 | 110898 | `280cb53cd8e569de2edccda24aaf61c3e3a0c0dc83e3dff4dc75621f6845c170` |
+| `leo-minor.sky.webp` | Leo Minor | 720×480 | 77178 | `b943bd440caa8adb738736c9b9c94a1bdfcf6d87d38e182e2ed43b75bf3d9fe3` |
+| `lepus.sky.webp` | Lepus | 720×480 | 82316 | `fff2427771e810dfcab9b7225ffcbbfa72859082b7bdeeae6dc246d7582e28b5` |
+| `libra.sky.webp` | Libra | 480×720 | 99436 | `3bf1db946f5d61ab9984b9dd2b788a8deb945325b3196d3619def1b36e9df13e` |
+| `lupus.sky.webp` | Lupus | 606×720 | 130872 | `7b9f5a3e6f5061dd14ba7757c641ff63847b8a06ef406b05574fa342d35db525` |
+| `lynx.sky.webp` | Lynx | 720×684 | 115314 | `f126733cf4f54f2735486eb95d75bb87d1ac5da1595814967e678d5225647f36` |
+| `lyra.sky.webp` | Lyra | 480×720 | 102758 | `b192725a8f538ebefce5838bedd0d79fd6827dcafb2e3d21a6d71f616ff1a5e2` |
+| `mensa.sky.webp` | Mensa | 708×720 | 144168 | `8e380ca875212237b933f6d12460d731f51791bb459181874310efb2f94f7248` |
+| `microscopium.sky.webp` | Microscopium | 480×720 | 89262 | `6043f3d97e7fc7ae3ac3666195541da3ddf8d09ee6b4bce2cfb805a443d0d84b` |
+| `monoceros.sky.webp` | Monoceros | 720×490 | 90670 | `c4129476fbcafb17bb5b6342811e7fdbcc992d045035e05a32a99e829837aa4f` |
+| `musca.sky.webp` | Musca | 720×521 | 97330 | `664d73f9fe953d1a4e47fd08e57e3f2c767b2c2deb3b935749941f65cadee1c2` |
+| `norma.sky.webp` | Norma | 576×720 | 92850 | `188a80228f6c03329fcbd9762d63ceffc7ddbd5d1178e419942584d5410bc64c` |
+| `octans.sky.webp` | Octans | 720×561 | 105780 | `ab81b45e4164b38e5e39a7033769cd3dcc6c090c0ebec9be3c54f0e3b3c39070` |
+| `ophiuchus.sky.webp` | Ophiuchus | 480×720 | 140198 | `b25a4e5c94f1b28c81bbc07f5cd9bc95f74219ce25ea4f167623c39925e87489` |
+| `orion.sky.webp` | Orion | 480×720 | 139606 | `2367c9b7a8aed2dba410ff5118c9e2d83eff0bb21b2d1c3541d4608acf8233c8` |
+| `pavo.sky.webp` | Pavo | 720×496 | 120242 | `3c049830a1687a28b6446d69b33c96f16eacb4629a2d1d8129d2124fdeb65ee1` |
+| `pegasus.sky.webp` | Pegasus | 720×527 | 140158 | `0dae55622ba64afe11e17125dcbfbef4b139f90765048b497cae861c4e988e31` |
+| `perseus.sky.webp` | Perseus | 720×714 | 122770 | `ccb1aa549f28bc8a93ce34a8c505180b9b524eb848cd57645076696a2d7e7191` |
+| `phoenix.sky.webp` | Phoenix | 720×658 | 176072 | `8be05097beac12022476eb3aeecb95f59b984c5bd73a11bc76ea2468876f9478` |
+| `pictor.sky.webp` | Pictor | 507×720 | 104776 | `c4045b64ab5def066ab11c28ca31eda34e3e865816567d3647dd0bb0607a78a9` |
+| `pisces.sky.webp` | Pisces | 720×480 | 94064 | `70c00eb71c703228144f9472c2cfdd9c048b4bd3628dac29e0fd517db5a65ab0` |
+| `piscis-austrinus.sky.webp` | Piscis Austrinus | 720×480 | 95272 | `e681ddce47f300f198c7ec3e1a27fa67138b085015c4ca691d9e4d35fee4ddbc` |
+| `puppis.sky.webp` | Puppis | 515×720 | 145046 | `1c004b2469dddf179443a007980e710d4902837ba73f019aa635f752f9fd1777` |
+| `pyxis.sky.webp` | Pyxis | 545×720 | 121678 | `c45a8922118b612fc95a57ddbd88bc063a95d6f62e046bba6ce2752cdbbeaebe` |
+| `reticulum.sky.webp` | Reticulum | 480×720 | 90280 | `3a130f239d3869b0ed06eca0d8ca554f6e4b410103ba4c4ceddc5eff53a7a6e8` |
+| `sagitta.sky.webp` | Sagitta | 720×480 | 40718 | `f1ec2eec14cf59108f959f3bc46f46d2b47ebf6366e350874107d0bbf5c182de` |
+| `sagittarius.sky.webp` | Sagittarius | 604×720 | 146052 | `ddf23579a10cda254b91a9926cb71575373a1e43b86bf75f4f7bdb6a19590f1f` |
+| `scorpius.sky.webp` | Scorpius | 683×720 | 166200 | `98201c7b400bbc5ba133626eb57e2c206b02690cc16f6e548fb2a5afe96f85f5` |
+| `sculptor.sky.webp` | Sculptor | 720×480 | 76106 | `c7ccccb47e44fdb16478cb2dd9e4deff42b3c0c4e0f17a96852ac5748d21f743` |
+| `scutum.sky.webp` | Scutum | 480×720 | 113874 | `5dcd04ba9abb5ff9a946683dc3f49c23d60fd930ec5e4ca9553cd0e00ef37975` |
+| `serpens-caput.sky.webp` | Serpens Caput | 480×720 | 104076 | `ed84fc8867547d2970e4b279849daab6cac16a14bd1d15e43e0424dfb372305f` |
+| `serpens-cauda.sky.webp` | Serpens Cauda | 720×555 | 136856 | `a1c368f04cbef393670272efcedd366d99b3043a53d04d2368498151b3e08bf0` |
+| `sextans.sky.webp` | Sextans | 720×594 | 136328 | `16a87f0f8fd70aa5cb03c9c199f75cc5791cb040981170634175f88236df6a87` |
+| `taurus.sky.webp` | Taurus | 720×661 | 176448 | `be36e68c23174fadfadc9e8542a63b2b4cb349755e4d6799e978ba34bbaff96b` |
+| `telescopium.sky.webp` | Telescopium | 694×720 | 165514 | `0dca1cc504f729901b1ff8905fd4161ee46f47fa48d16663e734d57c85715ef7` |
+| `triangulum.sky.webp` | Triangulum | 685×720 | 118768 | `5168c117ee7442b81f7ec09cb1da25270268f0069eca58059c20c5b1696dbd04` |
+| `triangulum-australe.sky.webp` | Triangulum Australe | 720×517 | 62362 | `c69fdc4763421298ce7e4e1e6843751d738bd1bf7fcb2ced7994cdf0d3c77efd` |
+| `tucana.sky.webp` | Tucana | 720×480 | 107526 | `27b69a37f2059691feb7546c812284e58cff92a1731164202de3a1134d5c7eff` |
+| `ursa-major.sky.webp` | Ursa Major | 720×533 | 172930 | `0c76926d5808201469cddb1c94a1f7dc262725736e714117c68a5fb88094a613` |
+| `ursa-minor.sky.webp` | Ursa Minor | 480×720 | 91994 | `3ffeb3e910a59c286690107a8c5852f70a98043eb50ba1e63b494c4b2adc63d0` |
+| `vela.sky.webp` | Vela | 720×480 | 121470 | `1eb57ed67296af6036846d832ad00012bc0f456d87d91112f756b84232d49162` |
+| `virgo.sky.webp` | Virgo | 720×480 | 82044 | `4ade072d7a2c46b61e4754fc2a02c7652d903d5a7e70172fd112b08997c68cfc` |
+| `volans.sky.webp` | Volans | 720×480 | 107236 | `306381214c13f4580288c3bc2ea9f58426f80b5fe901a7a0452d8ed1b3f2b98a` |
+| `vulpecula.sky.webp` | Vulpecula | 720×480 | 116944 | `b2a5723b33788563608f5c990c70da858320193c3aec1a2636101242a74d2a12` |
+
+Regenerate the cards, `art.json` and the sky plates with the same command:
+`python3 scripts/gen_art_assets.py`.
