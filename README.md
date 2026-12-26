@@ -1,7 +1,7 @@
-# Skies Above — Blood app (Wave 7 Phase 5 polish + Views Stage A)
+# Skies Above — Blood app (Wave 7 Phase 5 polish + Views Stages A/B)
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, rendered
-through the whole-scene gpu3d v0.8.0 HDR pipeline (dome `CustomShader`,
+through the whole-scene gpu3d v0.9.0 HDR pipeline (dome `CustomShader`,
 additive HDR stars/Milky Way/planets/Sun, lit Moon sphere, constellation
 ribbons, shared `Rgba16f` 4× MSAA ground pass → UnrealBloom + ACES →
 `Srgba8`), with textured/lit ground, illustrative ridges and structures, OSM
@@ -963,12 +963,71 @@ Vision-driven polish on the HDR path only (legacy `SKY_SKY=legacy` and
   60·54·34·24·20; matrix 6/6 byte-identical; `SKY_SKY=legacy`
   `fabce25f…`/`08eb891e…` and `SKY_AO=off` day `52de9fb4…` unchanged.
 
+## Views Stage B — animation clocks + showcase migration (2026-12-26)
+
+- **Pins:** `plasma/gpu3d` → **v0.9.0** (`f829397`, `PointOpts.model` +
+  `PointOpts.cyl_spin`/`CylSpin`); new submodule `plasma/showcase` →
+  **v0.1.0** (`70d2814`, `Pose`/orbit/camera, `Clock`/`SpinParams`/
+  `omega_of`/`spin_theta_at`/`cyl_spin_for`/`plaque_model`/`spin_model_at`,
+  `WorldLabel`/`ScreenLabel`/`project_labels`/`spin_labels`,
+  `PlaqueScene`/`PlaqueCloud`/`PlaqueBaked`/`PlaqueDrawOpts.marker`).
+  `sky.gpu`/`sky.views`/`sky.app`/`tests` depend on `showcase` (`allow_ffi`);
+  manifests match the showcase gpu3d-symbol consumer rule (KI-10).
+- **Migration:** `sky.gpu/pose.blood` now holds only the web `pose_for_galaxy`/
+  `pose_for_milky` astronomy presets + scale-bar/format helpers; orbit/wheel/
+  camera/projection/label types come from showcase. `sky.gpu/scene.blood`
+  adapts `PointSet`+`BakedTextures` to `showcase.PlaqueScene` (`ViewScene`:
+  scene + spin profile + Sun-marker cloud index/radius). Milky Way extras are
+  split into static ring/spoke (281 pts) and a 5-point Sun marker drawn with
+  `PlaqueDrawOpts.marker(idx, spin_model_at(clock, spin, R0))`; dust/stars/
+  plaque co-rotate via `cyl_spin_for`/`plaque_model`, labels via
+  `spin_labels`. Solar camera/target-offset stays app-side (showcase KI-2);
+  orbit/wheel reuse `showcase.wrap_deg`/`WHEEL_FACTOR`.
+- **Animation:** `ViewState` gains `spin_myr`, `playing`, `diff_on`,
+  `diff_mix`, `solar_speed_ix`; pure `advance(dt)` (dt clamp 0..0.1; galaxy/
+  Milky `spin_myr += dt*10` when playing; differential mix eases
+  `1 - 0.0015^dt` even paused; solar `jd += dt*6*speed(ix)` with JD_2050→
+  JD_1950 modulo wrap + clamp and focused-body camera follow), plus
+  `set_playing`/`set_diff`/`set_solar_speed`/`solar_now`/`spin_theta`/
+  `solar_advance`/`follow_solar_body`. `apply_tick` advances an open view
+  after `Tick(clamped)`; the 33 ms runner tick re-pumps a changed rev.
+  Controls: galaxy/milky `LABELS` + `PAUSE` (+ `DIFFERENTIAL` on Milky Way),
+  solar `LABELS` + `PAUSE`/`PLAY` + `NOW` + speed segmented `¼×/1×/8×/60×`;
+  live epoch readout (`N Myr`; solar `EPOCH JD`). Msgs `ViewSetPlaying`,
+  `ViewSetDiff`, `ViewSetSolarSpeed`, `ViewSolarNow`.
+- **Tests/QA:** `tests/anim_tests.blood` (7 tests: pattern/ω(R) tables,
+  advance/dt/resets/rev discipline/diff smoothing 0.96127, solar 1.5/6/48/360
+  d/s + wrap + NOW clamp + focus follow, spin labels, GPU rigid-rotation probe
+  vs CPU projection, galaxy T=10 vs t0 + Milky differential vs rigid
+  determinism, QA verbs/script, phase12 capture hashes); click tests extended
+  for PAUSE/DIFFERENTIAL/PLAY/NOW/speeds; selftest **94/94** (+2 animation
+  checks). New QA verbs `view_play`, `view_time`, `view_diff`, `view_speed`,
+  `view_now`; expects `view_playing`, `view_diff`, `solar_speed`, `spin_myr`,
+  `solar_jd`, `diff_mix`. New `tests/fixtures/phase12/` (`qa_anim.script`
+  30/30 + `galaxy_m31_t10.png` `95484bd6…`, `milky_diff_t10.png`
+  `f8dc1a80…`, `solar_1x.png` `110ef85d…` + NOTES).
+- **Captures:** Stage B regenerated the 6 phase7 + 5 phase8 cards for the new
+  visible controls (phase7 new sha `a1b93791…`/`2c851c48…`/`a3d45c58…`/
+  `b1f2974c…`/`9c29c1b0…`/`3f679b25…`; phase8 `71f03c42…`/`9a0daf1e…`/
+  `dc76d68e…`/`ab46fd73…`/`e7474986…`). Pixel diffs vs Stage A are 2,640–4,194
+  px (phase7) and 6,145–6,159 px (phase8), from the new controls rows, live
+  epoch readout and `showcase` label projection; t=0 scene points unchanged.
+  All other committed PNGs (phase2–6, 9–11, matrix,
+  HUD) byte-identical. Bench (`SKY_VIEW_BENCH=1`): galaxy 2.3–2.9 ms wall
+  (347–434 fps), Milky Way 2.7–3.2 ms (314–365 fps), solar 0.6–1.0 ms
+  (1029–1616 fps).
+- **Deviation/limits:** Milky ring/spoke share the scene `cyl_spin` (showcase
+  KI-9 allows one marker override per frame, used by the Sun marker), so the
+  spoke shears slightly under DIFFERENTIAL instead of staying static as on
+  the web; t=0 identical. 850 ms preset easing and Components toggles remain
+  deferred (per the views plan).
+
 ## QA / env hooks (all in `sky.app.main`)
 
 | Env | Purpose |
 | --- | --- |
-| `SKY_QA=selftest` | headless HUD render + 92 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
-| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*`, and Wave 7 `sky_hdr_ready`/`sky_points`/`sky_lines`/`sky_glare`/`post_bloom`/`post_ao`/`sky_engine` verbs; the driver pumps the ground/HDR pass after each action); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
+| `SKY_QA=selftest` | headless HUD render + 94 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
+| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*`, Stage B `view_play`/`view_time`/`view_diff`/`view_speed`/`view_now` and expects `view_playing`/`view_diff`/`solar_speed`/`spin_myr`/`solar_jd`/`diff_mix`, and Wave 7 `sky_hdr_ready`/`sky_points`/`sky_lines`/`sky_glare`/`post_bloom`/`post_ao`/`sky_engine` verbs; the driver pumps the ground/HDR pass after each action); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
 | `SKY_QA_MATRIX=1` | capture/compare the 6-frame golden matrix (`golden` thresholds + `report.json`); optional `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>` |
 | `SKY_GROUND_BENCH=1` | Wave 6b ground-pass bench: first-frame build (incl. shadow depth pass `shadow_pass_ms`) + 30 steady day/night frames (wall/GPU ms, upper-sky CPU, combined fps, `shadow=on/off`) at 1280×880 (`BENCH-VIEWS.md`) |
 | `SKY_HDR_BENCH=1` | Wave 7 whole-scene HDR bench: first-frame build (context, targets, dome MSL compile, Moon decode/upload, ground + shadow, AO pass) + 30 steady day/dusk/night frames (wall/GPU ms, scene GPU, prepass/AO GPU, post GPU) at 1280×880 (`BENCH-VIEWS.md`) |

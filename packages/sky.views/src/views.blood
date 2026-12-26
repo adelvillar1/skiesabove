@@ -58,6 +58,15 @@ pub const SOLAR_SCALE_2: str = "body  0.55·(R/R☉)^0.38"
 pub const SOLAR_SCALE_3: str = "moons  true ratio to host"
 pub const SOLAR_SCALE_4: str = "moon orbits compressed · local frame"
 pub const SOLAR_SCALE_5: str = "comet paths same log radius · arc ≤ 260 au"
+/// Simulated clock constants (web Milky Way / Galaxy Atlas / Solar views).
+/// Galaxy & Milky Way: 10 Myr per real second while playing.
+pub const VIEW_MYR_PER_SEC: f64 = showcase.DEFAULT_RATE_MYR_PER_SEC
+/// Solar: base days per real second and the four speed presets (¼× 1× 8× 60×).
+pub const SOLAR_DAYS_PER_SEC: f64 = 6.0
+pub const SOLAR_SPEEDS: [f64; 4] = [0.25, 1.0, 8.0, 60.0]
+/// Solar clock epoch window (web JD_1950 / JD_2050, 100 years).
+pub const JD_1950: f64 = 2433282.5
+pub const JD_2050: f64 = 2469807.5
 
 /// Full view-card state held in `sky.app.AppState`.
 pub struct ViewState {
@@ -80,10 +89,20 @@ pub struct ViewState {
     pub milky: Option<sky.gpu.MilkyModel>
     pub active_gal: Option<sky.gpu.GalaxyRecord>
     pub active_milky: Option<sky.gpu.MilkyModel>
-    pub world_labels: Vec<sky.gpu.LabelWorld>
-    pub labels: Vec<sky.gpu.ScreenLabel>
+    pub world_labels: Vec<showcase.WorldLabel>
+    pub labels: Vec<showcase.ScreenLabel>
     pub total: u64
     pub error: str,
+    /// Simulated animation state (Wave 7 views Stage B). `spin_myr` is the
+    /// galaxy/Milky Way clock T in Myr; `playing` covers whichever card is
+    /// open (galaxy/Milky spin clock or the solar JD clock); `diff_on` /
+    /// `diff_mix` are the Milky Way DIFFERENTIAL toggle and its smoothed mix;
+    /// `solar_speed_ix` indexes SOLAR_SPEEDS (default 1 = 1×).
+    pub spin_myr: f64,
+    pub playing: bool,
+    pub diff_on: bool,
+    pub diff_mix: f64,
+    pub solar_speed_ix: u8,
     /// Wave 5b solar card: active tab (0 PLANETS / 1 COMETS), focused body
     /// name ("" = overview), selected comet des ("" = none), snapshot JD and
     /// the focus target point of the orbit camera.
@@ -117,10 +136,15 @@ pub fn ViewState.closed() -> ViewState {
         milky: .None,
         active_gal: .None,
         active_milky: .None,
-        world_labels: Vec.new<sky.gpu.LabelWorld>(),
-        labels: Vec.new<sky.gpu.ScreenLabel>(),
+        world_labels: Vec.new<showcase.WorldLabel>(),
+        labels: Vec.new<showcase.ScreenLabel>(),
         total: 0u64,
         error: "".clone(),
+        spin_myr: 0.0,
+        playing: true,
+        diff_on: false,
+        diff_mix: 0.0,
+        solar_speed_ix: 1u8,
         tab: 0u8,
         body: "".clone(),
         comet_des: "".clone(),
@@ -163,18 +187,18 @@ priv fn set_solar_pose(mut vs: ViewState, p: sky.gpu.SolarPose) {
     vs.tz = p.tz
 }
 
-/// Current pose from the orbit state.
-pub fn ViewState.pose(vs: ViewState) -> sky.gpu.Pose {
-    sky.gpu.Pose {
+/// Current pose from the orbit state (showcase.Pose).
+pub fn ViewState.pose(vs: ViewState) -> showcase.Pose {
+    showcase.Pose {
         yaw_deg: vs.yaw_deg,
         pitch_deg: vs.pitch_deg,
         dist: vs.dist,
         roll_rad: vs.roll_rad,
-        fov_deg: sky.gpu.VIEW_FOV_DEG
+        fov_deg: showcase.DEFAULT_FOV_DEG
     }
 }
 
-priv fn set_pose(mut vs: ViewState, p: sky.gpu.Pose) {
+priv fn set_pose(mut vs: ViewState, p: showcase.Pose) {
     vs.yaw_deg = p.yaw_deg
     vs.pitch_deg = p.pitch_deg
     vs.dist = p.dist
@@ -245,8 +269,12 @@ pub fn open_galaxy_loaded(mut vs: ViewState, cat: sky.gpu.GalaxyCatalog, id: str
     vs.active_milky = .None
     vs.total = total
     vs.labels_on = true
-    vs.world_labels = Vec.new<sky.gpu.LabelWorld>()
-    vs.labels = Vec.new<sky.gpu.ScreenLabel>()
+    vs.spin_myr = 0.0
+    vs.playing = true
+    vs.diff_on = false
+    vs.diff_mix = 0.0
+    vs.world_labels = Vec.new<showcase.WorldLabel>()
+    vs.labels = Vec.new<showcase.ScreenLabel>()
     vs.error = "".clone()
     vs.rev += 1u64
     vs.reset_pose()
@@ -265,8 +293,12 @@ pub fn open_milky_loaded(mut vs: ViewState, m: sky.gpu.MilkyModel) {
     vs.milky = .Some(m.clone())
     vs.total = total
     vs.labels_on = true
-    vs.world_labels = Vec.new<sky.gpu.LabelWorld>()
-    vs.labels = Vec.new<sky.gpu.ScreenLabel>()
+    vs.spin_myr = 0.0
+    vs.playing = true
+    vs.diff_on = false
+    vs.diff_mix = 0.0
+    vs.world_labels = Vec.new<showcase.WorldLabel>()
+    vs.labels = Vec.new<showcase.ScreenLabel>()
     vs.error = "".clone()
     vs.rev += 1u64
     vs.reset_pose()
@@ -286,8 +318,9 @@ pub fn ViewState.select_galaxy(mut vs: ViewState, id: str) {
             vs.total = cat.sampled_points[i]
             vs.preset = 0u8
             vs.labels_on = true
-            vs.world_labels = Vec.new<sky.gpu.LabelWorld>()
-            vs.labels = Vec.new<sky.gpu.ScreenLabel>()
+            vs.spin_myr = 0.0
+            vs.world_labels = Vec.new<showcase.WorldLabel>()
+            vs.labels = Vec.new<showcase.ScreenLabel>()
             vs.rev += 1u64
             vs.reset_pose()
         }
@@ -330,8 +363,10 @@ pub fn open_solar_loaded(mut vs: ViewState, model: sky.gpu.SolarModel, comets: s
     vs.solar_comets = .Some(comets.clone())
     vs.total = 30000u64
     vs.labels_on = true
-    vs.world_labels = Vec.new<sky.gpu.LabelWorld>()
-    vs.labels = Vec.new<sky.gpu.ScreenLabel>()
+    vs.playing = true
+    vs.solar_speed_ix = 1u8
+    vs.world_labels = Vec.new<showcase.WorldLabel>()
+    vs.labels = Vec.new<showcase.ScreenLabel>()
     vs.error = "".clone()
     vs.rev += 1u64
     vs.reset_pose()
@@ -345,7 +380,7 @@ pub fn ViewState.set_solar_tab(mut vs: ViewState, tab: u8) {
     vs.tab = tab
     vs.body = "".clone()
     vs.comet_des = "".clone()
-    vs.labels = Vec.new<sky.gpu.ScreenLabel>()
+    vs.labels = Vec.new<showcase.ScreenLabel>()
     vs.rev += 1u64
     vs.reset_pose()
 }
@@ -411,7 +446,7 @@ pub fn ViewState.orbit(mut vs: ViewState, dyaw_deg: f64, dpitch_deg: f64) {
         vs.rev += 1u64
         return
     }
-    let p = sky.gpu.orbit_apply(vs.pose(), dyaw_deg, dpitch_deg)
+    let p = showcase.orbit_apply(vs.pose(), dyaw_deg, dpitch_deg)
     vs.yaw_deg = p.yaw_deg
     vs.pitch_deg = p.pitch_deg
     vs.rev += 1u64
@@ -426,7 +461,9 @@ pub fn ViewState.wheel(mut vs: ViewState, dy: f32) {
         vs.rev += 1u64
         return
     }
-    let p = sky.gpu.wheel_apply(vs.pose(), dy.to_f64(), vs.is_milky())
+    let lo = if vs.is_milky() { sky.gpu.MW_MIN_DIST } else { sky.gpu.GAL_MIN_DIST }
+    let hi = if vs.is_milky() { sky.gpu.MW_MAX_DIST } else { sky.gpu.GAL_MAX_DIST }
+    let p = showcase.wheel_apply(vs.pose(), dy.to_f64(), lo, hi, showcase.WHEEL_FACTOR)
     vs.dist = p.dist
     vs.rev += 1u64
 }
@@ -479,10 +516,171 @@ pub fn ViewState.close(mut vs: ViewState) {
     vs.tx = 0.0
     vs.ty = 0.0
     vs.tz = 0.0
-    vs.world_labels = Vec.new<sky.gpu.LabelWorld>()
-    vs.labels = Vec.new<sky.gpu.ScreenLabel>()
+    vs.spin_myr = 0.0
+    vs.playing = true
+    vs.diff_on = false
+    vs.diff_mix = 0.0
+    vs.solar_speed_ix = 1u8
+    vs.world_labels = Vec.new<showcase.WorldLabel>()
+    vs.labels = Vec.new<showcase.ScreenLabel>()
     vs.total = 0u64
     vs.rev += 1u64
+}
+
+// ---------------------------------------------------------------- animation clock
+
+/// Active galaxy/Milky Way rotation profile (None for solar / no model).
+pub fn ViewState.spin_params(vs: ViewState) -> Option<showcase.SpinParams> {
+    if vs.kind == VIEW_KIND_MILKY {
+        match vs.active_milky.clone() {
+            .Some(m) => .Some(sky.gpu.spin_for_milky(m)),
+            .None => .None
+        }
+    } else if vs.kind == VIEW_KIND_GALAXY {
+        match vs.active_gal.clone() {
+            .Some(rec) => .Some(sky.gpu.spin_for_galaxy(rec)),
+            .None => .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Pattern rotation angle in radians at the current simulated time
+/// (`spin_myr * omega_p * K_ROT`); 0 when no galaxy/Milky model is active.
+pub fn ViewState.spin_theta(vs: ViewState) -> f64 {
+    match vs.spin_params() {
+        .Some(sp) => showcase.pattern_theta(vs.clock(), sp),
+        .None => 0.0
+    }
+}
+
+/// Showcase clock derived from the view state (rate 10 Myr/s; diff state
+/// clamped to the galaxy card which has no differential mode).
+pub fn ViewState.clock(vs: ViewState) -> showcase.Clock {
+    let diff = if vs.kind == VIEW_KIND_MILKY { vs.diff_on } else { false }
+    let mix = if vs.kind == VIEW_KIND_MILKY { vs.diff_mix } else { 0.0 }
+    showcase.Clock {
+        time_myr: vs.spin_myr,
+        playing: vs.playing,
+        rate_myr_per_sec: VIEW_MYR_PER_SEC,
+        diff_on: diff,
+        diff_mix: mix
+    }
+}
+
+/// PAUSE / PLAY for the active card's clock (galaxy/Milky spin or solar JD).
+pub fn ViewState.set_playing(mut vs: ViewState, on: bool) {
+    if vs.playing != on {
+        vs.playing = on
+        vs.rev += 1u64
+    }
+}
+
+/// Milky Way DIFFERENTIAL toggle (smoothing runs in `advance`).
+pub fn ViewState.set_diff(mut vs: ViewState, on: bool) {
+    if vs.diff_on != on {
+        vs.diff_on = on
+        vs.rev += 1u64
+    }
+}
+
+/// Solar speed preset (0..3 → SOLAR_SPEEDS ¼× 1× 8× 60×).
+pub fn ViewState.set_solar_speed(mut vs: ViewState, ix: u8) {
+    if ix > 3u8 { return }
+    if vs.solar_speed_ix != ix {
+        vs.solar_speed_ix = ix
+        vs.rev += 1u64
+    }
+}
+
+/// Shift the solar camera focus target (`tx,ty,tz`) by a focused body's
+/// frame-to-frame motion so the body stays centred while the clock runs.
+pub fn ViewState.follow_solar_body(mut vs: ViewState, old_jd: f64, new_jd: f64) {
+    if !vs.is_solar() || vs.body.len() == 0u64 || old_jd == new_jd { return }
+    let model = match vs.solar.clone() { .Some(m) => m, .None => return }
+    match sky.gpu.solar_state_for(model.clone(), vs.body.clone(), old_jd) {
+        .Some(o) => {
+            match sky.gpu.solar_state_for(model, vs.body.clone(), new_jd) {
+                .Some(n) => {
+                    vs.tx += n.pos.x - o.pos.x
+                    vs.ty += n.pos.y - o.pos.y
+                    vs.tz += n.pos.z - o.pos.z
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+}
+
+/// Advance the solar JD by `dt_s` seconds at the current speed (dt clamped to
+/// 0..0.1), wrapping JD_2050 → JD_1950 with the 100-year span and clamping to
+/// [JD_1950, JD_2050]; follows a focused body. Bumps `rev` when jd changed.
+pub fn ViewState.solar_advance(mut vs: ViewState, dt_s: f64) -> bool {
+    let changed = solar_step(mut vs, dt_s)
+    if changed { vs.rev += 1u64 }
+    changed
+}
+
+priv fn solar_step(mut vs: ViewState, dt_s: f64) -> bool {
+    if !vs.is_solar() || !vs.playing || vs.solar is .None { return false }
+    let dt = if dt_s <= 0.0 || !std.f64.is_finite(dt_s) { 0.0 } else if dt_s > 0.1 { 0.1 } else { dt_s }
+    if dt == 0.0 { return false }
+    let ix = if vs.solar_speed_ix > 3u8 { 1u64 } else { vs.solar_speed_ix.to_u64() }
+    let step = dt * SOLAR_DAYS_PER_SEC * SOLAR_SPEEDS[ix]
+    let old = vs.solar_jd
+    let mut_nj = old + step
+    let span = JD_2050 - JD_1950
+    if mut_nj > JD_2050 {
+        mut_nj = JD_1950 + (mut_nj - JD_1950) % span
+    }
+    if mut_nj < JD_1950 { mut_nj = JD_1950 }
+    if mut_nj > JD_2050 { mut_nj = JD_2050 }
+    if mut_nj == old { return false }
+    vs.follow_solar_body(old, mut_nj)
+    vs.solar_jd = mut_nj
+    true
+}
+
+/// NOW: set the solar JD to the supplied instant (clamped to the 1950–2050
+/// window) and follow a focused body. Bumps `rev` when it changes.
+pub fn ViewState.solar_now(mut vs: ViewState, jd: f64) {
+    if !vs.is_solar() { return }
+    let mut_nj = if !std.f64.is_finite(jd) { return } else if jd < JD_1950 { JD_1950 } else if jd > JD_2050 { JD_2050 } else { jd }
+    let old = vs.solar_jd
+    if mut_nj == old { return }
+    vs.follow_solar_body(old, mut_nj)
+    vs.solar_jd = mut_nj
+    vs.rev += 1u64
+}
+
+/// Advance the active card's simulated clock by `dt_s` (clamped to 0..0.1):
+/// galaxy/Milky `spin_myr += dt * 10` while playing; solar JD steps by
+/// `dt * 6 * speed(ix)` with the 2050→1950 wrap and focused-body follow;
+/// `diff_mix` always eases toward `diff_on` by `1 - 0.0015^dt`. Returns true
+/// (and bumps `rev` once) when anything changed.
+pub fn ViewState.advance(mut vs: ViewState, dt_s: f64) -> bool {
+    if !vs.open { return false }
+    let dt = if dt_s <= 0.0 || !std.f64.is_finite(dt_s) { 0.0 } else if dt_s > 0.1 { 0.1 } else { dt_s }
+    let mut_changed = false
+    if dt > 0.0 {
+        if vs.is_solar() {
+            if solar_step(mut vs, dt) { mut_changed = true }
+        } else if vs.playing {
+            vs.spin_myr += dt * VIEW_MYR_PER_SEC
+            mut_changed = true
+        }
+        let target = if vs.diff_on { 1.0 } else { 0.0 }
+        let m0 = vs.diff_mix
+        let m1 = vs.diff_mix + (target - vs.diff_mix) * (1.0 - std.f64.pow(showcase.DIFF_PERSEC, dt))
+        if m1 != m0 {
+            vs.diff_mix = m1
+            mut_changed = true
+        }
+    }
+    if mut_changed { vs.rev += 1u64 }
+    mut_changed
 }
 
 /// Preset labels for the active view kind.

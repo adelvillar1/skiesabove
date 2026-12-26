@@ -1,41 +1,19 @@
-/// Pure camera pose, orbit, projection and label math for the Wave 5a views.
-/// Mirrors the web `poseFor` PA roll, the Milky Way VIEWS presets, OrbitControls
-/// yaw/pitch/dist and the label projection/declutter code. No GPU, no services.
+/// Astronomy pose presets for the Wave 5a view cards plus the HUD scale-bar /
+/// number formatting helpers. Orbit/wheel/camera/label projection math now
+/// lives in Plasma `showcase` (pose.blood, label.blood); `sky.gpu` keeps only
+/// the web `poseFor` galaxy/Milky Way presets (measured inclination/PA/views
+/// data) and the NICE scale-bar table. No GPU, no services.
 namespace sky.gpu
 
-pub const VIEW_FOV_DEG: f64 = 42.0
-pub const VIEW_NEAR: f32 = 0.05
-pub const VIEW_FAR: f32 = 2400.0
+pub const VIEW_FOV_DEG: f64 = showcase.DEFAULT_FOV_DEG
 pub const GAL_MIN_DIST: f64 = 0.8
 pub const GAL_MAX_DIST: f64 = 220.0
 pub const MW_MIN_DIST: f64 = 1.6
 pub const MW_MAX_DIST: f64 = 135.0
 
-pub struct Pose {
-    pub yaw_deg: f64
-    pub pitch_deg: f64
-    pub dist: f64
-    /// Head/galaxy root roll (radians, `poseFor` delta) applied as camera roll.
-    pub roll_rad: f64,
-    pub fov_deg: f64
-}
-
-/// Convert an eye position to spherical yaw/pitch degrees (web Orbit convention).
-pub fn pose_from_eye(eye: geom.Vec3, roll_rad: f64) -> Pose {
-    let len = geom.Vec3.length(eye)
-    let d = if len > 1.0e-9 { geom.Vec3.scale(eye, 1.0 / len) } else { geom.Vec3.new(0.0, 0.0, 1.0) }
-    Pose {
-        yaw_deg: std.f64.atan2(d.x, d.z) / DEG,
-        pitch_deg: std.f64.asin(clamp(d.y, -1.0, 1.0)) / DEG,
-        dist: if len > 1.0e-9 { len } else { 1.0 },
-        roll_rad: roll_rad,
-        fov_deg: VIEW_FOV_DEG
-    }
-}
-
 /// Web `poseFor(view)` for a Galaxy Atlas record. Preset 0 observed, 1 face,
 /// 2 edge, 3 close. Returns the orbit state plus the PA roll.
-pub fn pose_for_galaxy(rec: GalaxyRecord, preset: u8) -> Pose {
+pub fn pose_for_galaxy(rec: GalaxyRecord, preset: u8) -> showcase.Pose {
     let M = rec.model
     let mut_inc = M.inclination
     let mut_dist = M.views.dist
@@ -58,10 +36,10 @@ pub fn pose_for_galaxy(rec: GalaxyRecord, preset: u8) -> Pose {
     let x0 = geom.Vec3.new(1.0, 0.0, 0.0)
     let pa0 = std.f64.atan2(geom.Vec3.dot(x0, right), geom.Vec3.dot(x0, up))
     let delta = pa0 - M.pa * DEG
-    let p = pose_from_eye(pos, delta)
+    let p = showcase.pose_from_eye(pos, delta, VIEW_FOV_DEG)
     // normalize yaw to (-180, 180]
-    Pose {
-        yaw_deg: wrap_deg(p.yaw_deg),
+    showcase.Pose {
+        yaw_deg: showcase.wrap_deg(p.yaw_deg),
         pitch_deg: p.pitch_deg,
         dist: p.dist,
         roll_rad: delta,
@@ -70,164 +48,20 @@ pub fn pose_for_galaxy(rec: GalaxyRecord, preset: u8) -> Pose {
 }
 
 /// Milky Way presets in `view_buttons` order (oblique, face, edge, sun).
-pub fn pose_for_milky(model: MilkyModel, preset: u8) -> Pose {
+pub fn pose_for_milky(model: MilkyModel, preset: u8) -> showcase.Pose {
     let idx = if preset.to_u64() < model.views.len() { preset.to_u64() } else { 0u64 }
     let v = model.views[idx]
     let eye = geom.Vec3.new(v.p[0], v.p[1], v.p[2])
     let target = geom.Vec3.new(v.t[0], v.t[1], v.t[2])
     let off = geom.Vec3.sub(eye, target)
-    let p = pose_from_eye(off, 0.0)
-    Pose {
-        yaw_deg: wrap_deg(p.yaw_deg),
+    let p = showcase.pose_from_eye(off, 0.0, VIEW_FOV_DEG)
+    showcase.Pose {
+        yaw_deg: showcase.wrap_deg(p.yaw_deg),
         pitch_deg: p.pitch_deg,
         dist: p.dist,
         roll_rad: 0.0,
         fov_deg: VIEW_FOV_DEG
     }
-}
-
-pub fn wrap_deg(d: f64) -> f64 {
-    let x = d
-    while x > 180.0 { x -= 360.0 }
-    while x <= -180.0 { x += 360.0 }
-    x
-}
-
-/// Eye position for an orbit state around the origin (Y up, yaw 0 on +Z).
-pub fn orbit_eye(yaw_deg: f64, pitch_deg: f64, dist: f64) -> geom.Vec3 {
-    let yaw = yaw_deg * DEG
-    let pitch = pitch_deg * DEG
-    let cp = std.f64.cos(pitch)
-    geom.Vec3.new(cp * std.f64.sin(yaw) * dist, std.f64.sin(pitch) * dist, cp * std.f64.cos(yaw) * dist)
-}
-
-/// Apply an orbit drag delta (degrees) to a pose. Pitch is clamped to the web
-/// OrbitControls range: up to +90° (polar 0), down to -87.3° (polar 177.3°).
-pub fn orbit_apply(p: Pose, dyaw_deg: f64, dpitch_deg: f64) -> Pose {
-    Pose {
-        yaw_deg: wrap_deg(p.yaw_deg + dyaw_deg),
-        pitch_deg: clamp(p.pitch_deg + dpitch_deg, -87.3, 90.0),
-        dist: p.dist,
-        roll_rad: p.roll_rad,
-        fov_deg: p.fov_deg
-    }
-}
-
-/// Apply a wheel delta to a pose distance (positive wheel = zoom out),
-/// clamped to the view's min/max distance.
-pub fn wheel_apply(p: Pose, wheel_dy: f64, is_milky: bool) -> Pose {
-    let lo = if is_milky { MW_MIN_DIST } else { GAL_MIN_DIST }
-    let hi = if is_milky { MW_MAX_DIST } else { GAL_MAX_DIST }
-    let factor = std.f64.exp(clamp(wheel_dy, -2400.0, 2400.0) * 0.0012)
-    Pose {
-        yaw_deg: p.yaw_deg,
-        pitch_deg: p.pitch_deg,
-        dist: clamp(p.dist * factor, lo, hi),
-        roll_rad: p.roll_rad,
-        fov_deg: p.fov_deg
-    }
-}
-
-/// Build a gpu3d camera for a pose, applying roll as a camera roll about the
-/// view axis (equivalent to the web root roll about the eye direction).
-pub fn camera_for_pose(p: Pose, aspect: f32) -> gpu3d.Camera {
-    let eye = orbit_eye(p.yaw_deg, p.pitch_deg, p.dist)
-    let target = geom.Vec3.new(0.0, 0.0, 0.0)
-    let dir = geom.Vec3.normalize(geom.Vec3.sub(eye, target))
-    let mut_right = geom.Vec3.cross(geom.Vec3.new(0.0, 1.0, 0.0), dir)
-    if geom.Vec3.dot(mut_right, mut_right) < 1.0e-10 {
-        mut_right = geom.Vec3.new(1.0, 0.0, 0.0)
-    }
-    let right = geom.Vec3.normalize(mut_right)
-    let base_up = geom.Vec3.normalize(geom.Vec3.cross(dir, right))
-    let up = if std.f64.abs(p.roll_rad) > 1.0e-12 {
-        let m = geom.Mat3.rotation_about_axis(dir, -p.roll_rad)
-        geom.Mat3.mul_vec(m, base_up)
-    } else {
-        base_up
-    }
-    gpu3d.Camera.new(eye, target, up, (p.fov_deg * DEG).to_f32(), VIEW_NEAR, VIEW_FAR)
-}
-
-// ---------------------------------------------------------------- labels
-
-/// A projected on-screen label.
-pub struct ScreenLabel {
-    pub name: str
-    pub cls: str
-    pub x: f32
-    pub y: f32
-    pub pri: u32
-    /// True when the pill is laid out to the left of the anchor (right-side
-    /// chrome would collide); set by the view-card label pass.
-    pub left: bool
-    /// Pill top-left in viewport pixels (filled by `layout_labels`).
-    pub px: f32
-    pub py: f32
-    /// True for the selected comet (prominent pill/anchor in `draw_labels`).
-    pub hi: bool
-}
-
-/// Project labels into viewport pixels (top-left origin). Hidden when behind
-/// the camera or past the far plane (web `p.z > 1`), or outside the margins.
-pub fn project_labels(
-    labels: Vec<LabelWorld>, cam: gpu3d.Camera, w: f32, h: f32, declutter: bool
-) -> Vec<ScreenLabel> {
-    let aspect = w / h
-    let vp = gpu3d.Camera.view_projection(cam, aspect)
-    let out = Vec.with_capacity<ScreenLabel>(labels.len())
-    let placed_x = Vec.with_capacity<f32>(labels.len())
-    let placed_y = Vec.with_capacity<f32>(labels.len())
-    // priority order (Milky Way web `slice().sort(pri)`)
-    let n = labels.len()
-    let order = Vec.with_capacity<u64>(n)
-    let marks = Vec.with_capacity<u8>(n)
-    for _ in 0..n { marks.push(0u8) }
-    let step = 0u64
-    while step < n {
-        let best = 0u64
-        let mut_set = false
-        let i = 0u64
-        while i < n {
-            if marks[i] == 0u8 {
-                if !mut_set || labels[i].pri < labels[best].pri {
-                    best = i
-                    mut_set = true
-                }
-            }
-            i += 1u64
-        }
-        marks[best] = 1u8
-        order.push(best)
-        step += 1u64
-    }
-    for oi in order {
-        let d = labels[oi]
-        let p = geom.Vec3.new(d.x, d.y, d.z)
-        let clip = geom.Mat4.transform_homogeneous(vp, [p.x.to_f32(), p.y.to_f32(), p.z.to_f32(), 1.0])
-        if clip[3] <= 0.0 { continue }
-        let nz = clip[2] / clip[3]
-        if nz > 1.0 { continue }
-        let sx = (clip[0] / clip[3] * 0.5 + 0.5) * w
-        let sy = (0.5 - clip[1] / clip[3] * 0.5) * h
-        if sx < -60.0 || sx > w + 60.0 || sy < -40.0 || sy > h + 40.0 { continue }
-        let mut_clash = false
-        if declutter {
-            let k = 0u64
-            while k < placed_x.len() {
-                if std.f64.abs((placed_x[k] - sx).to_f64()) < 62.0 && std.f64.abs((placed_y[k] - sy).to_f64()) < 26.0 {
-                    mut_clash = true
-                    break
-                }
-                k += 1u64
-            }
-        }
-        if mut_clash { continue }
-        placed_x.push(sx)
-        placed_y.push(sy)
-        out.push(ScreenLabel { name: d.name, cls: d.cls, x: sx, y: sy, pri: d.pri, left: false, px: 0.0f32, py: 0.0f32, hi: false })
-    }
-    out
 }
 
 // ---------------------------------------------------------------- HUD math

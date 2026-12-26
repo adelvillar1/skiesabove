@@ -7,7 +7,7 @@ namespace sky.views
 pub struct ViewGpu {
     pub ctx: Option<gpu3d.GpuContext>
     pub target: Option<gpu3d.RenderTarget>
-    pub scene: Option<sky.gpu.SceneHandles>
+    pub scene: Option<sky.gpu.ViewScene>
     pub solar_scene: Option<sky.gpu.SolarHandles>
     pub bound: bool
     pub built_key: str
@@ -49,7 +49,7 @@ pub fn ViewGpu.slot() -> ui.ExternalSlot {
 /// reject collisions with chrome, other pills or anchors; priority order is
 /// preserved. Chrome rectangles and the slot rule come from the app layout
 /// constants (`label_chrome`, `label_rule`).
-pub fn layout_labels(projected: Vec<sky.gpu.ScreenLabel>, kind: u8) -> Vec<sky.gpu.ScreenLabel> {
+pub fn layout_labels(projected: Vec<showcase.ScreenLabel>, kind: u8) -> Vec<showcase.ScreenLabel> {
     let calls = Vec.with_capacity<viewcard.Callout>(projected.len())
     for l in projected {
         let c = viewcard.Callout.new(l.name.clone(), l.cls.clone(), l.x, l.y, l.pri)
@@ -58,9 +58,9 @@ pub fn layout_labels(projected: Vec<sky.gpu.ScreenLabel>, kind: u8) -> Vec<sky.g
     }
     let chrome = label_chrome(kind)
     let placed = viewcard.layout_callouts(calls.view_of(), chrome.view_of(), label_rule(kind))
-    let out = Vec.with_capacity<sky.gpu.ScreenLabel>(placed.len())
+    let out = Vec.with_capacity<showcase.ScreenLabel>(placed.len())
     for p in placed {
-        out.push(sky.gpu.ScreenLabel {
+        out.push(showcase.ScreenLabel {
             name: p.name.clone(),
             cls: p.cls.clone(),
             x: p.x,
@@ -215,17 +215,18 @@ pub fn pump(
                 }
             }
         } else {
-        let built: Option<sky.gpu.SceneHandles> = if vs.kind == VIEW_KIND_MILKY {
+        let built: Option<sky.gpu.ViewScene> = if vs.kind == VIEW_KIND_MILKY {
             match vs.active_milky.clone() {
                 .Some(m) => {
                     let pts = sky.gpu.build_milky_points(m.clone())
                     let baked = sky.gpu.bake_milky(m.clone(), BAKE_SIZE)
                     let labs = pts.labels.clone()
-                    let label_copy = Vec.with_capacity<sky.gpu.LabelWorld>(labs.len())
+                    let label_copy = Vec.with_capacity<showcase.WorldLabel>(labs.len())
                     for l in labs { label_copy.push(l.clone()) }
                     vs.world_labels = label_copy
+                    let spin = sky.gpu.spin_for_milky(m.clone())
                     try {
-                        .Some(sky.gpu.upload_scene(ctx, pts, baked, 22.0, 46.0f32)?)
+                        .Some(sky.gpu.upload_scene(ctx, pts, baked, 22.0, 46.0f32, spin, m.params.r0)?)
                     } catch { _ => .None }
                 }
                 .None => .None
@@ -235,12 +236,13 @@ pub fn pump(
                 .Some(rec) => {
                     let pts = sky.gpu.build_galaxy_points(rec.clone())
                     let baked = sky.gpu.bake_galaxy(rec.clone(), BAKE_SIZE)
-                    let labels = Vec.with_capacity<sky.gpu.LabelWorld>(pts.labels.len())
+                    let labels = Vec.with_capacity<showcase.WorldLabel>(pts.labels.len())
                     for l in pts.labels { labels.push(l.clone()) }
                     vs.world_labels = labels
                     let plane_half = 1.375 * rec.model.rmax
+                    let spin = sky.gpu.spin_for_galaxy(rec.clone())
                     try {
-                        .Some(sky.gpu.upload_scene(ctx, pts, baked, plane_half, 42.0f32)?)
+                        .Some(sky.gpu.upload_scene(ctx, pts, baked, plane_half, 42.0f32, spin, 0.0)?)
                     } catch { _ => .None }
                 }
                 .None => .None
@@ -287,8 +289,9 @@ pub fn pump(
         mut_cam_opt = .Some(sky.gpu.solar_camera(model, spose, VIEW_W.to_f32() / VIEW_H.to_f32()))
     } else {
         let sc = match gpu.scene { .Some(s) => s, .None => return false }
+        let clock = vs.clock()
         let drew = try {
-            sky.gpu.draw_scene(rt, sc, pose)?
+            sky.gpu.draw_scene(rt, sc, pose, clock)?;
             true
         } catch { _ => false }
         if !drew {
@@ -296,7 +299,7 @@ pub fn pump(
             gpu.image_ready = false
             return false
         }
-        mut_cam_opt = .Some(sky.gpu.camera_for_pose(pose, VIEW_W.to_f32() / VIEW_H.to_f32()))
+        mut_cam_opt = .Some(showcase.camera_for_pose(pose, VIEW_W.to_f32() / VIEW_H.to_f32()))
     }
     let tw1 = std.perf.now_ns()
     gpu.wall_ms = (tw1 - tw).to_f64() / 1_000_000.0
@@ -306,7 +309,7 @@ pub fn pump(
         gpu.bound = ok
     }
     // labels (chrome-cull + pill layout in priority order)
-    let labels = Vec.with_capacity<sky.gpu.ScreenLabel>(vs.world_labels.len())
+    let labels = Vec.with_capacity<showcase.ScreenLabel>(vs.world_labels.len())
     if vs.labels_on {
         let cam = match mut_cam_opt { .Some(c) => c, .None => return false }
         // Solar labels follow the active tab / selection every frame (the GPU
@@ -324,8 +327,21 @@ pub fn pump(
                 .None => ()
             }
         }
-        let projected: Vec<sky.gpu.ScreenLabel> = sky.gpu.project_labels(vs.world_labels.clone(), cam, VIEW_W.to_f32(), VIEW_H.to_f32(), vs.kind == VIEW_KIND_MILKY)
-        let mut_proj: Vec<sky.gpu.ScreenLabel> = Vec.with_capacity<sky.gpu.ScreenLabel>(projected.len())
+        // Galaxy/Milky labels co-rotate with the pattern/differential spin;
+        // at T = 0 the stored world anchors are used untouched so t = 0 is
+        // byte-identical to the static snapshots.
+        let mut_labs = vs.world_labels.clone()
+        if vs.kind != VIEW_KIND_SOLAR && vs.spin_myr != 0.0 {
+            match vs.spin_params() {
+                .Some(sp) => {
+                    mut_labs = showcase.spin_labels(vs.world_labels.clone(), sp, vs.clock(), showcase.LABEL_R_FLOOR)
+                }
+                .None => ()
+            }
+        }
+        let popts = if vs.kind == VIEW_KIND_MILKY { showcase.ProjectOptions.decluttered() } else { showcase.ProjectOptions.default() }
+        let projected: Vec<showcase.ScreenLabel> = showcase.project_labels(mut_labs, cam, VIEW_W.to_f32(), VIEW_H.to_f32(), popts)
+        let mut_proj: Vec<showcase.ScreenLabel> = Vec.with_capacity<showcase.ScreenLabel>(projected.len())
         if vs.kind == VIEW_KIND_SOLAR && vs.comet_des.len() > 0u64 {
             match vs.solar.clone() {
                 .Some(model) => {

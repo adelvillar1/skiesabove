@@ -1,0 +1,559 @@
+// Wave 7 views Stage B — animation clock + showcase render tests.
+// Pure: spin/omega math, ViewState advance/reset/rev discipline, solar speeds
+// ¼×/1×/8×/60×, 2050→1950 wrap, focus follow, NOW clamp, QA verb parsing and
+// phase12 script execution. GPU (headless Metal): showcase animation render at
+// T = 10 Myr (plaque/cloud co-rotation matches the CPU-rotated point), Milky
+// Way differential vs rigid, determinism; phase12 captures decode/hash.
+namespace sky.tests
+
+priv fn an_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn an_list3(a: [f32; 3]) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(3)
+    for x in a { v.push(x) }
+    v
+}
+
+priv fn an_list4(a: [f32; 4]) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(4)
+    for x in a { v.push(x) }
+    v
+}
+
+priv fn an_list1(a: [f32; 1]) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(1)
+    for x in a { v.push(x) }
+    v
+}
+
+priv fn an_bytes4(a: [u8; 4]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(4)
+    for x in a { v.push(x) }
+    v
+}
+
+priv fn an_sha(bytes: [u8]) -> str {
+    let d = std.crypto.sha256(bytes)
+    let out = std.bytes.Bytes.new()
+    let digits = "0123456789abcdef"
+    for x in d {
+        let hi = (x >> 4u8).to_u64()
+        let lo = (x & 15u8).to_u64()
+        out.push_byte(digits.byte(hi))
+        out.push_byte(digits.byte(lo))
+    }
+    out.to_str() ?? "".clone()
+}
+
+priv fn an_ck(img: png.Image) -> u64 {
+    std.hash.fnv1a(img.rgba.view_of())
+}
+
+/// Find the FNV checksum of a rendered 1098x828 scene and its bright-pixel
+/// centroid (for single-point rotation probes).
+priv fn an_stats(img: png.Image) -> (u64, f64, f64, u64) {
+    let ck = an_ck(img)
+    let mut_w = 0.0
+    let mut_sx = 0.0
+    let mut_sy = 0.0
+    let mut_n = 0u64
+    let y = 0u64
+    while y < img.h {
+        let x = 0u64
+        while x < img.w {
+            let o = (y * img.w + x) * 4u64
+            let l = img.rgba[o].to_u64() + img.rgba[o + 1u64].to_u64() + img.rgba[o + 2u64].to_u64()
+            if l > 30u64 {
+                let w = l.to_f64()
+                mut_w += w
+                mut_sx += w * x.to_f64()
+                mut_sy += w * y.to_f64()
+                mut_n += 1u64
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    if mut_w > 0.0 { (ck, mut_sx / mut_w, mut_sy / mut_w, mut_n) } else { (ck, 0.0, 0.0, 0u64) }
+}
+
+// ---------------------------------------------------------------- pure clock math
+
+test "views clock math: pattern rates and Milky Way differential omega(R)" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let cat = sky.gpu.parse_galaxies_json(std.sys.Fs.read_text("../data/gpu/galaxies.json")?)? 
+        let mw = sky.gpu.parse_milkyway_json(std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?)? 
+        // Galaxy m31 (omega_p 25) and m104 (omega_p 42): 10 Myr/s pattern rate.
+        let m31 = cat.find("m31".clone()) ?? cat.records[0].clone()
+        let m104 = cat.find("m104".clone()) ?? cat.records[3].clone()
+        let vs = sky.views.ViewState.closed()
+        sky.views.open_galaxy_loaded(mut vs, cat.clone(), "m31".clone())
+        let mut_vs = vs.clone()
+        let i = 0u64
+        while i < 10u64 {
+            assert mut_vs.advance(0.1)
+            i += 1u64
+        }
+        assert an_close(mut_vs.spin_myr, 10.0, 1.0e-9)
+        let theta31 = 10.0 * 25.0 * showcase.K_ROT
+        assert an_close(mut_vs.spin_theta(), theta31, 1.0e-12)
+        let deg_s31 = theta31 * 180.0 / 3.141592653589793
+        assert an_close(deg_s31, 14.649098427, 1.0e-6)
+        assert deg_s31 > 14.64 && deg_s31 < 14.66
+        // m104: omega_p 42 → 24.61°/s at 10 Myr/s.
+        let mut_v104 = vs.clone()
+        mut_v104.select_galaxy("m104".clone())
+        let j = 0u64
+        while j < 10u64 {
+            assert mut_v104.advance(0.1)
+            j += 1u64
+        }
+        let theta104 = mut_v104.spin_theta()
+        assert an_close(theta104, 10.0 * 42.0 * showcase.K_ROT, 1.0e-12)
+        assert an_close(theta104 * 180.0 / 3.141592653589793, 24.610485357, 1.0e-6)
+        // Spin profiles: galaxy rigid (v_flat 0), Milky Way 25/229/1.5/0.08.
+        let sp_g = sky.gpu.spin_for_galaxy(m31.clone())
+        assert sp_g.omega_p == 25.0 && sp_g.v_flat == 0.0 && sp_g.r_floor == showcase.POINT_R_FLOOR
+        let sp_m = sky.gpu.spin_for_milky(mw.clone())
+        assert sp_m.omega_p == 25.0 && sp_m.v_flat == 229.0 && sp_m.r_core == 1.5 && sp_m.r_floor == 0.08
+        // Milky ω(R) table at 10 Myr/s: 0.5 → 84.9°/s, 1 → 74.4, 2 → 53.7, 4 → 31.4,
+        // 8.178 → 16.1, 12 → 11.1, 16 → 8.35 (inner faster than the 14.65 pattern).
+        let rs: [f64; 7] = [0.5, 1.0, 2.0, 4.0, 8.178, 12.0, 16.0]
+        let degs: [f64; 7] = [84.8665, 74.4329, 53.6743, 31.4105, 16.1389, 11.0958, 8.3500]
+        let k = 0u64
+        while k < 7u64 {
+            let w = showcase.omega_of(sp_m, rs[k])
+            let dps = w * showcase.K_ROT * 10.0 * 180.0 / 3.141592653589793
+            assert an_close(dps, degs[k], 0.02)
+            k += 1u64
+        }
+        assert showcase.omega_of(sp_m, 0.0) == 0.0
+    }
+}
+
+test "views clock advance: dt clamp, rev discipline, resets and diff smoothing" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let cat = sky.gpu.parse_galaxies_json(std.sys.Fs.read_text("../data/gpu/galaxies.json")?)? 
+        let mw = sky.gpu.parse_milkyway_json(std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?)? 
+        // Closed view advances nothing.
+        let closed = sky.views.ViewState.closed()
+        assert !closed.advance(0.1)
+        assert closed.playing && !closed.diff_on && closed.diff_mix == 0.0 && closed.solar_speed_ix == 1u8
+        // Galaxy: open defaults, dt clamp 0..0.1, paused no-change.
+        let vs = sky.views.ViewState.closed()
+        sky.views.open_galaxy_loaded(mut vs, cat.clone(), "m31".clone())
+        assert vs.spin_myr == 0.0 && vs.playing && !vs.diff_on && vs.diff_mix == 0.0
+        let rev0 = vs.rev
+        assert !vs.advance(-1.0)
+        assert !vs.advance(0.0)
+        assert vs.spin_myr == 0.0 && vs.rev == rev0
+        // dt 100 clamps to 0.1 s → 1 Myr at 10 Myr/s.
+        assert vs.advance(100.0)
+        assert an_close(vs.spin_myr, 1.0, 1.0e-12)
+        assert vs.rev == rev0 + 1u64
+        // Preset/orbit/wheel do not touch the clock.
+        vs.select_preset(1u8)
+        vs.orbit(10.0, 2.0)
+        vs.wheel(50.0f32)
+        assert an_close(vs.spin_myr, 1.0, 1.0e-12) && vs.playing
+        // Pause: advance no change, rev unchanged.
+        vs.set_playing(false)
+        let rev1 = vs.rev
+        assert !vs.advance(0.1)
+        assert vs.rev == rev1 && an_close(vs.spin_myr, 1.0, 1.0e-12)
+        // Galaxy switch resets spin_myr.
+        vs.set_playing(true)
+        vs.select_galaxy("m51".clone())
+        assert vs.spin_myr == 0.0
+        // Close resets animation defaults.
+        vs.spin_myr = 42.0
+        vs.playing = false
+        vs.diff_on = true
+        vs.diff_mix = 0.5
+        vs.solar_speed_ix = 3u8
+        vs.close()
+        assert vs.spin_myr == 0.0 && vs.playing && !vs.diff_on && vs.diff_mix == 0.0 && vs.solar_speed_ix == 1u8
+
+        // Milky Way diff smoothing: 0.9613 after 0.5 s, 0.9985 after 1.0 s,
+        // easing even while paused; spin_myr unchanged while paused.
+        sky.views.open_milky_loaded(mut vs, mw.clone())
+        assert vs.spin_myr == 0.0 && vs.playing && !vs.diff_on && vs.diff_mix == 0.0
+        vs.set_playing(false)
+        vs.set_diff(true)
+        let k = 0u64
+        while k < 5u64 {
+            assert vs.advance(0.1)
+            k += 1u64
+        }
+        assert an_close(vs.diff_mix, 0.96127017, 1.0e-3)
+        assert vs.spin_myr == 0.0
+        let k2 = 0u64
+        while k2 < 5u64 {
+            assert vs.advance(0.1)
+            k2 += 1u64
+        }
+        assert an_close(vs.diff_mix, 0.9985, 1.0e-3)
+        // Turning diff off eases back toward 0; settled state no-change.
+        vs.set_diff(false)
+        let d0 = vs.diff_mix
+        assert vs.advance(0.1)
+        assert vs.diff_mix < d0
+        let k3 = 0u64
+        while k3 < 200u64 {
+            let _ = vs.advance(0.1)
+            k3 += 1u64
+        }
+        assert vs.diff_mix < 1.0e-9
+        // Settled state (mix exactly 0, paused): advance is a no-op.
+        vs.diff_mix = 0.0
+        let rev2 = vs.rev
+        assert !vs.advance(0.1)
+        assert vs.rev == rev2
+        // Reopen resets diff/spin.
+        vs.set_diff(true)
+        vs.diff_mix = 0.7
+        sky.views.open_milky_loaded(mut vs, mw)
+        assert vs.spin_myr == 0.0 && vs.playing && !vs.diff_on && vs.diff_mix == 0.0
+    }
+}
+
+test "views solar clock: speeds 1.5/6/48/360 d/s, wrap 2050→1950, NOW clamp, focus follow" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let model = sky.gpu.parse_solar_json(std.sys.Fs.read_text("../data/gpu/solar_system_model.json")?)? 
+        let comets = sky.gpu.parse_solar_comets_json(std.sys.Fs.read_text("../data/assets/comets.json")?)? 
+        let vs = sky.views.ViewState.closed()
+        sky.views.open_solar_loaded(mut vs, model.clone(), comets.clone(), 2460000.0)
+        assert vs.playing && vs.solar_speed_ix == 1u8 && vs.solar_jd == 2460000.0
+        // Each speed preset over 1.0 s (10 × 0.1 s ticks) advances days/s × 1.
+        let deltas: [f64; 4] = [1.5, 6.0, 48.0, 360.0]
+        let ix = 0u64
+        while ix < 4u64 {
+            let mut_t = vs.clone()
+            mut_t.solar_jd = 2460000.0
+            mut_t.set_solar_speed(ix.to_u8())
+            assert mut_t.solar_speed_ix == ix.to_u8()
+            let j = 0u64
+            while j < 10u64 {
+                assert mut_t.advance(0.1)
+                j += 1u64
+            }
+            assert an_close(mut_t.solar_jd - 2460000.0, deltas[ix], 1.0e-6)
+            ix += 1u64
+        }
+        // 60× tick step is 36 days; 0.5 d before the 2050 edge wraps to 1950+35.5.
+        let mut_w = vs.clone()
+        mut_w.set_solar_speed(3u8)
+        mut_w.solar_jd = sky.views.JD_2050 - 0.5
+        assert mut_w.advance(0.1)
+        assert an_close(mut_w.solar_jd, sky.views.JD_1950 + 35.5, 1.0e-9)
+        // Clamp at the window edges.
+        let mut_c = vs.clone()
+        mut_c.solar_jd = sky.views.JD_2050 - 0.25
+        mut_c.set_solar_speed(0u8)
+        assert mut_c.advance(0.1) // +0.15 d → below 2050
+        assert mut_c.solar_jd < sky.views.JD_2050
+        // solar_now clamps below/above the window.
+        let mut_n = vs.clone()
+        mut_n.solar_now(1000.0)
+        assert mut_n.solar_jd == sky.views.JD_1950
+        mut_n.solar_now(9.0e9)
+        assert mut_n.solar_jd == sky.views.JD_2050
+        mut_n.solar_now(2465000.25)
+        assert mut_n.solar_jd == 2465000.25
+        // Paused solar: no jd change.
+        let mut_p = vs.clone()
+        mut_p.set_playing(false)
+        assert !mut_p.advance(0.1)
+        assert mut_p.solar_jd == 2460000.0
+        // Focus follow: focusing Earth shifts tx,ty,tz by Earth's motion.
+        let mut_f = vs.clone()
+        mut_f.select_body("Earth".clone())
+        let old_jd = mut_f.solar_jd
+        let old_pos = match sky.gpu.solar_state_for(model.clone(), "Earth".clone(), old_jd) {
+            .Some(s) => s.pos,
+            .None => return
+        }
+        let tx0 = mut_f.tx
+        let ty0 = mut_f.ty
+        let tz0 = mut_f.tz
+        assert mut_f.advance(0.1)
+        let new_jd = mut_f.solar_jd
+        assert new_jd > old_jd
+        let new_pos = match sky.gpu.solar_state_for(model.clone(), "Earth".clone(), new_jd) {
+            .Some(s) => s.pos,
+            .None => return
+        }
+        assert an_close(mut_f.tx - tx0, new_pos.x - old_pos.x, 1.0e-12)
+        assert an_close(mut_f.ty - ty0, new_pos.y - old_pos.y, 1.0e-12)
+        assert an_close(mut_f.tz - tz0, new_pos.z - old_pos.z, 1.0e-12)
+        // Overview (no focus) leaves the target at origin.
+        let mut_o = vs.clone()
+        let j2 = 0u64
+        while j2 < 5u64 {
+            assert mut_o.advance(0.1)
+            j2 += 1u64
+        }
+        assert mut_o.tx == 0.0 && mut_o.ty == 0.0 && mut_o.tz == 0.0
+        // Solar body positions and labels move with jd (pure CPU check).
+        let jd_a = 2460000.0
+        let jd_b = 2460000.0 + 36.0
+        let p_a = match sky.gpu.solar_state_for(model.clone(), "Earth".clone(), jd_a) { .Some(s) => s.pos, .None => return }
+        let p_b = match sky.gpu.solar_state_for(model.clone(), "Earth".clone(), jd_b) { .Some(s) => s.pos, .None => return }
+        let dp = (p_a.x - p_b.x) * (p_a.x - p_b.x) + (p_a.y - p_b.y) * (p_a.y - p_b.y) + (p_a.z - p_b.z) * (p_a.z - p_b.z)
+        assert dp > 1.0e-6
+        let l_a = sky.gpu.solar_label_worlds(model.clone(), comets.clone(), jd_a, 0u8)
+        let l_b = sky.gpu.solar_label_worlds(model.clone(), comets.clone(), jd_b, 0u8)
+        assert l_a.len() == 10u64 && l_b.len() == 10u64
+        let mut_moved = false
+        let ei = 0u64
+        while ei < l_a.len() {
+            if l_a[ei].x != l_b[ei].x || l_a[ei].z != l_b[ei].z { mut_moved = true }
+            ei += 1u64
+        }
+        assert mut_moved
+    }
+}
+
+test "views spin labels co-rotate with pattern and differential spin" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let mw = sky.gpu.parse_milkyway_json(std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?)? 
+        let sp = sky.gpu.spin_for_milky(mw.clone())
+        let clock = showcase.Clock { time_myr: 10.0, playing: false, rate_myr_per_sec: 10.0, diff_on: true, diff_mix: 1.0 }
+        // Two labels at different radii: differential inner angle > outer angle.
+        let labels = Vec.with_capacity<showcase.WorldLabel>(2)
+        labels.push(showcase.WorldLabel { name: "inner".clone(), cls: "".clone(), x: 1.0, y: 0.0, z: 0.0, pri: 0u32 })
+        labels.push(showcase.WorldLabel { name: "outer".clone(), cls: "".clone(), x: 16.0, y: 0.0, z: 0.0, pri: 1u32 })
+        let out = showcase.spin_labels(labels.clone(), sp, clock, showcase.LABEL_R_FLOOR)
+        assert out.len() == 2u64
+        let a_in = std.f64.atan2(out[0u64].z, out[0u64].x)
+        let a_out = std.f64.atan2(out[1u64].z, out[1u64].x)
+        let th_in = showcase.spin_theta_at(clock, sp, 1.0)
+        let th_out = showcase.spin_theta_at(clock, sp, 16.0)
+        assert a_in > a_out && a_in > 0.0 && a_out > 0.0
+        assert th_in > th_out
+        assert an_close(std.f64.sqrt(out[0u64].x * out[0u64].x + out[0u64].z * out[0u64].z), 1.0, 1.0e-12)
+        assert an_close(std.f64.sqrt(out[1u64].x * out[1u64].x + out[1u64].z * out[1u64].z), 16.0, 1.0e-12)
+        // Rigid clock (diff 0) rotates both by the same pattern angle.
+        let rigid = showcase.Clock { time_myr: 10.0, playing: false, rate_myr_per_sec: 10.0, diff_on: false, diff_mix: 0.0 }
+        let out_r = showcase.spin_labels(labels.clone(), sp, rigid, showcase.LABEL_R_FLOOR)
+        let r_in = std.f64.atan2(out_r[0u64].z, out_r[0u64].x)
+        let r_out = std.f64.atan2(out_r[1u64].z, out_r[1u64].x)
+        let pattern = 10.0 * 25.0 * showcase.K_ROT
+        assert an_close(r_in, pattern, 1.0e-12) && an_close(r_out, pattern, 1.0e-12)
+    }
+}
+
+// ---------------------------------------------------------------- GPU render at T
+
+test "views render at T: single point follows showcase rigid rotation (CPU-projected reference)" {
+    provide { std.sys.Host, gpu3d.GpuMetal, imaging.ImageIO } {
+        let ctx = gpu3d.GpuContext.new()?
+        let rt = ctx.target(1098u64, 828u64)?
+        let pose = showcase.Pose.new(0.0, 0.0, 20.0)
+        let cam = showcase.camera_for_pose(pose, 1098.0f32 / 828.0f32)
+        let aspect = 1098.0f32 / 828.0f32
+        let pos: [f32; 3] = [5.0f32, 0.0f32, 0.0f32]
+        let col: [f32; 4] = [1.0f32, 1.0f32, 1.0f32, 1.0f32]
+        let sizes: [f32; 1] = [9.0f32]
+        let als: [f32; 1] = [1.0f32]
+        let pb = showcase.PointBundle.new(an_list3(pos), an_list4(col), an_list1(sizes), an_list1(als))
+        let cloud = showcase.PlaqueCloud.new(pb, .Additive)
+        let clouds: [showcase.PlaqueCloud] = [cloud]
+        let em: [u8; 4] = [0u8, 0u8, 0u8, 255u8]
+        let ve: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+        let pl = showcase.PlaqueBaked.new(an_bytes4(em), an_bytes4(ve), 1u32)
+        let spin = showcase.SpinParams.rigid(25.0)
+        let sc0 = showcase.PlaqueScene.upload(ctx, clouds, pl, 10.0, 1.0f32, .Some(spin))?
+        let mut_sc = sc0
+        mut_sc.bg = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        // T = 0: point at (5,0,0).
+        let still = showcase.Clock.still()
+        showcase.PlaqueScene.draw(rt, mut_sc, pose, still)?
+        let (ck0, cx0, cy0, n0) = an_stats(rt.readback_rgba8()?)
+        assert n0 > 0u64 && n0 < 200u64
+        let exp0 = gpu3d.Camera.project(cam, aspect, 1098.0f32, 828.0f32, geom.Vec3.new(5.0, 0.0, 0.0))
+        match exp0 {
+            .Some((ex, ey)) => {
+                assert an_close(cx0, ex.to_f64(), 1.5)
+                assert an_close(cy0, ey.to_f64(), 1.5)
+            }
+            .None => assert false
+        }
+        // T = 10 Myr rigid 25 km/s/kpc: alpha = 0.255675 rad; point maps to
+        // (5 cos α, 0, 5 sin α). Rendered centroid must match its projection.
+        let theta = 10.0 * 25.0 * showcase.K_ROT
+        let clock = showcase.Clock { time_myr: 10.0, playing: false, rate_myr_per_sec: 10.0, diff_on: false, diff_mix: 0.0 }
+        showcase.PlaqueScene.draw(rt, mut_sc, pose, clock)?
+        let (ck1, cx1, cy1, _) = an_stats(rt.readback_rgba8()?)
+        assert ck1 != ck0
+        let exp1 = gpu3d.Camera.project(cam, aspect, 1098.0f32, 828.0f32, geom.Vec3.new(5.0 * std.f64.cos(theta), 0.0, 5.0 * std.f64.sin(theta)))
+        match exp1 {
+            .Some((ex, ey)) => {
+                assert an_close(cx1, ex.to_f64(), 1.5)
+                assert an_close(cy1, ey.to_f64(), 1.5)
+            }
+            .None => assert false
+        }
+        // Determinism: second T draw matches.
+        showcase.PlaqueScene.draw(rt, mut_sc, pose, clock)?
+        let (ck2, cx2, cy2, _) = an_stats(rt.readback_rgba8()?)
+        assert ck2 == ck1 && cx2 == cx1 && cy2 == cy1
+        // Wrong-sign reference is a different pixel position (center not at -theta).
+        let exp_bad = gpu3d.Camera.project(cam, aspect, 1098.0f32, 828.0f32, geom.Vec3.new(5.0 * std.f64.cos(-theta), 0.0, 5.0 * std.f64.sin(-theta)))
+        match exp_bad {
+            .Some((bx, _)) => assert !an_close(cx1, bx.to_f64(), 1.0),
+            .None => ()
+        }
+        showcase.PlaqueScene.free(ctx, mut_sc)
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+test "views render at T: galaxy T=10 differs from t0; milky differential differs from rigid; deterministic" {
+    provide { std.sys.Host, gpu3d.GpuMetal, imaging.ImageIO } {
+        let cat = sky.gpu.parse_galaxies_json(std.sys.Fs.read_text("../data/gpu/galaxies.json")?)? 
+        let mw = sky.gpu.parse_milkyway_json(std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?)? 
+        let ctx = gpu3d.GpuContext.new()?
+        let rt = ctx.target(1098u64, 828u64)?
+        // Galaxy m31 at T = 0 vs T = 10 Myr (ViewState clock).
+        let vs = sky.views.ViewState.closed()
+        sky.views.open_galaxy_loaded(mut vs, cat.clone(), "m31".clone())
+        let m31 = match vs.active_gal.clone() { .Some(r) => r, .None => return }
+        let pts = sky.gpu.build_galaxy_points(m31.clone())
+        let baked = sky.gpu.bake_galaxy(m31.clone(), 256u32)
+        let sc = sky.gpu.upload_scene(ctx, pts, baked, 1.375 * m31.model.rmax, 42.0f32, sky.gpu.spin_for_galaxy(m31.clone()), 0.0)?
+        let still = showcase.Clock.still()
+        sky.gpu.draw_scene(rt, sc, vs.pose(), still)?
+        let ck0 = an_ck(rt.readback_rgba8()?)
+        let mut_vs = vs.clone()
+        let i = 0u64
+        while i < 10u64 {
+            assert mut_vs.advance(0.1)
+            i += 1u64
+        }
+        assert an_close(mut_vs.spin_myr, 10.0, 1.0e-9)
+        sky.gpu.draw_scene(rt, sc, mut_vs.pose(), mut_vs.clock())?
+        let ck_t = an_ck(rt.readback_rgba8()?)
+        assert ck_t != ck0
+        sky.gpu.draw_scene(rt, sc, mut_vs.pose(), mut_vs.clock())?
+        let ck_t2 = an_ck(rt.readback_rgba8()?)
+        assert ck_t2 == ck_t
+        // Same T with paused clock == still time=0 (clock playing flag doesn't
+        // change the render; time does).
+        let paused0 = showcase.Clock { time_myr: 0.0, playing: false, rate_myr_per_sec: 10.0, diff_on: false, diff_mix: 0.0 }
+        sky.gpu.draw_scene(rt, sc, vs.pose(), paused0)?
+        assert an_ck(rt.readback_rgba8()?) == ck0
+        sky.gpu.free_scene(ctx, sc)
+
+        // Milky Way: T = 10 rigid vs differential (diff_mix 1) differ; both
+        // deterministic, and differential inner/outer angles match ω(R).
+        let mpts = sky.gpu.build_milky_points(mw.clone())
+        let mbake = sky.gpu.bake_milky(mw.clone(), 256u32)
+        let msc = sky.gpu.upload_scene(ctx, mpts, mbake, 22.0, 46.0f32, sky.gpu.spin_for_milky(mw.clone()), mw.params.r0)?
+        let pose = sky.gpu.pose_for_milky(mw.clone(), 0u8)
+        let rigid = showcase.Clock { time_myr: 10.0, playing: false, rate_myr_per_sec: 10.0, diff_on: false, diff_mix: 0.0 }
+        let diff = showcase.Clock { time_myr: 10.0, playing: false, rate_myr_per_sec: 10.0, diff_on: true, diff_mix: 1.0 }
+        sky.gpu.draw_scene(rt, msc, pose, rigid)?
+        let ck_r = an_ck(rt.readback_rgba8()?)
+        sky.gpu.draw_scene(rt, msc, pose, diff)?
+        let ck_d = an_ck(rt.readback_rgba8()?)
+        assert ck_d != ck_r
+        sky.gpu.draw_scene(rt, msc, pose, diff)?
+        assert an_ck(rt.readback_rgba8()?) == ck_d
+        let sp = sky.gpu.spin_for_milky(mw.clone())
+        let inner = showcase.spin_theta_at(diff, sp, 0.5)
+        let outer = showcase.spin_theta_at(diff, sp, 8.178)
+        assert inner > outer && outer > 0.0
+        assert an_close(inner, 10.0 * showcase.K_ROT * 144.83232, 1.0e-6)
+        assert an_close(outer, 10.0 * showcase.K_ROT * 27.54249, 1.0e-6)
+        // The Sun marker model follows ω(R0), the pattern rotates at ω_p.
+        let pm = showcase.plaque_model(diff, sp)
+        let sm = showcase.spin_model_at(diff, sp, mw.params.r0)
+        assert pm.m[0u64] != sm.m[0u64]
+        sky.gpu.free_scene(ctx, msc)
+        rt.release()?
+        ctx.drop()
+    }
+}
+
+// ---------------------------------------------------------------- QA verbs
+
+test "views animation QA verbs parse and execute (phase12 script)" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let text = std.sys.Fs.read_text("fixtures/phase12/qa_anim.script")?
+        let script = sky.app.parse_script(text)
+        assert script.errors.len() == 0u64
+        let mut_expects = 0u64
+        let mut_captures = 0u64
+        for st in script.steps {
+            match st.kind {
+                .Expect(_) => { mut_expects += 1u64 }
+                .Capture(p) => { let _ = p; mut_captures += 1u64 }
+                .Action(_) => ()
+            }
+        }
+        assert mut_expects == 27u64 && mut_captures == 3u64
+        assert text.contains("galaxy_m31_t10.png") && text.contains("milky_diff_t10.png") && text.contains("solar_1x.png")
+
+        // Malformed animation verbs / expects are reported.
+        let bad = sky.app.parse_script("msg view_play maybe\nmsg view_time x\nmsg view_diff maybe\nmsg view_speed 9\nmsg view_now extra\nexpect view_playing maybe\nexpect spin_myr x\nexpect solar_jd 1 nope\nexpect diff_mix x\n")
+        assert bad.errors.len() == 9u64
+
+        // Execute all non-capture steps through qa_apply -> on_msg -> ViewState.
+        let assets = sky.data.load_assets("../data/assets")?
+        let app0 = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
+        app0.hud_on = true
+        app0.cfg = sky.app.DataConfig { store_dir: "".clone(), fixtures_dir: .None, allow_network: false }
+        app0.gpu_dir = "../data/gpu".clone()
+        app0.assets_dir = "../data/assets".clone()
+        let qs = sky.app.qa_new(app0)
+        let mut_n = 0u64
+        for st in script.steps {
+            match st.kind {
+                .Capture(_) => ()
+                _ => {
+                    match sky.app.qa_apply(mut qs, st) {
+                        .Done => { mut_n += 1u64 }
+                        .Capture { path: _ } => ()
+                    }
+                }
+            }
+        }
+        assert qs.failed == 0u64
+        assert qs.passed == mut_expects
+    }
+}
+
+test "views animation phase12 captures decode 1280x880 and NOTES shas match" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("fixtures/phase12/NOTES.md")?
+        assert notes.contains("SKY_QA_SCRIPT=tests/fixtures/phase12/qa_anim.script")
+        assert notes.contains("qa script: 30/30 passed")
+        assert notes.contains("v0.9.0") && notes.contains("v0.1.0")
+        let files: [str; 3] = [
+            "fixtures/phase12/galaxy_m31_t10.png",
+            "fixtures/phase12/milky_diff_t10.png",
+            "fixtures/phase12/solar_1x.png"
+        ]
+        let shas: [str; 3] = [
+            "95484bd6777791fd33496b2230d1090d01d97cc5500c18e748d990e02dc4bd0d",
+            "f8dc1a800e84dd9da35490813c87c0c0e83da8bf4778dea00a14ff50fec639ca",
+            "110ef85d8e7900a1d4bb5cb9074f084a0089031e2063d7e04b167d42165f26eb"
+        ]
+        let sizes: [u64; 3] = [531814, 824700, 411749]
+        let i = 0u64
+        while i < 3u64 {
+            let bytes = std.sys.Fs.read(files[i].clone())?
+            assert bytes.len() == sizes[i]
+            let sha = an_sha(bytes.view_of())
+            assert sha == shas[i]
+            assert notes.contains(shas[i])
+            let img = png.decode(bytes)?
+            assert img.w == 1280u64 && img.h == 880u64 && img.rgba.len() == 1280u64 * 880u64 * 4u64
+            i += 1u64
+        }
+    }
+}

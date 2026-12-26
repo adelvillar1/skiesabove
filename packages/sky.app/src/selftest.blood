@@ -2255,6 +2255,160 @@ priv fn st_solar_views(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: 
         "labels=${labels_ok} pill=${pb.x},${pb.y}/${pl.x + pl.w} dust=${sky.gpu.DUST_GAIN}/${sky.gpu.DUST_MAX_ALPHA}")
 }
 
+// ---------------------------------------------------------------- Wave 7 views Stage B
+
+/// Wave 7 views Stage B animation checks: clock fields/resets, apply_tick
+/// wiring (advances only an open view), PAUSE/DIFFERENTIAL/speed/NOW message
+/// handlers, solar follow and the t=0 still state.
+priv fn st_view_animation(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataConfig) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
+} {
+    let gdir = match resolve_first([
+        "data/gpu".clone(),
+        "../data/gpu".clone(),
+        "../../data/gpu".clone()
+    ]) {
+        .Some(d) => d,
+        .None => "data/gpu".clone()
+    }
+    let adir = match resolve_first([
+        "data/assets".clone(),
+        "../data/assets".clone(),
+        "../../data/assets".clone()
+    ]) {
+        .Some(d) => d,
+        .None => "data/assets".clone()
+    }
+    let gt = try { std.sys.Fs.read_text(std.path.join(gdir.clone(), "galaxies.json".clone()))? } catch { _ => "".clone() }
+    let mt = try { std.sys.Fs.read_text(std.path.join(gdir.clone(), "milkyway_model.json".clone()))? } catch { _ => "".clone() }
+    let cat_opt: Option<sky.gpu.GalaxyCatalog> = try { .Some(sky.gpu.parse_galaxies_json(gt)?) } catch { _ => .None }
+    let milky_opt: Option<sky.gpu.MilkyModel> = try { .Some(sky.gpu.parse_milkyway_json(mt)?) } catch { _ => .None }
+    let mut_tick_ok = false
+    let mut_tick_detail = "gpu model JSON parse failed".clone()
+    let mut_state_ok = false
+    let mut_state_detail = "gpu model JSON parse failed".clone()
+    match cat_opt {
+        .Some(cat) => {
+            match milky_opt {
+                .Some(milky) => {
+                    // 1. apply_tick advances an open view's clock (0.05 s → +0.5 Myr),
+                    // paused no-op, Notify/close resets; PAUSE/DIFF/speed/NOW handlers.
+                    let app = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+                    app.gpu_dir = gdir.clone()
+                    app.assets_dir = adir.clone()
+                    st_send(mut app, sky.hud.Msg.OpenGalaxyAtlas)
+                    let a0 = app.views.open && app.views.spin_myr == 0.0 && app.views.playing
+                        && !app.views.diff_on && app.views.diff_mix == 0.0 && app.views.solar_speed_ix == 1u8
+                    apply_tick(mut app, 1_000_000_000u64) // seed prev stamp
+                    apply_tick(mut app, 1_050_000_000u64) // dt 0.05 s
+                    let a1 = near(app.views.spin_myr, 0.5, 1.0e-9)
+                    st_send(mut app, sky.hud.Msg.ViewSetPlaying(false))
+                    apply_tick(mut app, 1_100_000_000u64) // paused: no change
+                    let a2 = !app.views.playing && near(app.views.spin_myr, 0.5, 1.0e-9)
+                    st_send(mut app, sky.hud.Msg.ViewSetPlaying(true))
+                    apply_tick(mut app, 1_150_000_000u64)
+                    let a3 = app.views.playing && near(app.views.spin_myr, 1.0, 1.0e-9)
+                    st_send(mut app, sky.hud.Msg.ViewGalaxy("m51".clone()))
+                    let a4 = near(app.views.spin_myr, 0.0, 1.0e-9)
+                    st_send(mut app, sky.hud.Msg.CloseView)
+                    let a5 = !app.views.open && app.views.spin_myr == 0.0 && app.views.playing
+                        && !app.views.diff_on && app.views.diff_mix == 0.0 && app.views.solar_speed_ix == 1u8
+
+                    st_send(mut app, sky.hud.Msg.OpenMilkyWay)
+                    st_send(mut app, sky.hud.Msg.ViewSetPlaying(false))
+                    st_send(mut app, sky.hud.Msg.ViewSetDiff(true))
+                    let b0 = app.views.open && app.views.is_milky() && !app.views.playing && app.views.diff_on
+                    let k = 0u64
+                    while k < 5u64 {
+                        let _ = app.views.advance(0.1)
+                        k += 1u64
+                    }
+                    let b1 = near(app.views.diff_mix, 0.96127017, 1.0e-3) && app.views.spin_myr == 0.0
+                    st_send(mut app, sky.hud.Msg.CloseView)
+                    let b2 = app.views.diff_mix == 0.0 && !app.views.diff_on
+
+                    st_send(mut app, sky.hud.Msg.OpenSolarSystem)
+                    let s0 = app.views.open && app.views.is_solar() && app.views.playing && app.views.solar_speed_ix == 1u8
+                    let jd0 = app.views.solar_jd
+                    st_send(mut app, sky.hud.Msg.ViewSetSolarSpeed(3u8))
+                    let s1 = app.views.solar_speed_ix == 3u8
+                    apply_tick(mut app, 1_200_000_000u64) // dt 0.05 s at 60× → +18 d
+                    let s2 = near(app.views.solar_jd - jd0, 18.0, 1.0e-6)
+                    st_send(mut app, sky.hud.Msg.ViewSetPlaying(false))
+                    let jd1 = app.views.solar_jd
+                    apply_tick(mut app, 1_250_000_000u64) // paused: no change
+                    let s3 = near(app.views.solar_jd, jd1, 1.0e-12)
+                    st_send(mut app, sky.hud.Msg.ViewSolarNow)
+                    let now_jd = sky.model.jd_from_unix_ms(now_unix_ms())
+                    let s4 = near(app.views.solar_jd, now_jd, 1.0e-6)
+                        && app.views.solar_jd >= sky.views.JD_1950 && app.views.solar_jd <= sky.views.JD_2050
+                    st_send(mut app, sky.hud.Msg.CloseView)
+                    let s5 = !app.views.open && app.views.solar_speed_ix == 1u8 && app.views.playing
+                    mut_tick_ok = a0 && a1 && a2 && a3 && a4 && a5 && b0 && b1 && b2 && s0 && s1 && s2 && s3 && s4 && s5
+                    mut_tick_detail = "galaxy=${a0}${a1}${a2}${a3}${a4}${a5} milky=${b0}${b1}${b2} solar=${s0}${s1}${s2}${s3}${s4}${s5} jd=${app.views.solar_jd}"
+
+                    // 2. Resets, preset/orbit/wheel independence, solar focus follow.
+                    let vs = sky.views.ViewState.closed()
+                    sky.views.open_galaxy_loaded(mut vs, cat.clone(), "m31".clone())
+                    let i = 0u64
+                    while i < 10u64 {
+                        let _ = vs.advance(0.1)
+                        i += 1u64
+                    }
+                    let r0 = near(vs.spin_myr, 10.0, 1.0e-9) && vs.spin_theta() > 0.25
+                    vs.select_preset(2u8)
+                    vs.orbit(10.0, 2.0)
+                    vs.wheel(40.0f32)
+                    let r1 = near(vs.spin_myr, 10.0, 1.0e-9) && vs.playing
+                    vs.select_galaxy("m33".clone())
+                    let r2 = vs.spin_myr == 0.0
+                    sky.views.open_milky_loaded(mut vs, milky.clone())
+                    let r3 = vs.spin_myr == 0.0 && vs.playing && !vs.diff_on && vs.diff_mix == 0.0
+                    let mut_m = vs.clone()
+                    let mm = 0u64
+                    while mm < 10u64 {
+                        let _ = mut_m.advance(0.1)
+                        mm += 1u64
+                    }
+                    let r4 = near(mut_m.spin_myr, 10.0, 1.0e-9)
+                    let sm_t = try { std.sys.Fs.read_text(std.path.join(gdir.clone(), "solar_system_model.json".clone()))? } catch { _ => "".clone() }
+                    let sc_t = try { std.sys.Fs.read_text(std.path.join(adir.clone(), "comets.json".clone()))? } catch { _ => "".clone() }
+                    let sm_opt: Option<sky.gpu.SolarModel> = try { .Some(sky.gpu.parse_solar_json(sm_t)?) } catch { _ => .None }
+                    let sc_opt: Option<sky.gpu.SolarComets> = try { .Some(sky.gpu.parse_solar_comets_json(sc_t)?) } catch { _ => .None }
+                    let r5 = match sm_opt {
+                        .Some(sm) => {
+                            match sc_opt {
+                                .Some(scc) => {
+                                    sky.views.open_solar_loaded(mut vs, sm, scc, 2460000.0)
+                                    vs.playing && vs.solar_speed_ix == 1u8 && vs.solar_jd == 2460000.0
+                                }
+                                .None => false
+                            }
+                        }
+                        .None => false
+                    }
+                    let f = vs.clone()
+                    sky.views.ViewState.select_body(mut f, "Earth".clone())
+                    let tx0 = f.tx
+                    let mut_f = f.clone()
+                    let ff = 0u64
+                    while ff < 5u64 {
+                        let _ = mut_f.advance(0.1)
+                        ff += 1u64
+                    }
+                    let r6 = f.body == "Earth" && mut_f.tx != tx0 && near(mut_f.solar_jd, 2460003.0, 1.0e-6)
+                    mut_state_ok = r0 && r1 && r2 && r3 && r4 && r5 && r6
+                    mut_state_detail = "gal=${r0}${r1}${r2} milky=${r3}${r4} solar=${r5} follow=${r6} jd=${mut_f.solar_jd}"
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    add_check(mut out, "view animation tick and controls", mut_tick_ok, mut_tick_detail)
+    add_check(mut out, "view animation resets and solar follow", mut_state_ok, mut_state_detail)
+}
+
 // ---------------------------------------------------------------- entry point
 
 /// Run every selftest check. Pure with respect to the UI (no window); needs
@@ -2359,6 +2513,7 @@ pub fn run_selftest(
     st_dome_gradient(mut out, assets.clone())
     st_views(mut out, assets.clone(), cfg.clone())
     st_solar_views(mut out, assets.clone(), cfg.clone())
+    st_view_animation(mut out, assets.clone(), cfg.clone())
 
     // Fixture-seeding summary as a check: proves the fixture cache was
     // populated (OSM body + 9 tiles) when run with fixtures.

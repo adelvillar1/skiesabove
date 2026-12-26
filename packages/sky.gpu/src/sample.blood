@@ -17,24 +17,19 @@ pub struct CloudData {
     pub count: u64
 }
 
-pub struct LabelWorld {
-    pub name: str
-    pub cls: str
-    pub x: f64
-    pub y: f64
-    pub z: f64
-    pub pri: u32
-}
-
 /// Complete sampled view scene: stars (additive), dust (dark over blend),
-/// extras (Sun/orbit ring points for the Milky Way) and labels.
+/// extras (static Sun orbit ring/spoke guide points), sun_marker (the Milky
+/// Way Sun core + glow points that orbit with the measured rotation curve)
+/// and labels (showcase.WorldLabel). `total` counts sampled stars + dust
+/// only; extras/marker are guide overlays.
 pub struct PointSet {
     pub stars: CloudData,
     pub dust: CloudData,
     pub extras: CloudData,
+    pub sun_marker: CloudData,
     pub total: u64,
     pub checksum: u64,
-    pub labels: Vec<LabelWorld>
+    pub labels: Vec<showcase.WorldLabel>
 }
 
 /// Default star alpha gain: matches the web soft Gaussian sprite profile's
@@ -569,9 +564,10 @@ pub fn build_galaxy_points(rec: GalaxyRecord) -> PointSet {
     let sc = sink_to_cloud(move stars)
     let dc = sink_to_cloud(move dust)
     let ec = sink_to_cloud(Sink.new())
-    let labels = Vec.with_capacity<LabelWorld>(4)
+    let mc = sink_to_cloud(Sink.new())
+    let labels = Vec.with_capacity<showcase.WorldLabel>(4)
     for d in M.labels {
-        labels.push(LabelWorld {
+        labels.push(showcase.WorldLabel {
             name: d.name.clone(),
             cls: d.cls.clone(),
             x: d.p[0],
@@ -584,7 +580,8 @@ pub fn build_galaxy_points(rec: GalaxyRecord) -> PointSet {
     let h1 = cloud_hash(h0, sc)
     let h2 = cloud_hash(h1, dc)
     let h3 = cloud_hash(h2, ec)
-    PointSet { stars: sc, dust: dc, extras: ec, total: total, checksum: h3, labels: labels }
+    let h4 = cloud_hash(h3, mc)
+    PointSet { stars: sc, dust: dc, extras: ec, sun_marker: mc, total: total, checksum: h4, labels: labels }
 }
 
 // ================================================================ Milky Way
@@ -892,9 +889,11 @@ pub fn build_milky_points(model: MilkyModel) -> PointSet {
     append_sink(mut stars, m_glob(model, mut rng))
     append_sink(mut stars, m_hii(model, mut rng))
     append_sink(mut dust, m_dust(model, mut rng))
-    // extras: Sun orbit ring + spoke + Sun core/glow (web buildScene lines).
+    // extras: static Sun orbit ring + spoke; sun_marker: Sun core + glow points
+    // (the marker co-rotates at omega(R0) when DIFFERENTIAL is on).
     let P = model.params
     let extras = Sink.new()
+    let sun = Sink.new()
     let ring_n = 256u64
     let ri = 0u64
     while ri <= ring_n {
@@ -909,20 +908,21 @@ pub fn build_milky_points(model: MilkyModel) -> PointSet {
         si += 1u64
     }
     let sw = mw_sun_world(model)
-    put_star_xyz(mut extras, sw[0], sw[1], sw[2], [1.0, 0.98, 0.95], 3.0, 1.0)
+    put_star_xyz(mut sun, sw[0], sw[1], sw[2], [1.0, 0.98, 0.95], 3.0, 1.0)
     // soft halo points around the Sun approximating its radial glow sprite
     let offs: [f64; 4] = [0.16, -0.16, 0.10, -0.10]
     let gi = 0u64
     while gi < 4u64 {
         let o = offs[gi]
-        put_star_xyz(mut extras, sw[0] + o * 0.5, sw[1], sw[2] + o, [0.75, 0.87, 1.0], 6.0, 0.10)
+        put_star_xyz(mut sun, sw[0] + o * 0.5, sw[1], sw[2] + o, [0.75, 0.87, 1.0], 6.0, 0.10)
         gi += 1u64
     }
     let total = stars.n + dust.n
     let sc = sink_to_cloud(move stars)
     let dc = sink_to_cloud(move dust)
     let ec = sink_to_cloud(move extras)
-    let labels = Vec.with_capacity<LabelWorld>(8)
+    let mc = sink_to_cloud(move sun)
+    let labels = Vec.with_capacity<showcase.WorldLabel>(8)
     for d in model.labels {
         // Presentation anchor: the web Central bar label sits at r=3.1 kpc
         // (62% of the 5 kpc half-length, near the bar-end knot); place it at
@@ -930,7 +930,7 @@ pub fn build_milky_points(model: MilkyModel) -> PointSet {
         let rr = if d.id == "bar" { d.r * 0.90 } else { d.r }
         let x = if d.id == "sun" { sw[0] } else { std.f64.cos(d.th) * rr }
         let z = if d.id == "sun" { sw[2] } else { std.f64.sin(d.th) * rr }
-        labels.push(LabelWorld {
+        labels.push(showcase.WorldLabel {
             name: d.name.clone(),
             cls: d.cls.clone(),
             x: x,
@@ -943,5 +943,6 @@ pub fn build_milky_points(model: MilkyModel) -> PointSet {
     let h1 = cloud_hash(h0, sc)
     let h2 = cloud_hash(h1, dc)
     let h3 = cloud_hash(h2, ec)
-    PointSet { stars: sc, dust: dc, extras: ec, total: total, checksum: h3, labels: labels }
+    let h4 = cloud_hash(h3, mc)
+    PointSet { stars: sc, dust: dc, extras: ec, sun_marker: mc, total: total, checksum: h4, labels: labels }
 }

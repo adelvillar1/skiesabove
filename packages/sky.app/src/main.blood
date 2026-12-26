@@ -894,17 +894,18 @@ priv fn run_view_bench(assets: sky.data.Assets) -> u8 needs {
         let t0 = std.perf.now_ns()
         let pts = sky.gpu.build_galaxy_points(rec.clone())
         let baked = sky.gpu.bake_galaxy(rec.clone(), sky.views.BAKE_SIZE)
-        let sc_opt: Option<sky.gpu.SceneHandles> = try { .Some(sky.gpu.upload_scene(ctx, pts, baked, 1.375 * rec.model.rmax, 42.0f32)?) } catch { _ => .None }
+        let sc_opt: Option<sky.gpu.ViewScene> = try { .Some(sky.gpu.upload_scene(ctx, pts, baked, 1.375 * rec.model.rmax, 42.0f32, sky.gpu.spin_for_galaxy(rec.clone()), 0.0)?) } catch { _ => .None }
         let t1 = std.perf.now_ns()
         match sc_opt {
             .Some(sc) => {
                 let pose = sky.gpu.pose_for_galaxy(rec, gpresets[gi])
+                let clock = showcase.Clock.still()
                 let walls = Vec.with_capacity<u64>(nframes)
                 let gpus = Vec.with_capacity<u64>(nframes)
                 let f = 0u64
                 while f < nframes {
                     let w0 = std.perf.now_ns()
-                    let drew = try { sky.gpu.draw_scene(rt, sc, pose)?; true } catch { _ => false }
+                    let drew = try { sky.gpu.draw_scene(rt, sc, pose, clock)?; true } catch { _ => false }
                     let w1 = std.perf.now_ns()
                     if !drew { break }
                     walls.push(w1 - w0)
@@ -926,18 +927,19 @@ priv fn run_view_bench(assets: sky.data.Assets) -> u8 needs {
     let t2 = std.perf.now_ns()
     let mpts = sky.gpu.build_milky_points(milky.clone())
     let mbaked = sky.gpu.bake_milky(milky.clone(), sky.views.BAKE_SIZE)
-    let msc_opt: Option<sky.gpu.SceneHandles> = try { .Some(sky.gpu.upload_scene(ctx, mpts, mbaked, 22.0, 46.0f32)?) } catch { _ => .None }
+    let msc_opt: Option<sky.gpu.ViewScene> = try { .Some(sky.gpu.upload_scene(ctx, mpts, mbaked, 22.0, 46.0f32, sky.gpu.spin_for_milky(milky.clone()), milky.params.r0)?) } catch { _ => .None }
     let t3 = std.perf.now_ns()
     match msc_opt {
         .Some(msc) => {
             for pr in presets {
                 let pose = sky.gpu.pose_for_milky(milky, pr)
+                let clock = showcase.Clock.still()
                 let walls = Vec.with_capacity<u64>(nframes)
                 let gpus = Vec.with_capacity<u64>(nframes)
                 let f = 0u64
                 while f < nframes {
                     let w0 = std.perf.now_ns()
-                    let drew = try { sky.gpu.draw_scene(rt, msc, pose)?; true } catch { _ => false }
+                    let drew = try { sky.gpu.draw_scene(rt, msc, pose, clock)?; true } catch { _ => false }
                     let w1 = std.perf.now_ns()
                     if !drew { break }
                     walls.push(w1 - w0)

@@ -63,12 +63,13 @@ priv fn p7_img_stats(img: png.Image) -> (u64, u64, u64, u64) {
 }
 
 priv fn p7_bench_draw(
-    rt: gpu3d.RenderTarget, sc: sky.gpu.SceneHandles, pose: sky.gpu.Pose, frames: u64
+    rt: gpu3d.RenderTarget, sc: sky.gpu.ViewScene, pose: showcase.Pose, frames: u64
 ) -> (f64, f64) needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     let t0 = std.perf.now_ns()
+    let clock = showcase.Clock.still()
     let i = 0u64
     while i < frames {
-        sky.gpu.draw_scene(rt, sc, pose)?
+        sky.gpu.draw_scene(rt, sc, pose, clock)?
         i += 1u64
     }
     let t1 = std.perf.now_ns()
@@ -181,8 +182,8 @@ test "p7 Milky Way sampling: 320,900 points, deterministic, component counts" {
     let a = sky.gpu.build_milky_points(mw.clone())
     let b = sky.gpu.build_milky_points(mw)
     assert a.total == 320900u64
-    assert a.stars.count == 296900u64 && a.dust.count == 24000u64 && a.extras.count == 286u64
-    // extras = Sun orbit ring (257) + spoke (24) + Sun core (1) + 4 glow points
+    assert a.stars.count == 296900u64 && a.dust.count == 24000u64 && a.extras.count == 281u64 && a.sun_marker.count == 5u64
+    // extras = Sun orbit ring (257) + spoke (24); sun_marker = Sun core (1) + 4 glow points
     assert a.total == a.stars.count + a.dust.count
     assert a.checksum == b.checksum
     assert a.stars.positions.len() == a.stars.count * 3u64
@@ -263,43 +264,43 @@ test "p7 pose presets match web poseFor equivalents" {
     assert p7_close(s.dist, 8.1781, 0.001) && p7_close(s.yaw_deg, -90.0, 0.001)
     assert p7_close(s.pitch_deg, 0.2452, 0.01)
 
-    // Orbit / wheel clamps and ranges.
-    let o1 = sky.gpu.orbit_apply(obs, 20.0, 5.0)
+    // Orbit / wheel clamps and ranges (showcase orbit/wheel math).
+    let o1 = showcase.orbit_apply(obs, 20.0, 5.0)
     assert p7_close(o1.yaw_deg, 20.0, 1.0e-9) && p7_close(o1.pitch_deg, 18.0, 1.0e-9)
-    let o2 = sky.gpu.orbit_apply(o1, 350.0, 200.0)
+    let o2 = showcase.orbit_apply(o1, 350.0, 200.0)
     assert p7_close(o2.yaw_deg, 10.0, 1.0e-9) && p7_close(o2.pitch_deg, 90.0, 1.0e-9)
-    let o3 = sky.gpu.orbit_apply(o1, 0.0, -300.0)
+    let o3 = showcase.orbit_apply(o1, 0.0, -300.0)
     assert p7_close(o3.pitch_deg, -87.3, 1.0e-9)
-    let w1 = sky.gpu.wheel_apply(obs, 100.0, false)
+    let w1 = showcase.wheel_apply(obs, 100.0, sky.gpu.GAL_MIN_DIST, sky.gpu.GAL_MAX_DIST, showcase.WHEEL_FACTOR)
     assert p7_close(w1.dist, 67.6498, 0.001)
-    let wstep = sky.gpu.wheel_apply(obs, -100000.0, false)
+    let wstep = showcase.wheel_apply(obs, -100000.0, sky.gpu.GAL_MIN_DIST, sky.gpu.GAL_MAX_DIST, showcase.WHEEL_FACTOR)
     assert p7_close(wstep.dist, 60.0 * std.f64.exp(-2400.0 * 0.0012), 0.001)
     let mut_wmin = obs
     let wi = 0u64
     while wi < 10u64 {
-        mut_wmin = sky.gpu.wheel_apply(mut_wmin, -100000.0, false)
+        mut_wmin = showcase.wheel_apply(mut_wmin, -100000.0, sky.gpu.GAL_MIN_DIST, sky.gpu.GAL_MAX_DIST, showcase.WHEEL_FACTOR)
         wi += 1u64
     }
     assert p7_close(mut_wmin.dist, 0.8, 1.0e-9)
-    let wmax = sky.gpu.wheel_apply(obs, 100000.0, false)
+    let wmax = showcase.wheel_apply(obs, 100000.0, sky.gpu.GAL_MIN_DIST, sky.gpu.GAL_MAX_DIST, showcase.WHEEL_FACTOR)
     assert p7_close(wmax.dist, 220.0, 1.0e-9)
     let mut_mm = o
     let mi = 0u64
     while mi < 12u64 {
-        mut_mm = sky.gpu.wheel_apply(mut_mm, -100000.0, true)
+        mut_mm = showcase.wheel_apply(mut_mm, -100000.0, sky.gpu.MW_MIN_DIST, sky.gpu.MW_MAX_DIST, showcase.WHEEL_FACTOR)
         mi += 1u64
     }
-    let mx = sky.gpu.wheel_apply(o, 100000.0, true)
+    let mx = showcase.wheel_apply(o, 100000.0, sky.gpu.MW_MIN_DIST, sky.gpu.MW_MAX_DIST, showcase.WHEEL_FACTOR)
     assert p7_close(mut_mm.dist, 1.6, 1.0e-9) && p7_close(mx.dist, 135.0, 1.0e-9)
 
     // Camera: distance/fov/target; roll rotates up while keeping eye/target.
-    let cam = sky.gpu.camera_for_pose(obs, 1098.0 / 828.0)
+    let cam = showcase.camera_for_pose(obs, 1098.0 / 828.0)
     let eye = geom.Vec3.sub(cam.eye, cam.target)
     assert p7_close(geom.Vec3.length(eye), 60.0, 1.0e-6)
     assert p7_close(cam.fov_y_rad.to_f64(), 42.0 * sky.gpu.DEG, 1.0e-6)
     let mut_p = obs
     mut_p.roll_rad = obs.roll_rad + 0.6
-    let cam2 = sky.gpu.camera_for_pose(mut_p, 1098.0 / 828.0)
+    let cam2 = showcase.camera_for_pose(mut_p, 1098.0 / 828.0)
     let up_dot = geom.Vec3.dot(cam.up, cam2.up)
     assert up_dot < 0.9999
     assert p7_close(geom.Vec3.length(geom.Vec3.sub(cam2.eye, cam2.target)), 60.0, 1.0e-6)
@@ -321,40 +322,40 @@ test "p7 label projection, culling and declutter" {
     let mw = sky.gpu.parse_milkyway_json(std.sys.Fs.read_text("../data/gpu/milkyway_model.json")?)?
     let m31 = cat.find("m31".clone()) ?? cat.records[0].clone()
     let pts = sky.gpu.build_galaxy_points(m31.clone())
-    let cam = sky.gpu.camera_for_pose(sky.gpu.pose_for_galaxy(m31, 0u8), 1098.0 / 828.0)
-    let pr = sky.gpu.project_labels(pts.labels.clone(), cam, 1098.0, 828.0, false)
+    let cam = showcase.camera_for_pose(sky.gpu.pose_for_galaxy(m31, 0u8), 1098.0 / 828.0)
+    let pr = showcase.project_labels(pts.labels.clone(), cam, 1098.0, 828.0, showcase.ProjectOptions.default())
     assert pr.len() == 2u64
     assert pr[0u64].name == "Nucleus"
     assert p7_close(pr[0u64].x.to_f64(), 549.0, 0.05) && p7_close(pr[0u64].y.to_f64(), 414.0, 0.05)
     assert pr[1u64].name == "10.5 kpc dust ring"
     // Behind the camera and out of the margin are hidden.
-    let extras: Vec<sky.gpu.LabelWorld> = [
-        sky.gpu.LabelWorld { name: "Behind".clone(), cls: "".clone(), x: 0.0, y: 0.0, z: 10000.0, pri: 9u32 },
-        sky.gpu.LabelWorld { name: "Margin".clone(), cls: "".clone(), x: 1000.0, y: 0.0, z: 0.0, pri: 9u32 }
+    let extras: Vec<showcase.WorldLabel> = [
+        showcase.WorldLabel { name: "Behind".clone(), cls: "".clone(), x: 0.0, y: 0.0, z: 10000.0, pri: 9u32 },
+        showcase.WorldLabel { name: "Margin".clone(), cls: "".clone(), x: 1000.0, y: 0.0, z: 0.0, pri: 9u32 }
     ]
-    let both = Vec.with_capacity<sky.gpu.LabelWorld>(4)
+    let both = Vec.with_capacity<showcase.WorldLabel>(4)
     for l in pts.labels.clone() { both.push(l.clone()) }
     for l in extras.clone() { both.push(l.clone()) }
-    let pr2 = sky.gpu.project_labels(both, cam, 1098.0, 828.0, false)
+    let pr2 = showcase.project_labels(both, cam, 1098.0, 828.0, showcase.ProjectOptions.default())
     assert pr2.len() == 2u64
     let mut_has_behind = false
     for l in pr2 { if l.name == "Behind" || l.name == "Margin" { mut_has_behind = true } }
     assert !mut_has_behind
 
     // Declutter drops the lower-priority label at the same projection.
-    let closer: Vec<sky.gpu.LabelWorld> = [
-        sky.gpu.LabelWorld { name: "Low".clone(), cls: "".clone(), x: 0.0, y: 0.0, z: 0.0, pri: 5u32 },
-        sky.gpu.LabelWorld { name: "High".clone(), cls: "".clone(), x: 0.0, y: 0.0, z: 0.0, pri: 1u32 }
+    let closer: Vec<showcase.WorldLabel> = [
+        showcase.WorldLabel { name: "Low".clone(), cls: "".clone(), x: 0.0, y: 0.0, z: 0.0, pri: 5u32 },
+        showcase.WorldLabel { name: "High".clone(), cls: "".clone(), x: 0.0, y: 0.0, z: 0.0, pri: 1u32 }
     ]
-    let dec = sky.gpu.project_labels(closer.clone(), cam, 1098.0, 828.0, true)
+    let dec = showcase.project_labels(closer.clone(), cam, 1098.0, 828.0, showcase.ProjectOptions.decluttered())
     assert dec.len() == 1u64 && dec[0u64].name == "High"
-    let raw = sky.gpu.project_labels(closer, cam, 1098.0, 828.0, false)
+    let raw = showcase.project_labels(closer, cam, 1098.0, 828.0, showcase.ProjectOptions.default())
     assert raw.len() == 2u64
 
     // Milky Way oblique shows named labels; the Sun is hidden in the sun preset.
     let mwpts = sky.gpu.build_milky_points(mw.clone())
-    let ocam = sky.gpu.camera_for_pose(sky.gpu.pose_for_milky(mw.clone(), 0u8), 1098.0 / 828.0)
-    let opr = sky.gpu.project_labels(mwpts.labels.clone(), ocam, 1098.0, 828.0, true)
+    let ocam = showcase.camera_for_pose(sky.gpu.pose_for_milky(mw.clone(), 0u8), 1098.0 / 828.0)
+    let opr = showcase.project_labels(mwpts.labels.clone(), ocam, 1098.0, 828.0, showcase.ProjectOptions.decluttered())
     let mut_has_gc = false
     let mut_has_sun = false
     for l in opr {
@@ -363,8 +364,8 @@ test "p7 label projection, culling and declutter" {
         assert l.x >= -60.0 && l.x <= 1158.0 && l.y >= -40.0 && l.y <= 868.0
     }
     assert mut_has_gc && mut_has_sun && opr.len() >= 4u64
-    let scam = sky.gpu.camera_for_pose(sky.gpu.pose_for_milky(mw, 3u8), 1098.0 / 828.0)
-    let spr = sky.gpu.project_labels(mwpts.labels.clone(), scam, 1098.0, 828.0, true)
+    let scam = showcase.camera_for_pose(sky.gpu.pose_for_milky(mw, 3u8), 1098.0 / 828.0)
+    let spr = showcase.project_labels(mwpts.labels.clone(), scam, 1098.0, 828.0, showcase.ProjectOptions.decluttered())
     let mut_sun_at_cam = false
     for l in spr { if l.name == "Sun" { mut_sun_at_cam = true } }
     assert !mut_sun_at_cam && spr.len() >= 3u64
@@ -482,9 +483,10 @@ test "p7 GPU Galaxy Atlas: non-empty, centre bright, deterministic, presets diff
         let baked = sky.gpu.bake_galaxy(m31.clone(), 512u32)
         let ctx = gpu3d.GpuContext.new()?
         let rt = ctx.target(1098u64, 828u64)?
-        let sc = sky.gpu.upload_scene(ctx, pts, baked, 1.375 * m31.model.rmax, 42.0f32)?
+        let sc = sky.gpu.upload_scene(ctx, pts, baked, 1.375 * m31.model.rmax, 42.0f32, sky.gpu.spin_for_galaxy(m31.clone()), 0.0)?
         let observed = sky.gpu.pose_for_galaxy(m31.clone(), 0u8)
-        sky.gpu.draw_scene(rt, sc, observed)?
+        let clk = showcase.Clock.still()
+        sky.gpu.draw_scene(rt, sc, observed, clk)?
         let img = rt.readback_rgba8()?
         assert img.w == 1098u64 && img.h == 828u64 && img.rgba.len() == 1098u64 * 828u64 * 4u64
         let (ck1, corner, center, bright) = p7_img_stats(img)
@@ -492,15 +494,15 @@ test "p7 GPU Galaxy Atlas: non-empty, centre bright, deterministic, presets diff
         assert center > corner * 2u64
         assert corner / (120u64 * 120u64) < 120u64  // background ~ (6,7,15)
         // same pose twice -> byte-identical checksum
-        sky.gpu.draw_scene(rt, sc, observed)?
+        sky.gpu.draw_scene(rt, sc, observed, clk)?
         let (ck2, c2, m2, b2) = p7_img_stats(rt.readback_rgba8()?)
         assert ck2 == ck1 && c2 == corner && m2 == center && b2 == bright
         // face-on preset changes the camera and the image
-        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_galaxy(m31.clone(), 1u8))?
+        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_galaxy(m31.clone(), 1u8), clk)?
         let (ck3, _, m3, _) = p7_img_stats(rt.readback_rgba8()?)
         assert ck3 != ck1 && m3 > 0u64
         // edge-on and close-up also differ
-        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_galaxy(m31.clone(), 2u8))?
+        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_galaxy(m31.clone(), 2u8), clk)?
         let (ck4, _, _, _) = p7_img_stats(rt.readback_rgba8()?)
         assert ck4 != ck1 && ck4 != ck3
         // timing gate: median-ish average over 12 frames under 33.3 ms (>=30 fps)
@@ -518,8 +520,8 @@ test "p7 GPU Galaxy Atlas: non-empty, centre bright, deterministic, presets diff
         let ngc = cat.find("ngc4565".clone()) ?? cat.records[7].clone()
         let npts = sky.gpu.build_galaxy_points(ngc.clone())
         let nbaked = sky.gpu.bake_galaxy(ngc.clone(), 512u32)
-        let nsc = sky.gpu.upload_scene(ctx, npts, nbaked, 1.375 * ngc.model.rmax, 42.0f32)?
-        sky.gpu.draw_scene(rt, nsc, sky.gpu.pose_for_galaxy(ngc, 0u8))?
+        let nsc = sky.gpu.upload_scene(ctx, npts, nbaked, 1.375 * ngc.model.rmax, 42.0f32, sky.gpu.spin_for_galaxy(ngc.clone()), 0.0)?
+        sky.gpu.draw_scene(rt, nsc, sky.gpu.pose_for_galaxy(ngc, 0u8), clk)?
         let (ck5, _, _, _) = p7_img_stats(rt.readback_rgba8()?)
         assert ck5 != ck1
         sky.gpu.free_scene(ctx, nsc)
@@ -535,21 +537,22 @@ test "p7 GPU Milky Way: 320,900 points non-empty, deterministic presets differ, 
         let baked = sky.gpu.bake_milky(mw.clone(), 512u32)
         let ctx = gpu3d.GpuContext.new()?
         let rt = ctx.target(1098u64, 828u64)?
-        let sc = sky.gpu.upload_scene(ctx, pts, baked, 22.0, 46.0f32)?
+        let sc = sky.gpu.upload_scene(ctx, pts, baked, 22.0, 46.0f32, sky.gpu.spin_for_milky(mw.clone()), mw.params.r0)?
         let oblique = sky.gpu.pose_for_milky(mw.clone(), 0u8)
-        sky.gpu.draw_scene(rt, sc, oblique)?
+        let clk = showcase.Clock.still()
+        sky.gpu.draw_scene(rt, sc, oblique, clk)?
         let img = rt.readback_rgba8()?
         let (ck1, corner, center, bright) = p7_img_stats(img)
         assert bright > 500u64
         assert center > corner * 2u64
-        sky.gpu.draw_scene(rt, sc, oblique)?
+        sky.gpu.draw_scene(rt, sc, oblique, clk)?
         let (ck2, c2, m2, b2) = p7_img_stats(rt.readback_rgba8()?)
         assert ck2 == ck1 && c2 == corner && m2 == center && b2 == bright
-        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_milky(mw.clone(), 1u8))?
+        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_milky(mw.clone(), 1u8), clk)?
         let (ck3, _, _, _) = p7_img_stats(rt.readback_rgba8()?)
-        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_milky(mw.clone(), 2u8))?
+        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_milky(mw.clone(), 2u8), clk)?
         let (ck4, _, _, _) = p7_img_stats(rt.readback_rgba8()?)
-        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_milky(mw.clone(), 3u8))?
+        sky.gpu.draw_scene(rt, sc, sky.gpu.pose_for_milky(mw.clone(), 3u8), clk)?
         let (ck5, _, _, _) = p7_img_stats(rt.readback_rgba8()?)
         assert ck3 != ck1 && ck4 != ck1 && ck5 != ck1 && ck3 != ck4
         let (wall_ms, gpu_ms) = p7_bench_draw(rt, sc, oblique, 12u64)?
@@ -575,14 +578,14 @@ test "p7 committed view captures decode 1280x880, NOTES shas match, untouched sk
             "fixtures/phase7/milkyway_sun.png"
         ]
         let shas: [str; 6] = [
-            "7374eb411e16df720b781c20ed50077a6e46a44f76168174ba6f206212dc0feb",
-            "6f82b5113f0757ded4b4ffef07c6a83c354056f9f5268ed36f07c48c281190d0",
-            "96b807c87cc5cd3463f597ae78bc6c11f575fa79db6e35e94352ba6f5f3729c9",
-            "2ce9afdc65bb9af4dd958e8de119184e491c7d0add23a015987f9fe0bba0102d",
-            "75aca1d3c0ccc765840824fbb3158e99c5130c432e0832f8d3460e7110bc6b54",
-            "a73e9380e8e606a9561591cb86cf71fea936a0de89941b7a8d218b95a5b4ae29"
+            "a1b93791094134238e310d073405c7d6a43f0aa1d8ed89e29e6fb5d901f48071",
+            "2c851c4800b73a1724debf74819d1413faf3adf8cbe2aacd7e698264056b8c91",
+            "a3d45c580fc157a1a9175d7142052f8fa2537fcc59b841fe11da0cb233c595ba",
+            "b1f2974c50f95bf7e4a061ba9b7cde2b2b357670915f13cbd04dbf5c46c4c08d",
+            "9c29c1b0feee830ffd4ccc60a5ff62f691ce3a36b55dddd6576649d0c111a35b",
+            "3f679b2573bcc736c47d52f0dd58ab5258f9dac598803a7b3a68015013bb1a4d"
         ]
-        let sizes: [u64; 6] = [529724, 947514, 391177, 829347, 1080123, 668294]
+        let sizes: [u64; 6] = [530573, 948409, 391980, 831557, 1082265, 670210]
         let i = 0u64
         while i < 6u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?

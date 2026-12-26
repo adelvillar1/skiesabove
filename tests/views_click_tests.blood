@@ -40,6 +40,10 @@ priv fn msg_text(move m: sky.hud.Msg) -> str {
         .ViewSolarTab(t) => "ViewSolarTab(${t})".clone(),
         .ViewSolarBody(nm) => "ViewSolarBody(${nm})".clone(),
         .ViewSolarComet(d) => "ViewSolarComet(${d})".clone(),
+        .ViewSetPlaying(b) => if b { "ViewSetPlaying(true)".clone() } else { "ViewSetPlaying(false)".clone() },
+        .ViewSetDiff(b) => if b { "ViewSetDiff(true)".clone() } else { "ViewSetDiff(false)".clone() },
+        .ViewSetSolarSpeed(ix) => "ViewSetSolarSpeed(${ix})".clone(),
+        .ViewSolarNow => "ViewSolarNow".clone(),
         .PickerResultPick(i) => "PickerResultPick(${i})".clone(),
         .ViewDown(a, b) => "ViewDown(${a},${b})".clone(),
         .ViewMove(a, b) => "ViewMove(${a},${b})".clone(),
@@ -203,6 +207,9 @@ test "views click routing: galaxy and Milky Way card buttons" {
         let chip = panel.child("view_controls_at").child("view_controls").child("view_chips").child("view_labels")
         expect_click(mut w, mut h, chip, "labels centre", 0.5, 0.5, "ViewSetLabels(false)".clone())
         expect_click(mut w, mut h, chip, "labels corner", 0.15, 0.25, "ViewSetLabels(false)".clone())
+        let play = panel.child("view_controls_at").child("view_controls").child("view_chips").child("view_play")
+        expect_click(mut w, mut h, play, "galaxy pause centre", 0.5, 0.5, "ViewSetPlaying(false)".clone())
+        expect_click(mut w, mut h, play, "galaxy pause corner", 0.15, 0.25, "ViewSetPlaying(false)".clone())
         let close = panel.child("view_close_at").child("view_close")
         expect_click(mut w, mut h, close, "close centre", 0.5, 0.5, "CloseView".clone())
         expect_click(mut w, mut h, close, "close corner", 0.2, 0.2, "CloseView".clone())
@@ -216,14 +223,14 @@ test "views click routing: galaxy and Milky Way card buttons" {
             }
             .None => assert false
         }
-        assert h.checked == 4u64 * 10u64 + 2u64 * 4u64 + 2u64 * 2u64
+        assert h.checked == 4u64 * 10u64 + 2u64 * 4u64 + 2u64 * 2u64 + 2u64
 
         // Label/callout overlay over controls does not swallow clicks.
         let panel_r = match w.rect_of(panel) { .Some(r) => r, .None => return }
         let vp0_r = match w.rect_of(presets.child("vp_0")) { .Some(r) => r, .None => return }
         let chip_r = match w.rect_of(chip) { .Some(r) => r, .None => return }
-        let labels = Vec.new<sky.gpu.ScreenLabel>()
-        labels.push(sky.gpu.ScreenLabel {
+        let labels = Vec.new<showcase.ScreenLabel>()
+        labels.push(showcase.ScreenLabel {
             name: "Nucleus".clone(),
             cls: "star".clone(),
             x: 500.0,
@@ -234,7 +241,7 @@ test "views click routing: galaxy and Milky Way card buttons" {
             py: vp0_r.y - panel_r.y,
             hi: false
         })
-        labels.push(sky.gpu.ScreenLabel {
+        labels.push(showcase.ScreenLabel {
             name: "Sun".clone(),
             cls: "sun".clone(),
             x: chip_r.x + chip_r.w * 0.5 - panel_r.x,
@@ -285,12 +292,18 @@ test "views click routing: galaxy and Milky Way card buttons" {
         let mchip = pm.child("view_controls_at").child("view_controls").child("view_chips").child("view_labels")
         expect_click(mut wm, mut hm, mchip, "milky labels centre", 0.5, 0.5, "ViewSetLabels(true)".clone())
         expect_click(mut wm, mut hm, mchip, "milky labels corner", 0.15, 0.25, "ViewSetLabels(true)".clone())
+        let mdiff = pm.child("view_controls_at").child("view_controls").child("view_chips").child("view_diff")
+        expect_click(mut wm, mut hm, mdiff, "milky diff centre", 0.5, 0.5, "ViewSetDiff(true)".clone())
+        expect_click(mut wm, mut hm, mdiff, "milky diff corner", 0.15, 0.25, "ViewSetDiff(true)".clone())
+        let mplay = pm.child("view_controls_at").child("view_controls").child("view_chips").child("view_play")
+        expect_click(mut wm, mut hm, mplay, "milky pause centre", 0.5, 0.5, "ViewSetPlaying(false)".clone())
+        expect_click(mut wm, mut hm, mplay, "milky pause corner", 0.15, 0.25, "ViewSetPlaying(false)".clone())
         let mclose = pm.child("view_close_at").child("view_close")
         expect_click(mut wm, mut hm, mclose, "milky close centre", 0.5, 0.5, "CloseView".clone())
         expect_click(mut wm, mut hm, mclose, "milky close corner", 0.2, 0.2, "CloseView".clone())
         let mscrim = click_view_at(mut wm, mut hm, 8.0, 8.0)
         assert mscrim == "CloseView"
-        assert hm.checked == 2u64 * 4u64 + 2u64 * 2u64
+        assert hm.checked == 2u64 * 4u64 + 2u64 * 2u64 + 2u64 * 2u64
     }
 }
 
@@ -323,12 +336,27 @@ test "views click routing: solar card tabs, rows, selection and back" {
         let chip = panel.child("view_controls_at").child("view_controls").child("view_chips").child("view_labels")
         expect_click(mut w, mut h, chip, "solar labels centre", 0.5, 0.5, "ViewSetLabels(false)".clone())
         expect_click(mut w, mut h, chip, "solar labels corner", 0.15, 0.25, "ViewSetLabels(false)".clone())
+        let splay = panel.child("view_controls_at").child("view_controls").child("view_chips").child("view_play")
+        expect_click(mut w, mut h, splay, "solar pause centre", 0.5, 0.5, "ViewSetPlaying(false)".clone())
+        expect_click(mut w, mut h, splay, "solar pause corner", 0.15, 0.25, "ViewSetPlaying(false)".clone())
+        let snow = panel.child("view_controls_at").child("view_controls").child("view_chips").child("view_now")
+        expect_click(mut w, mut h, snow, "solar now centre", 0.5, 0.5, "ViewSolarNow".clone())
+        expect_click(mut w, mut h, snow, "solar now corner", 0.15, 0.25, "ViewSolarNow".clone())
+        let sspeeds = panel.child("view_controls_at").child("view_controls").child("solar_speed")
+        let sppi = 0u64
+        while sppi < 4u64 {
+            let sitem = sspeeds.child("solar_speed_${sppi}")
+            let swant = "ViewSetSolarSpeed(${sppi})"
+            expect_click(mut w, mut h, sitem, "solar speed centre", 0.5, 0.5, swant.clone())
+            expect_click(mut w, mut h, sitem, "solar speed corner", 0.15, 0.25, swant.clone())
+            sppi += 1u64
+        }
         let close = panel.child("view_close_at").child("view_close")
         expect_click(mut w, mut h, close, "solar close centre", 0.5, 0.5, "CloseView".clone())
         expect_click(mut w, mut h, close, "solar close corner", 0.2, 0.2, "CloseView".clone())
         let scrim = click_view_at(mut w, mut h, 8.0, 8.0)
         assert scrim == "CloseView"
-        assert h.checked == 2u64 * 2u64 + states.len() * 3u64 + 2u64 * 2u64
+        assert h.checked == 2u64 * 2u64 + states.len() * 3u64 + 2u64 * 2u64 + 2u64 + 2u64 + 8u64
 
         // Selected body (Saturn): back button + moon rows.
         let vs_s = vs0.clone()
@@ -387,9 +415,9 @@ test "views click routing: solar card tabs, rows, selection and back" {
         // Callout pill over a body row does not swallow the row click.
         let panel_r = match w.rect_of(panel) { .Some(r) => r, .None => return }
         let brow0_r = match w.rect_of(info.child("brow_0")) { .Some(r) => r, .None => return }
-        let labels = Vec.new<sky.gpu.ScreenLabel>()
+        let labels = Vec.new<showcase.ScreenLabel>()
         let pwidth = viewcard.callout_pill_width("Earth".clone(), sky.views.label_rule(sky.views.VIEW_KIND_SOLAR))
-        labels.push(sky.gpu.ScreenLabel {
+        labels.push(showcase.ScreenLabel {
             name: "Earth".clone(),
             cls: "planet".clone(),
             x: 300.0,

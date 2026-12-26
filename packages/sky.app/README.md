@@ -1082,3 +1082,30 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   < 16 ms gate, 79–363 fps), combined GPU 0.7–2.1 / 3.6–4.4 / 3.0–4.4 ms
   (broad halo fill trade-off; post 0.5–1.2, AO 0.2–0.7). Optional ridge/ground
   aerial blend probed and not applied (documented structural limit).
+
+## Views Stage B — animation clocks + showcase migration (2026-12-26)
+
+- **Pins/API:** `plasma/gpu3d` → **v0.9.0** (`f829397`: `PointOpts.model` +
+  `cyl_spin`/`CylSpin`), new submodule `plasma/showcase` → **v0.1.0**
+  (`70d2814`: `Pose`/`Clock`/`SpinParams`/`PlaqueScene`/`PlaqueDrawOpts.marker`/
+  `project_labels`/`spin_labels`). `sky.gpu`/`sky.views`/`sky.app`/`tests`
+  depend on `showcase` (`allow_ffi: true`) per showcase KI-10 (consumer
+  manifests need `gpu3d` `allow_ffi` + `ffi.symbols ["gpu3d_*"]`).
+- **Animated render:** `sky.views.ViewState` owns `spin_myr`, `playing`,
+  `diff_on`, `diff_mix`, `solar_speed_ix`; `view_gpu` uploads a
+  `sky.gpu.ViewScene` (`showcase.PlaqueScene` + spin profile + Sun-marker
+  index/radius) lazily per open view and draws with `vs.clock()`; Milky Way
+  extras split static ring/spoke (281) + Sun marker (5) drawn with
+  `PlaqueDrawOpts.marker(idx, spin_model_at(clock, spin, R0))`; galaxy/Milky
+  labels co-rotate via `spin_labels` when spinning. `apply_tick` advances the
+  view after `Tick(clamped)`; the 33 ms tick repaints a bumped `rev`, ~30 fps.
+- **Controls:** galaxy/milky chips `PAUSE` (+ `DIFFERENTIAL` on Milky Way);
+  solar `PAUSE`/`PLAY`, `NOW`, speed segmented `¼×/1×/8×/60×`; msgs
+  `ViewSetPlaying`/`ViewSetDiff`/`ViewSetSolarSpeed`/`ViewSolarNow`.
+- **QA:** `view_play`, `view_time`, `view_diff`, `view_speed`, `view_now` +
+  expects `view_playing`, `view_diff`, `solar_speed`, `spin_myr`, `solar_jd`,
+  `diff_mix`. `tests/fixtures/phase12/qa_anim.script` (30/30, 3 captures).
+- **Evidence:** tests (+7 `anim_tests.blood`, + click cases), selftest
+  **94/94** ×2, QA all scripts + phase12, matrix 6/6, phase7/8 11 cards
+  regenerated for visible controls (t=0 canvas unchanged), phase12 3 new
+  captures; all other PNGs byte-identical.

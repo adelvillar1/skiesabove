@@ -5,15 +5,18 @@ Use when a Blood app needs the Wave 5a live `gpu3d` modal cards: Galaxy Atlas
 and Milky Way (320,900-star model, labels, presets, HUD panel), presented as
 an image inside the card UI.
 
-Status: **v0.3.0** (Views Stage A), Blood 0.0.19, macOS arm64. Depends on
-`sky.gpu`, `sky.hud` (Msg), `sky.model`/`sky.data` (via app), Plasma `geom`,
-`gpu3d` v0.8.0 (`allow_ffi`, `ffi.symbols: ["gpu3d_*"]`), `imaging`
-(`allow_ffi`), `ui` (`allow_ffi`), and Plasma **`viewcard` v0.1.1** (pinned
-submodule `plasma/viewcard`; modal shell, corners, panel/kv rows, segmented,
-chips, click rows/cells and callout overlay). The app root provides
-`std.sys.Host`, `ui.WindowHost`, `ui.MacUnsafeHost`, `gpu3d.GpuMetal`,
-`imaging.ImageIO`; `sky.app` and `tests` declare `Dep { name: "viewcard" }`
-too (selftest geometry / click-routing tests).
+Status: **v0.4.0** (Views Stage B animation + showcase migration; Stage A
+button fixes + viewcard adoption), Blood 0.0.19, macOS arm64. Depends on
+`sky.gpu` (v0.9.0), `sky.hud` (Msg), `sky.model`/`sky.data` (via app), Plasma
+`geom`, `gpu3d` v0.9.0 (`allow_ffi`, `ffi.symbols: ["gpu3d_*"]`), **`showcase`
+v0.1.0** (`allow_ffi`: `Pose`, `Clock`, `spin_labels`, `project_labels`,
+`PlaqueScene` via sky.gpu), `imaging` (`allow_ffi`), `ui` (`allow_ffi`), and
+Plasma **`viewcard` v0.1.1** (pinned submodule `plasma/viewcard`; modal shell,
+corners, panel/kv rows, segmented, chips, click rows/cells and callout
+overlay). The app root provides `std.sys.Host`, `ui.WindowHost`,
+`ui.MacUnsafeHost`, `gpu3d.GpuMetal`, `imaging.ImageIO`; `sky.app` and `tests`
+declare `Dep { name: "viewcard" }` + `Dep { name: "showcase", allow_ffi: true }`
+too (selftest geometry / click-routing / animation tests).
 
 ## Files
 
@@ -210,3 +213,36 @@ QA script and matrix roots. `SKY_QA_SCRIPT` verbs/expects live in
   other captures byte-identical.
 - Tests add `tests/views_click_tests.blood` (4); `sky.app`/`tests` declare
   `Dep { name: "viewcard" }`.
+
+## Views Stage B (2026-12-26) — animation clocks + showcase migration
+
+- **Animation state:** `ViewState` adds `spin_myr`, `playing`, `diff_on`,
+  `diff_mix`, `solar_speed_ix`; pure `advance(dt) -> bool` (dt clamp 0..0.1;
+  galaxy/Milky `spin_myr += dt*10` while playing; `diff_mix` eases toward
+  `diff_on` by `1 − 0.0015^dt` even paused; solar `jd += dt*6*speed(ix)` with
+  JD_2050→JD_1950 modulo wrap, `[JD_1950, JD_2050]` clamp and focused-body
+  camera follow), `set_playing`, `set_diff`, `set_solar_speed`, `solar_now`,
+  `spin_theta`, `spin_params`, `clock`, `solar_advance`,
+  `follow_solar_body`. Resets on open/select/close; preset/orbit/wheel leave
+  clocks untouched. Constants `VIEW_MYR_PER_SEC 10`, `SOLAR_DAYS_PER_SEC 6`,
+  `SOLAR_SPEEDS [0.25, 1, 8, 60]`, `JD_1950 2433282.5`, `JD_2050 2469807.5`.
+- **Render:** `view_gpu.blood` builds `sky.gpu.ViewScene` from `showcase`
+  (`upload_scene` per kind with `spin_for_galaxy`/`spin_for_milky`), passes
+  `vs.clock()` to `sky.gpu.draw_scene`, uses
+  `showcase.camera_for_pose`/`project_labels`/`ProjectOptions.decluttered()`
+  and `showcase.spin_labels(..., LABEL_R_FLOOR)` for galaxy/Milky labels when
+  `spin_myr != 0` (t=0 stays untouched), `showcase.ScreenLabel`/`WorldLabel`.
+- **Controls:** galaxy/Milky chips row adds `PAUSE` (`view_play`,
+  `ViewSetPlaying(!playing)`) and for Milky Way `DIFFERENTIAL` (`view_diff`,
+  `ViewSetDiff(!diff_on)`); solar controls add `PAUSE`/`PLAY` (`view_play`),
+  `NOW` (`view_now`, `ViewSolarNow`) and speed segmented `solar_speed_0..3`
+  `¼×/1×/8×/60×` (`ViewSetSolarSpeed(ix)`). Epoch readout shows live
+  `${round(spin_myr)} Myr` on galaxy/Milky; solar `EPOCH JD` is live from
+  `solar_jd`. Click-routing tests cover every new control (centre+corner).
+- **Tests/evidence:** `tests/anim_tests.blood` (7 tests; pure clock math,
+  ViewState advance/resets/rev discipline/solar rates/wrap/NOW/follow, spin
+  labels, GPU render-at-T probes, QA phase12 script + captures);
+  `tests/fixtures/phase12/` NOTES + `qa_anim.script` (30/30, 3 captures).
+  Stage B regenerated phase7 (6) and phase8 (5) cards for the new visible
+  controls (diffs confined to control strips + ≤1 px showcase label projection
+  rounding); all other captures byte-identical.

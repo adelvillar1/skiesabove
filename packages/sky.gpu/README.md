@@ -5,26 +5,55 @@ and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
 Way and Solar System view cards, the Wave 5c on-sky constellation ART
 overlay, or the Wave 6b enhanced ground pass.
 
-Status: **v0.8.0** (Wave 7 Phase 5 HDR look polish + Phase 4 SSAO wiring +
-Phase 3.1 look alignment: window emissive gain 3.0, 8,000-point 3-sprite
-Milky Way with broadest ×48 halo + contrast compression, brightest-star HDR
-glint (`mag ≤ 2.5`, ×3.5), squared eclipse glow dim + Moon dim + eclipse sky
-suppression; `ground_prepass` depth pre-pass → `AoPass.compute` → `MeshOpts.ao`
-on the HDR ground pass with `SKY_AO=off` Phase 3 byte parity; v0.7.0 Wave 7
-Phase 3 whole-scene HDR: dome `CustomShader`, additive HDR sky/Sun point
-clouds, Moon sphere, line ribbons, shared `Rgba16f` 4× MSAA `depth_readable`
-target + `PostChain` web defaults, slot-3 present; v0.6.1 Wave 6b.4 raw-linear
-ground texture; v0.6.0 Wave 6b.3 literal web physical lighting rig), Blood
-0.0.19, macOS arm64. Depends on
-Plasma `geom` v0.2.0, `gpu3d` **v0.8.0** (`allow_ffi: true`; uses `TargetOpts`,
-`PostChain`, `CustomShader`, `PointCloud`, SSAO `Ao`/`AoPass`/`draw_mesh_depth`/
-`set_ao`),
-`osmgeo`, `dem`, `imaging` (`allow_ffi: true`, ImageIO decode) and
-`sky.scene` (path dep `../sky.scene`, ART/ground geometry)
-(`ffi.symbols: ["gpu3d_*", "plasma_decode_*"]`; headless usage also provides
-`gpu3d.GpuMetal` + `imaging.ImageIO`, `std.sys.Fs`, and
+Status: **v0.9.0** (Views Stage B animation + showcase migration; v0.8.0
+Wave 7 Phase 5 HDR look polish + Phase 4 SSAO wiring + Phase 3.1 look
+alignment: window emissive gain 3.0, 8,000-point 3-sprite Milky Way with
+broadest ×48 halo + contrast compression, brightest-star HDR glint (`mag ≤ 2.5`,
+×3.5), squared eclipse glow dim + Moon dim + eclipse sky suppression;
+`ground_prepass` depth pre-pass → `AoPass.compute` → `MeshOpts.ao` on the HDR
+ground pass with `SKY_AO=off` Phase 3 byte parity; v0.7.0 Wave 7 Phase 3
+whole-scene HDR: dome `CustomShader`, additive HDR sky/Sun point clouds, Moon
+sphere, line ribbons, shared `Rgba16f` 4× MSAA `depth_readable` target +
+`PostChain` web defaults, slot-3 present; v0.6.1 Wave 6b.4 raw-linear ground
+texture; v0.6.0 Wave 6b.3 literal web physical lighting rig), Blood 0.0.19,
+macOS arm64. Depends on Plasma `geom` v0.2.0, `gpu3d` **v0.9.0**
+(`allow_ffi: true`; `PointOpts.model`/`CylSpin`, `TargetOpts`, `PostChain`,
+`CustomShader`, `PointCloud`, SSAO `Ao`/`AoPass`/`draw_mesh_depth`/`set_ao`),
+**`showcase` v0.1.0** (`allow_ffi: true`; `PlaqueScene`, `Pose`, `Clock`,
+`SpinParams`, `project_labels`/`spin_labels`), `osmgeo`, `dem`, `imaging`
+(`allow_ffi: true`, ImageIO decode) and `sky.scene` (path dep `../sky.scene`,
+ART/ground geometry) (`ffi.symbols: ["gpu3d_*", "plasma_decode_*"]`; headless
+usage also provides `gpu3d.GpuMetal` + `imaging.ImageIO`, `std.sys.Fs`, and
 `ui.WindowHost`/`ui.MacUnsafeHost` for `art_pump`/`ground_pump`/`sky_hdr_pump`
 presentation). No window creation, no app state, no `pkg/ui` drawing.
+
+## Views Stage B — showcase scene adapters + animation (v0.9.0)
+
+- `pose.blood` keeps only the astronomy content: `pose_for_galaxy(rec, preset)`
+  / `pose_for_milky(model, preset)` returning `showcase.Pose` (web `poseFor` /
+  `VIEWS` presets with measured incl/PA/views) plus `GAL/MW_MIN/MAX_DIST`,
+  `scale_bar`, `group_digits`, `fixed1`. Orbit/wheel/camera/wrap/projection/
+  label types/fns come from Plasma `showcase` (v0.1.0).
+- `scene.blood`: `ViewScene { sc: showcase.PlaqueScene, spin: SpinParams,
+  sun_marker_index: Option<u64>, sun_marker_r, total }`; `spin_for_galaxy`
+  (`SpinParams.rigid(omega_p)`), `spin_for_milky` (25/229/1.5/0.08),
+  `upload_scene(ctx, PointSet, BakedTextures, plane_half, dust_scale, spin,
+  sun_marker_r)` builds `PlaqueCloud`s (stars additive, static extras
+  additive, Sun marker additive, dust) + `PlaqueBaked`, keeps app `scene_bg`;
+  `draw_scene(rt, view_scene, showcase.Pose, showcase.Clock)` calls
+  `showcase.draw_with` with `PlaqueDrawOpts.marker(index,
+  spin_model_at(clock, spin, R0))` for the Milky Way Sun marker;
+  `free_scene` delegates to `showcase.PlaqueScene.free`. `PointSet` gains
+  `sun_marker` (5 pts: core + 4 glow; checksum chain unchanged) while
+  `extras` holds static ring/spoke (281 pts); `PointSet.labels` are
+  `showcase.WorldLabel`.
+- Solar pose committee (`solar_math.blood`) stays app-side for the target
+  offset / 45° fov / near 0.015 / far 3000 / max polar pitch clamp (showcase
+  KI-2), reusing `showcase.wrap_deg`/`WHEEL_FACTOR`; `solar_label_worlds`
+  returns `showcase.WorldLabel`.
+- Tests: `tests/anim_tests.blood` (render-at-T rotation probe against
+  `gpu3d.Camera.project`, galaxy T=10 vs t0, Milky differential vs rigid,
+  determinism); phase12 captures/NOTES.
 
 ## Wave 7 Phase 5 — HDR look polish (`v0.8.0`)
 

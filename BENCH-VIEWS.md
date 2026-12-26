@@ -404,3 +404,19 @@ Bench points in steady reflect view-yaw single-cull at edges
 wall 9.9 ms (101 fps), still under budget; AO adds ~0.3–0.7 ms GPU (gpu3d
 v0.8.0 class 0.31–0.35 pre-pass + 0.75–0.82 compute at 1280×880 on M4).
 `SKY_AO=off` removes the pre-pass/AO from the steady frame.
+
+## Views Stage B — showcase migration bench (measured 2026-12-26, release)
+
+Same command (`SKY_VIEW_BENCH=1`, 1098×828, scratch store) after migrating
+scene/pose to Plasma `showcase` v0.1.0 + `gpu3d` v0.9.0. Steady `draw_scene`
+adds only uniform spin matrices (`plaque_model`/`cyl_spin`/marker model), so
+frames stay far under the 16 ms / 60 fps gate; the interactive animation loop
+repaints at the existing 33 ms tick (~30 fps).
+
+| View | Points | Build ms | Median wall ms | Median GPU ms | fps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Galaxy Atlas m31, observed | 207,900 | 185.7 | 2.8 | 2.4 | 359.5 |
+| Galaxy Atlas m51, face-on | 280,350 | 204.1 | 2.9 | 2.3 | 346.9 |
+| Galaxy Atlas ngc1300, edge-on | 229,300 | 208.9 | 2.3 | 1.9 | 434.1 |
+| Milky Way oblique/face/edge/Sun (4 presets) | 320,900 | 201.6 | 2.7–3.2 | 2.4–2.8 | 313.8–364.5 |
+| Solar overview / Earth / comets (bake: sun 38.5, surfaces 83.2, halo 7.9 ms; decode 255.7, upload 53.9, build 309.6 ms) | 30,000 | 309.6 | 0.6–1.0 | 0.3–0.4 | 1029.3–1615.7 |

@@ -102,6 +102,8 @@ pub enum QaAction {
     PickerSearch(str)
     // Wave 5a view cards:
     GalaxyOpen(str)
+    // Wave 7 views Stage B QA: directly set the galaxy/Milky clock T (Myr).
+    ViewTime(f64)
 }
 
 /// Text-valued `expect` fields (exact string compare).
@@ -193,6 +195,13 @@ pub enum QaExpect {
     SolarTab(str),
     SolarBody(str),
     SolarComet(str),
+    // Wave 7 views Stage B animation expectations:
+    ViewPlaying(bool),
+    ViewDiff(bool),
+    SolarSpeed(u64),
+    SpinMyr(f64, f64),
+    SolarJd(f64, f64),
+    DiffMix(f64, f64),
     // Wave 5c on-sky ART layer expectations
     ArtReady(bool),
     ArtPlates(u64),
@@ -672,6 +681,32 @@ priv fn parse_msg(ws: [str]) -> Option<QaAction> {
         let b = parse_bool(ws[2u64]) ?? return .None
         return .Some(QaAction.Msg(sky.hud.Msg.ViewSetLabels(b)))
     }
+    // Wave 7 views Stage B animation verbs:
+    if verb == "view_play" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewSetPlaying(b)))
+    }
+    if verb == "view_time" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.ViewTime(v))
+    }
+    if verb == "view_diff" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewSetDiff(b)))
+    }
+    if verb == "view_speed" {
+        if ws.len() != 3u64 { return .None }
+        let ix = parse_u64(ws[2u64]) ?? return .None
+        if ix > 3u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewSetSolarSpeed(ix.to_u8())))
+    }
+    if verb == "view_now" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ViewSolarNow))
+    }
     .None
 }
 
@@ -950,6 +985,31 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         if ws.len() > 3u64 { return .None }
         return .Some(QaExpect.SolarComet(rest_from(ws, 2u64)))
     }
+    // Wave 7 views Stage B animation expectations.
+    if f == "view_playing" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ViewPlaying(b))
+    }
+    if f == "view_diff" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ViewDiff(b))
+    }
+    if f == "solar_speed" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SolarSpeed(v))
+    }
+    if f == "spin_myr" {
+        match expect_num(ws, 1.0e-3) { .Some((v, t)) => return .Some(QaExpect.SpinMyr(v, t)), .None => return .None }
+    }
+    if f == "solar_jd" {
+        match expect_num(ws, 1.0e-3) { .Some((v, t)) => return .Some(QaExpect.SolarJd(v, t)), .None => return .None }
+    }
+    if f == "diff_mix" {
+        match expect_num(ws, 1.0e-4) { .Some((v, t)) => return .Some(QaExpect.DiffMix(v, t)), .None => return .None }
+    }
     // Text fields compare the rest of the line (may be empty).
     let expected = rest_from(ws, 2u64)
     if f == "observer" { return .Some(QaExpect.Text(.Observer, expected.clone())) }
@@ -1222,6 +1282,12 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         }
         .SolarBody(want) => text_result(line, "solar_body", r.app.views.body.clone(), want),
         .SolarComet(want) => text_result(line, "solar_comet", r.app.views.comet_des.clone(), want),
+        .ViewPlaying(b) => bool_result(line, "view_playing", r.app.views.playing, b),
+        .ViewDiff(b) => bool_result(line, "view_diff", r.app.views.diff_on, b),
+        .SolarSpeed(v) => count_result(line, "solar_speed", r.app.views.solar_speed_ix.to_u64(), v),
+        .SpinMyr(v, t) => num_result(line, "spin_myr", r.app.views.spin_myr, v, t),
+        .SolarJd(v, t) => num_result(line, "solar_jd", r.app.views.solar_jd, v, t),
+        .DiffMix(v, t) => num_result(line, "diff_mix", r.app.views.diff_mix, v, t),
         .Text(field, want) => {
             let rd = readout_of(r.app)
             match field {
@@ -1332,6 +1398,10 @@ priv fn apply_action(mut r: QaRunner, move a: QaAction) needs { std.sys.Fs, std.
         .GalaxyOpen(id) => {
             on_msg(mut r.app, sky.hud.Msg.OpenGalaxyAtlas, ui.Cmds.new<sky.hud.Msg>())
             on_msg(mut r.app, sky.hud.Msg.ViewGalaxy(id), ui.Cmds.new<sky.hud.Msg>())
+        }
+        .ViewTime(v) => {
+            if r.app.views.open { r.app.views.spin_myr = v }
+            r.app.views.rev += 1u64
         }
     }
     refresh_clock(mut r.app)
