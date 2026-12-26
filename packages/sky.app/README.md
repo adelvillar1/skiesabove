@@ -1110,6 +1110,41 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   regenerated for visible controls (t=0 canvas unchanged), phase12 3 new
   captures; all other PNGs byte-identical.
 
+## Wave 8 Phase 3a.1 — vision-review fixes, baked facade tiles, probe tests
+
+- **Baked facade tiles at startup:** main sets
+  `app.ground_gpu.facade_tiles_dir = "${assets_dir}/facade_tiles"`; the ground
+  pass decodes the 42 committed PNGs in `data/assets/facade_tiles/`
+  (`manifest.tsv` pinned shas; generator:
+  `blood run --release facade.main -- --tiles-dir data/assets/facade_tiles`)
+  instead of generating tiles at runtime. `ground_tiles_png` QA verb reports
+  42 when baked tiles were used (0 = runtime fallback). First frame
+  541.9 → 105–110 ms (ground bench), 540–579 → 118–121 ms (HDR bench).
+- **New env hooks:** `SKY_SHADOWS=off` (shadow A/B; sets
+  `app.ground_gpu.shadows_off`), `SKY_CAPTURE_PITCH`, `SKY_CAPTURE_FOV`
+  (city vista captures); `SKY_DATA_FIXTURES` seeds `osm_city.json` for phase13.
+- **QA verbs:** `ground_gable_tris`, `ground_tiles_png` added to
+  `qa.blood`; `qa_city.script` 25/25 (adds `ground_gable_tris 20`,
+  `ground_tiles_png 42`; `ground_extra_tris 59148`, `ground_facade_bytes
+  39321600`), `qa_ground.script` 30/30 (`ground_gable_tris 4`,
+  `ground_extra_tris 26071`).
+- **Tests:** `tests/phase3a1_tests.blood` (6 tests: baked PNGs == facade
+  v0.3.1 generators byte-for-byte + 39,321,600 B decoded; `city_day` shadow
+  band mean 98.2 vs sunlit foreground 117.6; dusk/night ground luma 42 / 14
+  and `ground_floor` gating; line HDR compensation matches web (42,58,75) and
+  night line energy 184,158 → 76,825; emissive gains + 0 px ≥ 250 + halo ring
+  thresholds; gable brick / plinth concrete capture probes). Full suite
+  **194/194**; selftest 94/94 ×2; QA all scripts green; matrix 6/6.
+- **Captures regenerated:** day OSM at 16:00 CDT (`enhanced_day_osm`,
+  `chicago_osm_horizon`, `hdr_day_osm` = `d689dba3…`), `city_day` at
+  pitch 16 / FOV 62 JD 2461213.375 (`751ad11e…`), `city_closeup` at 09:00
+  (`b9978dac…`), dusk/night captures with twilight ground + line
+  compensation + emissive gains (`city_dusk` `f92261a1…`, `city_night`
+  `2be196f7…`, `hdr_dusk` `c6ec5562…`, `hdr_night` `66ddf493…`,
+  `hdr_night_osm` `54bda31a…`, `enhanced_dusk_osm` `7b40e313…`,
+  `enhanced_night_osm` `54bda31a…`). Day captures without OSM unchanged.
+  Details in `tests/fixtures/phase{3,10,11,13}/NOTES.md` and the root README.
+
 ## Wave 8 Phase 3a — facade buildings + phase13 test city (2026-12-26)
 
 - **Data plumbing:** `OsmLoad.Ready` gains `kinds: Vec<sky.gpu.OsmBuildingHint>`
@@ -1129,8 +1164,8 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
 - **QA/captures/tests:** all QA scripts re-run (phase4 50, phase5 16, phase6
   18+18, phase7 60, phase8 54, phase9 34, phase10 28, phase11 20, phase12 30,
   phase13 23), matrix 6/6 byte-identical, `blood test .` 188/188, selftest
-  94/94 ×2. Changed captures: phase3/10/11 OSM family (`7cf8d397…`,
-  `0ab4c0c3…`, `c6d7396c…`, `f2e48a5f…`, `20dc91bc…`), gpu3d v0.10.0 drift
-  `hdr_eclipse.png` (`05201ae0…`) and `art_orion.png` (`a04b6f8e…`); phase-13
+  94/94 ×2. Changed captures: phase3/10/11 OSM family (`d689dba3…`,
+  `54bda31a…`, `7b40e313…`, `c769101d…`, `dbbb6fd0…`), gpu3d v0.10.0 drift
+  `hdr_eclipse.png` (`05201ae0…`) and `art_orion.png` (`8a8c239b…`); phase-13
   `city_{day,dusk,night,closeup}.png`. Details in `tests/fixtures/phase10/`,
   `phase11/`, `phase13/NOTES.md` and root README.

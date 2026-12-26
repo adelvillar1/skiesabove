@@ -335,6 +335,9 @@ pub struct GroundLight {
     pub dim: f64
     pub sun_color: [f32; 3]
     pub ambient: [f32; 3]
+    /// Ground/road ambient irradiance floor (`ground_floor(day_amt)`); added
+    /// to `ambient` on the ground disc and road ribbons only.
+    pub floor: [f32; 3]
     pub hemi_sky: [f32; 3]
     pub hemi_ground: [f32; 3]
     pub fog_colour: [f32; 3]
@@ -370,11 +373,13 @@ pub fn ground_lighting(render_sun_alt_deg: f64, coverage: f64) -> GroundLight {
         ROAD_TINT_RGB[1] * rk,
         ROAD_TINT_RGB[2] * rk
     ]
+    let fl = ground_floor(spec.day_amt)
     GroundLight {
         day_amt: spec.day_amt,
         dim: spec.dim,
         sun_color: [(warm[0] * sun_k).to_f32(), (warm[1] * sun_k).to_f32(), (warm[2] * sun_k).to_f32()],
         ambient: [(amb_c[0] * amb_k).to_f32(), (amb_c[1] * amb_k).to_f32(), (amb_c[2] * amb_k).to_f32()],
+        floor: [fl[0].to_f32(), fl[1].to_f32(), fl[2].to_f32()],
         hemi_sky: [(hz[0] * hemi_k).to_f32(), (hz[1] * hemi_k).to_f32(), (hz[2] * hemi_k).to_f32()],
         hemi_ground: [
             (hz[0] * HEMI_GROUND_RGB[0] * hemi_k).to_f32(),
@@ -737,6 +742,28 @@ pub struct OsmBuildingRec {
     pub seed: u64
 }
 
+/// Ground/road twilight ambient floor (Wave 8 Phase 3a.1): the web's
+/// `ground_tint = gk` falls to `0.10` and `ambient` to `#223044 * 0.48/π` at
+/// night, which sits below ACES's toe (display black) — dusk/night captures
+/// showed a pure-black ground void under floating buildings. This linear
+/// irradiance floor is added to the ambient term of the GROUND DISC and ROAD
+/// ribbons only (never building facades or ridges), weighted by
+/// `w = clamp((1 - day_amt) / 0.8, 0, 1)` so it is exactly 0 at `day_amt = 1`
+/// (all day captures stay byte-identical) and full at dusk (day_amt 0.2) and
+/// night (0). Tuned so the ground reads as dark dusky green-grey with visible
+/// texture: night ground display ≈ (13, 15, 9) luma ~14, dusk ≈ (40, 45, 33)
+/// luma ~43, night road ≈ (10, 11, 11), dusk road ≈ (30, 33, 33).
+pub const GROUND_FLOOR_RGB: [f64; 3] = [0.90, 0.95, 0.87]
+/// `day_amt` span over which the floor fades out (full below 0.2, zero at 1).
+pub const GROUND_FLOOR_FADE_DAY_AMT: f64 = 0.8
+
+/// Ambient irradiance floor added to the ground disc and road ribbons at a
+/// given `day_amt` (0 at day, `GROUND_FLOOR_RGB` at dusk and night).
+pub fn ground_floor(day_amt: f64) -> [f64; 3] {
+    let w = clamp((1.0 - day_amt) / GROUND_FLOOR_FADE_DAY_AMT, 0.0, 1.0)
+    [GROUND_FLOOR_RGB[0] * w, GROUND_FLOOR_RGB[1] * w, GROUND_FLOOR_RGB[2] * w]
+}
+
 /// Deterministic per-building seed from the OSM way id (stable hash pair).
 pub fn osm_building_seed(id: i64) -> u64 {
     let h0 = osmgeo.hash32(id).to_u64()
@@ -889,9 +916,12 @@ pub const OSM_GROUP_FRONT: u64 = 1
 pub const OSM_GROUP_ROOF: u64 = 2
 pub const OSM_GROUP_PITCHED: u64 = 3
 pub const OSM_GROUP_EXTRA: u64 = 4
+/// Wall-base textured pitched-roof gable ends (facade v0.3.1).
+pub const OSM_GROUP_GABLE: u64 = 5
 
-/// One batched facade mesh group: `upper`/`front`/`roofs`/`pitched` per style
-/// (`slot` 0) or a tint-only `extras` slot (`style` 0, `slot` 0..15).
+/// One batched facade mesh group: `upper`/`front`/`roofs`/`pitched`/`gables`
+/// per style (`slot` 0) or a tint-only `extras` slot (`style` 0, `slot`
+/// 0..EXTRA_SLOTS-1).
 pub struct OsmFacadeGroup {
     pub kind: u64
     pub style: u64
@@ -909,12 +939,13 @@ pub struct OsmStyleInfo {
     pub wall_tris: u64
     pub roof_tris: u64
     pub pitched_tris: u64
+    pub gable_tris: u64
     pub extra_tris: u64
 }
 
 /// Ground-pass OSM geometry: batched facade building groups (one added
-/// building = fitted walls + storefront band + roof/pitched roof + style
-/// extras) plus one road ribbon mesh.
+/// building = fitted walls + storefront band + roof/pitched roof + gable ends
+/// + style extras) plus one road ribbon mesh.
 pub struct OsmGround {
     pub groups: Vec<OsmFacadeGroup>
     pub styles: Vec<OsmStyleInfo>
@@ -923,6 +954,7 @@ pub struct OsmGround {
     pub wall_tris: u64
     pub roof_tris: u64
     pub pitched_tris: u64
+    pub gable_tris: u64
     pub extra_tris: u64
     pub road_tris: u64
 }
@@ -968,20 +1000,21 @@ priv fn osm_kind_for(kinds: [OsmBuildingHint], id: i64) -> str {
 
 /// Builds the ground-pass OSM meshes from `osmgeo.Geometry` + building-kind
 /// hints (Wave 8 Phase 3a): every building record gets a `facade` style from
-/// `osm_building_style`, the style's scene variant/wear is picked
-/// deterministically from the folded seeds of that style's buildings
-/// (`facade.pick_variant_wear`), and each building is added with
-/// `facade.add_building` into one `CityMesh`. The resulting meshes are grouped
-/// (`OsmFacadeGroup`) for per-style wall/storefront/roof/pitched draws and
-/// per-slot extras draws. Road ribbons keep the old dark-ribbon path (`x`
-/// east, `z` south, lifted 0.05 m). UVs come from `facade` (bay/floor fit).
+/// `osm_building_style`, the style's shipped default variant/wear comes from
+/// `facade.default_variant_wear` (one baked/cached tile set per style — the
+/// app loads pre-baked PNGs for exactly these variants), and each building is
+/// added with `facade.add_building` into one `CityMesh`. The resulting meshes
+/// are grouped (`OsmFacadeGroup`) for per-style wall/storefront/roof/pitched/
+/// gable draws and per-slot extras draws. Road ribbons keep the old dark-ribbon
+/// path (`x` east, `z` south, lifted 0.05 m). UVs come from `facade`
+/// (bay/floor fit).
 pub fn build_osm_ground(g: osmgeo.Geometry, kinds: [OsmBuildingHint]) -> OsmGround {
     let recs = osm_building_records(g.verts.view_of(), g.tris.view_of())
-    let style_min_ids = [9223372036854775807i64, 9223372036854775807i64, 9223372036854775807i64, 9223372036854775807i64, 9223372036854775807i64, 9223372036854775807i64]
     let style_counts = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let style_wall = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let style_roof = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let style_pitched = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_gable = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let style_extra = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let variants = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let wears = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
@@ -990,20 +1023,16 @@ pub fn build_osm_ground(g: osmgeo.Geometry, kinds: [OsmBuildingHint]) -> OsmGrou
         let kind = osm_kind_for(kinds, r.id)
         let s = osm_building_style(kind, r.h, r.w * r.d, r.seed)
         let su = if s < facade.STYLE_COUNT { s } else { facade.STYLE_BRICK }
-        // Per-style scene variant/wear: the style's lowest way id seeds
-        // `facade.pick_variant_wear` (every building of a style shares the one
-        // uploaded TexSet to stay within the 6-styles texture budget; the
-        // choice is stable when buildings with higher ids are added).
-        if r.id < style_min_ids[su] {
-            style_min_ids[su] = r.id
-        }
         style_counts[su] = style_counts[su] + 1u64
         rec_styles.push(su)
     }
     let si = 0u64
     while si < facade.STYLE_COUNT {
         if style_counts[si] > 0u64 {
-            let (v, w) = facade.pick_variant_wear(si, osm_building_seed(style_min_ids[si]))
+            // Shipped default variant/wear per style (facade v0.3.1): the
+            // style's variant is fixed so the app can load the pre-baked PNG
+            // tile set for the default variants at startup.
+            let (v, w) = facade.default_variant_wear(si)
             variants[si] = v
             wears[si] = w
         }
@@ -1019,12 +1048,14 @@ pub fn build_osm_ground(g: osmgeo.Geometry, kinds: [OsmBuildingHint]) -> OsmGrou
         style_wall[s] = style_wall[s] + st.wall_tris
         style_roof[s] = style_roof[s] + st.roof_tris
         style_pitched[s] = style_pitched[s] + st.pitched_tris
+        style_gable[s] = style_gable[s] + st.gable_tris
         style_extra[s] = style_extra[s] + st.extra_tris
         ri += 1u64
     }
     let total_wall = cm.wall_tris
     let total_roof = cm.roof_tris
     let total_pitched = cm.pitched_tris
+    let total_gable = cm.gable_tris
     let total_extra = cm.extra_tris
     let styles = Vec.with_capacity<OsmStyleInfo>(facade.STYLE_COUNT)
     let sj = 0u64
@@ -1038,6 +1069,7 @@ pub fn build_osm_ground(g: osmgeo.Geometry, kinds: [OsmBuildingHint]) -> OsmGrou
                 wall_tris: style_wall[sj],
                 roof_tris: style_roof[sj],
                 pitched_tris: style_pitched[sj],
+                gable_tris: style_gable[sj],
                 extra_tris: style_extra[sj]
             })
         }
@@ -1080,6 +1112,15 @@ pub fn build_osm_ground(g: osmgeo.Geometry, kinds: [OsmBuildingHint]) -> OsmGrou
         }
         sp += 1u64
     }
+    let gables_vec = std.mem.replace(mut cm.gables, Vec.new<facade.MeshBuf>())
+    let sga = 0u64
+    for fm in gables_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_GABLE, style: sga, slot: 0u64, tris: nt, mesh: facade_mesh_to_ground(fm) })
+        }
+        sga += 1u64
+    }
     let extras_vec = std.mem.replace(mut cm.extras, Vec.new<facade.MeshBuf>())
     let ex = 0u64
     for fm in extras_vec {
@@ -1116,6 +1157,7 @@ pub fn build_osm_ground(g: osmgeo.Geometry, kinds: [OsmBuildingHint]) -> OsmGrou
         wall_tris: total_wall,
         roof_tris: total_roof,
         pitched_tris: total_pitched,
+        gable_tris: total_gable,
         extra_tris: total_extra,
         road_tris: road_tris
     }

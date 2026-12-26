@@ -436,7 +436,9 @@ test "facade building records + ground builder: bounds, groups, counts, determin
     assert og.styles[0u64].buildings == 1u64
     assert og.wall_tris == 16u64 && og.road_tris == 2u64
     assert og.roof_tris + og.pitched_tris > 0u64 && og.extra_tris > 0u64
+    assert og.gable_tris == 2u64
     assert og.styles[0u64].wall_tris == og.wall_tris
+    assert og.styles[0u64].gable_tris == og.gable_tris
     assert og.styles[0u64].extra_tris == og.extra_tris
     // Groups: one per non-empty mesh batch; triangle counters agree with the
     // mesh index buffers; vertices sit on/above the eye-relative ground and
@@ -447,7 +449,7 @@ test "facade building records + ground builder: bounds, groups, counts, determin
     let mut_max_y = -1.0e9
     for g in og.groups.view_of() {
         assert g.tris > 0u64 && g.tris == g.mesh.indices.len() / 3u64
-        assert g.kind <= sky.gpu.OSM_GROUP_EXTRA
+        assert g.kind <= sky.gpu.OSM_GROUP_GABLE
         if g.kind == sky.gpu.OSM_GROUP_EXTRA {
             assert g.slot < facade.EXTRA_SLOTS
         } else {
@@ -465,7 +467,7 @@ test "facade building records + ground builder: bounds, groups, counts, determin
     assert gt_close(mut_min_y, sky.gpu.GROUND_Y, 1.0e-4)
     // 10 m walls + warehouse pitched roof/eaves reach ~14.5 m above ground.
     assert mut_max_y > sky.gpu.GROUND_Y + 9.0 && mut_max_y < sky.gpu.GROUND_Y + 18.0
-    assert mut_group_tris == og.wall_tris + og.roof_tris + og.pitched_tris + og.extra_tris
+    assert mut_group_tris == og.wall_tris + og.roof_tris + og.pitched_tris + og.gable_tris + og.extra_tris
     // Roads sit 5 cm above the ground plane and have 2 triangles.
     assert og.roads.tris() == 2u64
     let ry = og.roads.positions[1u64].to_f64()
@@ -673,17 +675,18 @@ test "ground GPU: layered render, depth-ordered buildings, roads, night window l
         let hm = gt_fixture_horizon(cache_root.clone())
         let c3 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 71.49, 200.0, 71.49, 0.0, true, true, true, 1u64, .Some(geo.clone()), kinds.view_of(), true, 1u64, .Some(hm.clone()))
         assert c3 && mut_g.osm_built && mut_g.horizon_built
-        // Facade Phase 3a: 7 phase-3 buildings cover all six facade styles;
-        // walls 112 (7 × 4 faces × (upper 2 + storefront 2)), flat+pitched roofs
-        // 18 (10 flat + 8 pitched), 26,075 extras tris, 6 style texture sets
-        // (6 × 6,029,312 = 36,175,872 B uploaded for this fixture).
+        // Facade Phase 3a (facade v0.3.1): 7 phase-3 buildings cover all six
+        // facade styles; walls 112 (7 × 4 faces × (upper 2 + storefront 2)),
+        // flat+pitched roofs 18 (10 flat + 8 pitched), 4 gable-end tris,
+        // 26,071 extras tris, 6 style texture sets (6 × 6,553,600 = 39,321,600
+        // B uploaded for this fixture).
         assert mut_g.building_count == 7u64 && mut_g.wall_tris == 112u64 && mut_g.roof_tris == 18u64
-        assert mut_g.pitched_tris == 8u64 && mut_g.extra_tris == 26075u64
+        assert mut_g.pitched_tris == 8u64 && mut_g.gable_tris == 4u64 && mut_g.extra_tris == 26071u64
         assert mut_g.styles_used == 6u64 && mut_g.facade_styles.len() == 6u64
-        assert mut_g.facade_tex_bytes == 36175872u64
+        assert mut_g.facade_tex_bytes == 39321600u64
         assert mut_g.facade_groups.len() > 20u64
         assert mut_g.road_tris == 8u64 && mut_g.horizon_tris == 1440u64
-        assert mut_g.tris_last == 96u64 + 960u64 + 364u64 + 72u64 + 8u64 + 112u64 + 18u64 + 26075u64 + 1440u64
+        assert mut_g.tris_last == 96u64 + 960u64 + 364u64 + 72u64 + 8u64 + 112u64 + 18u64 + 4u64 + 26071u64 + 1440u64
         assert mut_g.osm_build_ms > 0.0
         let img3 = match mut_g.target {
             .Some(rt) => rt.readback_rgba8()?,
@@ -797,9 +800,10 @@ test "phase10 app path: pump_ground builds fixture OSM ground; legacy flag relea
         assert changed && app.ground_gpu.image_ready && !app.ground_gpu.failed
         assert app.ground_gpu.building_count == 7u64 && app.ground_gpu.wall_tris == 112u64
         assert app.ground_gpu.roof_tris == 18u64 && app.ground_gpu.pitched_tris == 8u64
-        assert app.ground_gpu.extra_tris == 26075u64
+        assert app.ground_gpu.gable_tris == 4u64
+        assert app.ground_gpu.extra_tris == 26071u64
         assert app.ground_gpu.road_tris == 8u64
-        assert app.ground_gpu.styles_used == 6u64 && app.ground_gpu.facade_tex_bytes == 36175872u64
+        assert app.ground_gpu.styles_used == 6u64 && app.ground_gpu.facade_tex_bytes == 39321600u64
         assert app.ground_gpu.horizon_tris == 1440u64
         assert app.ground_gpu.tree_count == 26u64 && app.ground_gpu.block_count == 6u64
         assert app.ground_gpu.tris_last == 29145u64
@@ -838,14 +842,14 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
         ]
         let shas: [str; 9] = [
             "f6e66158f6c1711c2c519548d97108f1dde6f1c0c428dc18ac6f022a6fb3a85a",
-            "dec7286e3c85621a9e05d60e3f35a51efefa7f4d8c0e1a3c8ad75c7cdd95a967",
-            "7cf8d39762ff825ce7da219c7831540184c761ac1d643d8914aec7fd5acb27ea",
-            "0ab4c0c3095d6171092edfd27437b1d8620b2898bda2857b3ca553e5bbbdfbc3",
-            "c6d7396c43fb786b0465dff48a4d185f54d6e01417895a4b2d305eb9a454f809",
-            "f2e48a5ffbb4a2e7024f040d1bcef5a4ea7348f074bc60119ffc5635f0024dbf",
-            "20dc91bc12dd8e753a0c95c810c6c0d4feeeb92cc82bd7dd59bd2bf76b37a80a",
+            "66ddf49311314c9de5d46025fe6fda797c0de53029b9b842f9dbf0ff7df42673",
+            "d689dba3a489245adeabf10ef5933195d41ed02e694adc060768c0d44bd677eb",
+            "54bda31ae4d6ffb492fa8d2855d4409b149fb38eb747825655102f4e6c4e27e1",
+            "7b40e3132017619c9ac62c64d73f84fdce77adab4cb64d071b1e1c15ee43a99e",
+            "c769101d9f01af0d40d81dfc5c9573b99a5036899d180dac5ce6f29acc0c95d9",
+            "dbbb6fd0ff6de1d9f46c05db6dd386bcf201f884db95013d28c7d5e3546184c8",
             "8c7c4e8c0ded9e79a5b3bb62da575017f4bc6a39c8189fe123a4c4ee2c7b40fb",
-            "979d174e5aad056edf7c58f6ef918092079c7e32fbb81d9d97d66ae9e655e49a"
+            "56da94da969be3ef29dd97dee752ed52d3a606a729efb042e85b4b62da66872e"
         ]
         let i = 0u64
         while i < 9u64 {
@@ -858,7 +862,7 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
             i += 1u64
         }
         assert notes.contains("SKY_QA_SCRIPT=tests/fixtures/phase10/qa_ground.script")
-        assert notes.contains("qa script: 28/28 passed")
+        assert notes.contains("qa script: 30/30 passed")
         assert notes.contains("SKY_GROUND=legacy")
         let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase10/enhanced_day.png")?)?
         let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase10/enhanced_night.png")?)?
@@ -905,7 +909,12 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
         let nb = gt_img_px(night, 640u64, 860u64)
         assert db.1 > db.0 && db.0 > db.2
         assert db.0 >= 100u8 && db.0 <= 130u8 && db.1 >= 105u8 && db.1 <= 140u8 && db.2 >= 88u8 && db.2 <= 120u8
-        assert nb.0 <= 2u8 && nb.1 <= 2u8 && nb.2 <= 2u8
+        // Wave 8 Phase 3a.1 ground twilight floor: night ground is no longer
+        // ACES-toe black — a dark green-grey with visible texture (measured
+        // (12,15,8), bottom-strip mean luma 13.6, target band 12..25).
+        assert nb.1 > nb.0 && nb.0 > nb.2
+        assert nb.0 >= 9u8 && nb.0 <= 22u8 && nb.1 >= 11u8 && nb.1 <= 24u8 && nb.2 >= 5u8 && nb.2 <= 16u8
+        assert db.1 > nb.1 + 60u8
         // Lit facade windows: warm cores at night and on the dusk glow; day
         // (emissive strength 0) has only the warm brick/terracotta albedo
         // (much dimmer bright-warm count) and nothing clips (max channel < 250
@@ -925,8 +934,9 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
         assert script.errors.len() == 0u64 && script.steps.len() >= 25u64
         assert text.contains("expect ground_ready on") && text.contains("expect ground_tris 29145")
         assert text.contains("expect ground_buildings 7") && text.contains("expect ground_tris 96")
-        assert text.contains("expect ground_pitched_tris 8") && text.contains("expect ground_extra_tris 26075")
-        assert text.contains("expect ground_styles 6") && text.contains("expect ground_facade_bytes 36175872")
+        assert text.contains("expect ground_pitched_tris 8") && text.contains("expect ground_extra_tris 26071")
+        assert text.contains("expect ground_gable_tris 4") && text.contains("expect ground_tiles_png 42")
+        assert text.contains("expect ground_styles 6") && text.contains("expect ground_facade_bytes 39321600")
     }
 }
 
@@ -1071,7 +1081,8 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
         let og = sky.gpu.build_osm_ground(geo.clone(), hints.view_of())
         assert og.building_count == 25u64
         assert og.wall_tris == 400u64 && og.roof_tris == 30u64 && og.pitched_tris == 40u64
-        assert og.extra_tris == 59168u64 && og.road_tris == 16u64
+        assert og.gable_tris == 20u64
+        assert og.extra_tris == 59148u64 && og.road_tris == 16u64
         assert og.styles.len() == 6u64
         let want_counts: [u64; 6] = [6, 3, 3, 5, 4, 4]
         let si = 0u64
@@ -1081,23 +1092,24 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
             assert og.styles[si].variant < facade.VARIANTS && og.styles[si].wear <= facade.WEAR_WEATHERED
             si += 1u64
         }
-        // brick(0) + render(1) + glass(2) + grid(3) + warehouse(4) + civic(5):
-        assert og.styles[0u64].variant == facade.pick_variant_wear(facade.STYLE_BRICK, sky.gpu.osm_building_seed(1300001i64)).0
-        assert og.styles[1u64].variant == facade.pick_variant_wear(facade.STYLE_RENDER, sky.gpu.osm_building_seed(1300002i64)).0
-        assert og.styles[2u64].variant == facade.pick_variant_wear(facade.STYLE_GLASS, sky.gpu.osm_building_seed(1300010i64)).0
-        assert og.styles[3u64].variant == facade.pick_variant_wear(facade.STYLE_GRID, sky.gpu.osm_building_seed(1300005i64)).0
-        assert og.styles[4u64].variant == facade.pick_variant_wear(facade.STYLE_WAREHOUSE, sky.gpu.osm_building_seed(1300003i64)).0
-        assert og.styles[5u64].variant == facade.pick_variant_wear(facade.STYLE_CIVIC, sky.gpu.osm_building_seed(1300004i64)).0
-        // Groups: 6 upper + 6 front + 4 flat roof + 2 pitched + extra slots.
-        let count_kind = [0u64, 0u64, 0u64, 0u64, 0u64]
+        // Wave 8 Phase 3a.1: per-style variant/wear is the shipped baked
+        // default (`facade.default_variant_wear`), not a per-dataset pick.
+        assert og.styles[0u64].variant == facade.default_variant_wear(facade.STYLE_BRICK).0 && og.styles[0u64].wear == facade.default_variant_wear(facade.STYLE_BRICK).1
+        assert og.styles[1u64].variant == facade.default_variant_wear(facade.STYLE_RENDER).0 && og.styles[1u64].wear == facade.default_variant_wear(facade.STYLE_RENDER).1
+        assert og.styles[2u64].variant == facade.default_variant_wear(facade.STYLE_GLASS).0 && og.styles[2u64].wear == facade.default_variant_wear(facade.STYLE_GLASS).1
+        assert og.styles[3u64].variant == facade.default_variant_wear(facade.STYLE_GRID).0 && og.styles[3u64].wear == facade.default_variant_wear(facade.STYLE_GRID).1
+        assert og.styles[4u64].variant == facade.default_variant_wear(facade.STYLE_WAREHOUSE).0 && og.styles[4u64].wear == facade.default_variant_wear(facade.STYLE_WAREHOUSE).1
+        assert og.styles[5u64].variant == facade.default_variant_wear(facade.STYLE_CIVIC).0 && og.styles[5u64].wear == facade.default_variant_wear(facade.STYLE_CIVIC).1
+        // Groups: 6 upper + 6 front + 4 flat roof + 2 pitched + 2 gable + extras.
+        let count_kind = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
         let mut_tris = 0u64
         for g in og.groups.view_of() {
             count_kind[g.kind] += 1u64
             mut_tris += g.tris
         }
         assert count_kind[0u64] == 6u64 && count_kind[1u64] == 6u64
-        assert count_kind[2u64] == 4u64 && count_kind[3u64] == 2u64 && count_kind[4u64] > 0u64
-        assert mut_tris == og.wall_tris + og.roof_tris + og.pitched_tris + og.extra_tris
+        assert count_kind[2u64] == 4u64 && count_kind[3u64] == 2u64 && count_kind[5u64] == 2u64 && count_kind[4u64] > 0u64
+        assert mut_tris == og.wall_tris + og.roof_tris + og.pitched_tris + og.gable_tris + og.extra_tris
         // Determinism: rebuild yields identical styles/counters/group count.
         let og2 = sky.gpu.build_osm_ground(geo, hints.view_of())
         assert og2.groups.len() == og.groups.len() && og2.extra_tris == og.extra_tris
@@ -1114,12 +1126,12 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
             "../tests/fixtures/phase13/city_closeup.png"
         ]
         let shas: [str; 4] = [
-            "9bf2516c2d7691d5aad737a4f17b94283a5ee01f221efd869420f5e6694c9fd3",
-            "e6f176c97a7ae9120e4fe6114999f2e9031aa2b13990a8c1056cea5b79ecb2c7",
-            "18c93d0ecfea54a4b86ce1e97580b39d5f6ec4f630059fe8c195da8676ccd2d5",
-            "c6795bf6c97aec669bb86d2e3090bb4b7bc62de9a787157f91e6c450bd0d27fb"
+            "751ad11e5a975be3d37db681183c0c7a7296d3e0ebac9aa0eab5674333ad67c6",
+            "f92261a186697f54bd38f2bbc7b7bd1724c3b8d84d6055bd941623e493a974de",
+            "2be196f750b7ece2a73a9d34815e254c22d088bbb6427040e5168c87685d4e62",
+            "b9978dacbf3203cf73dff3c38f3856ab179a33a253807cbd7ae2bc9c7d258f04"
         ]
-        let sizes: [u64; 4] = [714107, 555506, 305151, 1111993]
+        let sizes: [u64; 4] = [828010, 661030, 421033, 1149745]
         let fi = 0u64
         while fi < 4u64 {
             let bytes = std.sys.Fs.read(files[fi].clone())?
@@ -1131,8 +1143,8 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
             fi += 1u64
         }
         assert notes.contains("tests/fixtures/phase13/gen_city.py")
-        assert notes.contains("qa script: 23/23 passed")
-        assert notes.contains("61,146") && notes.contains("59,168")
+        assert notes.contains("qa script: 25/25 passed")
+        assert notes.contains("61,146") && notes.contains("59,148")
         let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_day.png")?)?;
         let dusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_dusk.png")?)?;
         let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_night.png")?)?;
@@ -1142,15 +1154,18 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
         assert gt_img_hash(day) != gt_img_hash(night) && gt_img_hash(day) != gt_img_hash(dusk)
         assert gt_img_hash(close) != gt_img_hash(day)
         let bwd = gt_bright_warm_count(day)
+        // Phase 3a.1: day capture moved to 16:00 side light (4,950 warm px),
+        // night 9,784, dusk 21,527 → night ≥ 1.7× and dusk ≥ 3× day.
         assert gt_bright_warm_count(dusk) > bwd * 3u64
-        assert gt_bright_warm_count(night) > bwd * 2u64
+        assert gt_bright_warm_count(night) > bwd * 17u64 / 10u64
         assert gt_sat_count(day) == 0u64 && gt_sat_count(dusk) == 0u64 && gt_sat_count(night) == 0u64 && gt_sat_count(close) == 0u64
         // QA script parses and pins the phase13 counters.
         let qtext = std.sys.Fs.read_text("../tests/fixtures/phase13/qa_city.script")?
         let qscript = sky.app.parse_script(qtext)
         assert qscript.errors.len() == 0u64
         assert qtext.contains("expect ground_buildings 25") && qtext.contains("expect ground_tris 61146")
-        assert qtext.contains("expect ground_extra_tris 59168") && qtext.contains("expect ground_styles 6")
-        assert qtext.contains("expect ground_facade_bytes 36175872") && qtext.contains("expect ground_pitched_tris 40")
+        assert qtext.contains("expect ground_extra_tris 59148") && qtext.contains("expect ground_styles 6")
+        assert qtext.contains("expect ground_gable_tris 20") && qtext.contains("expect ground_tiles_png 42")
+        assert qtext.contains("expect ground_facade_bytes 39321600") && qtext.contains("expect ground_pitched_tris 40")
     }
 }

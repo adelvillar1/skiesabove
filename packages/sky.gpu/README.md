@@ -21,7 +21,7 @@ macOS arm64. Depends on Plasma `geom` v0.2.0, `gpu3d` **v0.10.0**
 (`allow_ffi: true`; `PointOpts.model`/`CylSpin`, `TargetOpts`, `PostChain`,
 `CustomShader`, `PointCloud`, SSAO `Ao`/`AoPass`/`draw_mesh_depth`/`set_ao`,
 `MeshOpts.alpha_test`/`alpha_cutoff`/`double_sided` available for Phase 3b
-vegetation), **`facade` v0.3.0** (pure dep on geom + png: `styles`,
+vegetation), **`facade` v0.3.1** (pure dep on geom + png: `styles`,
 `facade_texture_set_wear`, `pick_variant_wear`, `style_spec`, `extra_tint`,
 `CityMesh`/`city_mesh_new`/`add_building`, `wall_fit`, `building_spec`),
 **`showcase` v0.1.0** (`allow_ffi: true`; `PlaqueScene`, `Pose`, `Clock`,
@@ -512,6 +512,69 @@ Runtime (`ground_gpu.blood`):
   no fog; roofs sample the plain wall texel; LDR sRGB8 without ACES; single
   directional shadow map (no soft-area lights/cascades/AO), fixed 3×3 PCF,
   slope-scaled bias; no MSAA/mips; 1× target).
+
+## Wave 8 Phase 3a.1 — vision-review fixes + baked facade tiles (`v0.10.0`, facade v0.3.1)
+
+- **Baked facade tiles (startup hitch fixed):** `facade.main -- --tiles-dir
+  data/assets/facade_tiles` bakes the 42 default tiles (6 styles × wall
+  1024², wall_lights 512², storefront + storefront_lights 256×128, roof and
+  roof_pitched 256², gable 512×256) with `manifest.tsv` + `NOTES.md`; the app
+  decodes those PNGs through `sky.gpu.load_rgba_png` (std `imaging` decode)
+  in `ground_prepare` (`facade_tiles_dir`, counters `facade_tiles_png = 42`)
+  instead of generating 34.5 MiB at runtime. Ground bench first frame
+  541.9 → **105–110 ms** (decode+upload 6.0–6.3 ms, osm_build 74–76 ms);
+  steady unchanged (day 1.6–2.5 ms wall, night 1.1–1.7 ms). Production
+  default: main sets `facade_tiles_dir` to `${assets_dir}/facade_tiles`;
+  missing dir falls back to runtime generation (tests/other variants).
+- **facade v0.3.1 pin:** gable-end masonry tile + `OSM_GROUP_GABLE` groups
+  (`CityMesh.gables`, 512×256 wall-base crop, metre UVs, `gable_tris`);
+  `SLOT_PLINTH = 16` concrete `#6b6a66` pavement plinth (`EXTRA_SLOTS = 17`);
+  `default_variant_wear(style)` pins the shipped baked variant/wear. Texture
+  bytes per style 6,553,600 (7 tiles); six styles = 39,321,600 B (37.5 MiB).
+  Counts: phase-3 112 wall + 18 roof + 4 gable + 26,071 extras (was 26,075,
+  gable tris moved out of extras); phase-13 400 wall + 70 roof + 20 gable +
+  59,148 extras (`ground_tris` unchanged 29145 / 61146).
+- **Cast shadows:** `SKY_SHADOWS=off` hook (`ground_gpu.shadows_off`) for A/B;
+  OSM day captures moved to 16:00 CDT (JD 2461213.375, Sun alt 47.1° az
+  259.6°) so cast shadows read on the ground; `city_day.png` also uses
+  `SKY_CAPTURE_PITCH=16 SKY_CAPTURE_FOV=62`. Measured shadow delta on
+  `city_day`: 53,253 px darker, max Δ 56.4 luma, ground band rows 845..857
+  mean 98.2 vs 112.7 shadows-off (÷0.871); probe in `tests/phase3a1_tests.blood`.
+- **Twilight ground ambient floor:** `ground_floor(day_amt)` returns
+  `GROUND_FLOOR_RGB` (linear 0.90/0.95/0.87) at day_amt 0 and 0 at day_amt 1;
+  `GroundLight.floor` is added to `o.ambient` in the ground + both road draw
+  paths. Night ground ~(12,15,8) luma 14, dusk ~(39,44,32) luma 42 (was
+  ACES-toe black); day unchanged (floor 0 by day).
+- **Constellation lines:** `line_colour_hdr_linear(alpha)` pre-compensates
+  the web 0x5d7fa6 linear colour by `LINE_HDR_COMP_R/G/B = 0.886/0.675/0.513`
+  when opacity ≥ 0.05 so the linear blend + ACES matches the web's
+  tone-map-then-sRGB-alpha result (night line-only (42,58,75), was (47,79,115));
+  day opacity 0.021 is ungated → day byte-identical. Night sky line energy
+  (rows 100..480) 184,158 → 76,825 (−58%).
+- **Facade HDR emissive gains:** `HDR_EMISSIVE_GAIN 3.0` with
+  `HDR_FACADE_UPPER_MULT = 1.95` (effective 5.85: wall_lights peak 0.52 at
+  3.0 crossed the 0.85 bloom threshold only when boosted) and
+  `HDR_FACADE_FRONT_MULT = 0.80` (effective 2.4: storefront 0.86 pulled back
+  under the threshold). Facade bloom pixels 0 → 178,709 dusk / 163,462 night,
+  bloom energy 0 → 1.05M / 0.93M, halo ring 9,102 → 26,362 px at night; cores
+  max R 248, 0 px ≥ 250; median warm core (231,209,172).
+- **Tests/QA:** `tests/phase3a1_tests.blood` (6 tests: 42 baked PNGs equal
+  generators byte-for-byte, shadow band probe, twilight floor + `ground_floor`
+  gating, line compensation/energy, emissive gains/clipping/halo ring, gable +
+  plinth capture probes); `ground_tests`/`ph7_sky_tests` updated for v0.3.1
+  counts, 16:00 day OSM JD, emissive/halo bands and night ground floor;
+  `qa_city.script` 25/25 (`ground_gable_tris 20`, `ground_tiles_png 42`),
+  `qa_ground.script` 30/30; full suite **194/194**.
+- **Regenerated captures:** phase2 `chicago_night.png`; phase3
+  `chicago_osm_horizon.png`; phase4 `hud_night.png` + matrix dusk/night;
+  phase6 `constellation_card.png`; phase9 `art_night/art_off/art_orion.png`;
+  phase10 `enhanced_day_osm/enhanced_dusk_osm/enhanced_night/
+  enhanced_night_osm/enhanced_shadows_osm/qa_ground_capture/
+  qa_ground_night_plain.png`; phase11 `hdr_day_osm/hdr_dusk/hdr_night/
+  hdr_night_osm.png`; phase12 `solar_1x.png`; phase13
+  `city_{day,dusk,night,closeup}.png`. New hashes in the per-phase NOTES
+  tables; day captures without OSM (`enhanced_day`, `hdr_day`,
+  `chicago_day`, matrix day) are unchanged.
 
 ## Wave 8 Phase 3a — facade v0.3.0 procedural buildings (`v0.10.0`)
 

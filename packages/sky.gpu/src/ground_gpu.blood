@@ -15,10 +15,13 @@ namespace sky.gpu
 /// External-slot raw id for the ground-pass image (`sky.views` raw 1, ART raw 2).
 pub const GROUND_SLOT_RAW: u32 = 3u32
 
-/// One style's uploaded facade textures (Wave 8 Phase 3a): wall albedo
-/// (1024², sRGB, wrapped) + wall lights emissive (512²) + storefront strip
-/// (256×128) + storefront lights + flat-roof tile + pitched-roof tile (256²),
-/// all uploaded lazily for the styles actually present in the OSM dataset.
+/// One style's uploaded facade textures (Wave 8 Phase 3a; v0.3.1 adds the
+/// gable-end masonry tile): wall albedo (1024², sRGB, wrapped) + wall lights
+/// emissive (512²) + storefront strip (256×128) + storefront lights + flat
+/// roof tile + pitched roof tile (256²) + gable tile (512×256), all uploaded
+/// lazily for the styles actually present in the OSM dataset. When
+/// `GroundGpu.facade_tiles_dir` is set the app loads pre-baked PNGs from that
+/// directory instead of running the facade generators at runtime.
 @derive(Copy, Eq)
 pub struct FacadeStyleGpu {
     pub style: u64
@@ -30,6 +33,7 @@ pub struct FacadeStyleGpu {
     pub storefront_lights: Option<gpu3d.Texture>
     pub roof: Option<gpu3d.Texture>
     pub roof_pitched: Option<gpu3d.Texture>
+    pub gable: Option<gpu3d.Texture>
     pub bytes: u64
 }
 
@@ -70,6 +74,9 @@ pub struct GroundGpu {
     pub hdr_ctx_gen: u64
     /// True when the last rendered frame enabled sun shadows.
     pub shadow_enabled: bool
+    /// QA/probe A/B switch (`SKY_SHADOWS=off`): forces the shadow pass off and
+    /// draws the ground unshadowed (for shadow-delta pixel probes/tests).
+    pub shadows_off: bool
     pub shadow_sun_alt: f64
     pub shadow_sun_az: f64
     pub shadow_terrain: bool
@@ -94,10 +101,18 @@ pub struct GroundGpu {
     pub wall_tris: u64
     pub roof_tris: u64
     pub pitched_tris: u64
+    pub gable_tris: u64
     pub extra_tris: u64
     pub road_tris: u64
     pub styles_used: u64
     pub facade_tex_bytes: u64
+    /// Directory holding pre-baked facade tile PNGs (`<style>_wall.png` etc.,
+    /// written by `facade.main --tiles-dir`); empty string = generate the
+    /// textures at runtime (tests / non-default variants).
+    pub facade_tiles_dir: str
+    /// Number of facade PNG tile files decoded from `facade_tiles_dir` in the
+    /// last OSM build (42 when all six styles load pre-baked tiles).
+    pub facade_tiles_png: u64
     pub osm_build_ms: f64
     pub horizon_built: bool
     pub horizon_built_rev: u64
@@ -155,6 +170,7 @@ pub fn ground_gpu_new() -> GroundGpu {
         shadow_valid: false,
         hdr_ctx_gen: 0u64,
         shadow_enabled: false,
+        shadows_off: false,
         shadow_sun_alt: 0.0,
         shadow_sun_az: 0.0,
         shadow_terrain: false,
@@ -176,10 +192,13 @@ pub fn ground_gpu_new() -> GroundGpu {
         wall_tris: 0u64,
         roof_tris: 0u64,
         pitched_tris: 0u64,
+        gable_tris: 0u64,
         extra_tris: 0u64,
         road_tris: 0u64,
         styles_used: 0u64,
         facade_tex_bytes: 0u64,
+        facade_tiles_dir: "".clone(),
+        facade_tiles_png: 0u64,
         osm_build_ms: 0.0,
         horizon_built: false,
         horizon_built_rev: 0u64,
@@ -335,10 +354,12 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     g.wall_tris = 0u64
     g.roof_tris = 0u64
     g.pitched_tris = 0u64
+    g.gable_tris = 0u64
     g.extra_tris = 0u64
     g.road_tris = 0u64
     g.styles_used = 0u64
     g.facade_tex_bytes = 0u64
+    g.facade_tiles_png = 0u64
     g.osm_build_ms = 0.0
     g.horizon_tris = 0u64
     g.ground_tris = 0u64
@@ -466,17 +487,81 @@ priv fn ensure_gradients(mut g: GroundGpu, ctx: gpu3d.GpuContext, render_sun_alt
     true
 }
 
-/// Uploads one style's six facade tiles (sRGB wrapped textures) and returns
-/// the GPU handle bundle, or `.None` if any upload fails.
-priv fn upload_facade_style(ctx: gpu3d.GpuContext, info: OsmStyleInfo) -> Option<FacadeStyleGpu> needs { gpu3d.GpuMetal } {
+/// Reads + decodes one PNG tile file for the baked facade tile path.
+priv fn load_rgba_png(path: str, want_w: u64, want_h: u64) -> Option<Vec<u8>> needs { std.sys.Fs, imaging.ImageIO } {
+    let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+    match bytes_opt {
+        .Some(bytes) => {
+            let dec_opt: Option<imaging.Decoded> = try { .Some(imaging.decode_any(bytes.view_of())?) } catch { _ => .None }
+            match dec_opt {
+                .Some(img) => {
+                    if img.w == want_w && img.h == want_h && img.rgba.len() == want_w * want_h * 4u64 {
+                        .Some(img.rgba.clone())
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Uploads one style's seven facade tiles (sRGB wrapped textures) and returns
+/// the GPU handle bundle, or `.None` if any upload fails. When `tiles_dir` is
+/// non-empty the tiles are decoded from the pre-baked PNG set
+/// (`<style>_wall.png`, `<style>_wall_lights.png`, `<style>_storefront.png`,
+/// `<style>_storefront_lights.png`, `<style>_roof.png`, `<style>_roof_pitched.png`,
+/// `<style>_gable.png`) and `png_tiles` counts the 7 PNG decodes; otherwise
+/// the facade generators run at runtime (tests / other variants) and nothing
+/// is added to `png_tiles`.
+priv fn upload_facade_style(
+    ctx: gpu3d.GpuContext,
+    info: OsmStyleInfo,
+    tiles_dir: str,
+    mut png_tiles: u64
+) -> Option<FacadeStyleGpu> needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
+    let bytes = facade.texture_bytes_per_style()
+    if tiles_dir.len() > 0u64 {
+        let name = facade.style_name(info.style)
+        let .Some(wall_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_wall.png".clone()), 1024u64, 1024u64) else { return .None }
+        let .Some(wl_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_wall_lights.png".clone()), 512u64, 512u64) else { return .None }
+        let .Some(sf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_storefront.png".clone()), 256u64, 128u64) else { return .None }
+        let .Some(sl_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_storefront_lights.png".clone()), 256u64, 128u64) else { return .None }
+        let .Some(rf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_roof.png".clone()), 256u64, 256u64) else { return .None }
+        let .Some(rp_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_roof_pitched.png".clone()), 256u64, 256u64) else { return .None }
+        let .Some(gb_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_gable.png".clone()), 512u64, 256u64) else { return .None }
+        let .Some(wall) = upload_rgba_wrap(ctx, wall_rgba.view_of(), 1024u64, 1024u64, true, true) else { return .None }
+        let .Some(wall_lights) = upload_rgba_wrap(ctx, wl_rgba.view_of(), 512u64, 512u64, true, true) else { return .None }
+        let .Some(storefront) = upload_rgba_wrap(ctx, sf_rgba.view_of(), 256u64, 128u64, true, true) else { return .None }
+        let .Some(storefront_lights) = upload_rgba_wrap(ctx, sl_rgba.view_of(), 256u64, 128u64, true, true) else { return .None }
+        let .Some(roof) = upload_rgba_wrap(ctx, rf_rgba.view_of(), 256u64, 256u64, true, true) else { return .None }
+        let .Some(roof_pitched) = upload_rgba_wrap(ctx, rp_rgba.view_of(), 256u64, 256u64, true, true) else { return .None }
+        let .Some(gable) = upload_rgba_wrap(ctx, gb_rgba.view_of(), 512u64, 256u64, true, true) else { return .None }
+        png_tiles += 7u64
+        return .Some(FacadeStyleGpu {
+            style: info.style,
+            variant: info.variant,
+            wear: info.wear,
+            wall: .Some(wall),
+            wall_lights: .Some(wall_lights),
+            storefront: .Some(storefront),
+            storefront_lights: .Some(storefront_lights),
+            roof: .Some(roof),
+            roof_pitched: .Some(roof_pitched),
+            gable: .Some(gable),
+            bytes: bytes
+        })
+    }
     let ts = facade.facade_texture_set_wear(info.style, info.variant, info.wear)
-    let bytes = ts.sizes.total_bytes
     let .Some(wall) = upload_rgba_wrap(ctx, ts.wall.rgba.view_of(), ts.wall.w, ts.wall.h, true, true) else { return .None }
     let .Some(wall_lights) = upload_rgba_wrap(ctx, ts.wall_lights.rgba.view_of(), ts.wall_lights.w, ts.wall_lights.h, true, true) else { return .None }
     let .Some(storefront) = upload_rgba_wrap(ctx, ts.storefront.rgba.view_of(), ts.storefront.w, ts.storefront.h, true, true) else { return .None }
     let .Some(storefront_lights) = upload_rgba_wrap(ctx, ts.storefront_lights.rgba.view_of(), ts.storefront_lights.w, ts.storefront_lights.h, true, true) else { return .None }
     let .Some(roof) = upload_rgba_wrap(ctx, ts.roof.rgba.view_of(), ts.roof.w, ts.roof.h, true, true) else { return .None }
     let .Some(roof_pitched) = upload_rgba_wrap(ctx, ts.roof_pitched.rgba.view_of(), ts.roof_pitched.w, ts.roof_pitched.h, true, true) else { return .None }
+    let .Some(gable) = upload_rgba_wrap(ctx, ts.gable.rgba.view_of(), ts.gable.w, ts.gable.h, true, true) else { return .None }
     .Some(FacadeStyleGpu {
         style: info.style,
         variant: info.variant,
@@ -487,6 +572,7 @@ priv fn upload_facade_style(ctx: gpu3d.GpuContext, info: OsmStyleInfo) -> Option
         storefront_lights: .Some(storefront_lights),
         roof: .Some(roof),
         roof_pitched: .Some(roof_pitched),
+        gable: .Some(gable),
         bytes: bytes
     })
 }
@@ -501,7 +587,7 @@ priv fn ensure_osm(
     osm_rev: u64,
     osm: Option<osmgeo.Geometry>,
     kinds: [OsmBuildingHint]
-) -> bool needs { gpu3d.GpuMetal } {
+) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
     if g.osm_built && g.osm_built_rev == osm_rev {
         return true
     }
@@ -512,6 +598,7 @@ priv fn ensure_osm(
         release_tex(st.storefront_lights, ctx)
         release_tex(st.roof, ctx)
         release_tex(st.roof_pitched, ctx)
+        release_tex(st.gable, ctx)
     }
     g.facade_styles = Vec.new<FacadeStyleGpu>()
     for grp in g.facade_groups.view_of() {
@@ -526,10 +613,12 @@ priv fn ensure_osm(
     g.wall_tris = 0u64
     g.roof_tris = 0u64
     g.pitched_tris = 0u64
+    g.gable_tris = 0u64
     g.extra_tris = 0u64
     g.road_tris = 0u64
     g.styles_used = 0u64
     g.facade_tex_bytes = 0u64
+    g.facade_tiles_png = 0u64
     g.osm_build_ms = 0.0
     match osm {
         .Some(geom) => {
@@ -539,6 +628,7 @@ priv fn ensure_osm(
             g.wall_tris = og.wall_tris
             g.pitched_tris = og.pitched_tris
             g.roof_tris = og.roof_tris + og.pitched_tris
+            g.gable_tris = og.gable_tris
             g.extra_tris = og.extra_tris
             g.road_tris = og.road_tris
             let road_mb = og.roads
@@ -565,8 +655,10 @@ priv fn ensure_osm(
                 }
             }
             let total_bytes = 0u64
+            let mut_png = 0u64
+            let tiles_dir = g.facade_tiles_dir.clone()
             for info in style_list {
-                match upload_facade_style(ctx, info) {
+                match upload_facade_style(ctx, info, tiles_dir.clone(), mut mut_png) {
                     .Some(st) => {
                         total_bytes += st.bytes
                         g.facade_styles.push(st)
@@ -576,6 +668,7 @@ priv fn ensure_osm(
             }
             g.styles_used = g.facade_styles.len()
             g.facade_tex_bytes = total_bytes
+            g.facade_tiles_png = mut_png
             let t1 = std.perf.now_ns()
             g.osm_build_ms = (t1 - t0).to_f64() / 1_000_000.0
         }
@@ -772,10 +865,12 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.wall_tris = 0u64
     g.roof_tris = 0u64
     g.pitched_tris = 0u64
+    g.gable_tris = 0u64
     g.extra_tris = 0u64
     g.road_tris = 0u64
     g.styles_used = 0u64
     g.facade_tex_bytes = 0u64
+    g.facade_tiles_png = 0u64
     g.osm_build_ms = 0.0
     g.horizon_tris = 0u64
     g.ground_tris = 0u64
@@ -790,10 +885,17 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.r_valid = false
 }
 
+/// Sum of two linear RGB triples (ground/road ambient + twilight floor).
+priv fn add_rgb(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
 /// Draws every facade group (upper walls, storefront bands, flat/pitched
-/// roofs, tint-only extras slots) with its style's textures, the shared
-/// three-light rig, pre-light aerial fade, shadows and optional AO. Returns
-/// the number of triangles submitted; fails on a GPU draw error.
+/// roofs, wall-base textured gable ends, tint-only extras slots) with its
+/// style's textures, the shared three-light rig, pre-light aerial fade,
+/// shadows and optional AO. `emissive_upper`/`emissive_front` scale the
+/// window-lights emissive per group kind (upper walls vs storefront strips).
+/// Returns the number of triangles submitted; fails on a GPU draw error.
 priv fn draw_facade_groups(
     rt: gpu3d.RenderTarget,
     cam: gpu3d.Camera,
@@ -803,7 +905,8 @@ priv fn draw_facade_groups(
     hemi: gpu3d.Hemi,
     fog: gpu3d.Fog,
     sun_dir: geom.Vec3,
-    emissive_scale: f32,
+    emissive_upper: f32,
+    emissive_front: f32,
     ao: bool
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     let tris = 0u64
@@ -837,7 +940,7 @@ priv fn draw_facade_groups(
                     match st.wall_lights {
                         .Some(t) => {
                             o.emissive_map = .Some(t)
-                            o.emissive_strength = light.emissive_strength * emissive_scale
+                            o.emissive_strength = light.emissive_strength * emissive_upper
                         }
                         .None => ()
                     }
@@ -847,7 +950,7 @@ priv fn draw_facade_groups(
                     match st.storefront_lights {
                         .Some(t) => {
                             o.emissive_map = .Some(t)
-                            o.emissive_strength = light.emissive_strength * emissive_scale
+                            o.emissive_strength = light.emissive_strength * emissive_front
                         }
                         .None => ()
                     }
@@ -855,9 +958,14 @@ priv fn draw_facade_groups(
                 } else if grp.kind == OSM_GROUP_ROOF {
                     match st.roof { .Some(t) => o.albedo = .Some(t), .None => drawable = false }
                     o.tint = facade.style_spec(st.style).roof_tone
-                } else {
+                } else if grp.kind == OSM_GROUP_PITCHED {
                     match st.roof_pitched { .Some(t) => o.albedo = .Some(t), .None => drawable = false }
                     o.tint = facade.style_spec(st.style).roof_tone
+                } else if grp.kind == OSM_GROUP_GABLE {
+                    match st.gable { .Some(t) => o.albedo = .Some(t), .None => drawable = false }
+                    o.tint = [1.0f32, 1.0f32, 1.0f32]
+                } else {
+                    drawable = false
                 }
                 if drawable {
                     o.sun_dir = sun_dir
@@ -893,7 +1001,7 @@ pub fn ground_pump(
     horizon_on: bool,
     horizon_rev: u64,
     horizon: Option<dem.Mesh>
-) -> bool needs { gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost } {
+) -> bool needs { gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO } {
     let tw = view.width.to_u64()
     let th = view.height.to_u64()
     if tw == 0u64 || th == 0u64 {
@@ -1004,7 +1112,7 @@ pub fn ground_pump(
     // Wave 6b.2: sun shadows while the rendered Sun is above the horizon
     // (daylight on, alt > 0.5°); dusk/night stay on the unlit ground path with
     // no shadow pass and no bound shadow map.
-    let shadows_on = shadow_active(sun_alt_deg, daylight)
+    let shadows_on = shadow_active(sun_alt_deg, daylight) && !g.shadows_off
     g.shadow_enabled = shadows_on
     if shadows_on {
         if !ensure_shadow(mut g, ctx, rt, sun_alt_deg, sun_az_deg, terrain, osm_on, osm_rev) {
@@ -1034,7 +1142,7 @@ pub fn ground_pump(
                     o.tint = light.ground_tint
                     o.sun_dir = sun_dir
                     o.sun_color = light.sun_color
-                    o.ambient = light.ambient
+                    o.ambient = add_rgb(light.ambient, light.floor)
                     o.hemi = .Some(hemi)
                     o.receive_shadow = shadows_on
                     o.cull_back = false
@@ -1118,7 +1226,7 @@ pub fn ground_pump(
                     o.tint = light.road_tint
                     o.sun_dir = sun_dir
                     o.sun_color = light.sun_color
-                    o.ambient = light.ambient
+                    o.ambient = add_rgb(light.ambient, light.floor)
                     o.hemi = .Some(hemi)
                     o.fog = .Some(fog)
                     o.cull_back = false
@@ -1128,7 +1236,7 @@ pub fn ground_pump(
                 .None => ()
             }
             if g.facade_styles.len() > 0u64 {
-                let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, false)?
+                let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false)?
                 tris += ft
             }
         }
@@ -1220,7 +1328,7 @@ pub fn ground_prepare(
     horizon_on: bool,
     horizon_rev: u64,
     horizon: Option<dem.Mesh>
-) -> bool needs { gpu3d.GpuMetal } {
+) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
     let _ = view
     if g.hdr_ctx_gen != ctx_gen {
         ground_forget(mut g)
@@ -1255,7 +1363,7 @@ pub fn ground_prepare(
     }
     let b1 = std.perf.now_ns()
     g.build_ms = (b1 - b0).to_f64() / 1_000_000.0
-    let shadows_on = shadow_active(sun_alt_deg, daylight)
+    let shadows_on = shadow_active(sun_alt_deg, daylight) && !g.shadows_off
     g.shadow_enabled = shadows_on
     if shadows_on {
         if !ensure_shadow(mut g, ctx, rt, sun_alt_deg, sun_az_deg, terrain, osm_on, osm_rev) {
@@ -1347,6 +1455,26 @@ pub fn ground_prepass(
 /// keeps the unchanged web strength.
 pub const HDR_EMISSIVE_GAIN: f32 = 3.0
 
+/// Wave 8 Phase 3a.1 per-group multipliers on `HDR_EMISSIVE_GAIN`
+/// (measured on the phase13 city captures, `SKY_BLOOM=off` A/B delta in rows
+/// 520..780):
+/// - upper wall windows (facade v0.3.0 wall-lights tile, max R 185, peak
+///   Rec.601 HDR luma 0.52 at gain 3.0): below the post bright-pass threshold
+///   0.85, so at gain 3.0 upper windows NEVER bloomed (facade-region bloom
+///   pixels: 0 at dusk and 0 at night). ×1.95 (effective gain 5.85) puts the
+///   hot warm panes just over the threshold; cores stay ≤ max R 247–248 with
+///   zero pixels ≥ 250.
+/// - storefront strips (brighter storefront_lights tile, max R 227, Rec.601
+///   luma 0.86 at gain 3.0): exactly at the threshold cliff — the large panes
+///   clipped pale with hard edges. ×0.80 (effective gain 2.4) keeps them warm
+///   and below the threshold so the halos come from the upper windows.
+/// Result (phase13 dusk / night): facade bloom pixels 0 → 178,709 / 163,462,
+/// bloom luma energy 0 → 1,050,756 / 930,896 (max delta 95.5 / 94.6), lit
+/// window cores max R ≤ 247/248, 0 px ≥ 250; halo ring around warm cores
+/// (+190% night, +80% dusk halo px).
+pub const HDR_FACADE_UPPER_MULT: f32 = 1.95
+pub const HDR_FACADE_FRONT_MULT: f32 = 0.80
+
 /// Wave 7 Phase 3: draws the prepared ground pass into the already-open HDR
 /// frame `rt` (no `begin_frame`/`end_frame`): ground disc → ridge rings →
 /// trees/blocks → OSM roads/buildings → DEM horizon, with the same lighting
@@ -1377,7 +1505,7 @@ pub fn ground_draw_prepared(
     let blockc = block_linear()
     let ground_amb: [f32; 3] = [1.0, 1.0, 1.0]
     let zero: [f32; 3] = [0.0, 0.0, 0.0]
-    let shadows_on = shadow_active(sun_alt_deg, daylight)
+    let shadows_on = shadow_active(sun_alt_deg, daylight) && !g.shadows_off
     g.shadow_enabled = shadows_on
     let _ = ctx
     let w0 = std.perf.now_ns()
@@ -1391,7 +1519,7 @@ pub fn ground_draw_prepared(
                     o.tint = light.ground_tint
                     o.sun_dir = sun_dir
                     o.sun_color = light.sun_color
-                    o.ambient = light.ambient
+                    o.ambient = add_rgb(light.ambient, light.floor)
                     o.hemi = .Some(hemi)
                     o.receive_shadow = shadows_on
                     o.cull_back = false
@@ -1473,7 +1601,7 @@ pub fn ground_draw_prepared(
                     o.tint = light.road_tint
                     o.sun_dir = sun_dir
                     o.sun_color = light.sun_color
-                    o.ambient = light.ambient
+                    o.ambient = add_rgb(light.ambient, light.floor)
                     o.hemi = .Some(hemi)
                     o.fog = .Some(fog)
                     o.cull_back = false
@@ -1484,7 +1612,7 @@ pub fn ground_draw_prepared(
                 .None => ()
             }
             if g.facade_styles.len() > 0u64 {
-                let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN, ao)?
+                let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao)?
                 tris += ft
             }
         }

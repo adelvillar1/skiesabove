@@ -1,11 +1,28 @@
-# Skies Above — Blood app (Wave 8 Phase 3a facade buildings + Views Stages A/B)
+# Skies Above — Blood app (Wave 8 Phase 3a.1 vision fixes + baked facade tiles)
+
+## Wave 8 Phase 3a.1 (2026-12-26)
+
+Fixes the Phase 3a orchestrator-vision defects; facade lib bumped to **v0.3.1**
+(tag `v0.3.1`, commit `87a5bea`; Plasma `CATALOG.md` updated; app submodule
+pin bumped). App repo changes: cast shadows visible on the ground (16:00 side
+light for OSM day captures + `SKY_SHADOWS=off` A/B + shadow-band probe),
+dusk/night ground twilight floor (no black void; day bytes unchanged),
+constellation lines pre-compensated to the web's tone-mapped alpha look
+(night line energy −58%), per-group facade HDR emissive gains (no clipping,
+visible bloom; 0 → 178,709 / 163,462 facade bloom px), textured gable ends
+and concrete plinth via facade v0.3.1, and 42 baked facade tile PNGs
+(`data/assets/facade_tiles/`, manifest shas pinned) decoded at startup:
+first frame 541.9 → 105–110 ms (ground bench), steady unchanged. Tests
+194/194 incl. new `tests/phase3a1_tests.blood`; QA `qa_city` 25/25,
+`qa_ground` 30/30; matrix 6/6. New capture hashes are in the phase NOTES
+tables and the `plasma/sky.gpu` / `plasma/sky.app` READMEs.
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, rendered
 through the whole-scene gpu3d v0.10.0 HDR pipeline (dome `CustomShader`,
 additive HDR stars/Milky Way/planets/Sun, lit Moon sphere, constellation
 ribbons, shared `Rgba16f` 4× MSAA ground pass → UnrealBloom + ACES →
 `Srgba8`), with textured/lit ground, illustrative ridges and structures, OSM
-buildings rendered as facade v0.3.0 procedural buildings (per-style wall,
+buildings rendered as facade v0.3.1 procedural buildings (per-style wall,
 storefront, roof/pitched tiles, extras, lit-window emissive maps), the real
 horizon, and live
 `gpu3d` modal view cards for the Galaxy Atlas and Milky Way. Consumes the
@@ -19,7 +36,7 @@ RGBA8 ground path for A/B.
 - `packages/sky.scene` — pure micro3d scene builders (stars, Milky Way band, lines, bodies, ground, horizon, OSM)
 - `packages/sky.data` — OSM/terrain/geocode clients, local clock (`tz`) lookups, cache, settings store, assets
 - `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting, top-right `GALAXIES`/`MILKY WAY`/`SOLAR SYSTEM` view entries
-- `packages/sky.gpu` — `gpu3d` scene builders and the main-scene foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, the Wave 6b ground pass (ground texture + literal web physical lighting rig — all light colours /π-scaled on CPU, horizon-driven hemisphere, linear ground/road material colours, raw-linear ground texture upload (`srgb = false`, web NoColorSpace parity); ridge/trees/blocks/horizon geometry; Wave 8 Phase 3a facade v0.3.0 procedural OSM buildings: style policy, 16-slot extras, per-style 1024²/512²/256×128/256² tile uploads, groups + `draw_facade_groups`; `ground_gpu.blood` runtime + directional sun shadows via a 2048² depth pass, 3×3 PCF, bias/normal/slope bias) and **Wave 7 Phase 3 whole-scene HDR** (`sky_gpu.blood` DOME_FRAG MSL `CustomShader`, additive HDR star/Milky Way/planet/comet/Sun point clouds with web sizes/brightness, Moon 40×28 lit textured sphere at true angular size, constellation line ribbons, ACES calibration helpers; `sky_hdr.blood` `SkyGpu` runtime owning the `Rgba16f` 4× MSAA `depth_readable` target, shared ground draws, `PostChain` bloom+ACES → `Srgba8` on slot 3) on gpu3d v0.10.0
+- `packages/sky.gpu` — `gpu3d` scene builders and the main-scene foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, the Wave 6b ground pass (ground texture + literal web physical lighting rig — all light colours /π-scaled on CPU, horizon-driven hemisphere, linear ground/road material colours, raw-linear ground texture upload (`srgb = false`, web NoColorSpace parity); ridge/trees/blocks/horizon geometry; Wave 8 Phase 3a.1 facade v0.3.1 procedural OSM buildings: style policy, 17-slot extras (concrete `SLOT_PLINTH`), baked default tiles in `data/assets/facade_tiles/` + textured gable ends, per-style 1024²/512²/256×128/256²/512×256 tile uploads, groups + `draw_facade_groups`; `ground_gpu.blood` runtime + directional sun shadows via a 2048² depth pass, 3×3 PCF, bias/normal/slope bias) and **Wave 7 Phase 3 whole-scene HDR** (`sky_gpu.blood` DOME_FRAG MSL `CustomShader`, additive HDR star/Milky Way/planet/comet/Sun point clouds with web sizes/brightness, Moon 40×28 lit textured sphere at true angular size, constellation line ribbons, ACES calibration helpers; `sky_hdr.blood` `SkyGpu` runtime owning the `Rgba16f` 4× MSAA `depth_readable` target, shared ground draws, `PostChain` bloom+ACES → `Srgba8` on slot 3) on gpu3d v0.10.0
 - `packages/sky.views` — Wave 5a/5b modal view-card host: `ViewState`, 1098×828 GPU target presented through external texture slot 1, orbit/zoom/presets/tabs/labels/chrome, info panels
 - `packages/sky.app` — entry, runner loop, input, render pipeline, IP locate glue, view pump/QA hooks
 - `tests` — golden captures, fixtures, state/selftest tests
@@ -1009,7 +1026,7 @@ Vision-driven polish on the HDR path only (legacy `SKY_SKY=legacy` and
   `view_now`; expects `view_playing`, `view_diff`, `solar_speed`, `spin_myr`,
   `solar_jd`, `diff_mix`. New `tests/fixtures/phase12/` (`qa_anim.script`
   30/30 + `galaxy_m31_t10.png` `be83083e…`, `milky_diff_t10.png`
-  `ff8890c8…`, `solar_1x.png` `110ef85d…` + NOTES).
+  `ff8890c8…`, `solar_1x.png` `35b95954…` + NOTES).
 - **Captures:** Stage B regenerated the 6 phase7 + 5 phase8 cards for the new
   visible controls (phase7 new sha `62d033ea…`/`7c127491…`/`0c43189b…`/
   `00803da5…`/`0f559651…`/`b1600c51…`; phase8 `71f03c42…`/`9a0daf1e…`/
@@ -1091,14 +1108,14 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
   fixture/captures are unchanged for older scenes.
 - **Changed captures (all recaptured with documented commands):**
   `phase3/chicago_osm_horizon.png` = `phase10/enhanced_day_osm.png` =
-  `phase11/hdr_day_osm.png` → `7cf8d397…` (632,038 B); `enhanced_night_osm` =
-  `hdr_night_osm` → `0ab4c0c3…` (285,789 B); `enhanced_dusk_osm` →
-  `c6d7396c…` (539,565 B); `enhanced_shadows_osm` → `f2e48a5f…` (622,766 B);
-  `phase10/qa_ground_capture.png` → `20dc91bc…` (677,861 B). Two non-OSM
+  `phase11/hdr_day_osm.png` → `d689dba3…` (632,038 B); `enhanced_night_osm` =
+  `hdr_night_osm` → `54bda31a…` (285,789 B); `enhanced_dusk_osm` →
+  `7b40e313…` (539,565 B); `enhanced_shadows_osm` → `c769101d…` (622,766 B);
+  `phase10/qa_ground_capture.png` → `dbbb6fd0…` (677,861 B). Two non-OSM
   captures drifted only from the gpu3d v0.10.0 shader recompile (proven by an
   A/B build of `bd7b643` + gpu3d v0.10.0): `phase11/hdr_eclipse.png` →
   `05201ae0…` (224 Sun-disc pixels ≤4/255) and `phase9/art_orion.png` →
-  `a04b6f8e…` (2 corner pixels Δ1). Everything else (phase2, phase4 HUD +
+  `8a8c239b…` (2 corner pixels Δ1). Everything else (phase2, phase4 HUD +
   matrix 6/6, phase5, phase6, phase7, phase8, phase9 others, phase11 others,
   phase12) stayed byte-identical. Reference hashes: `SKY_AO=off` day PNG
   unchanged `52de9fb4…`, day_osm `a33be8c4…`; legacy day/night unchanged

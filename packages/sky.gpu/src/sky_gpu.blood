@@ -107,6 +107,43 @@ pub fn line_colour_linear() -> [f64; 3] {
     [srgb_to_linear(LINE_HEX_R), srgb_to_linear(LINE_HEX_G), srgb_to_linear(LINE_HEX_B)]
 }
 
+/// Wave 8 Phase 3a.1 HDR line pre-compensation (per channel R, G, B).
+///
+/// Web reference (`~/Projects/skiesabove/src/viewer.ts` `updateConstellations`):
+/// `LineBasicMaterial({ color: 0x5d7fa6, transparent: true, opacity: 0.42 * clamp((−sunAltRad + 0.05)/0.2, 0.05, 1) })`.
+/// three.js r160 renders the line fragment opaque `diffuse` = linear(0x5d7fa6),
+/// tone-maps it with ACES (`aces_filmic`) + sRGB OETF in the material shader
+/// (LineBasicMaterial is tone-mapped by default), and only THEN alpha-blends
+/// in the sRGB canvas: web line-only bytes ≈ 0.42 × (42, 58, 75) over dark sky.
+/// The gpu3d HDR path instead blends the linear emissive into the HDR target
+/// and tone-maps the SUM: alpha 0.42 × linear colour → ACES → (47, 79, 115),
+/// i.e. ~1.5–1.9× brighter and much more cyan, which made the port's night
+/// constellation network read like a bright debug overlay.
+///
+/// Fix: pre-compensate the linear emissive per channel so `ACES(α·c')` equals
+/// the web's `α·sRGB(ACES(c))` at the night opacity 0.42 (solved numerically
+/// against the same three r160 matrices in `sky_gpu.blood`):
+/// R ×0.886, G ×0.675, B ×0.513. The compensation is gated by opacity so the
+/// faint day lines (alpha 0.05 floor → 0.021) keep the exact previous colour
+/// (k = 0 at alpha ≤ 0.05, full at alpha ≥ 0.20): day captures stay
+/// byte-identical, dusk/night lines match the web's muted steel-blue.
+pub const LINE_HDR_COMP_R: f64 = 0.886
+pub const LINE_HDR_COMP_G: f64 = 0.675
+pub const LINE_HDR_COMP_B: f64 = 0.513
+
+/// HDR-path constellation-line emissive (linear RGB) for a given effective
+/// opacity `alpha`: web `line_colour_linear()` pre-compensated by
+/// `LINE_HDR_COMP_*` and gated from the day opacity floor (0.05) to the dusk
+/// opacity (0.20) so day-line pixels are unchanged.
+pub fn line_colour_hdr_linear(alpha: f64) -> [f64; 3] {
+    let base = line_colour_linear()
+    let k = geom.clamp((alpha - 0.05) / 0.15, 0.0, 1.0)
+    let cr = 1.0 + (LINE_HDR_COMP_R - 1.0) * k
+    let cg = 1.0 + (LINE_HDR_COMP_G - 1.0) * k
+    let cb = 1.0 + (LINE_HDR_COMP_B - 1.0) * k
+    [base[0] * cr, base[1] * cg, base[2] * cb]
+}
+
 // ---------------------------------------------------------------- dome MSL
 
 /// MSL fullscreen port of the web `DOME_FRAG` (fixed `vertex_main` /
