@@ -1103,13 +1103,78 @@ pub fn ground_prepare(
     true
 }
 
-/// Wave 7 Phase 3 HDR-only window-light emissive gain: the web emissive
-/// strength (`clamp((1 − dayAmt)·1.5, 0, 1)·0.55`, ≤0.55) keeps lunar-window
-/// linear values ≈0.3–0.5, below UnrealBloom's 0.85 threshold, so the HDR
-/// ground pass multiplies that term by this gain (only when `ground_draw_prepared`
-/// draws into the HDR target) to push lit windows over threshold for a bloom
-/// halo. The legacy RGBA8 path keeps the unchanged web strength.
-pub const HDR_EMISSIVE_GAIN: f32 = 3.5
+/// Wave 7 Phase 4: depth pre-pass for the shared HDR target's SSAO
+/// (`gpu3d` v0.8.0 `RenderTarget.draw_mesh_depth`). Opens and commits its own
+/// frame on `rt` (colour writes masked, depth only) drawing every ground-pass
+/// mesh that writes depth in the forward pass when its layer is on: ground
+/// disc, ridge rings, trees, blocks, OSM roads + building meshes, DEM horizon.
+/// Call after `ground_prepare` and before `AoPass.compute` + the main frame.
+/// Returns false on GPU failure.
+pub fn ground_prepass(
+    mut g: GroundGpu,
+    rt: gpu3d.RenderTarget,
+    view: sky.scene.View,
+    terrain: bool,
+    osm_on: bool,
+    horizon_on: bool
+) -> bool needs { gpu3d.GpuMetal } {
+    let cam = camera_for_view(view)
+    let o = gpu3d.MeshOpts.default()
+    o.cull_back = false
+    o.depth_test = true
+    let ok = try {
+        rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        match g.ground_mesh {
+            .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
+            .None => ()
+        }
+        if terrain {
+            match g.ridge_far_mesh {
+                .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
+                .None => ()
+            }
+            match g.ridge_near_mesh {
+                .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
+                .None => ()
+            }
+            match g.trees_mesh {
+                .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
+                .None => ()
+            }
+            match g.blocks_mesh {
+                .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
+                .None => ()
+            }
+        }
+        if osm_on {
+            match g.roads_mesh {
+                .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
+                .None => ()
+            }
+            for part in g.osm_meshes.view_of() {
+                rt.draw_mesh_depth(part.mesh, cam, o)?
+            }
+        }
+        if horizon_on {
+            match g.horizon_mesh {
+                .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
+                .None => ()
+            }
+        }
+        rt.end_frame()?
+        true
+    } catch { _ => false }
+    ok
+}
+
+/// Wave 7 Phase 4 HDR-only window-light emissive gain (was 3.5 in Phase 3):
+/// the web emissive strength (`clamp((1 − dayAmt)·1.5, 0, 1)·0.55`, ≤0.55)
+/// keeps lit-window linear values below UnrealBloom's 0.85 threshold. 2.4
+/// (strength 1.32 at night) keeps warm window cores unclipped (measured max
+/// core (245,185,99), warm-pixel max red 245 < 250) while bright panes still
+/// cross bloom (`warm luma ≈0.88 > 0.85`) for foreground halos. The legacy
+/// RGBA8 path keeps the unchanged web strength.
+pub const HDR_EMISSIVE_GAIN: f32 = 2.4
 
 /// Wave 7 Phase 3: draws the prepared ground pass into the already-open HDR
 /// frame `rt` (no `begin_frame`/`end_frame`): ground disc → ridge rings →
@@ -1128,7 +1193,8 @@ pub fn ground_draw_prepared(
     daylight: bool,
     terrain: bool,
     osm_on: bool,
-    horizon_on: bool
+    horizon_on: bool,
+    ao: bool
 ) -> bool needs { gpu3d.GpuMetal } {
     let light = ground_lighting(render_sun_alt_deg, coverage)
     let cam = camera_for_view(view)
@@ -1160,6 +1226,7 @@ pub fn ground_draw_prepared(
                     o.receive_shadow = shadows_on
                     o.cull_back = false
                     o.depth_test = true
+                    o.ao = ao
                     rt.draw_mesh(m, cam, o)?
                     tris += g.ground_tris
                 }
@@ -1207,6 +1274,7 @@ pub fn ground_draw_prepared(
                     o.ambient = light.ambient
                     o.hemi = .Some(hemi)
                     o.cull_back = false
+                    o.ao = ao
                     rt.draw_mesh(m, cam, o)?
                     tris += g.tree_tris
                 }
@@ -1221,6 +1289,7 @@ pub fn ground_draw_prepared(
                     o.ambient = light.ambient
                     o.hemi = .Some(hemi)
                     o.cull_back = false
+                    o.ao = ao
                     rt.draw_mesh(m, cam, o)?
                     tris += g.block_tris
                 }
@@ -1238,6 +1307,7 @@ pub fn ground_draw_prepared(
                     o.hemi = .Some(hemi)
                     o.fog = .Some(fog)
                     o.cull_back = false
+                    o.ao = ao
                     rt.draw_mesh(m, cam, o)?
                     tris += g.road_tris
                 }
@@ -1260,6 +1330,7 @@ pub fn ground_draw_prepared(
                             o.hemi = .Some(hemi)
                             o.fog = .Some(fog)
                             o.cull_back = false
+                            o.ao = ao
                             rt.draw_mesh(part.mesh, cam, o)?
                         }
                         tris += g.wall_tris + g.roof_tris

@@ -41,6 +41,14 @@ pub struct SkyGpu {
     pub dome: Option<gpu3d.CustomShader>
     pub moon_tex: Option<gpu3d.Texture>
     pub moon_mesh: Option<gpu3d.Mesh>
+    pub ao_pass: Option<gpu3d.AoPass>
+    /// Wave 7 Phase 4: SSAO on the HDR whole-scene pass (`SKY_AO=off` →
+    /// `ao_enabled = false`, reproduces the Phase 3 path byte-for-byte).
+    pub ao_enabled: bool
+    /// True when the last rendered frame ran the AO depth pre-pass + compute.
+    pub ao_ran: bool
+    pub ao_gpu_ms: f64
+    pub ao_prepass_gpu_ms: f64
     pub tex_loaded: bool
     pub tex_ms: f64
     // last frame counts/metrics
@@ -99,6 +107,11 @@ pub fn sky_gpu_new() -> SkyGpu {
         dome: .None,
         moon_tex: .None,
         moon_mesh: .None,
+        ao_pass: .None,
+        ao_enabled: true,
+        ao_ran: false,
+        ao_gpu_ms: 0.0,
+        ao_prepass_gpu_ms: 0.0,
         tex_loaded: false,
         tex_ms: 0.0,
         last_points: 0u64,
@@ -187,6 +200,11 @@ pub fn sky_hdr_release(
                 .None => ()
             }
             g.dome = .None
+            match g.ao_pass {
+                .Some(p) => { let _ = try { p.release(c)?; true } catch { _ => false } }
+                .None => ()
+            }
+            g.ao_pass = .None
             release_opt_mesh(g.moon_mesh, c)
             g.moon_mesh = .None
             release_opt_tex(g.moon_tex, c)
@@ -220,6 +238,9 @@ pub fn sky_hdr_release(
     g.failed = false
     g.tex_loaded = false
     g.tex_ms = 0.0
+    g.ao_ran = false
+    g.ao_gpu_ms = 0.0
+    g.ao_prepass_gpu_ms = 0.0
     g.target_w = 0u64
     g.target_h = 0u64
     g.last_points = 0u64
@@ -350,6 +371,11 @@ pub fn sky_hdr_pump(
             .Some(rt) => { let _ = try { rt.release()?; true } catch { _ => false } }
             .None => ()
         }
+        match g.ao_pass {
+            .Some(p) => { let _ = try { p.release(ctx)?; true } catch { _ => false } }
+            .None => ()
+        }
+        g.ao_pass = .None
         g.hdr = .None
         let made_hdr: Option<gpu3d.RenderTarget> = try {
             .Some(ctx.target_opts(gpu3d.TargetOpts {
@@ -501,6 +527,60 @@ pub fn sky_hdr_pump(
         return false
     }
 
+    // ---- Wave 7 Phase 4: SSAO depth pre-pass + compute (v0.8.0)
+    // Depth-only frame of every depth-writing ground-pass mesh (colour writes
+    // masked) → `AoPass.compute` half-res hemisphere AO + bilateral blur →
+    // full-res AO bound to `hdr`; the forward ground draws below sample it for
+    // ambient + hemisphere only. `ao_enabled = false` (`SKY_AO=off`) skips all
+    // of this and reproduces the Phase 3 path byte-for-byte.
+    let frame_t0 = std.perf.now_ns()
+    let mut_prepass_gpu_ms: f64 = 0.0
+    let mut_ao_gpu_ms: f64 = 0.0
+    let mut_ao_ran: bool = false
+    if g.ao_enabled {
+        if g.ao_pass is .None {
+            let made_ao: Option<gpu3d.AoPass> = try { .Some(ctx.ao_pass()?) } catch { _ => .None }
+            match made_ao {
+                .Some(p) => g.ao_pass = .Some(p),
+                .None => {
+                    g.failed = true
+                    g.image_ready = false
+                    return false
+                }
+            }
+        }
+        if !ground_prepass(mut ground, hdr, view, terrain, osm_on, horizon_on) {
+            g.failed = true
+            g.image_ready = false
+            return false
+        }
+        mut_prepass_gpu_ms = hdr.gpu_ms_last()
+        let pass = match g.ao_pass {
+            .Some(p) => p,
+            .None => return false
+        }
+        let ao_ok = try {
+            pass.compute(hdr, cam, gpu3d.Ao.new())?
+            true
+        } catch { _ => false }
+        if !ao_ok {
+            g.failed = true
+            g.image_ready = false
+            return false
+        }
+        mut_ao_gpu_ms = pass.gpu_ms_last(ctx)
+        mut_ao_ran = true
+    } else {
+        if g.ao_pass is .Some(_) {
+            let _ = try { hdr.set_ao(.None)?; true } catch { _ => false }
+            match g.ao_pass {
+                .Some(p) => { let _ = try { p.release(ctx)?; true } catch { _ => false } }
+                .None => ()
+            }
+            g.ao_pass = .None
+        }
+    }
+
     // ---- uploads
     let mut_sky_cloud: Option<gpu3d.PointCloud> = .None
     let mut_sun_cloud: Option<gpu3d.PointCloud> = .None
@@ -536,7 +616,6 @@ pub fn sky_hdr_pump(
     let moon_mesh_opt = g.moon_mesh
     let alpha_f = line_alpha.to_f32()
 
-    let w0 = std.perf.now_ns()
     let frame_ok = try {
         hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
         // 1. Dome (fullscreen DOME_FRAG port)
@@ -599,7 +678,7 @@ pub fn sky_hdr_pump(
         if !ground_draw_prepared(
             mut ground, ctx, hdr, view,
             sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage, daylight,
-            terrain, osm_on, horizon_on
+            terrain, osm_on, horizon_on, g.ao_enabled
         ) {
             return false
         }
@@ -649,9 +728,12 @@ pub fn sky_hdr_pump(
     g.last_glare = sun_b.glare_peak
     g.bloom = true
     g.moon_visible = moon_visible
-    g.frame_wall_ms = (w2 - w0).to_f64() / 1_000_000.0
+    g.frame_wall_ms = (w2 - frame_t0).to_f64() / 1_000_000.0
     g.sky_gpu_ms = scene_gpu
     g.post_gpu_ms = post_gpu
+    g.ao_ran = mut_ao_ran
+    g.ao_gpu_ms = mut_ao_gpu_ms
+    g.ao_prepass_gpu_ms = mut_prepass_gpu_ms
     g.ground_wall_ms = ground.wall_ms
     g.r_valid = true
     g.r_lat = lat_deg

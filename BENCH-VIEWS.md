@@ -342,3 +342,31 @@ ground draw only enqueues commands until `end_frame`; steady wall includes the
 HDR frame, post chain and presentation. Gate 60 fps (16 ms): steady
 2.6–5.1 ms wall (~196–378 fps), ~3–6× under budget; whole frame GPU
 (scene + bloom/ACES post) 1.0–1.4 ms. Same M4 / Blood 0.0.19 / gpu3d v0.8.0.
+
+## Wave 7 Phase 4 + 3.1 — SSAO on the HDR pass + look alignment (measured 2026-12-26, release build)
+
+Same command (`SKY_HDR_BENCH=1` with OSM fixtures + horizon, 1280×880); two
+runs (shared-machine wall noise is large; GPU medians stable). First frame now
+includes AO pass allocation; steady includes `ground_prepass` + `AoPass.compute`
+(measured 0.1–1.7 ms pre-pass, 0.2–0.7 ms AO compute GPU).
+
+| Measurement | Day | Dusk | Night |
+| --- | ---: | ---: | ---: |
+| First frame total ms | 48.4–48.7 | 32.6–39.9 | 27.0–29.2 |
+| — `tex_ms` | 12.1–13.4 | 10.4–13.9 | 9.7–10.3 |
+| — `ground_build_ms` | 6.1–6.2 | 8.1–9.0 | 6.8–7.3 |
+| — pre-pass GPU ms (first) | 1.4–4.2 | 0.1–1.7 | 0.1 |
+| — AO compute GPU ms | 0.6–0.7 | 0.3–0.6 | 0.3 |
+| — scene GPU ms | 0.2–1.0 | 1.1–2.4 | 0.8–1.0 |
+| — post GPU ms | 0.6–0.8 | 0.6–0.7 | 0.8–1.1 |
+| Steady wall ms (30 frames) | 2.7–5.5 | 8.1–9.9 | 5.9–9.3 |
+| Steady combined GPU ms (scene+post) | 0.7–1.9 | 1.5–2.1 | 0.9–1.3 |
+| Steady AO GPU ms | 0.2–0.7 | 0.2–0.4 | 0.2–0.3 |
+| Steady fps | 182–368 | 101–123 | 108–170 |
+| Points / lines / ground tris | 7 / 335 / 3010 (stable steady 6) | 7116 / 313 / 3010 | 6091 / 335 / 3010 |
+
+Bench points in steady reflect view-yaw single-cull at edges
+(day 6–7, dusk 7116–7120, night 6091–6092). Gate 60 fps (16 ms): worst steady
+wall 9.9 ms (101 fps), still under budget; AO adds ~0.3–0.7 ms GPU (gpu3d
+v0.8.0 class 0.31–0.35 pre-pass + 0.75–0.82 compute at 1280×880 on M4).
+`SKY_AO=off` removes the pre-pass/AO from the steady frame.

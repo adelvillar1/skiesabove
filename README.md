@@ -1,4 +1,4 @@
-# Skies Above — Blood app (Wave 7 Phase 3)
+# Skies Above — Blood app (Wave 7 Phase 4 + 3.1)
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, rendered
 through the whole-scene gpu3d v0.8.0 HDR pipeline (dome `CustomShader`,
@@ -814,20 +814,78 @@ path byte-for-byte (old day `fabce25f…` / night `08eb891e…` hashes preserved
 - **Deviations/limits** (full list in `tests/fixtures/phase11/NOTES.md`): Sun
   glow/disc are additive HDR point layers from procedural radial stops (gpu3d
   textured quads are RGBA8 Normal/Screen only); HDR-only window emissive gain
-  3.5 to cross bloom threshold 0.85; Moon flat-normal sphere; gpu3d round
-  sprites replace web per-fragment star shaders; no AO yet (Phase 4);
-  night ground stays literal-web black.
+  (2.4 after Phase 3.1; 3.5 in Phase 3) to cross bloom threshold 0.85; Moon
+  flat-normal sphere; gpu3d round sprites replace web per-fragment star
+  shaders; no AO in Phase 3 (Phase 4 adds it); night ground stays literal-web
+  black.
+
+## Wave 7 Phase 4 + 3.1 — SSAO on the HDR pass + look alignment DONE (2026-12-26)
+
+**Phase 4:** gpu3d v0.8.0 SSAO is wired into the HDR whole-scene pass.
+`ground_prepass` (`ground_gpu.blood`) depth-prepasses the ground-pass lit
+meshes (ground disc, ridges, trees, blocks when terrain; roads + OSM walls/roofs
+when OSM; horizon when enabled) via `rt.draw_mesh_depth`; `AoPass.compute(hdr,
+cam, Ao::new())` (radius 2.0 m, strength 0.6, bias 0.03 m, 12 samples,
+edge_guard) computes half-res AO + bilateral blur and binds it to the HDR
+target; every forward ground draw uses `MeshOpts.ao = true` (ambient+hemisphere
+only — sun/shadows/emissive untouched; sky/dome/points/Moon unaffected).
+`SKY_AO=off` (`sky_gpu.ao_enabled = false`) skips pre-pass/compute/binding and
+reproduces the Phase 3 `hdr_day.png`/`hdr_day_osm.png` byte-for-byte (PNG
+`52de9fb4…`/`472219f8…`, raw RGBA day `55246680…`). Day OSM probe: 46,160
+pixels changed (max channel delta 9/255, rows 472..877; sky rows 0..471
+identical); wall base (909,752) (74,93,107)→(68,86,100) luma ratio 0.925 display
+(~0.85 linear); ground adjacent (910,754) luma 129.1 vs 2 m away (870,754)
+137.7 → 0.937. Night OSM: 43 ambient-carrying window pixels ≤1 byte; night and
+eclipse captures unchanged AO on/off. Bench adds 0.2–0.7 ms steady AO GPU
+(prepass 0.1–1.7 ms) on the 1280×880 M4.
+
+**Phase 3.1 (vision-driven look):** (1) Milky Way on the HDR path uses the
+web's 8,000 points (`MILKY_POINT_COUNT_HDR`; legacy micro3d keeps 3,600) with
+two additive sprites per point (core `5.5×`, alpha `0.04`, HDR gain 1.5; wide
+halo `12×`, alpha ×0.5) — night band mean luma 9.12→22.68, p90 10.7→61.8, p99
+68.2→91.8, frac>80 0.68%→2.99%, reads as a soft smoky band (still discrete
+additive discs at dense core; documented limit). QA counts update: dusk
+`sky_points 2309→7116`, night `2046→6091`; day/eclipse unchanged (7/11).
+(2) Sun outer/mid/inner glow gains 0.9/1.35/2.1→5.8/1.8/2.1 plus a new wide
+glare ring gain 3.0 at 1.9× outer glow size (alpha ×0.16) — direct Sun reads
+as glare, not a compact moon-like halo; peak (254,254,254), ring 10..40 px sum
+2,894,871, no whiteout (52 px ≥250; corner sky (147,179,208)). Eclipse glow is
+dimmed by `(1 − cov·0.9)` so the widened halo does not veil the Moon disc
+(center luma 98 vs 164 without dim). (3) `HDR_EMISSIVE_GAIN` 3.5→2.4: warm
+window pixels 16,711→8,119, max red 245<250 (old 2,356 px ≥250 clipped),
+brightest warm core (241,199,131) luma 203.8, bloom halos kept. (4) Eclipse
+geometry verified faithful: Sun alt 53.99213°/az 201.32584°, Moon
+53.81145°/201.45326°, sep 0.1915°, radii 2.628/2.662 px, offset
+(0.7135,1.7128) px, coverage 0.58434, solar `annular=false total=false` — no
+positioning bug; the “full bright ring” is bloom/glow around a 2.6 px disc, and
+bright day-blue sky is the app's web dim model (`dim = 1 − cov·0.95`, Sun 54°
+up), documented. (5) Bottom-left `OSM: … / real horizon …` text is intentional
+HUD status, not a defect. Structural limits recorded in phase11 NOTES (hard
+ridge seam, cone trees/blocks/vector lines, pastel ACES day sky, literal black
+night ground, hard 1–2 px stars).
+
+Evidence: all **47** non-static committed PNGs regenerated (21 static terrain/
+picker tiles unchanged; **68 total**), every NOTES sha256/size table + hash test
+updated; matrix 6/6 byte-identical (`report.json` unchanged `fa9081d8…`, 747 B).
+QA 50/50·16/16·18/18·18/18·60/60·54/54·34/34·24/24·**20/20 phase11**; tests
+**174/174** (+3: AO escape-hatch parity, AO/window probes, Milky/Sun/eclipse
+probes); selftest **92/92**; `blood check` ok; legacy `SKY_SKY=legacy` day/night
+`fabce25f…`/`08eb891e…` preserved. Bench `SKY_HDR_BENCH=1`: first frame
+48.4/32.6–39.9/27.0–29.2 ms (day/dusk/night), steady 2.7–5.5 / 8.1–9.9 /
+5.9–9.3 ms wall (101–368 fps noisy shared machine), AO GPU 0.2–0.7 ms; table in
+`BENCH-VIEWS.md`.
 
 ## QA / env hooks (all in `sky.app.main`)
 
 | Env | Purpose |
 | --- | --- |
 | `SKY_QA=selftest` | headless HUD render + 92 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
-| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*`, and Wave 7 `sky_hdr_ready`/`sky_points`/`sky_lines`/`sky_glare`/`post_bloom`/`sky_engine` verbs; the driver pumps the ground/HDR pass after each action); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
+| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*`, and Wave 7 `sky_hdr_ready`/`sky_points`/`sky_lines`/`sky_glare`/`post_bloom`/`post_ao`/`sky_engine` verbs; the driver pumps the ground/HDR pass after each action); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
 | `SKY_QA_MATRIX=1` | capture/compare the 6-frame golden matrix (`golden` thresholds + `report.json`); optional `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>` |
 | `SKY_GROUND_BENCH=1` | Wave 6b ground-pass bench: first-frame build (incl. shadow depth pass `shadow_pass_ms`) + 30 steady day/night frames (wall/GPU ms, upper-sky CPU, combined fps, `shadow=on/off`) at 1280×880 (`BENCH-VIEWS.md`) |
-| `SKY_HDR_BENCH=1` | Wave 7 Phase 3 whole-scene HDR bench: first-frame build (context, targets, dome MSL compile, Moon decode/upload, ground + shadow) + 30 steady day/dusk/night frames (wall/GPU ms, scene GPU, post GPU) at 1280×880 (`BENCH-VIEWS.md`) |
+| `SKY_HDR_BENCH=1` | Wave 7 whole-scene HDR bench: first-frame build (context, targets, dome MSL compile, Moon decode/upload, ground + shadow, AO pass) + 30 steady day/dusk/night frames (wall/GPU ms, scene GPU, prepass/AO GPU, post GPU) at 1280×880 (`BENCH-VIEWS.md`) |
 | `SKY_SKY=legacy` | Wave 7 A/B switch: restore the Wave 6b micro3d-sky + RGBA8 ground path (no HDR/post); default HDR. `SKY_GROUND=legacy` only applies in legacy mode |
+| `SKY_AO=off` | Wave 7 Phase 4 AO escape hatch: skip `ground_prepass`/`AoPass.compute`/AO binding; byte-identical to Phase 3 (before AO) for day/day_osm renders |
 | `SKY_GROUND=legacy` | A/B switch (legacy sky path only): draw the old micro3d ground/ridge/horizon/OSM triangles instead of the gpu3d ground pass |
 | `SKY_ART_BENCH=1` | Wave 5c ART bench: first-frame lazy decode/upload, 30 cached frames, same-key no-op and 8-azimuth sweep (`BENCH-VIEWS.md`) |
 | `SKY_VIEW_BENCH=1` | Wave 5a/5b per-view bench (galaxy m31/m51/ngc1300, Milky Way 4 presets, Solar overview/Earth/comets + bake breakdown): build, median wall/GPU ms and fps at 1098×828 (`BENCH-VIEWS.md`) |

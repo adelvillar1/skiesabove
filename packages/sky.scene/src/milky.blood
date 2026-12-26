@@ -23,6 +23,10 @@ pub const GAL_L_NCP: f64 = 122.93192
 /// keep the 1280×880 day/dusk/night frames inside `TRI_BUDGET = 12,000` with
 /// 3-segment sprites — the band is statistically equivalent, not point-identical).
 pub const MILKY_POINT_COUNT: u64 = 3600u64
+/// Web Milky Way point count (`N = 8000` in `src/scene/sky.ts`) used by the
+/// Wave 7 whole-scene HDR path; the legacy micro3d path keeps
+/// `MILKY_POINT_COUNT = 3600` under `TRI_BUDGET = 12,000`.
+pub const MILKY_POINT_COUNT_HDR: u64 = 8000u64
 /// Fixed PRNG seed for the Milky Way band (splitmix64 stream).
 pub const MILKY_SEED: u64 = 0x5C1E5A8B0E5F7201u64
 /// Sphere radius factor for the band (web `SKY_R * 0.995`, behind stars).
@@ -103,7 +107,18 @@ pub struct MilkySpec {
 pub fn milky_way(
     observer: geodesy.LatLon, jd: f64, view: View, day_fade: f64
 ) -> Vec<MilkySpec> {
-    let out = Vec.with_capacity<MilkySpec>(MILKY_POINT_COUNT)
+    milky_way_n(observer, jd, view, day_fade, MILKY_POINT_COUNT)
+}
+
+/// `milky_way` with an explicit point count (`n`): `MILKY_POINT_COUNT` (3600)
+/// for the legacy micro3d path under `TRI_BUDGET`, `MILKY_POINT_COUNT_HDR`
+/// (8000, the web's `N`) for the Wave 7 HDR path. Same splitmix64 stream and
+/// formulas; a different `n` samples a different deterministic stream (pass 1
+/// consumes five uniforms per point, pass 2 one size per point).
+pub fn milky_way_n(
+    observer: geodesy.LatLon, jd: f64, view: View, day_fade: f64, n: u64
+) -> Vec<MilkySpec> {
+    let out = Vec.with_capacity<MilkySpec>(n)
     let fade = geom.clamp(day_fade, 0.0, 1.0) * MILKY_FADE_SCALE
     if fade < MILKY_FADE_SKIP { return out }
     let cam = view.camera()
@@ -112,7 +127,6 @@ pub fn milky_way(
     let lst_rad = lst_deg(observer.lon_deg, jd) * DEG
     let radius = STAR_SPHERE_RADIUS * MILKY_RADIUS_FACTOR
     let rgb = milky_rgb()
-    let n = MILKY_POINT_COUNT
     // Pass 1 mirrors the web's first loop: 5 uniforms per point (l, 3 for b,
     // 1 for brightness); size uniforms are drawn afterwards.
     let state = MILKY_SEED
