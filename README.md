@@ -1245,3 +1245,114 @@ layer toggle/QA); `SKY_SKY=legacy` still renders the terrain layer.
   13.7–13.9/5.9 (13.8/5.6), night 11.7–12.1/4.4 (11.5/4.2); first frame
   444–468 ms (was 367; +72 PNG decodes + uploads). Limits: KI-27 brick-scale
   closeup, scalar roughness only, interior mapping deferred.
+
+## Wave 9 Phase 4b — flora v0.5.1 trees, instanced draws, ground cover, 3b residual fixes
+
+**Pins:** `plasma/flora` **v0.5.1** (`e2a4e74`; was v0.4.0 `9c5d075`) — 47 library
+tests. gpu3d v0.12.0, terrain v0.2.0, facade v0.4.1 unchanged.
+
+**Assets:** `tools/flora_bake` re-bakes **22 PNGs** into `data/assets/flora_tiles/`
+(9 leaf/ground atlases — broadleaf/maple/conifer/broadleaf_spring 1024² 4×4,
+ovate/pine/shrub/maple_spring/ground 512² 2×2 — plus standalone 256²
+`atlas_rock`, 6 bark albedo 512×1024 sRGB and 6 bark normal 512×1024 linear
+`0.5n+0.5`; 14,549,110 PNG bytes on disk, 47,448,064 B / 45.3 MiB decoded; was
+12 PNGs / 18,874,368 B). Upload: atlases sRGB clamped mip Aniso8, bark albedo
+sRGB wrap mip, bark normals linear wrap mip.
+
+**Trees → v5.1 growth-model meshes, instanced:** `flora_instance_records` wraps
+`flora.export_instance_records` and patches each 20-float record's translation
+y to `GROUND_Y + terrain height`; `flora.canonical_tree` bark and
+`flora.card_mesh_band` card bands upload raw. Drawn with
+`RenderTarget.draw_mesh_instanced` / `ShadowMap.draw_mesh_instanced` /
+`RenderTarget.draw_mesh_depth_instanced`, one `InstanceBatch` per
+`(species, lod)`: **21 batches / 76 draws** for the 138-tree phase3 scatter
+(was ~137 per-tree merged draws / 32 groups / 12 textures), phase13 **19
+batches / 73 draws**. Per-tree seed drives yaw/scale/tint/uv_flip through
+`TreeInstances`. Material v2 per species from `flora.flora_material(species)`:
+translucency 0.22/0.22/0.20/0.20/0.12/0.14/0 (broadleaf/maple/shrub/columnar/
+conifer/pine/bare), roughness 0.90–0.94, specular 0.04–0.06, env_reflect
+0.01–0.02; bark normals on bark meshes (library `normal_strength` 1.0); cards
+use binary alpha cutoff 0.5 (`SKY_A2C=on` probe re-enables A2C — A/B showed
+the 4× MSAA A2C turns dense mid/far crowns into a regular screen-door
+halftone, so the default stays cutoff). Instanced cards use the library's
+calibrated `flora.card_shade_tint` ramp (`card_shade_tint_v5`); the v0.4
+`card_shade_tint_lifted` ramp stays for the legacy A/B. Tree tris 422,886
+(phase3) / 430,742 (phase13), was 111,693 / 117,971; total drawn tris
+556,213 / 617,984.
+
+**A/B vs frozen v0.4 (`SKY_FLORA=legacy4` → `build_tree_v4` merged groups):**
+`trees_day` legacy4 `4b51abc83e51951d…` (1,319,704 B) vs v5.1
+`971cacd70457df8e…` (1,532,267 B; 269,856 px changed >2 luma, mean 72.3);
+`city_day` legacy4 `5d2c9db1689deb8f…` (1,493,767 B) vs v5.1
+`640d6cee434c9d59…` (1,650,301 B; 198,863 px, mean 53.9). Vision: v5.1 crowns
+are coherent rounded masses with visible boles vs legacy4's stacked clump
+lobes, detached crown tips and lollipop far trees (legacy ≈2/5 vs v5.1 ≈4/5;
+`trees_day` 3/5 held back by the grass-tuft/card limits). **v5.1 is the
+default.** KI-16 A/B (`SKY_FOLIAGE_SHADOW=off`): no visible gain from
+unshadowing foliage at 0.22 translucency → keep shadows on.
+
+**Ground cover (`packages/sky.gpu/src/cover.blood`):** instanced grass tufts
+(`flora.grass_tuft_mesh`, 6 tris, `ATLAS_GROUND` cutout, cull-none WITHOUT the
+double-sided normal flip so the up-biased normals stay up — `double_sided`
+negated them on back faces and turned half of every tuft into a near-black
+cone; hemi ×1.20, `receive_shadow=false`, cast shadows on; clumped via
+`flora.ground_density_at` noise patches, 28 % dry-warm clumps, tint 0.48–0.62
+olive, avoiding roads +1.2 m / buildings +1.55 m / trunks 0.95 m / steep
+slopes / camera ring): **654 tufts** (phase3) / **658** (phase13). Boulders
+(`flora.rock_mesh`, 110 tris, `ATLAS_ROCK`, 0.42–0.86 scale, 0.22 m/scale seat
+burial): **11 / 12**. Cover 5,134 / 5,268 tris, 2 draw calls (+ depth/cast),
+`cover_ms` 8.6 / 4.5. `SKY_GROUND_COVER=off` disables.
+
+**Building aprons:** `cover.build_aprons` — 0.95 m concrete pavement ring per
+OSM building footprint (8 tris each: 56 tris for 7 buildings / 200 for 25),
+draped on terrain (+5 cm outer edge), 128² concrete-paver texture, roughness
+0.90 / specular 0.04 / env 0.02, drawn after roads before facades (and in the
+AO prepass).
+
+**Phase 3b residual fixes (app-side):**
+- *Per-face storefront bay offset*: `ground.shift_storefront_bays` shifts the
+  ground-floor band `u` by `bays_per_face × face_idx` whole bays (face normals
+  +z 0, +x 1, −z 2, −x 3) → closeup front BAKERY/GARAGE/FLORIST vs side
+  GARAGE/FLORIST/TAILOR, bay grid preserved (no corner seams).
+- *Dusk storefront glass/emissive*: `HDR_FACADE_FRONT_MULT` 0.80 → 0.42
+  (effective storefront gain 2.4 → 1.26: dusk warm-bright rows 500..700
+  11,637 → 10,516, night 10,577 → 9,014, max R ≤ 250, 0 px ≥ 250) so ground
+  floors read as lit rooms/signs, not flat cream slabs; `env_sky_for` adds a
+  twilight reflection band (smoothstep(−12..−2°)·(1−smoothstep(4..14°)) × dim:
+  horizon +0.55/0.26/0.10, zenith +0.05/0.06/0.095) → shopfront glass reflects
+  the twilight glow at dusk; 0 at day (day frames untouched).
+- *Kerb / sidewalk strips*: `build_road_texture` 256² → 512² with three U
+  bands — kerb 0.3 m (`0.70+`), concrete-paver sidewalk 1.7 m (0.56 m joints),
+  carriageway (edge lines u 0.2697–0.2985 / 0.7015–0.7303, centre dash
+  u 0.472–0.528 v<0.42); `build_road_mesh` remaps each ribbon's `u` so the
+  2.0 m shoulder always occupies the outer quarter of the width.
+- *Shadow readability*: `SUN_CLEAR_GAIN` 1.75 → 1.95 (hemi 0.45 / ambient
+  0.40 unchanged); `city_day` moved to **16:00 CDT (JD 2461213.375, Sun alt
+  47.1° az 259.6°)** — shadowed px 54,505 → **71,376** (6.3 %), shadow/sunlit
+  ratio 0.539 (55.5 vs 103.0); 17:45 gave a 235k-px foreground blanket
+  (ratio 0.40) — rejected; `trees_day` 09:00 keeps its canopy band
+  (54,307 px, ratio 0.378). Lighting probes updated (13:00 lit ground
+  134,137,111; 09:00 113,116,95; road 115,114,111; wall 70,75,80).
+- *Brick/quoin noise*: `FACADE_NORMAL_STRENGTH` 1.0 → 0.72 (masonry normal
+  map at 1.0 over-sharpened brick joints at closeup range).
+- *Corbels / plaque*: no app-side change — corbel jitter and the garbled
+  address-plaque glyphs are `facade` v0.4.1 library limits (recorded).
+
+**QA / tests / bench:** `qa_ground.script` **48/48** (556,213 / 506,748;
++ tree draws/batches, tufts, rocks, cover tris, pavement tris), `qa_city.script`
+**43/43** (617,984 / 514,738), `qa_terrain.script` **32/32** (556,213 / 506,748),
+`qa_hdr.script` **20/20** (442,798). Tests **219/219** (`--release`), matrix
+6/6. Bench (1280×880 release, OSM+horizon day): ground steady **2.5 ms wall /
+1.7 GPU** (was 1.3 / 0.6), first frame 624.6 ms (build 584.8, flora 119.3,
+osm 94.5, cover 8.6); phase13 steady 2.2 / 1.5, first 604.7; HDR bench day
+steady 6.2 ms wall / 2.3 GPU (was 4.1), 160 fps; dusk 16.4 / 8.0, night
+14.1 / 5.5; first frame day 567.7 ms (was 367: +20 flora PNG decodes, 422k
+tree tris, cover). Flora GPU textures 42.2 MB (20 PNGs decoded: 12 bark
+albedo+normal + 6 leaf atlases + ground + rock), pavement 128² (64 KB).
+
+**Remaining limits:** grass tufts still read as card clumps (warm-olive vs
+cooler mottled terrain, no contact decals, repeated cone silhouettes — KI-23);
+crown-cutout silhouette aliasing; A2C halftone on dense crowns; mid-LOD tree
+tris 3.8× v0.4 for real crown volume; no wind/sway; far LOD has no silhouette
+hysteresis; corbels/plaque glyphs in facade v0.4.1; low-sun shadow blankets
+too uniform.

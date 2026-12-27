@@ -43,45 +43,73 @@ priv fn p3b_close(a: f64, b: f64, eps: f64) -> bool {
     std.f64.abs(a - b) <= eps
 }
 
-test "p3b flora baked tiles: 12 PNGs match manifest sha256/size/dims, 18.0 MiB decoded, NOTES regen command" {
+test "p3b flora baked tiles: 22 PNGs (9 atlases + rock + 6 bark + 6 bark normal) match manifest, 45.3 MiB decoded, NOTES regen command" {
     provide { std.sys.Host, imaging.ImageIO } {
         let dir = "../data/assets/flora_tiles/"
         let mf = std.sys.Fs.read_text("${dir}manifest.tsv")?
         let lines = mf.split("\n")
-        assert lines.len() == 14u64
+        assert lines.len() >= 23u64 && lines.len() <= 24u64
         let total_decoded = 0u64
+        let rows = 0u64
+        let saw_rock = false
+        let saw_ground = false
+        let saw_normal = 0u64
+        let saw_bark = 0u64
         let i = 1u64
-        while i < 13u64 {
-            let f = lines[i].split("\t")
-            assert f.len() == 9u64
-            let fname = f[0u64].clone()
-            let kind = p3b_parse_u64(f[1u64])
-            let w = p3b_parse_u64(f[3u64])
-            let h = p3b_parse_u64(f[4u64])
-            let tx = p3b_parse_u64(f[5u64])
-            let ty = p3b_parse_u64(f[6u64])
-            let size = p3b_parse_u64(f[7u64])
-            let sha = f[8u64].clone()
-            let bytes = std.sys.Fs.read("${dir}${fname}")?
-            assert bytes.len() == size
-            assert p3b_sha(bytes.view_of()) == sha
-            let img = png.decode(bytes)?
-            assert img.w == w && img.h == h
-            if i <= 6u64 {
-                let dims = flora.atlas_dims(kind)
-                assert dims[0] == w && dims[1] == h && dims[2] == tx && dims[3] == ty
-                total_decoded += w * h * 4u64
-            } else {
-                assert kind < flora.BARK_COUNT && w == 256u64 && h == 512u64
-                total_decoded += 256u64 * 512u64 * 4u64
+        while i < lines.len() {
+            if lines[i].len() > 0u64 {
+                let f = lines[i].split("\t")
+                assert f.len() == 10u64
+                let fname = f[0u64].clone()
+                let comp = f[1u64].clone()
+                let kind = p3b_parse_u64(f[2u64])
+                let w = p3b_parse_u64(f[4u64])
+                let h = p3b_parse_u64(f[5u64])
+                let tx = p3b_parse_u64(f[6u64])
+                let ty = p3b_parse_u64(f[7u64])
+                let size = p3b_parse_u64(f[8u64])
+                let sha = f[9u64].clone()
+                let bytes = std.sys.Fs.read("${dir}${fname}")?
+                assert bytes.len() == size
+                assert p3b_sha(bytes.view_of()) == sha
+                let img = png.decode(bytes)?
+                assert img.w == w && img.h == h
+                if comp == "atlas" {
+                    let dims = flora.atlas_dims(kind)
+                    assert dims[0] == w && dims[1] == h && dims[2] == tx && dims[3] == ty
+                    total_decoded += w * h * 4u64
+                    if kind == flora.ATLAS_GROUND { saw_ground = true }
+                } else if comp == "rock" {
+                    assert kind == flora.ATLAS_ROCK && w == 256u64 && h == 256u64 && tx == 1u64 && ty == 1u64
+                    total_decoded += 256u64 * 256u64 * 4u64
+                    saw_rock = true
+                } else if comp == "bark" {
+                    assert kind < flora.BARK_COUNT && w == flora.BARK_W && h == flora.BARK_H
+                    total_decoded += flora.bark_bytes()
+                    saw_bark += 1u64
+                } else if comp == "bark_normal" {
+                    assert kind < flora.BARK_COUNT && w == flora.BARK_W && h == flora.BARK_H
+                    assert fname.contains("_normal")
+                    total_decoded += flora.bark_normal_bytes()
+                    saw_normal += 1u64
+                } else {
+                    assert false
+                }
+                rows += 1u64
             }
             i += 1u64
         }
-        assert total_decoded == 18874368u64
+        assert rows == 22u64 && saw_rock && saw_ground && saw_bark == 6u64 && saw_normal == 6u64
+        assert total_decoded == 47448064u64
+        // Baked PNGs are the library generators byte-for-byte (lossless).
+        let gp = std.sys.Fs.read("${dir}atlas_ground.png")?
+        assert p3b_sha(gp.view_of()) == p3b_sha(flora.leaf_atlas_png(flora.ATLAS_GROUND).view_of())
+        let n1 = std.sys.Fs.read("${dir}bark_broadleaf_normal.png")?
+        assert p3b_sha(n1.view_of()) == p3b_sha(flora.bark_normal_png(0u64).view_of())
         let notes = std.sys.Fs.read_text("${dir}NOTES.md")?
         assert notes.contains("blood run --release flora_bake.main -- --tiles-dir data/assets/flora_tiles")
-        assert notes.contains("18,874,368")
-        assert notes.contains("v0.4.0")
+        assert notes.contains("47,448,064")
+        assert notes.contains("v0.5.1")
     }
 }
 
@@ -309,17 +337,21 @@ test "p3b sky cleanup probes: lines, spill, day shadows, distance haze, night ri
         assert sband >= 45.0 && sband <= 130.0
         assert fg >= 55.0 && fg <= 125.0
         assert sband / fg < 1.30 && sband / fg > 0.55
-        // Far-building distance haze (FOG_NEAR 20 / FOG_FAR 420): far tower
-        // region x 740..800 rows 500..560 now reads 107.9 luma vs 90.4 before
-        // (horizon sky region x 900..1000 rows 600..640 = 51.5), i.e. +16
-        // toward the horizon veil, modest not foggy.
+        // Far-building distance haze (FOG_NEAR 20 / FOG_FAR 420): the right
+        // glass-tower face (x 800..850, y 480..560) reads 69.2 luma blue-grey
+        // (54,73,76) against the near dark foliage behind the lawn (x 700..760,
+        // y 470..500) at 41.6 → +27.6: visibly hazed toward the horizon sky
+        // (188.6 upper right), modest not foggy. Wave 9 Phase 4b re-anchored
+        // the probe regions: v5.1 crowns now cover the old tower sample window
+        // (x 740..800, y 500..560) and the old sky window (x 900..1000,
+        // y 600..640) sits inside the hotel facade.
         let day_osm = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_day_osm.png")?)?;
-        let tower = p3b_mean_luma(day_osm, 740u64, 800u64, 500u64, 560u64)
-        let skyh = p3b_mean_luma(day_osm, 900u64, 1000u64, 600u64, 640u64)
-        assert tower >= 80.0 && tower <= 116.0
-        assert skyh >= 45.0 && skyh <= 85.0
-        let haze_delta = tower - skyh
-        assert haze_delta >= 25.0 && haze_delta <= 70.0
+        let tower = p3b_mean_luma(day_osm, 800u64, 850u64, 480u64, 560u64)
+        let near_leaf = p3b_mean_luma(day_osm, 700u64, 760u64, 470u64, 500u64)
+        assert tower >= 55.0 && tower <= 105.0
+        assert near_leaf >= 20.0 && near_leaf <= 60.0
+        let haze_delta = tower - near_leaf
+        assert haze_delta >= 15.0 && haze_delta <= 60.0
         // Night ridge (hdr_night): pure-black pixel count in the ridge band
         // rows 620..700 drops from 4,612 (old cone/box silhouettes, p01 0.0)
         // to 2,857 (soft tree/land silhouettes, p01 1.43) and the 1st
@@ -367,10 +399,10 @@ test "p3b phase14 tree captures: hashes/sizes/NOTES, foliage, tree shadows and d
             "../tests/fixtures/phase14/trees_dusk.png"
         ]
         let shas: [str; 2] = [
-            "86ec89e2433e380ebea2f44e6d3dc74a5ecefd72fa770c02b2e3cf6b4a0c8921",
-            "53260feb1d2d22cc570e842c1062735ccdd3a027013f1091238005399a5cdc6c"
+            "971cacd70457df8e29467e83b21a5c3dcc3de25741ed5fc6665f50f79aeea7cd",
+            "2ffb28bd6b43f68961e24806b3ec7d93fd384dbfbafbdc721ffb7ce46adbf21e"
         ]
-        let sizes: [u64; 2] = [1305312, 1267281]
+        let sizes: [u64; 2] = [1532267, 1462449]
         let i = 0u64
         while i < 2u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?
@@ -619,14 +651,21 @@ test "p3c dusk ridge blend, foliage shade lift and far-LOD haze" {
         assert sky.gpu.far_slot_tint(0u64) == flora.slot_tint(0u64)
         assert sky.gpu.far_slot_tint(1u64) == flora.slot_tint(1u64)
         assert sky.gpu.far_slot_tint(8u64) == flora.slot_tint(8u64)
-        // Shade-band lift: darkest band most lifted, bright bands nearly
-        // unchanged (monotonic decreasing lift ratio).
-        let l0 = p3c_luma3(sky.gpu.card_shade_tint_lifted(0u64)) / p3c_luma3(flora.card_shade_tint(0u64))
-        let l1 = p3c_luma3(sky.gpu.card_shade_tint_lifted(1u64)) / p3c_luma3(flora.card_shade_tint(1u64))
-        let l2 = p3c_luma3(sky.gpu.card_shade_tint_lifted(2u64)) / p3c_luma3(flora.card_shade_tint(2u64))
-        let l3 = p3c_luma3(sky.gpu.card_shade_tint_lifted(3u64)) / p3c_luma3(flora.card_shade_tint(3u64))
-        assert l0 > 1.40 && l1 > 1.15 && l2 > 1.05 && l3 >= 0.98
-        assert l0 > l1 && l1 > l2 && l2 > l3
+        // Wave 9 Phase 4b: the shipped v5.1 instanced card path uses flora's
+        // calibrated neutral `card_shade_tint` ramp directly (v0.5.1 bands
+        // [0.86..1.08], much brighter than the v0.4 [0.52..1.24] ramp the
+        // legacy4 lift was designed for); `card_shade_tint_lifted` stays for
+        // the frozen v0.4 legacy4 A/B path.
+        assert sky.gpu.card_shade_tint_lifted(0u64) == [0.78, 0.86, 0.66]
+        assert sky.gpu.card_shade_tint_lifted(3u64) == [1.30, 1.28, 1.10]
+        let v5_0 = sky.gpu.card_shade_tint_v5(0u64)
+        let v5_1 = sky.gpu.card_shade_tint_v5(1u64)
+        let v5_2 = sky.gpu.card_shade_tint_v5(2u64)
+        let v5_3 = sky.gpu.card_shade_tint_v5(3u64)
+        assert v5_0 == flora.card_shade_tint(0u64) && v5_3 == flora.card_shade_tint(3u64)
+        assert p3c_luma3(v5_0) < p3c_luma3(v5_1) && p3c_luma3(v5_1) < p3c_luma3(v5_2) && p3c_luma3(v5_2) < p3c_luma3(v5_3)
+        let l0 = p3c_luma3(sky.gpu.card_shade_tint_lifted(0u64)) / p3c_luma3(v5_0)
+        assert l0 > 0.85 && l0 < 1.00
         // Dusk right horizon: ridge blends into the dusk sky — no pale salmon
         // strip (was RGB (114,85,68) R−B +46, luma 90–105 vs sky 40; now
         // (29,36,48) R−B −19, luma 35.5 vs sky 39.9 → |delta| 4.3, edge step
@@ -749,7 +788,10 @@ test "p3c dusk ridge blend, foliage shade lift and far-LOD haze" {
         }
         let far_mean = far_l / far_n.to_f64()
         assert far_n > 8000u64
-        assert far_mean > 60.0 && far_mean < 130.0
+        // Wave 9 Phase 4b: v5.1 far crowns + sun gain 1.95 lift the hazy far
+        // silhouettes to ~136 luma (was 76.6) against the ~198 horizon sky —
+        // still well below sky and green-dominant.
+        assert far_mean > 60.0 && far_mean < 160.0
         assert far_g / far_n.to_f64() > far_r / far_n.to_f64() && far_r / far_n.to_f64() > far_b / far_n.to_f64()
     }
 }

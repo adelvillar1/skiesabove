@@ -393,12 +393,29 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => v != "off",
         .None => true
     }
-    // Wave 9 Phase 2b.1: tree cards default to binary alpha cutoff (A2C off);
-    // raw-alpha hardware coverage on the 4× MSAA target mixed low-coverage leaf
-    // fringe with sky at pixel scale, producing pale blue-gray ghost crowns.
-    // `SKY_A2C=on` re-enables the A2C probe.
+    // Wave 9 Phase 4b: `SKY_FLORA=legacy4` A/B switch — frozen v0.4 per-tree
+    // `build_tree_v4` merged card groups instead of the shipped v5.1 instanced
+    // growth-model trees. `SKY_FOLIAGE_SHADOW=off` drops shadow reception on
+    // leaf cards (KI-16 translucency A/B); `SKY_GROUND_COVER=off` disables the
+    // instanced grass-tuft + boulder cover.
+    app.ground_gpu.flora_legacy4 = match std.sys.Env.var_non_empty("SKY_FLORA") {
+        .Some(v) => v == "legacy4",
+        .None => false
+    }
+    app.ground_gpu.foliage_receive_shadow = match std.sys.Env.var_non_empty("SKY_FOLIAGE_SHADOW") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.ground_gpu.cover_on = match std.sys.Env.var_non_empty("SKY_GROUND_COVER") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    // Wave 9 Phase 4b: v5.1 card meshes default to the binary alpha cutoff
+    // (mip/Aniso8-dilated atlases keep cutout edges clean). A2C on the 4× MSAA
+    // target A/B-tested as a regular screen-door halftone over dense mid/far
+    // crowns (`SKY_A2C=on` re-enables the probe).
     app.ground_gpu.a2c_on = match std.sys.Env.var_non_empty("SKY_A2C") {
-        .Some(v) => v == "on",
+        .Some(v) => v == "on" || v == "1",
         .None => false
     }
     app.ground_gpu.translucency_on = match std.sys.Env.var_non_empty("SKY_TRANSLUCENCY") {
@@ -696,7 +713,7 @@ priv fn ground_bench_case(
             print_out("ground bench ${label}: first pump failed\n")
             return 1u8
         }
-        print_out("ground bench ${label} first: total_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} tex_ms=${sky.gpu.fixed1(app.ground_gpu.tex_ms)} build_ms=${sky.gpu.fixed1(app.ground_gpu.build_ms)} osm_build_ms=${sky.gpu.fixed1(app.ground_gpu.osm_build_ms)} flora_build_ms=${sky.gpu.fixed1(app.ground_gpu.flora_build_ms)} draw_wall_ms=${sky.gpu.fixed1(app.ground_gpu.wall_ms)} gpu_ms=${sky.gpu.fixed1(app.ground_gpu.gpu_ms)} shadow_pass_ms=${sky.gpu.fixed1(app.ground_gpu.shadow_gpu_ms)} shadow=${if app.ground_gpu.shadow_enabled { "on" } else { "off" }} tris=${app.ground_gpu.tris_last} buildings=${app.ground_gpu.building_count} roads=${app.ground_gpu.road_tris} walls=${app.ground_gpu.wall_tris} roofs=${app.ground_gpu.roof_tris} pitched=${app.ground_gpu.pitched_tris} extras=${app.ground_gpu.extra_tris} styles=${app.ground_gpu.styles_used} facade_bytes=${app.ground_gpu.facade_tex_bytes} horizon_tris=${app.ground_gpu.horizon_tris} trees_near=${app.ground_gpu.trees_near} trees_mid=${app.ground_gpu.trees_mid} trees_far=${app.ground_gpu.trees_far} shrubs=${app.ground_gpu.trees_shrubs} tree_tris=${app.ground_gpu.tree_tris} flora_draw_groups=${app.ground_gpu.flora_draw_groups} flora_bytes=${app.ground_gpu.flora_tex_bytes} flora_png=${app.ground_gpu.flora_tiles_png} small_buildings=${app.ground_gpu.small_building_count} small_tris=${app.ground_gpu.small_tris}\n")
+        print_out("ground bench ${label} first: total_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} tex_ms=${sky.gpu.fixed1(app.ground_gpu.tex_ms)} build_ms=${sky.gpu.fixed1(app.ground_gpu.build_ms)} osm_build_ms=${sky.gpu.fixed1(app.ground_gpu.osm_build_ms)} flora_build_ms=${sky.gpu.fixed1(app.ground_gpu.flora_build_ms)} draw_wall_ms=${sky.gpu.fixed1(app.ground_gpu.wall_ms)} gpu_ms=${sky.gpu.fixed1(app.ground_gpu.gpu_ms)} shadow_pass_ms=${sky.gpu.fixed1(app.ground_gpu.shadow_gpu_ms)} shadow=${if app.ground_gpu.shadow_enabled { "on" } else { "off" }} tris=${app.ground_gpu.tris_last} buildings=${app.ground_gpu.building_count} roads=${app.ground_gpu.road_tris} walls=${app.ground_gpu.wall_tris} roofs=${app.ground_gpu.roof_tris} pitched=${app.ground_gpu.pitched_tris} extras=${app.ground_gpu.extra_tris} styles=${app.ground_gpu.styles_used} facade_bytes=${app.ground_gpu.facade_tex_bytes} horizon_tris=${app.ground_gpu.horizon_tris} trees_near=${app.ground_gpu.trees_near} trees_mid=${app.ground_gpu.trees_mid} trees_far=${app.ground_gpu.trees_far} shrubs=${app.ground_gpu.trees_shrubs} tree_tris=${app.ground_gpu.tree_tris} flora_draw_groups=${app.ground_gpu.flora_draw_groups} tree_draws=${app.ground_gpu.flora_draw_groups} tree_batches=${app.ground_gpu.flora_batches.len()} grass_tufts=${app.ground_gpu.cover_tufts} rocks=${app.ground_gpu.cover_rocks} cover_tris=${app.ground_gpu.cover_tris} cover_ms=${sky.gpu.fixed1(app.ground_gpu.cover_build_ms)} pavement_tris=${app.ground_gpu.pavement_tris} flora_bytes=${app.ground_gpu.flora_tex_bytes} flora_png=${app.ground_gpu.flora_tiles_png} small_buildings=${app.ground_gpu.small_building_count} small_tris=${app.ground_gpu.small_tris}\n")
     }
     let n = 30u64
     let no_kinds: Vec<sky.gpu.OsmBuildingHint> = Vec.new<sky.gpu.OsmBuildingHint>()

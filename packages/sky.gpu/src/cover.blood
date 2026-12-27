@@ -1,0 +1,306 @@
+/// Wave 9 Phase 4b: deterministic ground cover (grass tufts + boulders) and
+/// building apron pavement (pure builders, no GPU/IO). The tree scatter's
+/// avoid set (OSM road edges + building footprints) and the terrain
+/// heightfield gate the tuft/rock placement; the tuft patch mask comes from
+/// `flora.ground_density_at` (two-octave value noise → clumps + bare gaps).
+namespace sky.gpu
+
+/// Ground-cover scatter seed (deterministic layout for a given obstacle set).
+pub const COVER_SEED: u64 = 0x9C0E7A5E20261227u64
+/// Dense foreground ring (m): the first metres get the full tuft density.
+pub const COVER_RADIUS_NEAR_M: f64 = 11.0
+/// Outer grass ring (m): tufts fade out beyond 30 m (cheap, no far grass).
+pub const COVER_RADIUS_M: f64 = 34.0
+/// Jittered grid cell (m) for the tuft scatter.
+pub const COVER_CELL_M: f64 = 0.58
+/// Radial density multiplier beyond `COVER_RADIUS_NEAR_M` (mid) and past
+/// `COVER_RADIUS_FADE_M` (far): clumped patches with visible bare gaps.
+pub const COVER_RADIUS_FADE_M: f64 = 22.0
+pub const COVER_DENSITY_NEAR: f64 = 0.32
+pub const COVER_DENSITY_MID: f64 = 0.20
+pub const COVER_DENSITY_FAR: f64 = 0.09
+/// Tuft clearance (m): camera eye, road edges, building aprons, tree trunks.
+pub const COVER_CAMERA_CLEAR_M: f64 = 2.6
+pub const COVER_ROAD_CLEAR_M: f64 = 0.9
+pub const COVER_BUILDING_CLEAR_M: f64 = 1.25
+pub const COVER_TREE_CLEAR_M: f64 = 0.95
+/// Max terrain slope for tufts / rocks (tan of slope).
+pub const COVER_MAX_SLOPE: f64 = 0.42
+/// Tuft scale range (mesh is 0.35–0.52 m tall → 0.24–0.55 m in scene).
+pub const COVER_TUFT_SCALE_MIN: f64 = 0.62
+pub const COVER_TUFT_SCALE_MAX: f64 = 1.08
+/// Rock scatter probability per grid cell and scale range (mesh 0.84–1.44 m
+/// across → 0.42–0.86 m scale gives 0.35–1.2 m boulders).
+pub const COVER_ROCK_PROB: f64 = 0.00090
+pub const COVER_ROCK_SCALE_MIN: f64 = 0.42
+pub const COVER_ROCK_SCALE_MAX: f64 = 0.86
+pub const COVER_ROCK_MAX: u64 = 14u64
+/// Rock seat burial (m per unit scale): base ring sinks below the terrain so
+/// boulders read seated/partially buried rather than dropped on top.
+pub const COVER_ROCK_BURIAL_M: f64 = 0.22
+/// Building apron (pavement skirt) width (m) around OSM / stand-in buildings.
+pub const APRON_WIDTH_M: f64 = 0.95
+/// Apron pavement texture tile (m) — planar UVs are world metres / this.
+pub const APRON_TILE_M: f64 = 2.4
+/// Ground-cover scatter output: 20-float gpu3d instance records (model matrix
+/// + linear tint + uv_flip) for one grass tuft mesh and one rock mesh.
+pub struct CoverLayout {
+    pub tuft_records: Vec<f32>,
+    pub tuft_count: u64,
+    pub rock_records: Vec<f32>,
+    pub rock_count: u64
+}
+
+priv fn cover_road_hit(edges: [RoadEdge], x: f64, z: f64, clear: f64) -> bool {
+    for e in edges {
+        if seg_dist(x, z, e) < clear {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cover_building_hit(rects: [Footprint], x: f64, z: f64, clear: f64) -> bool {
+    for rc in rects {
+        if x > rc.x0 - clear && x < rc.x1 + clear && z > rc.z0 - clear && z < rc.z1 + clear {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cover_tree_hit(sites: [TreeSite], x: f64, z: f64, clear: f64) -> bool {
+    for s in sites {
+        if s.species == flora.SPECIES_SHRUB {
+            continue
+        }
+        if std.f64.hypot(x - s.x, z - s.z) < clear {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cover_y(hf_opt: Option<terrain.Heightfield>, x: f64, z: f64) -> f64 {
+    match hf_opt {
+        .Some(hf) => terrain.height_at(hf, x, z),
+        .None => 0.0
+    }
+}
+
+priv fn cover_slope(hf_opt: Option<terrain.Heightfield>, x: f64, z: f64) -> f64 {
+    match hf_opt {
+        .Some(hf) => terrain.slope_at(hf, x, z),
+        .None => 0.0
+    }
+}
+
+/// Appends one record built from translate(x, y, z) * rotate_y(yaw) *
+/// scale(s) via the generic `gpu3d.instance_batch_add` layout.
+priv fn cover_push(
+    mut out: Vec<f32>,
+    x: f64, y: f64, z: f64,
+    yaw: f64, s: f64,
+    tint: [f32; 3], flip: bool
+) -> () {
+    let t = geom.Mat4.translation(geom.Vec3.new(x, y, z))
+    let r = geom.Mat4.rotation_y(yaw.to_f32())
+    let sc = geom.Mat4.scale(geom.Vec3.new(s, s, s))
+    let m = geom.Mat4.mul(t, geom.Mat4.mul(r, sc))
+    gpu3d.instance_batch_add(mut out, m, tint, flip)
+}
+
+/// Builds the deterministic ground-cover layout around the observer: grass
+/// tufts on a jittered `COVER_CELL_M` grid inside `COVER_RADIUS_M`, gated by
+/// radial density (`COVER_DENSITY_*`) and `flora.ground_density_at` patch
+/// noise (clumps + bare gaps), excluding the camera clear disc, road ribbons
+/// (`COVER_ROAD_CLEAR_M`), building footprints + apron (`COVER_BUILDING_CLEAR_M`),
+/// tree trunks (`COVER_TREE_CLEAR_M`) and steep slopes (`COVER_MAX_SLOPE`);
+/// plus ~6–14 boulders (`COVER_ROCK_PROB`) on a separate hash stream, seated
+/// `COVER_ROCK_BURIAL_M × scale` below the terrain surface. Tuft records use
+/// the terrain grass palette tint (olive/dry variation) and 0.62–1.08 scale;
+/// all records sit at `GROUND_Y + height_at`.
+pub fn build_ground_cover(
+    verts: [geom.Vec3],
+    tris: [osmgeo.Tri],
+    sites: [TreeSite],
+    hf_opt: Option<terrain.Heightfield>
+) -> CoverLayout {
+    let avoid = build_avoid(verts, tris)
+    let tuft_records = Vec.with_capacity<f32>(0u64)
+    let rock_records = Vec.with_capacity<f32>(0u64)
+    let mut_tufts = 0u64
+    let mut_rocks = 0u64
+    let n = (COVER_RADIUS_M / COVER_CELL_M).ceil().to_i64()
+    let gi = -n
+    while gi <= n {
+        let gj = -n
+        while gj <= n {
+            let cseed = flora.hash_u(COVER_SEED, gi.to_u64(), gj.to_u64())
+            let r1 = flora.hash_unit(cseed, 0x11u64, 1u64)
+            let r2 = flora.hash_unit(cseed, 0x22u64, 2u64)
+            let cx = (gi.to_f64() + r1) * COVER_CELL_M
+            let cz = (gj.to_f64() + r2) * COVER_CELL_M
+            let rad = std.f64.hypot(cx, cz)
+            if rad <= COVER_RADIUS_M && rad >= COVER_CAMERA_CLEAR_M {
+                // 1. Rocks: very sparse deterministic subset, seated below the
+                //    surface; skipped near the camera and on steep slopes.
+                let rock_u = flora.hash_unit(cseed, 0x70CCu64, 9u64)
+                if rock_u < COVER_ROCK_PROB && mut_rocks < COVER_ROCK_MAX && rad > 4.5 {
+                    let ok = !cover_road_hit(avoid.edges.view_of(), cx, cz, COVER_ROAD_CLEAR_M + 0.3)
+                        && !cover_building_hit(avoid.rects.view_of(), cx, cz, COVER_BUILDING_CLEAR_M + 0.3)
+                        && cover_slope(hf_opt, cx, cz) <= COVER_MAX_SLOPE
+                        && !cover_tree_hit(sites, cx, cz, 1.1)
+                    if ok {
+                        let rs = COVER_ROCK_SCALE_MIN + (COVER_ROCK_SCALE_MAX - COVER_ROCK_SCALE_MIN) * flora.hash_unit(cseed, 0x70CCu64, 4u64)
+                        let ryaw = flora.hash_unit(cseed, 0x70CCu64, 5u64) * flora.TAU
+                        let rtint = flora.rock_tint(flora.hash_u(cseed, 0x70CCu64, 7u64))
+                        let ry = GROUND_Y + cover_y(hf_opt, cx, cz) - COVER_ROCK_BURIAL_M * rs
+                        cover_push(mut rock_records, cx, ry, cz, ryaw, rs, rtint, false)
+                        mut_rocks += 1u64
+                    }
+                }
+                // 2. Grass tufts.
+                let radial = if rad <= COVER_RADIUS_NEAR_M { COVER_DENSITY_NEAR }
+                    else if rad <= COVER_RADIUS_FADE_M {
+                        let t = (rad - COVER_RADIUS_NEAR_M) / (COVER_RADIUS_FADE_M - COVER_RADIUS_NEAR_M)
+                        COVER_DENSITY_NEAR + (COVER_DENSITY_MID - COVER_DENSITY_NEAR) * t
+                    } else {
+                        let t = (rad - COVER_RADIUS_FADE_M) / (COVER_RADIUS_M - COVER_RADIUS_FADE_M)
+                        COVER_DENSITY_MID + (COVER_DENSITY_FAR - COVER_DENSITY_MID) * t
+                    }
+                let patch = flora.ground_density_at(cx, cz, COVER_SEED)
+                let p2 = patch * patch
+                let accept = flora.hash_unit(cseed, 0x6A55u64, 3u64)
+                if accept < radial * (0.10 + 0.90 * p2) {
+                    let ok = !cover_road_hit(avoid.edges.view_of(), cx, cz, COVER_ROAD_CLEAR_M)
+                        && !cover_building_hit(avoid.rects.view_of(), cx, cz, COVER_BUILDING_CLEAR_M)
+                        && cover_slope(hf_opt, cx, cz) <= COVER_MAX_SLOPE
+                        && !cover_tree_hit(sites, cx, cz, COVER_TREE_CLEAR_M)
+                    if ok {
+                        let yaw = flora.hash_unit(cseed, 0x6A55u64, 4u64) * flora.TAU
+                        let sc = COVER_TUFT_SCALE_MIN + (COVER_TUFT_SCALE_MAX - COVER_TUFT_SCALE_MIN) * flora.hash_unit(cseed, 0x6A55u64, 5u64)
+                        // Terrain grass palette match: olive base, some dry-warm
+                        // clumps, slight brightness drift; darkening with the
+                        // patch mask so dense clumps read deeper green.
+                        let u_t = flora.hash_unit(cseed, 0x6A55u64, 6u64)
+                        let u_b = flora.hash_unit(cseed, 0x6A55u64, 7u64)
+                        let dry = flora.hash_unit(cseed, 0x6A55u64, 8u64) < 0.28
+                        let mut_tr = 0.50 + 0.06 * u_t + 0.02 * (1.0 - patch)
+                        let mut_tg = 0.52 + 0.06 * u_b + 0.02 * patch
+                        let mut_tb = 0.48 + 0.06 * u_t
+                        if dry {
+                            mut_tr = mut_tr + 0.07
+                            mut_tb = mut_tb - 0.02
+                        }
+                        let tint: [f32; 3] = [mut_tr.to_f32(), mut_tg.to_f32(), mut_tb.to_f32()]
+                        let flip = (cseed & 1u64) == 1u64
+                        // Sink the base 3 cm so the blade card bottom meets the
+                        // terrain mesh instead of hovering at grazing angles.
+                        let ty = GROUND_Y + cover_y(hf_opt, cx, cz) - 0.03
+                        cover_push(mut tuft_records, cx, ty, cz, yaw, sc, tint, flip)
+                        mut_tufts += 1u64
+                    }
+                }
+            }
+            gj += 1i64
+        }
+        gi += 1i64
+    }
+    CoverLayout {
+        tuft_records: tuft_records,
+        tuft_count: mut_tufts,
+        rock_records: rock_records,
+        rock_count: mut_rocks
+    }
+}
+
+/// Procedural concrete-paver texture for building apron skirts (128², sRGB):
+/// light grey slabs with 0.6 m joints + grain, 2.4 m per tile.
+pub fn build_pavement_texture() -> TexRgba {
+    let n = 128u64
+    let rgba = Vec.with_capacity<u8>(n * n * 4u64)
+    let y = 0u64
+    while y < n {
+        let x = 0u64
+        while x < n {
+            let fx = x.to_f64() / n.to_f64()
+            let fy = y.to_f64() / n.to_f64()
+            let g1 = flora.ground_density_at(x.to_f64() * 0.11, y.to_f64() * 0.09, 0x9A7E5u64)
+            let g2 = flora.ground_density_at(x.to_f64() * 0.47 + 31.0, y.to_f64() * 0.41 + 17.0, 0x9A7F1u64)
+            let mut_v = 0.62 + 0.07 * g1 + 0.05 * g2
+            // Slab joints every 1/4 tile (0.6 m) both ways.
+            let jx = fx * 4.0 - std.f64.floor(fx * 4.0)
+            let jy = fy * 4.0 - std.f64.floor(fy * 4.0)
+            if jx < 0.055 || jy < 0.055 {
+                mut_v = mut_v * 0.74
+            }
+            let r = mut_v * 1.01 + 0.012
+            let g = mut_v * 0.99 + 0.008
+            let b = mut_v * 0.95
+            rgba.push(byte_from_unit(clamp(r, 0.0, 1.0)))
+            rgba.push(byte_from_unit(clamp(g, 0.0, 1.0)))
+            rgba.push(byte_from_unit(clamp(b, 0.0, 1.0)))
+            rgba.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    TexRgba { w: n, h: n, rgba: rgba }
+}
+
+/// Outer apron edge world y at `(x, z)`: terrain height + 5 cm.
+priv fn apron_outer_y(hf_opt: Option<terrain.Heightfield>, x: f64, z: f64) -> f64 {
+    GROUND_Y + cover_y(hf_opt, x, z) + 0.05
+}
+
+/// Appends one flat apron quad (planar world-metre UVs / `APRON_TILE_M`).
+priv fn apron_quad(
+    mut m: MeshBuf,
+    x0: f64, z0: f64, y0: f64,
+    x1: f64, z1: f64, y1: f64,
+    x2: f64, z2: f64, y2: f64,
+    x3: f64, z3: f64, y3: f64
+) -> () {
+    let up = geom.Vec3.new(0.0, 1.0, 0.0)
+    let a = geom.Vec3.new(x0, y0, z0)
+    let b = geom.Vec3.new(x1, y1, z1)
+    let c = geom.Vec3.new(x2, y2, z2)
+    let d = geom.Vec3.new(x3, y3, z3)
+    let k = 1.0 / APRON_TILE_M
+    let ua: [f32; 2] = [(x0 * k).to_f32(), (z0 * k).to_f32()]
+    let ub: [f32; 2] = [(x1 * k).to_f32(), (z1 * k).to_f32()]
+    let uc: [f32; 2] = [(x2 * k).to_f32(), (z2 * k).to_f32()]
+    let ud: [f32; 2] = [(x3 * k).to_f32(), (z3 * k).to_f32()]
+    m.oriented_tri(a, b, c, up, ua, ub, uc)
+    m.oriented_tri(a, c, d, up, ua, uc, ud)
+}
+
+/// Building apron / foundation skirt mesh: for every building record a
+/// `APRON_WIDTH_M` (0.95 m) pavement ring around the footprint — inner edge at
+/// the building seat (`terrain_base_y`, legacy 0) + 4 cm so it meets the
+/// plinth, outer edge draped at the terrain height of each outer corner + 5 cm.
+/// 4 quads = 8 tris per building, planar UVs in `APRON_TILE_M` tiles.
+pub fn build_aprons(recs: [OsmBuildingRec], hf_opt: Option<terrain.Heightfield>) -> MeshBuf {
+    let m = MeshBuf.new()
+    let w = APRON_WIDTH_M
+    for r in recs {
+        let hw = r.w * 0.5
+        let hd = r.d * 0.5
+        let x0 = r.x - hw
+        let x1 = r.x + hw
+        let z0 = r.z - hd
+        let z1 = r.z + hd
+        let base = match hf_opt {
+            .Some(hf) => terrain_base_y(hf, r.x, r.z, r.w, r.d),
+            .None => 0.0
+        }
+        let yi = GROUND_Y + base + 0.04
+        // Front (+z), back (-z), right (+x), left (-x) trapezoids.
+        apron_quad(mut m, x0, z1, yi, x1, z1, yi, x1 + w, z1 + w, apron_outer_y(hf_opt, x1 + w, z1 + w), x0 - w, z1 + w, apron_outer_y(hf_opt, x0 - w, z1 + w))
+        apron_quad(mut m, x1, z0, yi, x0, z0, yi, x0 - w, z0 - w, apron_outer_y(hf_opt, x0 - w, z0 - w), x1 + w, z0 - w, apron_outer_y(hf_opt, x1 + w, z0 - w))
+        apron_quad(mut m, x1, z1, yi, x1, z0, yi, x1 + w, z0 - w, apron_outer_y(hf_opt, x1 + w, z0 - w), x1 + w, z1 + w, apron_outer_y(hf_opt, x1 + w, z1 + w))
+        apron_quad(mut m, x0, z0, yi, x0, z1, yi, x0 - w, z1 + w, apron_outer_y(hf_opt, x0 - w, z1 + w), x0 - w, z0 - w, apron_outer_y(hf_opt, x0 - w, z0 - w))
+    }
+    m
+}

@@ -936,3 +936,68 @@ texel density (~15×6 texels per brick) + gpu3d TBN epsilon (~5 m view width)
 keep sub-10 cm brick mortar relief soft in extreme closeups; gpu3d v0.12
 supports scalar `roughness` only (no roughness texture), so material v2 is per
 group/vertex-free scalar; interior mapping deferred (opaque glazing).
+
+## Wave 9 Phase 4b — flora v0.5.1 adoption: instanced growth-model trees, ground cover, aprons, 3b residual fixes
+
+**Pin:** `plasma/flora` **v0.5.1** (`e2a4e74`; was v0.4.0 `9c5d075`). Assets:
+22 baked PNGs in `data/assets/flora_tiles/` (9 atlases + rock + 6 bark albedo +
+6 bark normal; 14,549,110 B on disk, 47,448,064 B decoded) via
+`blood run --release flora_bake.main -- --tiles-dir data/assets/flora_tiles`.
+
+**`ground.blood`:** `flora_atlas_name` now covers all 9 atlases (+ `rock`);
+`flora_instance_records(layout, ti, species, lod)` wraps
+`flora.export_instance_records` and patches each record's translation y
+(float index 13) to `GROUND_Y + site.y`; `flora_mesh_raw` keeps canonical
+meshes at local y = 0; `build_flora_batch_v4` freezes the v0.4 per-tree recipe
+(`build_flora_batch` delegates to it for tests / `SKY_FLORA=legacy4`);
+`card_shade_tint_v5(band)` = `flora.card_shade_tint(band)` (v0.4
+`card_shade_tint_lifted` kept for legacy4); `shift_storefront_bays` (whole-bay
+per-face ground-floor U shift); `build_road_texture` 512² three-band
+kerb/sidewalk/carriageway + `build_road_mesh` shoulder remap; `env_sky_for`
+twilight reflection lift; `build_aprons` pavement ring wired into the
+`OsmGround` builders (`pavement`, `pavement_tris`); `SUN_CLEAR_GAIN` 1.95.
+
+**`ground_gpu.blood`:** new `FloraInstGpu { kind, species, lod, band, tex,
+batch, tris, mesh }` draw groups + `flora_batches: Vec<gpu3d.InstanceBatch>` /
+`flora_batch_counts`; constants `FLORA_ATLAS_SLOTS 11`, `FLORA_BARK_SLOTS 6`,
+`FLORA_TREE_SPECIES 7`, `FLORA_LODS 3`; `ensure_flora_bark_normal` (512×1024
+linear wrap mip Aniso8); `ensure_trees` builds `TreeInstances` →
+per-(species, lod) batch + canonical bark + up-to-4 card bands, then
+`ensure_cover`; `draw_flora_bark_inst` (per-species `flora_material`,
+`normal_texture`, roughness/spec/env, translucency 0), `draw_flora_cards_inst`
+(translucency from `flora_material`, roughness/spec/env, `card_shade_tint_v5`,
+`alpha_test`/cutoff 0.5/`double_sided`, `alpha_to_coverage = a2c_on`,
+`receive_shadow = foliage_receive_shadow`), `draw_ground_cover` (grass tufts:
+`cull_back = false`, `double_sided = false` — keeps the up-biased normals
+unflipped; `GRASS_TRANSLUCENCY 0.10`, `GRASS_HEMI_LIFT 1.20`,
+`receive_shadow = false`; boulders opaque `ATLAS_ROCK`), `draw_pavement`
+(concrete paver 128², roughness 0.90/spec 0.04/env 0.02). Shadow pass +
+AO depth prepass handle instanced trees and cover (`draw_mesh_instanced` /
+`draw_mesh_depth_instanced`). New env switches in `main.blood`:
+`SKY_FLORA=legacy4`, `SKY_FOLIAGE_SHADOW=off`, `SKY_GROUND_COVER=off`,
+`SKY_A2C=on`. Counters: `flora_inst`, `flora_batches`, `cover_tufts`,
+`cover_rocks`, `cover_tris`, `cover_build_ms`, `pavement_tris`,
+`pavement_tex`; QA expects `ground_tree_draws`, `ground_tree_batches`,
+`ground_grass_tufts`, `ground_rocks`, `ground_cover_tris`,
+`ground_pavement_tris`.
+
+**`cover.blood` (new):** deterministic cover scatter (`COVER_SEED`, cell
+0.58 m, near/mid/far densities 0.32/0.20/0.09, `COVER_DENSITY` ×
+`flora.ground_density_at` patches × hash mask; road/building/tree/slope
+gates; tuft scale 0.62–1.08, tint ramp 0.48–0.62 olive + 28 % dry) and
+`build_aprons` (0.95 m ring, 8 tris/building) + `build_pavement_texture`.
+
+**Counts (phase3 / phase13):** trees 138 / 137, tree tris 422,886 / 430,742,
+draws 76 / 73, batches 21 / 19, tufts 654 / 658, rocks 11 / 12, cover tris
+5,134 / 5,268, pavement tris 56 / 200, flora PNGs decoded 20, flora texture
+bytes 42,205,184. Ground steady day 2.5 ms wall / 1.7 GPU (1x RT) and HDR
+steady day 6.2 / 2.3 ms; phase13 2.2 / 1.5 ground, first frame 604.7 ms.
+
+**Tests:** `tests/ground_tests.blood` (mip/linear bark normals, ground/rock
+atlases, instanced groups, cover tris, lighting probes with sun 1.95),
+`phase3b_tests.blood` (22-file flora manifest 45.3 MiB, v5 ramp, re-anchored
+far-haze region), `phase3b_facade_tests` (normal strength 0.72, signs size),
+`terrain_tests` (512² three-band road texture, phase15 counts),
+`phase3a1/3a2` (front mult 0.42, sun 1.95), `ph7_sky_tests` (AO probe scan,
+tris 442,798), `phase11/gen_reference.py` (sun 1.95 → `reference.json`
+25d5617b…, 28,733 B). QA scripts: 48/48, 43/43, 32/32, 20/20.

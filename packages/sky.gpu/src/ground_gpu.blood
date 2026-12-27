@@ -76,9 +76,33 @@ pub struct FloraMeshGpu {
     pub mesh: gpu3d.Mesh
 }
 
+/// One instanced flora draw group (Wave 9 Phase 4b): a canonical
+/// `(species, lod)` mesh — textured bark (`kind` 0, `tex` = bark kind) or one
+/// leaf-card shade band (`kind` 1, `tex` = leaf-atlas key) — drawn with
+/// `RenderTarget.draw_mesh_instanced` against the shared per-`(species, lod)`
+/// instance batch `batch` (index into `GroundGpu.flora_batches`). `tris` is
+/// the per-instance triangle count of the canonical mesh.
+pub struct FloraInstGpu {
+    pub kind: u64,
+    pub species: u64,
+    pub lod: u64,
+    pub band: u64,
+    pub tex: u64,
+    pub batch: u64,
+    pub tris: u64,
+    pub mesh: gpu3d.Mesh
+}
+
 pub const FLORA_KIND_BARK: u64 = 0
 pub const FLORA_KIND_CARD: u64 = 1
 pub const FLORA_KIND_SLOT: u64 = 2
+/// Texture table sizes (flora v0.5.1): atlas slots 0..8 + ATLAS_ROCK 10
+/// (slot 9 = ATLAS_NONE, never uploaded); 6 bark albedo + 6 bark normal maps.
+pub const FLORA_ATLAS_SLOTS: u64 = 11u64
+pub const FLORA_BARK_SLOTS: u64 = 6u64
+/// Species / LOD counts (flora v0.5.1 `SPECIES_COUNT` / 3 LODs).
+pub const FLORA_TREE_SPECIES: u64 = 7u64
+pub const FLORA_LODS: u64 = 3u64
 /// Ambient-floor fraction added to the flora lighting rig at dusk/night so
 /// tree silhouettes read as dark land forms rather than pure black cutouts
 /// (ground floor is tuned for the ground texture tint and would over-brighten
@@ -93,11 +117,11 @@ pub const FLORA_FLOOR_SCALE: f32 = 0.06
 pub const FLORA_CARD_HEMI_LIFT: f32 = 1.35
 pub const FLORA_FOG_NEAR_M: f32 = 260.0
 pub const FLORA_FOG_FAR_M: f32 = 480.0
-/// Wave 9 Phase 2b.1 leaf-card material v2 translucency (wrap + back-lit
-/// transmission): lowered 0.40 -> 0.28 so back-lit foliage keeps a warm-green
-/// glow without washing to pale near-sky colour. Cards use the binary alpha
-/// cutoff by default (A2C produced pale sky-mixed ghost crowns); `SKY_A2C=on`
-/// re-enables alpha-to-coverage on the HDR 4× MSAA target for A/B probes.
+/// Wave 9 Phase 2b.1 leaf-card material v2 translucency for the frozen v0.4
+/// `SKY_FLORA=legacy4` A/B path (the shipped v5.1 path uses the calibrated
+/// per-species `flora.flora_material(species)` values 0.12–0.22, KI-16/KI-24).
+/// Cards use the binary alpha cutoff by default; `SKY_A2C=on` re-enables
+/// alpha-to-coverage on the HDR 4× MSAA target for A/B probes.
 pub const FLORA_CARD_TRANSLUCENCY: f32 = 0.28
 /// Terrain tile playback defaults: tile PNG paths come from
 /// `GroundGpu.terrain_tiles_dir`; `SKY_TERRAIN_TILES=off` forces runtime bake.
@@ -152,6 +176,36 @@ pub struct GroundGpu {
     pub flora_card_tris: u64
     pub flora_slot_tris: u64
     pub flora_draw_groups: u64
+    /// Wave 9 Phase 4b: instanced v5.1 trees — canonical `(species, lod)` draw
+    /// groups + one `InstanceBatch` per `(species, lod)`, bark normal maps.
+    /// `flora_legacy4` (`SKY_FLORA=legacy4`) switches back to the frozen v0.4
+    /// per-tree merged groups in `flora_groups`; `foliage_receive_shadow`
+    /// (`SKY_FOLIAGE_SHADOW=off`) turns off shadow-map reception on leaf cards
+    /// for the KI-16 translucency A/B.
+    pub flora_inst: Vec<FloraInstGpu>,
+    pub flora_batches: Vec<gpu3d.InstanceBatch>,
+    pub flora_batch_counts: Vec<u64>,
+    pub flora_bark_normals: Vec<Option<gpu3d.Texture>>,
+    pub flora_legacy4: bool,
+    pub foliage_receive_shadow: bool,
+    /// Ground cover (Wave 9 Phase 4b): instanced grass-tuft + boulder records
+    /// (`SKY_GROUND_COVER=off` disables), built with the tree scatter key.
+    pub cover_on: bool,
+    pub cover_built: bool,
+    pub cover_key: u64,
+    pub cover_build_ms: f64,
+    pub grass_mesh: Option<gpu3d.Mesh>,
+    pub rock_mesh: Option<gpu3d.Mesh>,
+    pub grass_batch: Option<gpu3d.InstanceBatch>,
+    pub rock_batch: Option<gpu3d.InstanceBatch>,
+    pub cover_tufts: u64,
+    pub cover_rocks: u64,
+    pub cover_tris: u64,
+    /// Building apron pavement mesh + concrete-paver texture (OSM buildings).
+    pub pavement_mesh: Option<gpu3d.Mesh>,
+    pub pavement_tex: Option<gpu3d.Texture>,
+    pub pavement_tex_bytes: u64,
+    pub pavement_tris: u64
     pub standin_groups: Vec<FacadeGroupGpu>
     pub standin_styles: Vec<OsmStyleInfo>
     pub osm_styles: Vec<OsmStyleInfo>
@@ -300,8 +354,8 @@ pub fn ground_gpu_new() -> GroundGpu {
         ridge_far_mesh: .None,
         ridge_near_mesh: .None,
         flora_groups: Vec.new<FloraMeshGpu>(),
-        flora_atlases: none_textures(7u64),
-        flora_barks: none_textures(6u64),
+        flora_atlases: none_textures(FLORA_ATLAS_SLOTS),
+        flora_barks: none_textures(FLORA_BARK_SLOTS),
         flora_tiles_dir: "".clone(),
         flora_tiles_png: 0u64,
         flora_tex_bytes: 0u64,
@@ -316,6 +370,27 @@ pub fn ground_gpu_new() -> GroundGpu {
         flora_card_tris: 0u64,
         flora_slot_tris: 0u64,
         flora_draw_groups: 0u64,
+        flora_inst: Vec.new<FloraInstGpu>(),
+        flora_batches: Vec.new<gpu3d.InstanceBatch>(),
+        flora_batch_counts: Vec.new<u64>(),
+        flora_bark_normals: none_textures(FLORA_BARK_SLOTS),
+        flora_legacy4: false,
+        foliage_receive_shadow: true,
+        cover_on: true,
+        cover_built: false,
+        cover_key: 0u64,
+        cover_build_ms: 0.0,
+        grass_mesh: .None,
+        rock_mesh: .None,
+        grass_batch: .None,
+        rock_batch: .None,
+        cover_tufts: 0u64,
+        cover_rocks: 0u64,
+        cover_tris: 0u64,
+        pavement_mesh: .None,
+        pavement_tex: .None,
+        pavement_tex_bytes: 0u64,
+        pavement_tris: 0u64,
         standin_groups: Vec.new<FacadeGroupGpu>(),
         standin_styles: Vec.new<OsmStyleInfo>(),
         osm_styles: Vec.new<OsmStyleInfo>(),
@@ -487,8 +562,38 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
             for fb in g.flora_barks.view_of() {
                 release_tex(fb, c)
             }
-            g.flora_atlases = none_textures(7u64)
-            g.flora_barks = none_textures(6u64)
+            for fnm in g.flora_bark_normals.view_of() {
+                release_tex(fnm, c)
+            }
+            for fb2 in g.flora_batches.view_of() {
+                let _ = try { fb2.release(c)?; true } catch { _ => false }
+            }
+            g.flora_batches = Vec.new<gpu3d.InstanceBatch>()
+            for fg2 in g.flora_inst.view_of() {
+                release_mesh(.Some(fg2.mesh), c)
+            }
+            g.flora_inst = Vec.new<FloraInstGpu>()
+            release_mesh(g.grass_mesh, c)
+            release_mesh(g.rock_mesh, c)
+            match g.grass_batch {
+                .Some(b2) => { let _ = try { b2.release(c)?; true } catch { _ => false } }
+                .None => ()
+            }
+            match g.rock_batch {
+                .Some(b3) => { let _ = try { b3.release(c)?; true } catch { _ => false } }
+                .None => ()
+            }
+            g.grass_mesh = .None
+            g.rock_mesh = .None
+            g.grass_batch = .None
+            g.rock_batch = .None
+            release_mesh(g.pavement_mesh, c)
+            release_tex(g.pavement_tex, c)
+            g.pavement_mesh = .None
+            g.pavement_tex = .None
+            g.flora_atlases = none_textures(FLORA_ATLAS_SLOTS)
+            g.flora_barks = none_textures(FLORA_BARK_SLOTS)
+            g.flora_bark_normals = none_textures(FLORA_BARK_SLOTS)
             release_mesh(g.ground_mesh, c)
             release_mesh(g.ridge_far_mesh, c)
             release_mesh(g.ridge_near_mesh, c)
@@ -557,8 +662,24 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     g.small_building_count = 0u64
     g.small_tris = 0u64
     g.flora_groups = Vec.new<FloraMeshGpu>()
-    g.flora_atlases = none_textures(7u64)
-    g.flora_barks = none_textures(6u64)
+    g.flora_atlases = none_textures(FLORA_ATLAS_SLOTS)
+    g.flora_barks = none_textures(FLORA_BARK_SLOTS)
+    g.flora_bark_normals = none_textures(FLORA_BARK_SLOTS)
+    g.flora_batches = Vec.new<gpu3d.InstanceBatch>()
+    g.flora_inst = Vec.new<FloraInstGpu>()
+    g.grass_mesh = .None
+    g.rock_mesh = .None
+    g.grass_batch = .None
+    g.rock_batch = .None
+    g.cover_built = false
+    g.cover_key = 0u64
+    g.cover_tufts = 0u64
+    g.cover_rocks = 0u64
+    g.cover_tris = 0u64
+    g.pavement_mesh = .None
+    g.pavement_tex = .None
+    g.pavement_tris = 0u64
+    g.pavement_tex_bytes = 0u64
     g.flora_tiles_png = 0u64
     g.flora_tex_bytes = 0u64
     g.flora_build_ms = 0.0
@@ -630,6 +751,17 @@ priv fn ensure_base(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> bool needs { gpu
         .None => return false
     }
     let tt1 = std.perf.now_ns()
+    // Wave 9 Phase 4b: concrete-paver texture for the building apron skirts
+    // (128² sRGB, wrapped, mip Aniso8).
+    let pv = build_pavement_texture()
+    let pav_opt = upload_tex_mip(ctx, pv, true, true)
+    match pav_opt {
+        .Some(t) => {
+            g.pavement_tex = .Some(t)
+            g.pavement_tex_bytes = pv.w * pv.h * 4u64
+        }
+        .None => return false
+    }
     g.tex_ms = (tt1 - tt0).to_f64() / 1_000_000.0
     g.base_built = true
     true
@@ -932,6 +1064,79 @@ priv fn ensure_flora_bark(
     }
 }
 
+/// Copies a flora `MeshBuf` verbatim (Wave 9 Phase 4b canonical instanced
+/// meshes: the per-instance matrix carries `translate(x, GROUND_Y + terrain y,
+/// z) · rot_y · scale`, so the canonical mesh keeps its local y = 0 base).
+priv fn flora_mesh_raw(fm: flora.MeshBuf) -> MeshBuf {
+    let out = MeshBuf.new()
+    let n = fm.positions.len()
+    let i = 0u64
+    while i < n {
+        out.positions.push(fm.positions[i])
+        i += 1u64
+    }
+    let ni = 0u64
+    while ni < fm.normals.len() {
+        out.normals.push(fm.normals[ni])
+        ni += 1u64
+    }
+    let ui = 0u64
+    while ui < fm.uvs.len() {
+        out.uvs.push(fm.uvs[ui])
+        ui += 1u64
+    }
+    let ii = 0u64
+    while ii < fm.indices.len() {
+        out.indices.push(fm.indices[ii])
+        ii += 1u64
+    }
+    out
+}
+
+/// Loads/uploads one bark normal map (flora v0.5.1 `bark_normal(kind)`,
+/// 512×1024 LINEAR `0.5n+0.5`, repeat-wrapped, mip Aniso8) from
+/// `flora_tiles_dir` (`bark_<name>_normal.png`) or the runtime generator.
+priv fn ensure_flora_bark_normal(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    kind: u64
+) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
+    if kind >= g.flora_bark_normals.len() {
+        return false
+    }
+    if g.flora_bark_normals[kind] is .Some(_) {
+        return true
+    }
+    let dir = g.flora_tiles_dir.clone()
+    let rgba_opt: Option<Vec<u8>> = if dir.len() > 0u64 {
+        load_rgba_png(
+            std.path.join(dir, "bark_${flora_bark_name(kind)}_normal.png".clone()),
+            flora.BARK_W, flora.BARK_H
+        )
+    } else {
+        .None
+    }
+    let rgba = match rgba_opt {
+        .Some(v) => {
+            g.flora_tiles_png += 1u64
+            v
+        }
+        .None => {
+            let bn = flora.bark_normal(kind)
+            bn.rgba
+        }
+    }
+    let t_opt = upload_rgba_mip(ctx, rgba.view_of(), flora.BARK_W, flora.BARK_H, false, true)
+    match t_opt {
+        .Some(t) => {
+            g.flora_bark_normals[kind] = .Some(t)
+            g.flora_tex_bytes += flora.BARK_W * flora.BARK_H * 4u64
+            true
+        }
+        .None => false
+    }
+}
+
 /// Uploads the facade tile sets for the union of (style, variant) sets needed
 /// by the static stand-in buildings and the OSM dataset (Wave 9 Phase 3b:
 /// at most 2 variants per style); releases sets no longer needed. Each set
@@ -1087,11 +1292,126 @@ priv fn ensure_standin(
     ensure_facade_styles(mut g, ctx, tiles_dir)
 }
 
-/// Builds + uploads the flora tree scatter for `tree_key` when changed:
-/// deterministic `build_flora_layout` (avoiding the `avoid_geom` OSM roads
-/// and building footprints when present) → `build_flora_batch` → per-group
-/// GPU meshes (bark kinds, card atlas×band groups, far tint slots) and lazy
-/// atlas/bark texture uploads. Releases the previous tree meshes first.
+/// Releases the flora tree GPU handles of both draw paths (legacy v0.4 merged
+/// groups + v5.1 canonical instanced groups/batches) and zeroes the tree
+/// counters (Wave 9 Phase 4b).
+priv fn release_flora(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu3d.GpuMetal } {
+    for fg in g.flora_groups.view_of() {
+        release_mesh(.Some(fg.mesh), ctx)
+    }
+    g.flora_groups = Vec.new<FloraMeshGpu>()
+    for fg2 in g.flora_inst.view_of() {
+        release_mesh(.Some(fg2.mesh), ctx)
+    }
+    g.flora_inst = Vec.new<FloraInstGpu>()
+    for b in g.flora_batches.view_of() {
+        let _ = try { b.release(ctx)?; true } catch { _ => false }
+    }
+    g.flora_batches = Vec.new<gpu3d.InstanceBatch>()
+    g.flora_batch_counts = Vec.new<u64>()
+    g.flora_bark_tris = 0u64
+    g.flora_card_tris = 0u64
+    g.flora_slot_tris = 0u64
+    g.flora_draw_groups = 0u64
+    g.tree_tris = 0u64
+}
+
+/// Releases the ground-cover GPU handles (grass tuft + boulder meshes/batches)
+/// and zeroes the cover counters.
+priv fn release_cover(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu3d.GpuMetal } {
+    release_mesh(g.grass_mesh, ctx)
+    release_mesh(g.rock_mesh, ctx)
+    match g.grass_batch {
+        .Some(b) => { let _ = try { b.release(ctx)?; true } catch { _ => false } }
+        .None => ()
+    }
+    match g.rock_batch {
+        .Some(b) => { let _ = try { b.release(ctx)?; true } catch { _ => false } }
+        .None => ()
+    }
+    g.grass_mesh = .None
+    g.rock_mesh = .None
+    g.grass_batch = .None
+    g.rock_batch = .None
+    g.cover_tufts = 0u64
+    g.cover_rocks = 0u64
+    g.cover_tris = 0u64
+}
+
+/// Builds + uploads the ground cover for `tree_key` (Wave 9 Phase 4b):
+/// `build_ground_cover` (clumped tuft grid + sparse boulders, avoiding roads,
+/// buildings, trunks, camera) → one canonical `grass_tuft_mesh(COVER_SEED)`
+/// (6 tris, ATLAS_GROUND cutout) + one `rock_mesh(COVER_SEED + 7)` (110 tris,
+/// ATLAS_ROCK) uploaded raw and instanced through `GpuContext.instance_batch`.
+/// Lazily uploads the ground + rock atlas textures (counting PNG decodes).
+priv fn ensure_cover(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    tree_key: u64,
+    avoid_geom: Option<osmgeo.Geometry>,
+    layout: FloraLayout,
+    hf_opt: Option<terrain.Heightfield>
+) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
+    if g.cover_built && g.cover_key == tree_key {
+        return true
+    }
+    release_cover(mut g, ctx)
+    let t0 = std.perf.now_ns()
+    let cover = match avoid_geom {
+        .Some(geo) => build_ground_cover(geo.verts.view_of(), geo.tris.view_of(), layout.sites.view_of(), hf_opt),
+        .None => {
+            let ev = Vec.new<geom.Vec3>()
+            let et = Vec.new<osmgeo.Tri>()
+            build_ground_cover(ev.view_of(), et.view_of(), layout.sites.view_of(), hf_opt)
+        }
+    }
+    g.cover_tufts = cover.tuft_count
+    g.cover_rocks = cover.rock_count
+    if cover.tuft_count > 0u64 {
+        let gm = flora.grass_tuft_mesh(COVER_SEED)
+        let mb = flora_mesh_raw(gm.mesh)
+        match upload_mesh(ctx, mb) {
+            .Some(m) => g.grass_mesh = .Some(m),
+            .None => return false
+        }
+        let made: Option<gpu3d.InstanceBatch> = try { .Some(ctx.instance_batch(cover.tuft_records.view_of())?) } catch { _ => .None }
+        match made {
+            .Some(b) => g.grass_batch = .Some(b),
+            .None => return false
+        }
+        if !ensure_flora_atlas(mut g, ctx, flora.ATLAS_GROUND) { return false }
+    }
+    if cover.rock_count > 0u64 {
+        let rm = flora.rock_mesh(COVER_SEED + 7u64)
+        let mb2 = flora_mesh_raw(rm.mesh)
+        match upload_mesh(ctx, mb2) {
+            .Some(m) => g.rock_mesh = .Some(m),
+            .None => return false
+        }
+        let made2: Option<gpu3d.InstanceBatch> = try { .Some(ctx.instance_batch(cover.rock_records.view_of())?) } catch { _ => .None }
+        match made2 {
+            .Some(b) => g.rock_batch = .Some(b),
+            .None => return false
+        }
+        if !ensure_flora_atlas(mut g, ctx, flora.ATLAS_ROCK) { return false }
+    }
+    g.cover_tris = cover.tuft_count * 6u64 + cover.rock_count * 110u64
+    g.cover_build_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    g.cover_built = true
+    g.cover_key = tree_key
+    true
+}
+
+/// Builds + uploads the flora tree scatter for `tree_key` when changed (Wave 9
+/// Phase 4b): deterministic `build_flora_layout` (avoiding the `avoid_geom`
+/// OSM roads and building footprints when present) → `TreeInstances` → one
+/// `InstanceBatch` per `(species, lod)` group (`flora.export_instance_records`
+/// with terrain-seat y patched) + canonical `flora.canonical_tree` bark mesh
+/// and up to four card shade-band meshes (`flora.card_mesh_band`) uploaded raw
+/// and drawn instanced (bark with its albedo + normal map, cards cutout with
+/// the atlas). `g.flora_legacy4` (`SKY_FLORA=legacy4`) keeps the frozen v0.4
+/// per-tree merged `FoliageBatch` groups for the A/B comparison. Also builds
+/// the ground cover for the same key. Releases previous handles first.
 priv fn ensure_trees(
     mut g: GroundGpu,
     ctx: gpu3d.GpuContext,
@@ -1103,15 +1423,7 @@ priv fn ensure_trees(
         return true
     }
     let t0 = std.perf.now_ns()
-    for fg in g.flora_groups.view_of() {
-        release_mesh(.Some(fg.mesh), ctx)
-    }
-    g.flora_groups = Vec.new<FloraMeshGpu>()
-    g.flora_bark_tris = 0u64
-    g.flora_card_tris = 0u64
-    g.flora_slot_tris = 0u64
-    g.flora_draw_groups = 0u64
-    g.tree_tris = 0u64
+    release_flora(mut g, ctx)
     g.trees_near = 0u64
     g.trees_mid = 0u64
     g.trees_far = 0u64
@@ -1138,67 +1450,141 @@ priv fn ensure_trees(
     g.trees_mid = layout.mid
     g.trees_far = layout.far
     g.trees_shrubs = layout.shrubs
-    let batch = build_flora_batch(layout)
-    // bark groups per bark kind
-    let bark_list = std.mem.replace(mut batch.bark, Vec.new<flora.MeshBuf>())
-    let kind = 0u64
-    for bm in bark_list {
-        let nt = bm.indices.len() / 3u64
-        if nt > 0u64 {
-            if !ensure_flora_bark(mut g, ctx, kind) { return false }
-            let mb = flora_mesh_to_ground(bm)
-            match upload_mesh(ctx, mb) {
-                .Some(m) => {
-                    g.flora_groups.push(FloraMeshGpu { kind: FLORA_KIND_BARK, a: kind, slot: 0u64, tris: nt, mesh: m })
-                    g.flora_bark_tris += nt
+    if g.flora_legacy4 {
+        let batch = build_flora_batch_v4(layout)
+        // bark groups per bark kind
+        let bark_list = std.mem.replace(mut batch.bark, Vec.new<flora.MeshBuf>())
+        let kind = 0u64
+        for bm in bark_list {
+            let nt = bm.indices.len() / 3u64
+            if nt > 0u64 {
+                if !ensure_flora_bark(mut g, ctx, kind) { return false }
+                let mb = flora_mesh_to_ground(bm)
+                match upload_mesh(ctx, mb) {
+                    .Some(m) => {
+                        g.flora_groups.push(FloraMeshGpu { kind: FLORA_KIND_BARK, a: kind, slot: 0u64, tris: nt, mesh: m })
+                        g.flora_bark_tris += nt
+                    }
+                    .None => return false
                 }
-                .None => return false
             }
+            kind += 1u64
         }
-        kind += 1u64
-    }
-    // card groups per (leaf atlas, shade band)
-    let cards_list = std.mem.replace(mut batch.cards, Vec.new<flora.CardMesh>())
-    let ci = 0u64
-    for cm in cards_list {
-        let nt = cm.indices.len() / 3u64
-        if nt > 0u64 {
-            let atlas = ci / flora.CARD_SHADE_COUNT
-            let band = ci % flora.CARD_SHADE_COUNT
-            if !ensure_flora_atlas(mut g, ctx, atlas) { return false }
-            let mb = flora_cards_to_ground(cm)
-            match upload_mesh(ctx, mb) {
-                .Some(m) => {
-                    g.flora_groups.push(FloraMeshGpu { kind: FLORA_KIND_CARD, a: atlas, slot: band, tris: nt, mesh: m })
-                    g.flora_card_tris += nt
+        // card groups per (leaf atlas, shade band)
+        let cards_list = std.mem.replace(mut batch.cards, Vec.new<flora.CardMesh>())
+        let ci = 0u64
+        for cm in cards_list {
+            let nt = cm.indices.len() / 3u64
+            if nt > 0u64 {
+                let atlas = ci / flora.CARD_SHADE_COUNT
+                let band = ci % flora.CARD_SHADE_COUNT
+                if !ensure_flora_atlas(mut g, ctx, atlas) { return false }
+                let mb = flora_cards_to_ground(cm)
+                match upload_mesh(ctx, mb) {
+                    .Some(m) => {
+                        g.flora_groups.push(FloraMeshGpu { kind: FLORA_KIND_CARD, a: atlas, slot: band, tris: nt, mesh: m })
+                        g.flora_card_tris += nt
+                    }
+                    .None => return false
                 }
-                .None => return false
             }
+            ci += 1u64
         }
-        ci += 1u64
-    }
-    // far silhouettes per tint slot
-    let slots_list = std.mem.replace(mut batch.slots, Vec.new<flora.MeshBuf>())
-    let si = 0u64
-    for sm in slots_list {
-        let nt = sm.indices.len() / 3u64
-        if nt > 0u64 {
-            let mb = flora_mesh_to_ground(sm)
-            match upload_mesh(ctx, mb) {
-                .Some(m) => {
-                    g.flora_groups.push(FloraMeshGpu { kind: FLORA_KIND_SLOT, a: 0u64, slot: si, tris: nt, mesh: m })
-                    g.flora_slot_tris += nt
+        // far silhouettes per tint slot
+        let slots_list = std.mem.replace(mut batch.slots, Vec.new<flora.MeshBuf>())
+        let si = 0u64
+        for sm in slots_list {
+            let nt = sm.indices.len() / 3u64
+            if nt > 0u64 {
+                let mb = flora_mesh_to_ground(sm)
+                match upload_mesh(ctx, mb) {
+                    .Some(m) => {
+                        g.flora_groups.push(FloraMeshGpu { kind: FLORA_KIND_SLOT, a: 0u64, slot: si, tris: nt, mesh: m })
+                        g.flora_slot_tris += nt
+                    }
+                    .None => return false
                 }
-                .None => return false
             }
+            si += 1u64
         }
-        si += 1u64
+        g.flora_draw_groups = g.flora_groups.len()
+        g.tree_tris = g.flora_bark_tris + g.flora_card_tris + g.flora_slot_tris
+    } else {
+        // Wave 9 Phase 4b: v5.1 canonical (species, lod) instancing. One
+        // InstanceBatch per (species, lod) group shared by its bark draw and
+        // its up-to-4 card shade-band draws; per-instance matrices/tints/
+        // uv_flip come from the tree seeds (`flora.export_instance_records`),
+        // with translation y patched to GROUND_Y + terrain height.
+        let ti = flora.tree_instances_new()
+        for st in layout.sites.view_of() {
+            let sp0 = if st.species < flora.SPECIES_COUNT { st.species } else { flora.SPECIES_BROADLEAF }
+            flora.tree_instances_add(mut ti, sp0, st.seed, st.lod, st.x, st.z, st.scale)
+        }
+        let sp = 0u64
+        while sp < FLORA_TREE_SPECIES {
+            let lod = 0u64
+            while lod < FLORA_LODS {
+                let cnt = flora.instance_group_count(ti, sp, lod)
+                if cnt > 0u64 {
+                    let ct = flora.canonical_tree(sp, lod)
+                    let spec = flora.textures_for(sp)
+                    let recs = flora_instance_records(layout, ti, sp, lod)
+                    let made: Option<gpu3d.InstanceBatch> = try { .Some(ctx.instance_batch(recs.view_of())?) } catch { _ => .None }
+                    let b_opt = made
+                    let .Some(batch) = b_opt else { return false }
+                    g.flora_batches.push(batch)
+                    g.flora_batch_counts.push(cnt)
+                    let bix = g.flora_batches.len() - 1u64
+                    let nb = ct.bark.indices.len() / 3u64
+                    if nb > 0u64 {
+                        if !ensure_flora_bark(mut g, ctx, spec.bark) { return false }
+                        if !ensure_flora_bark_normal(mut g, ctx, spec.bark) { return false }
+                        let mb = flora_mesh_raw(ct.bark)
+                        match upload_mesh(ctx, mb) {
+                            .Some(m) => {
+                                g.flora_inst.push(FloraInstGpu { kind: FLORA_KIND_BARK, species: sp, lod: lod, band: 0u64, tex: spec.bark, batch: bix, tris: nb, mesh: m })
+                                g.flora_bark_tris += nb * cnt
+                            }
+                            .None => return false
+                        }
+                    }
+                    if spec.card_shades > 0u64 {
+                        if !ensure_flora_atlas(mut g, ctx, spec.leaf_atlas) { return false }
+                        let band = 0u64
+                        while band < flora.CARD_SHADE_COUNT {
+                            let cb = flora.card_mesh_band(ct.cards, band)
+                            let ntc = cb.indices.len() / 3u64
+                            if ntc > 0u64 {
+                                let mb2 = flora_mesh_raw(cb)
+                                match upload_mesh(ctx, mb2) {
+                                    .Some(m) => {
+                                        g.flora_inst.push(FloraInstGpu { kind: FLORA_KIND_CARD, species: sp, lod: lod, band: band, tex: spec.leaf_atlas, batch: bix, tris: ntc, mesh: m })
+                                        g.flora_card_tris += ntc * cnt
+                                    }
+                                    .None => return false
+                                }
+                            }
+                            band += 1u64
+                        }
+                    }
+                }
+                lod += 1u64
+            }
+            sp += 1u64
+        }
+        g.flora_draw_groups = g.flora_inst.len()
+        g.tree_tris = g.flora_bark_tris + g.flora_card_tris
     }
-    g.flora_draw_groups = g.flora_groups.len()
-    g.tree_tris = g.flora_bark_tris + g.flora_card_tris + g.flora_slot_tris
     g.flora_build_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
     g.trees_built = true
     g.trees_key = tree_key
+    if g.cover_on {
+        if !ensure_cover(mut g, ctx, tree_key, avoid_geom, layout, hf_opt) { return false }
+    } else {
+        release_cover(mut g, ctx)
+        g.cover_built = true
+        g.cover_key = tree_key
+    }
     true
 }
 
@@ -1304,6 +1690,11 @@ priv fn ensure_osm(
         .Some(m) => { release_mesh(.Some(m), ctx); g.roads_mesh = .None }
         .None => ()
     }
+    match g.pavement_mesh {
+        .Some(m) => { release_mesh(.Some(m), ctx); g.pavement_mesh = .None }
+        .None => ()
+    }
+    g.pavement_tris = 0u64
     g.building_count = 0u64
     g.wall_tris = 0u64
     g.roof_tris = 0u64
@@ -1328,11 +1719,20 @@ priv fn ensure_osm(
             g.extra_tris = og.extra_tris
             g.road_tris = og.road_tris
             let road_mb = og.roads
+            let pav_mb = og.pavement
             let group_list = og.groups
             let style_list = og.styles
             if road_mb.tris() > 0u64 {
                 match upload_mesh(ctx, road_mb) {
                     .Some(m) => g.roads_mesh = .Some(m),
+                    .None => return false
+                }
+            }
+            let pav_n = pav_mb.tris()
+            g.pavement_tris = pav_n
+            if pav_n > 0u64 {
+                match upload_mesh(ctx, pav_mb) {
+                    .Some(m) => g.pavement_mesh = .Some(m),
                     .None => return false
                 }
             }
@@ -1490,6 +1890,69 @@ priv fn ensure_shadow(
                     sm.draw_mesh(ctx, fg.mesh, o)?
                 }
             }
+            // Wave 9 Phase 4b: instanced v5.1 trees (canonical bark + cutout
+            // card bands) and ground cover cast shadows through
+            // `ShadowMap.draw_mesh_instanced` (cutout/double-sided rules as
+            // above; per-instance matrices incl. uv_flip).
+            for fg in g.flora_inst.view_of() {
+                if fg.batch < g.flora_batches.len() {
+                    let batch = g.flora_batches[fg.batch]
+                    let o = gpu3d.MeshOpts.default()
+                    o.cast_shadow = true
+                    o.cull_back = false
+                    if fg.kind == FLORA_KIND_CARD {
+                        match g.flora_atlases[fg.tex] {
+                            .Some(t) => {
+                                o.albedo = .Some(t)
+                                o.alpha_test = true
+                                o.alpha_cutoff = 0.5f32
+                                o.double_sided = true
+                                sm.draw_mesh_instanced(ctx, fg.mesh, batch, o)?
+                            }
+                            .None => ()
+                        }
+                    } else {
+                        sm.draw_mesh_instanced(ctx, fg.mesh, batch, o)?
+                    }
+                }
+            }
+            match g.grass_batch {
+                .Some(gb) => {
+                    match g.grass_mesh {
+                        .Some(gm) => {
+                            match g.flora_atlases[flora.ATLAS_GROUND] {
+                                .Some(t) => {
+                                    let o = gpu3d.MeshOpts.default()
+                                    o.cast_shadow = true
+                                    o.cull_back = false
+                                    o.albedo = .Some(t)
+                                    o.alpha_test = true
+                                    o.alpha_cutoff = 0.5f32
+                                    o.double_sided = true
+                                    sm.draw_mesh_instanced(ctx, gm, gb, o)?
+                                }
+                                .None => ()
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+            match g.rock_batch {
+                .Some(rb) => {
+                    match g.rock_mesh {
+                        .Some(rm) => {
+                            let o = gpu3d.MeshOpts.default()
+                            o.cast_shadow = true
+                            o.cull_back = false
+                            sm.draw_mesh_instanced(ctx, rm, rb, o)?
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
             for grp in g.standin_groups.view_of() {
                 let o = gpu3d.MeshOpts.default()
                 o.cast_shadow = true
@@ -1568,8 +2031,24 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.small_building_count = 0u64
     g.small_tris = 0u64
     g.flora_groups = Vec.new<FloraMeshGpu>()
-    g.flora_atlases = none_textures(7u64)
-    g.flora_barks = none_textures(6u64)
+    g.flora_atlases = none_textures(FLORA_ATLAS_SLOTS)
+    g.flora_barks = none_textures(FLORA_BARK_SLOTS)
+    g.flora_bark_normals = none_textures(FLORA_BARK_SLOTS)
+    g.flora_batches = Vec.new<gpu3d.InstanceBatch>()
+    g.flora_inst = Vec.new<FloraInstGpu>()
+    g.grass_mesh = .None
+    g.rock_mesh = .None
+    g.grass_batch = .None
+    g.rock_batch = .None
+    g.cover_built = false
+    g.cover_key = 0u64
+    g.cover_tufts = 0u64
+    g.cover_rocks = 0u64
+    g.cover_tris = 0u64
+    g.pavement_mesh = .None
+    g.pavement_tex = .None
+    g.pavement_tris = 0u64
+    g.pavement_tex_bytes = 0u64
     g.flora_tiles_png = 0u64
     g.flora_tex_bytes = 0u64
     g.flora_build_ms = 0.0
@@ -1632,7 +2111,7 @@ priv fn add_rgb(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 /// Wave 9 Phase 3b: facade wall normal-map strength (masonry upper walls;
 /// `facade.wall_normal` 512² linear tangent-space map sharing the wall
 /// albedo UVs; gpu3d v0.12 material v2 `MeshOpts.normal_texture`).
-pub const FACADE_NORMAL_STRENGTH: f32 = 1.0f32
+pub const FACADE_NORMAL_STRENGTH: f32 = 0.72f32
 /// Wave 9 Phase 3b: matte material v2 defaults for tint-only extras slots
 /// (rails, balconies, pilasters, plinth, roof units; `facade.extra_tint`).
 pub const EXTRA_ROUGHNESS: f32 = 0.75f32
@@ -1998,6 +2477,281 @@ priv fn draw_flora_cards(
     tris
 }
 
+/// Wave 9 Phase 4b instanced v5.1 bark draw: canonical `(species, lod)` bark
+/// meshes with the species' calibrated `flora.flora_material` (roughness
+/// 0.90–0.94, specular 0.04–0.06, env_reflect 0.01–0.02, translucency 0) and
+/// the bark normal map (`bark_normal` linear 512×1024, strength
+/// `m.normal_strength` = 1.0), shadows + AO + post-light foliage haze.
+priv fn draw_flora_bark_inst(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    groups: [FloraInstGpu],
+    batches: [gpu3d.InstanceBatch],
+    counts: [u64],
+    barks: [Option<gpu3d.Texture>],
+    normals: [Option<gpu3d.Texture>],
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    ao: bool,
+    normal_on: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let tris = 0u64
+    for grp in groups {
+        if grp.kind == FLORA_KIND_BARK && grp.batch < batches.len() && grp.tex < barks.len() {
+            let m = flora.flora_material(grp.species)
+            let o = gpu3d.MeshOpts.default()
+            match barks[grp.tex] {
+                .Some(t) => o.albedo = .Some(t),
+                .None => ()
+            }
+            if normal_on {
+                match normals[grp.tex] {
+                    .Some(t) => {
+                        o.normal_texture = .Some(t)
+                        o.normal_strength = m.normal_strength
+                    }
+                    .None => ()
+                }
+            }
+            o.roughness = m.roughness
+            o.specular = m.specular
+            o.env_reflect = m.env_reflect
+            o.translucency = 0.0f32
+            o.tint = [1.0f32, 1.0f32, 1.0f32]
+            o.cull_back = true
+            o.sun_dir = sun_dir
+            o.sun_color = light.sun_color
+            o.ambient = tree_ambient(light)
+            o.hemi = .Some(hemi)
+            o.fog = .Some(fog)
+            o.receive_shadow = true
+            o.ao = ao
+            o.depth_test = true
+            rt.draw_mesh_instanced(grp.mesh, cam, batches[grp.batch], o)?
+            tris += grp.tris * counts[grp.batch]
+        }
+    }
+    tris
+}
+
+/// Wave 9 Phase 4b instanced v5.1 leaf-card draw: canonical `(species, lod)`
+/// card shade-band meshes with `alpha_test` / cutoff 0.5 / `double_sided` /
+/// `alpha_to_coverage` (4× MSAA HDR target; 1× falls back to cutoff), the
+/// species' calibrated translucency (0.22/0.22/0.20/0.20/0.12/0.14/0,
+/// `SKY_TRANSLUCENCY=off` zeroes it) and roughness/specular/env from
+/// `flora.flora_material(species)`, lifted shade-band tints, hemisphere lift
+/// and post-light foliage haze. `shadow_on` (`SKY_FOLIAGE_SHADOW=off`) drops
+/// shadow-map reception for the KI-16 translucency A/B.
+priv fn draw_flora_cards_inst(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    groups: [FloraInstGpu],
+    batches: [gpu3d.InstanceBatch],
+    counts: [u64],
+    atlases: [Option<gpu3d.Texture>],
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    ao: bool,
+    a2c_on: bool,
+    trans_on: bool,
+    shadow_on: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let tris = 0u64
+    let hemi_c = gpu3d.Hemi.new(
+        scale_rgb(hemi.sky, FLORA_CARD_HEMI_LIFT),
+        scale_rgb(hemi.ground, FLORA_CARD_HEMI_LIFT)
+    )
+    for grp in groups {
+        if grp.kind == FLORA_KIND_CARD && grp.batch < batches.len() && grp.tex < atlases.len() {
+            match atlases[grp.tex] {
+                .Some(tex) => {
+                    let m = flora.flora_material(grp.species)
+                    let o = gpu3d.MeshOpts.default()
+                    o.albedo = .Some(tex)
+                    o.alpha_test = true
+                    o.alpha_cutoff = 0.5f32
+                    o.double_sided = true
+                    o.alpha_to_coverage = a2c_on
+                    o.translucency = if trans_on { m.translucency } else { 0.0f32 }
+                    o.roughness = m.roughness
+                    o.specular = m.specular
+                    o.env_reflect = m.env_reflect
+                    o.tint = card_shade_tint_v5(grp.band)
+                    o.sun_dir = sun_dir
+                    o.sun_color = light.sun_color
+                    o.ambient = tree_ambient(light)
+                    o.hemi = .Some(hemi_c)
+                    o.fog = .Some(fog)
+                    o.receive_shadow = shadow_on
+                    o.ao = ao
+                    o.depth_test = true
+                    rt.draw_mesh_instanced(grp.mesh, cam, batches[grp.batch], o)?
+                    tris += grp.tris * counts[grp.batch]
+                }
+                .None => ()
+            }
+        }
+    }
+    tris
+}
+
+/// Wave 9 Phase 4b ground-cover material constants: grass tufts are cutout
+/// leaf-blade cards (A2C on the 4× MSAA target, `receive_shadow = false` to
+/// avoid self-shadow slabs — KI-23 — while the ground receives tuft
+/// shadows), boulders are opaque rock-textured boulders.
+pub const GRASS_TRANSLUCENCY: f32 = 0.10f32
+pub const GRASS_HEMI_LIFT: f32 = 1.20f32
+pub const GRASS_ROUGHNESS: f32 = 0.90f32
+pub const GRASS_SPECULAR: f32 = 0.04f32
+pub const GRASS_ENV_REFLECT: f32 = 0.01f32
+pub const ROCK_ROUGHNESS: f32 = 0.92f32
+pub const ROCK_SPECULAR: f32 = 0.03f32
+pub const ROCK_ENV_REFLECT: f32 = 0.02f32
+
+/// Draws the instanced ground cover: grass tufts (`grass_tuft_mesh`, 6 tris
+/// × N, `ATLAS_GROUND` cutout, per-instance tint/scale/yaw) and boulders
+/// (`rock_mesh`, 110 tris × N, `ATLAS_ROCK` opaque). Returns tris submitted.
+priv fn draw_ground_cover(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    grass_mesh: Option<gpu3d.Mesh>,
+    grass_batch: Option<gpu3d.InstanceBatch>,
+    grass_n: u64,
+    rock_mesh: Option<gpu3d.Mesh>,
+    rock_batch: Option<gpu3d.InstanceBatch>,
+    rock_n: u64,
+    atlases: [Option<gpu3d.Texture>],
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    ao: bool,
+    a2c_on: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let tris = 0u64
+    match grass_mesh {
+        .Some(gm) => match grass_batch {
+            .Some(gb) => match atlases[flora.ATLAS_GROUND] {
+                .Some(tex) => {
+                    let o = gpu3d.MeshOpts.default()
+                    o.albedo = .Some(tex)
+                    o.alpha_test = true
+                    o.alpha_cutoff = 0.5f32
+                    // Wave 9 Phase 4b: grass tuft cards carry up-biased normals
+                    // (flora `grass_tuft_mesh`, KI-23). `double_sided` would
+                    // negate them on back faces (gpu3d front_facing flip) and
+                    // turn half of every tuft into a near-black cone, so draw
+                    // them cull-none WITHOUT the normal flip (`cull_back =
+                    // false`, `double_sided = false`).
+                    o.cull_back = false
+                    o.alpha_to_coverage = a2c_on
+                    o.translucency = GRASS_TRANSLUCENCY
+                    o.roughness = GRASS_ROUGHNESS
+                    o.specular = GRASS_SPECULAR
+                    o.env_reflect = GRASS_ENV_REFLECT
+                    o.tint = [1.0f32, 1.0f32, 1.0f32]
+                    o.sun_dir = sun_dir
+                    o.sun_color = light.sun_color
+                    o.ambient = tree_ambient(light)
+                    o.hemi = .Some(gpu3d.Hemi.new(
+                        scale_rgb(hemi.sky, GRASS_HEMI_LIFT),
+                        scale_rgb(hemi.ground, GRASS_HEMI_LIFT)
+                    ))
+                    o.fog = .Some(fog)
+                    o.receive_shadow = false
+                    o.ao = ao
+                    o.depth_test = true
+                    rt.draw_mesh_instanced(gm, cam, gb, o)?
+                    tris += 6u64 * grass_n
+                }
+                .None => ()
+            }
+            .None => ()
+        }
+        .None => ()
+    }
+    match rock_mesh {
+        .Some(rm) => match rock_batch {
+            .Some(rb) => match atlases[flora.ATLAS_ROCK] {
+                .Some(tex) => {
+                    let o = gpu3d.MeshOpts.default()
+                    o.albedo = .Some(tex)
+                    o.roughness = ROCK_ROUGHNESS
+                    o.specular = ROCK_SPECULAR
+                    o.env_reflect = ROCK_ENV_REFLECT
+                    o.tint = [1.0f32, 1.0f32, 1.0f32]
+                    o.cull_back = true
+                    o.sun_dir = sun_dir
+                    o.sun_color = light.sun_color
+                    o.ambient = tree_ambient(light)
+                    o.hemi = .Some(hemi)
+                    o.fog = .Some(fog)
+                    o.receive_shadow = true
+                    o.ao = ao
+                    o.depth_test = true
+                    rt.draw_mesh_instanced(rm, cam, rb, o)?
+                    tris += 110u64 * rock_n
+                }
+                .None => ()
+            }
+            .None => ()
+        }
+        .None => ()
+    }
+    tris
+}
+
+/// Wave 9 Phase 4b building apron pavement draw: concrete-paver texture
+/// (mip Aniso8 sRGB repeat), scalar roughness 0.90 / specular 0.04 /
+/// env_reflect 0.02, shared three-light rig + floor, pre-light OSM fog,
+/// sun shadows and AO. Returns tris submitted (0 when no mesh/texture).
+pub const PAVEMENT_ROUGHNESS: f32 = 0.90f32
+pub const PAVEMENT_SPECULAR: f32 = 0.04f32
+pub const PAVEMENT_ENV_REFLECT: f32 = 0.02f32
+
+priv fn draw_pavement(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    mesh_opt: Option<gpu3d.Mesh>,
+    tex_opt: Option<gpu3d.Texture>,
+    tris_n: u64,
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    shadows_on: bool,
+    ao: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    match mesh_opt {
+        .Some(m) => match tex_opt {
+            .Some(tex) => {
+                let o = gpu3d.MeshOpts.default()
+                o.albedo = .Some(tex)
+                o.roughness = PAVEMENT_ROUGHNESS
+                o.specular = PAVEMENT_SPECULAR
+                o.env_reflect = PAVEMENT_ENV_REFLECT
+                o.tint = [1.0f32, 1.0f32, 1.0f32]
+                o.sun_dir = sun_dir
+                o.sun_color = light.sun_color
+                o.ambient = add_rgb(light.ambient, light.floor)
+                o.hemi = .Some(hemi)
+                o.fog = .Some(fog)
+                o.receive_shadow = shadows_on
+                o.cull_back = false
+                o.ao = ao
+                rt.draw_mesh(m, cam, o)?
+                tris_n
+            }
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+}
+
 /// Wave 9 Phase 2b: draws the five terrain chunk rings with material v2
 /// (mipmapped sRGB albedo + linear tangent normal map, scalar roughness
 /// 0.88, specular 0.04, env_reflect 0.03), the three-light rig + twilight
@@ -2281,17 +3035,27 @@ pub fn ground_pump(
         if terrain {
             let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), light, hemi, terrain_fog, sun_dir, shadows_on, false)?
             tris += t_tris
-            // opaque flora bark + far silhouettes, then the 6 stand-in buildings
-            let ft_fl = draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, flora_fog, sun_dir, false)?
-            tris += ft_fl
+            // opaque flora bark + far silhouettes (legacy4) or instanced v5.1
+            // canonical bark + ground cover, then the 6 stand-in buildings.
+            let mut_ft_fl = if g.flora_legacy4 {
+                draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, flora_fog, sun_dir, false)?
+            } else {
+                let mut_acc = 0u64
+                mut_acc += draw_flora_bark_inst(rt, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_barks.view_of(), g.flora_bark_normals.view_of(), light, hemi, flora_fog, sun_dir, false, g.normal_on)?
+                mut_acc += draw_ground_cover(rt, cam, g.grass_mesh, g.grass_batch, g.cover_tufts, g.rock_mesh, g.rock_batch, g.cover_rocks, g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on)?
+                mut_acc
+            }
+            tris += mut_ft_fl
             let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on)?
             tris += ft_st
         }
-        // 2. OSM roads (draped) + buildings (facade albedo, window emissive,
-        // pre-light aerial fade per web `applyAerialFade`).
+        // 2. OSM roads (draped) + building aprons + buildings (facade albedo,
+        // window emissive, pre-light aerial fade per web `applyAerialFade`).
         if osm_on {
             let _ = draw_roads(rt, cam, g.roads_mesh, g.road_tex, light, hemi, fog, sun_dir, shadows_on, false)?
             tris += g.road_tris
+            let _ = draw_pavement(rt, cam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, shadows_on, false)?
+            tris += g.pavement_tris
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
@@ -2308,7 +3072,11 @@ pub fn ground_pump(
         }
         // 3. alpha-test leaf cards drawn after the opaque scenery + spill.
         if terrain {
-            let ft_cards = draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.translucency_on)?
+            let ft_cards = if g.flora_legacy4 {
+                draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.translucency_on)?
+            } else {
+                draw_flora_cards_inst(rt, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.translucency_on, g.foliage_receive_shadow)?
+            }
             tris += ft_cards
         }
         rt.end_frame()?
@@ -2493,12 +3261,71 @@ pub fn ground_prepass(
                     rt.draw_mesh_depth(fg.mesh, cam, o)?
                 }
             }
+            // Wave 9 Phase 4b: instanced v5.1 bark/card depth + ground cover.
+            for fg in g.flora_inst.view_of() {
+                if fg.batch < g.flora_batches.len() {
+                    let batch = g.flora_batches[fg.batch]
+                    if fg.kind == FLORA_KIND_CARD {
+                        match g.flora_atlases[fg.tex] {
+                            .Some(t) => {
+                                let co = gpu3d.MeshOpts.default()
+                                co.albedo = .Some(t)
+                                co.alpha_test = true
+                                co.alpha_cutoff = 0.5f32
+                                co.double_sided = true
+                                co.cull_back = false
+                                co.depth_test = true
+                                rt.draw_mesh_depth_instanced(fg.mesh, cam, batch, co)?
+                            }
+                            .None => ()
+                        }
+                    } else {
+                        rt.draw_mesh_depth_instanced(fg.mesh, cam, batch, o)?
+                    }
+                }
+            }
+            match g.grass_batch {
+                .Some(gb) => {
+                    match g.grass_mesh {
+                        .Some(gm) => {
+                            match g.flora_atlases[flora.ATLAS_GROUND] {
+                                .Some(t) => {
+                                    let co = gpu3d.MeshOpts.default()
+                                    co.albedo = .Some(t)
+                                    co.alpha_test = true
+                                    co.alpha_cutoff = 0.5f32
+                                    co.double_sided = true
+                                    co.cull_back = false
+                                    co.depth_test = true
+                                    rt.draw_mesh_depth_instanced(gm, cam, gb, co)?
+                                }
+                                .None => ()
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+            match g.rock_batch {
+                .Some(rb) => {
+                    match g.rock_mesh {
+                        .Some(rm) => rt.draw_mesh_depth_instanced(rm, cam, rb, o)?,
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
             for grp in g.standin_groups.view_of() {
                 rt.draw_mesh_depth(grp.mesh, cam, o)?
             }
         }
         if osm_on {
             match g.roads_mesh {
+                .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
+                .None => ()
+            }
+            match g.pavement_mesh {
                 .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
                 .None => ()
             }
@@ -2546,7 +3373,7 @@ pub const HDR_EMISSIVE_GAIN: f32 = 3.0
 ///   pushed peak R to 251 on 2 px at ×2.90 → ×2.86 (effective gain 8.58)
 ///   keeps max R ≤ 250 (measured 69 px at R=250, 0.0061 %, 0 px ≥ 251).
 pub const HDR_FACADE_UPPER_MULT: f32 = 2.40
-pub const HDR_FACADE_FRONT_MULT: f32 = 0.80
+pub const HDR_FACADE_FRONT_MULT: f32 = 0.42
 
 /// Draws the storefront light-spill pools on the ground (Wave 8 Phase 3a.2):
 /// for each `OsmSpill` footprint a screen-space soft-gradient quad (warm
@@ -2676,15 +3503,25 @@ pub fn ground_draw_prepared(
         if terrain {
             let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), light, hemi, terrain_fog, sun_dir, shadows_on, ao)?
             tris += t_tris
-            // opaque flora bark + far silhouettes, then the 6 stand-in buildings.
-            let ft_fl = draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, flora_fog, sun_dir, ao)?
-            tris += ft_fl
+            // opaque flora bark + far silhouettes (legacy4) or instanced v5.1
+            // canonical bark + ground cover, then the 6 stand-in buildings.
+            let mut_ft_fl = if g.flora_legacy4 {
+                draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, flora_fog, sun_dir, ao)?
+            } else {
+                let mut_acc = 0u64
+                mut_acc += draw_flora_bark_inst(rt, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_barks.view_of(), g.flora_bark_normals.view_of(), light, hemi, flora_fog, sun_dir, ao, g.normal_on)?
+                mut_acc += draw_ground_cover(rt, cam, g.grass_mesh, g.grass_batch, g.cover_tufts, g.rock_mesh, g.rock_batch, g.cover_rocks, g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on)?
+                mut_acc
+            }
+            tris += mut_ft_fl
             let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on)?
             tris += ft_st
         }
         if osm_on {
             let _ = draw_roads(rt, cam, g.roads_mesh, g.road_tex, light, hemi, fog, sun_dir, shadows_on, ao)?
             tris += g.road_tris
+            let _ = draw_pavement(rt, cam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
+            tris += g.pavement_tris
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
@@ -2701,7 +3538,11 @@ pub fn ground_draw_prepared(
         }
         // Wave 8 Phase 3b: alpha-test leaf cards after opaque scenery + spill.
         if terrain {
-            let ft_cards = draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on, g.translucency_on)?
+            let ft_cards = if g.flora_legacy4 {
+                draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on, g.translucency_on)?
+            } else {
+                draw_flora_cards_inst(rt, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on, g.translucency_on, g.foliage_receive_shadow)?
+            }
             tris += ft_cards
         }
         .Some(tris)

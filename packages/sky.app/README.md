@@ -1242,3 +1242,20 @@ first frame 367/338/347 ms incl. ~250–325 ms terrain build.
 - Tests: new `tests/phase3b_facade_tests.blood` (5 tests); updated ground/
   phase3a1/phase3a2/terrain/ph7 tests + QA scripts. Bench/memory:
   `packages/sky.gpu/README.md` §Wave 9 Phase 3b.
+
+## Wave 9 Phase 4b — flora v0.5.1 adoption + 3b residual fixes (2026-12-27)
+
+`plasma/flora` bumped v0.4.0 → **v0.5.1** (`e2a4e74`); `data/assets/flora_tiles`
+re-baked to 22 PNGs (9 atlases + rock + 6 bark albedo + 6 bark normal, 45.3 MiB
+decoded). `main.blood` gains env switches `SKY_FLORA=legacy4` (frozen v0.4
+per-tree merged trees for A/B), `SKY_FOLIAGE_SHADOW=off`, `SKY_GROUND_COVER=off`
+and the `SKY_A2C=on` probe (default cutoff); the bench line prints
+`tree_draws`, `tree_batches`, `grass_tufts`, `rocks`, `cover_tris`, `cover_ms`,
+`pavement_tris`. `qa.blood` adds `ground_tree_draws`, `ground_tree_batches`,
+`ground_grass_tufts`, `ground_rocks`, `ground_cover_tris`,
+`ground_pavement_tris`. QA scripts: phase10 **48/48**, phase13 **43/43**,
+phase15 **32/32**, phase11 **20/20**; selftest unchanged; matrix 6/6; tests
+219/219. All render captures regenerated (phase2–15); bench: ground steady day
+2.5 ms wall / 1.7 GPU, HDR steady day 6.2 / 2.3 ms (160 fps), first frame
+567.7 ms (was 367). See `packages/sky.gpu/README.md` §Wave 9 Phase 4b and the
+phase13/14 NOTES for the A/B rationale and residual limits.

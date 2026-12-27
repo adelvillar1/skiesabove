@@ -58,7 +58,7 @@ priv fn p32_lin_luma(c: [f64; 3]) -> f64 {
 
 test "p3a2 sun vs fill rebalance: constants, pure linear ratios, facade/warm tint, day captures" {
     provide { std.sys.Host } {
-        assert p32_close(sky.gpu.SUN_CLEAR_GAIN, 1.75, 1.0e-9)
+        assert p32_close(sky.gpu.SUN_CLEAR_GAIN, 1.95, 1.0e-9)
         assert p32_close(sky.gpu.HEMI_CLEAR_SCALE, 0.45, 1.0e-9)
         assert p32_close(sky.gpu.AMBIENT_CLEAR_SCALE, 0.40, 1.0e-9)
         assert p32_close(sky.gpu.DAY_BALANCE_START_AMT, 0.2, 1.0e-9)
@@ -72,7 +72,8 @@ test "p3a2 sun vs fill rebalance: constants, pure linear ratios, facade/warm tin
         assert p32_close(dusk.sun_color[0].to_f64(), warm[0] * 2.4 * 0.32 * inv_pi, 1.0e-4)
         // Day: sun raised by SUN_CLEAR_GAIN, hemi by HEMI_CLEAR_SCALE; sun warm.
         let day = sky.gpu.ground_lighting(47.1, 0.0)
-        assert p32_close(day.sun_color[0].to_f64(), warm[0] * 2.4 * inv_pi * 1.75, 1.0e-4)
+        // Wave 9 Phase 4b: sun clear gain 1.75 → 1.95 (shadow readability).
+        assert p32_close(day.sun_color[0].to_f64(), warm[0] * 2.4 * inv_pi * 1.95, 1.0e-4)
         assert day.sun_color[0] > day.sun_color[1] && day.sun_color[1] > day.sun_color[2]
         // Pure linear sunlit:shaded ground luminance ratio at 16:00 (47.1 deg):
         // (sun*ndl + hemi + amb) / (hemi + amb) = 3.39x linear (was 1.94x).
@@ -518,9 +519,13 @@ test "p3a2 upper-window bloom tune: constants, upper halo energy, clipping bound
         // facade v0.4.1 wall_lights tile peaks at 246 (was 238) and clipped
         // R 251 on 2–218 px at dusk/night; front 0.80 unchanged.
         assert p32_close(sky.gpu.HDR_FACADE_UPPER_MULT.to_f64(), 2.40, 1.0e-5)
-        assert p32_close(sky.gpu.HDR_FACADE_FRONT_MULT.to_f64(), 0.80, 1.0e-5)
+        // Wave 9 Phase 4b: front (storefront) multiplier 0.80 → 0.42 — at dusk
+        // the storefront light tile (0.86) at gain 2.4 washed the ground floor
+        // to flat cream slabs; 1.26 keeps room lights/signs readable below the
+        // bloom threshold and max R ≤ 250.
+        assert p32_close(sky.gpu.HDR_FACADE_FRONT_MULT.to_f64(), 0.42, 1.0e-5)
         assert p32_close(sky.gpu.HDR_EMISSIVE_GAIN.to_f64() * sky.gpu.HDR_FACADE_UPPER_MULT.to_f64(), 7.2, 1.0e-5)
-        assert p32_close(sky.gpu.HDR_EMISSIVE_GAIN.to_f64() * sky.gpu.HDR_FACADE_FRONT_MULT.to_f64(), 2.4, 1.0e-5)
+        assert p32_close(sky.gpu.HDR_EMISSIVE_GAIN.to_f64() * sky.gpu.HDR_FACADE_FRONT_MULT.to_f64(), 1.26, 1.0e-5)
         // city_night: upper-floor halo ring (Chebyshev <= 12 px around warm
         // cores in rows < 650; p31_halo span-equivalent lower bound) and
         // clipping: 61 px any-channel >=250 = 0.005 % < 1.5 %, max R 250.
