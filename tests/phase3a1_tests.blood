@@ -174,16 +174,16 @@ priv fn p31_clip_counts(img: png.Image) -> (u64, [u64; 3], u64, u64) {
     (mut_sat, mut_max, mut_warm, mut_core_nearwhite)
 }
 
-test "p3b facade tiles: 96 committed PNGs (12 uploaded sets) match the facade v0.4.1 generators byte-for-byte" {
+test "p3b facade tiles: 144 committed PNGs (12 sets × 12 components, ORM/detail) match the facade v0.5.0 generators byte-for-byte" {
     provide { std.sys.Host } {
         let dir = "../data/assets/facade_tiles"
         let manifest = std.sys.Fs.read_text("${dir}/manifest.tsv")?
         let notes = std.sys.Fs.read_text("${dir}/NOTES.md")?
-        assert manifest.lines().len() == 1u64 + 96u64
+        assert manifest.lines().len() == 1u64 + 144u64
         assert notes.contains("blood run --release facade_bake.main -- --tiles-dir data/assets/facade_tiles")
-        assert notes.contains("wall normal PNGs are LINEAR")
-        assert notes.contains("91,226,112")
-        let comps: [str; 8] = ["wall", "wall_lights", "storefront", "storefront_lights", "roof", "roof_pitched", "gable", "wall_normal"]
+        assert notes.contains("ORM")
+        assert notes.contains("109.5 MiB") && notes.contains("114,819,072")
+        let comps: [str; 12] = ["wall", "wall_lights", "storefront", "storefront_lights", "roof", "roof_pitched", "gable", "wall_normal", "orm", "storefront_orm", "roof_orm", "detail_normal"]
         let mut_total = 0u64
         let mut_seen = 0u64
         let mut_normal = 0u64
@@ -193,12 +193,18 @@ test "p3b facade tiles: 96 committed PNGs (12 uploaded sets) match the facade v0
             let (va, vb) = sky.gpu.facade_variant_pair(s)
             let wear = sky.gpu.facade_style_wear(s)
             let pair: [u64; 2] = [va, vb]
+            let detail = facade.detail_normal_texture(s)
             let pi = 0u64
             while pi < 2u64 {
                 let v = pair[pi]
                 let ts = facade.facade_texture_set_wear(s, v, wear)
+                let texs: [facade.TexRgba; 12] = [
+                    ts.wall, ts.wall_lights, ts.storefront, ts.storefront_lights,
+                    ts.roof, ts.roof_pitched, ts.gable, ts.wall_normal, ts.orm,
+                    ts.storefront_orm, ts.roof_orm, detail.clone()
+                ]
                 let k = 0u64
-                while k < 8u64 {
+                while k < 12u64 {
                     let f = manifest.lines()[mut_line].split("\t")
                     assert f.len() == 9u64
                     let file = f[0]
@@ -217,36 +223,12 @@ test "p3b facade tiles: 96 committed PNGs (12 uploaded sets) match the facade v0
                     let img = png.decode(file_bytes)?
                     assert img.w == w_n && img.h == h_n
                     mut_total += img.rgba.len()
-                    let want_sha = if k == 0u64 { p31_hex(ts.wall.rgba.view_of()) }
-                        else if k == 1u64 { p31_hex(ts.wall_lights.rgba.view_of()) }
-                        else if k == 2u64 { p31_hex(ts.storefront.rgba.view_of()) }
-                        else if k == 3u64 { p31_hex(ts.storefront_lights.rgba.view_of()) }
-                        else if k == 4u64 { p31_hex(ts.roof.rgba.view_of()) }
-                        else if k == 5u64 { p31_hex(ts.roof_pitched.rgba.view_of()) }
-                        else if k == 6u64 { p31_hex(ts.gable.rgba.view_of()) }
-                        else { p31_hex(ts.wall_normal.rgba.view_of()) }
-                    assert p31_hex(img.rgba.view_of()) == want_sha
-                    let want_png = if k == 0u64 { facade.to_png(ts.wall) }
-                        else if k == 1u64 { facade.to_png(ts.wall_lights) }
-                        else if k == 2u64 { facade.to_png(ts.storefront) }
-                        else if k == 3u64 { facade.to_png(ts.storefront_lights) }
-                        else if k == 4u64 { facade.to_png(ts.roof) }
-                        else if k == 5u64 { facade.to_png(ts.roof_pitched) }
-                        else if k == 6u64 { facade.to_png(ts.gable) }
-                        else { facade.to_png(ts.wall_normal) }
+                    let tx = texs[k]
+                    assert img.w == tx.w && img.h == tx.h
+                    assert p31_hex(img.rgba.view_of()) == p31_hex(tx.rgba.view_of())
+                    let want_png = facade.to_png(tx)
                     assert p31_hex(want_png.view_of()) == sha
-                    if k == 0u64 { assert img.w == 1024u64 && img.h == 1024u64 }
-                    if k == 1u64 { assert img.w == 512u64 && img.h == 512u64 }
-                    if k == 2u64 || k == 3u64 { assert img.w == 256u64 && img.h == 128u64 }
-                    if k == 4u64 || k == 5u64 { assert img.w == 256u64 && img.h == 256u64 }
-                    if k == 6u64 { assert img.w == 512u64 && img.h == 256u64 }
-                    if k == 7u64 {
-                        assert img.w == 512u64 && img.h == 512u64
-                        // Linear normal PNG: alpha 255 everywhere, correct
-                        // facade.wall_normal_png parity, encoded 0.5*n+0.5.
-                        assert p31_hex(file_bytes.view_of()) == p31_hex(facade.wall_normal_png(s, v).view_of())
-                        mut_normal += 1u64
-                    }
+                    if k == 7u64 || k >= 8u64 { mut_normal += 1u64 }
                     mut_seen += 1u64
                     mut_line += 1u64
                     k += 1u64
@@ -255,10 +237,12 @@ test "p3b facade tiles: 96 committed PNGs (12 uploaded sets) match the facade v0
             }
             s += 1u64
         }
-        assert mut_seen == 96u64 && mut_normal == 12u64
-        // Raw RGBA8 bytes summed over the 96 decoded PNGs = 12 × 7,602,176.
-        assert mut_total == 91226112u64
-        assert mut_total == 12u64 * facade.texture_bytes_per_style()
+        assert mut_seen == 144u64 && mut_normal == 60u64
+        // Raw RGBA8 bytes summed over the 144 decoded PNGs: 12 sets ×
+        // 9,043,968 = 108,527,616 B (incl. 12 detail tiles — upload dedupes to
+        // per-style detail = 114,819,072 B = 109.5 MiB).
+        assert mut_total == 12u64 * facade.texset_bytes_per_style() + 12u64 * facade.detail_bytes()
+        assert facade.texset_bytes_per_style() == 9043968u64 && facade.detail_bytes() == 1048576u64
     }
 }
 

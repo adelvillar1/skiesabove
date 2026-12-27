@@ -150,7 +150,7 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
         let data = frame_data(s)
         .Some(build_frame_data(s.state, view, s.assets, s.state.layers, .Some(data)))
     }
-    let has_status = s.status_osm.len() > 0u64 || s.status_horizon.len() > 0u64
+    let has_status = s.status_osm.len() > 0u64 || s.status_horizon.len() > 0u64 || s.status_terrain.len() > 0u64
     if !has_status && !s.views.open {
         v.zstack() { mut v =>
             draw_base_stack(mut v, s, vp.w, vp.h, fb_opt, gpu_ground)
@@ -167,6 +167,7 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
         v.col("status_layer", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.End, align: ui.Align.Start }) { mut v =>
             v.text("status_osm", s.status_osm, status_st)
             v.text("status_horizon", s.status_horizon, status_st)
+            v.text("status_terrain", s.status_terrain, status_st)
         }
         if s.views.open {
             sky.views.draw_card(mut v, s.views.clone(), s.view_gpu.image_ready)
@@ -356,9 +357,27 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
 } {
     let st0 = sky.model.State.default(jd)
     let st = st0
+    // Wave 10 Phase 5: `SKY_SITE=golden` minimal location override hook
+    // (Golden CO, the hilly real-DEM fixture location for Phase 6 captures).
+    let site = match std.sys.Env.var_non_empty("SKY_SITE") {
+        .Some(v) => v,
+        .None => "chicago".clone()
+    }
+    if site == "golden" {
+        st.observer = sky.model.Observer { name: "Golden".clone(), lat_deg: 39.7555, lon_deg: -105.2211, zone: "America/Denver".clone() }
+    }
     match layers_from_env() {
         .Some(l) => { st.layers = l },
         .None => ()
+    }
+    // SKY_CLOUDS=off/on overrides the cloud layer (Layers.clouds default ON).
+    match std.sys.Env.var_non_empty("SKY_CLOUDS") {
+        .Some(v) => { st.layers.clouds = v != "off" },
+        .None => ()
+    }
+    let terrain_dem_mode = match std.sys.Env.var_non_empty("SKY_TERRAIN_DEM") {
+        .Some(v) => v,
+        .None => "fixture".clone()
     }
     let center = st.observer.lat_lon()
     seed_fixtures(cfg, center)
@@ -393,6 +412,27 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => v != "off",
         .None => true
     }
+    // Wave 10 Phase 5: opt-in full-res contact shadows (default cut per plan
+    // cut order; SKY_CONTACT=on probes cost/headroom).
+    app.sky_gpu.contact_shadows = match std.sys.Env.var_non_empty("SKY_CONTACT") {
+        .Some(v) => v == "on",
+        .None => false
+    }
+    // Wave 10 Phase 5 env mode (Decision 2): 2 face-set capture (default),
+    // 1 analytic EnvSky, 0 off.
+    app.ground_gpu.env_mode = match std.sys.Env.var_non_empty("SKY_ENV") {
+        .Some(v) => if v == "off" { 0u8 } else if v == "analytic" { 1u8 } else { 2u8 },
+        .None => 2u8
+    }
+    // Wave 10 Phase 5 analytic clouds: SKY_CLOUD_T/COVER/DENSITY env knobs.
+    app.sky_gpu.clouds_on = app.state.layers.clouds
+    app.sky_gpu.cloud_time = parse_f64_or(env_or("SKY_CLOUD_T", "30.0"), 30.0)
+    app.sky_gpu.cloud_coverage = parse_f64_or(env_or("SKY_CLOUD_COVER", "0.45"), 0.45)
+    app.sky_gpu.cloud_density = parse_f64_or(env_or("SKY_CLOUD_DENSITY", "1.0"), 1.0)
+    // Wave 10 Phase 5 DEM terrain (Decision 16): fixture (committed z14
+    // terrarium tiles), live (cache/network) or off (procedural fallback +
+    // visible `procedural terrain (no DEM)` status line).
+    load_dem_terrain(mut app, cfg.clone(), site, terrain_dem_mode)
     // Wave 9 Phase 4b: `SKY_FLORA=legacy4` A/B switch — frozen v0.4 per-tree
     // `build_tree_v4` merged card groups instead of the shipped v5.1 instanced
     // growth-model trees. `SKY_FOLIAGE_SHADOW=off` drops shadow reception on
@@ -506,6 +546,9 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
     }
     if app.status_horizon.len() > 0u64 {
         print_out("sky.app: status_horizon=${app.status_horizon}\n")
+    }
+    if app.status_terrain.len() > 0u64 {
+        print_out("sky.app: status_terrain=${app.status_terrain}\n")
     }
     let sh = ui.Window.open(app.width, app.height, "Skies Above capture", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
     if !sh.is_open() {

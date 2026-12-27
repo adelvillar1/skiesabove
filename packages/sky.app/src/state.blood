@@ -55,6 +55,23 @@ pub struct AppState {
     pub horizon: HorizonLoad
     pub status_osm: str
     pub status_horizon: str
+    /// Wave 10 Phase 5 DEM terrain status: empty when a DEM heightfield is
+    /// active; `procedural terrain (no DEM)` on the procedural fallback.
+    pub status_terrain: str,
+    pub terrain_dem_on: bool,
+    pub terrain_dem_base_m: f64,
+    pub terrain_dem_tiles: u64,
+    pub terrain_dem_relief_m: f64,
+    pub terrain_dem_site: str,
+    /// Wave 10 Phase 5 scene-input cache for the HDR path: built with a
+    /// full-sky view keyed on (observer, JD, layer bits) so camera-only moves
+    /// and steady frames skip the star/Milky Way/body/line build.
+    pub scene_cache: Option<SceneInputs>,
+    pub scene_cache_valid: bool,
+    pub scene_lat: f64,
+    pub scene_lon: f64,
+    pub scene_jd: f64,
+    pub scene_bits: u64,
     /// HUD panel toggles, preset dropdown, observer drafts, eclipse note.
     pub hud: sky.hud.HudUi
     /// Whether the HUD overlay is drawn (interactive runs: on; captures: only
@@ -157,6 +174,53 @@ pub const OSM_STATUS_UNAVAILABLE: str = "OSM unavailable — click the toggle to
 pub const TERRAIN_STATUS_LOADING: str = "reading terrain…"
 /// Web-parity unavailable copy (`src/viewer.ts`).
 pub const TERRAIN_STATUS_UNAVAILABLE: str = "terrain unavailable — illustrative ridges remain"
+/// Wave 10 Phase 5 (Decision 16): visible fallback line when no DEM could be
+/// loaded and the procedural heightfield is used.
+pub const TERRAIN_STATUS_PROCEDURAL: str = "procedural terrain (no DEM)"
+
+/// Wave 10 Phase 5 DEM terrain load (Decision 16): `mode` is `fixture`
+/// (committed z14 terrarium tiles under `tests/fixtures/dem/<site>`), `live`
+/// (cache-first `sky.data.load_dem_grid`, network when allowed) or `off`
+/// (procedural fallback). On success sets `ground_gpu.terrain_hf` to the
+/// real-DEM heightfield (shifted to origin 0) and records base/tile/relief
+/// stats; otherwise leaves the procedural path and sets the visible
+/// `procedural terrain (no DEM)` status line.
+pub fn load_dem_terrain(mut app: AppState, cfg: DataConfig, site: str, mode: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    app.terrain_dem_site = site.clone()
+    let center = app.state.observer.lat_lon()
+    let zoom = sky.gpu.TERRAIN_DEM_ZOOM
+    let half = sky.gpu.TERRAIN_DEM_HALF_EXTENT_M
+    let dl: Option<sky.data.DemLoad> = if mode == "off" {
+        .None
+    } else if mode == "live" {
+        let cache_root = sky.data.cache_dir(cfg.store_dir.clone())
+        let fixture_dir = std.path.join("tests/fixtures/dem", site.clone())
+        let _ = sky.data.seed_dem_tiles_from_dir(cache_root.clone(), fixture_dir, sky.data.terrarium_source())
+        sky.data.load_dem_grid(
+            center, cache_root, sky.data.terrarium_source(),
+            zoom, half, sky.gpu.TERRAIN_GRID_N, sky.gpu.TERRAIN_DEM_MAX_TILES, cfg.allow_network
+        )
+    } else {
+        let dir = std.path.join("tests/fixtures/dem", site.clone())
+        sky.data.load_dem_grid_from_dir(center, dir, zoom, half, sky.gpu.TERRAIN_GRID_N)
+    }
+    match dl {
+        .Some(d) => {
+            let hf = sky.gpu.app_terrain_heightfield_from_dem(d.grid)
+            app.terrain_dem_relief_m = hf.max_h - hf.min_h
+            app.terrain_dem_base_m = d.base_elev_m
+            app.terrain_dem_tiles = d.tiles_used
+            app.terrain_dem_on = true
+            app.ground_gpu.terrain_hf = .Some(hf)
+            app.status_terrain = "".clone()
+        }
+        .None => {
+            app.terrain_dem_on = false
+            app.ground_gpu.terrain_hf = .None
+            app.status_terrain = TERRAIN_STATUS_PROCEDURAL.clone()
+        }
+    }
+}
 
 /// Fresh app state: data layers idle (off), empty status strings, HUD state
 /// seeded from the observer (overlay off until the caller enables it).
@@ -170,6 +234,18 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         horizon: HorizonLoad.Idle,
         status_osm: "".clone(),
         status_horizon: "".clone(),
+        status_terrain: "".clone(),
+        terrain_dem_on: false,
+        terrain_dem_base_m: 0.0,
+        terrain_dem_tiles: 0u64,
+        terrain_dem_relief_m: 0.0,
+        terrain_dem_site: "chicago".clone(),
+        scene_cache: .None,
+        scene_cache_valid: false,
+        scene_lat: 0.0,
+        scene_lon: 0.0,
+        scene_jd: 0.0,
+        scene_bits: 0u64,
         hud: sky.hud.HudUi.new(state.observer.clone()),
         hud_on: false,
         drag_target: 0u8,
@@ -1643,10 +1719,39 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
     }
     // Pure sky inputs (stars/milky/bodies already day-faded and layer-gated;
     // bodies keep all records so the builder can find Sun/Moon and gate
-    // planets/comets by the layer flags).
+    // planets/comets by the layer flags). Wave 10 Phase 5: cached across
+    // camera-only changes and steady frames — built with a full-sky view,
+    // keyed on observer/JD/layer bits.
+    let bits = (if layers.lines { 1u64 } else { 0u64 })
+        + (if layers.milky { 2u64 } else { 0u64 })
+        + (if layers.planets { 4u64 } else { 0u64 })
+        + (if layers.comets { 8u64 } else { 0u64 })
+        + (if layers.daylight { 16u64 } else { 0u64 })
+        + (if layers.terrain { 32u64 } else { 0u64 })
+        + (if layers.clouds { 64u64 } else { 0u64 })
+    let cache_ok = app.scene_cache_valid && app.scene_lat == obs.lat_deg
+        && app.scene_lon == obs.lon_deg && app.scene_jd == jd && app.scene_bits == bits
     let cb0 = std.perf.now_ns()
-    let inputs = sky.app.build_scene_hdr(app.state, view, app.assets, layers)
+    let old_cache: Option<SceneInputs> = std.mem.replace(mut app.scene_cache, .None)
+    let inputs = if cache_ok {
+        match old_cache {
+            .Some(v) => v,
+            .None => {
+                let v = sky.app.build_scene_hdr(app.state, sky.app.hdr_full_sky_view(), app.assets, layers)
+                v
+            }
+        }
+    } else {
+        let v = sky.app.build_scene_hdr(app.state, sky.app.hdr_full_sky_view(), app.assets, layers)
+        app.scene_lat = obs.lat_deg
+        app.scene_lon = obs.lon_deg
+        app.scene_jd = jd
+        app.scene_bits = bits
+        app.scene_cache_valid = true
+        v
+    }
     app.sky_gpu.build_cpu_ms = (std.perf.now_ns() - cb0).to_f64() / 1_000_000.0
+    app.sky_gpu.clouds_on = layers.clouds
     let gpu_dir = app.gpu_dir.clone()
     let changed = sky.gpu.sky_hdr_pump(
         mut app.sky_gpu,
@@ -1685,6 +1790,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
         tree_key,
         osm_avoid
     )
+    app.scene_cache = .Some(inputs)
     changed || mut_rel_legacy
 }
 

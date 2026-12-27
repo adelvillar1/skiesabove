@@ -1287,3 +1287,22 @@ phase13/14 NOTES for the A/B rationale and residual limits.
   steady day 2.2/1.3, night 1.9/1.2. Full Wave 9 summary (pins, features,
   memory table, residual known limits) is in the root `README.md` and
   `packages/sky.gpu/README.md`.
+
+## Wave 10 Phase 5 env switches (2026-12-27)
+
+- `SKY_TERRAIN_DEM=fixture|live|off` (default `fixture`): real Chicago z14
+  terrarium DEM (`tests/fixtures/dem/chicago`) → heightfield; `live` = cache/
+  network (`sky.data.load_dem_grid`); `off` = procedural fallback with visible
+  `status_terrain = procedural terrain (no DEM)`.
+- `SKY_SITE=chicago|golden` (default chicago): Golden CO (39.7555, −105.2211,
+  America/Denver) uses `tests/fixtures/dem/golden` (16 tiles, ~546 m relief)
+  for Phase 6 hilly captures.
+- `SKY_CLOUDS=off|on`, `SKY_CLOUD_T` (30), `SKY_CLOUD_COVER` (0.45),
+  `SKY_CLOUD_DENSITY` (1.0): analytic dome cloud canopy (`Layers.clouds`,
+  default ON in the layers drawer as `CLOUDS`).
+- `SKY_ENV=faces|analytic|off` (default `faces`): captured 2D env face-set
+  (`gpu3d.capture_env_faces`, 5° sun-altitude buckets) vs analytic `EnvSky`.
+- `SKY_CONTACT=on`: opt-in `Ao.full_res` contact shadows (day only; default
+  off = cut per plan cut order).
+- QA probes: `ground_orms` (`facade_sets + terrain_chunks`), `ground_env_mode`,
+  `ground_clouds`, `status_terrain`.

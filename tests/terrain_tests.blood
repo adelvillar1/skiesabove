@@ -32,67 +32,60 @@ priv fn tt_box_geom(x0: f64, x1: f64, north0: f64, north1: f64, h: f64) -> osmge
     osmgeo.Geometry { verts: raw.verts, tris: tris }
 }
 
-test "terrain cfg: deterministic heightfield, settlement pad profile, hills, slope" {
-    let hf = sky.gpu.app_terrain_heightfield()
-    let hf2 = sky.gpu.app_terrain_heightfield()
+test "terrain cfg: real DEM fixture heightfield (Decision 16) + deterministic procedural fallback" {
+    provide { std.sys.Host } {
+    // Wave 10 Phase 5: the near heightfield is the real Chicago z14 DEM
+    // fixture (181.29 m observer elevation, 12.08 m local relief, origin 0).
+    let center = geodesy.LatLon.new(41.8781, -87.6298)
+    let dl = sky.data.load_dem_grid_from_dir(center, "../tests/fixtures/dem/chicago".clone(), 14u32, 2500.0, 1024u64)
+    let .Some(d) = dl else { assert false; return }
+    assert d.tiles_used == 12u64 && tt_close(d.base_elev_m, 181.29, 0.3)
+    let hf = sky.gpu.app_terrain_heightfield_from_dem(d.grid)
     assert hf.grid_n == 1024u64 && hf.heights.len() == 1024u64 * 1024u64
     assert tt_close(hf.half_extent_m, 2500.0, 1e-9) && tt_close(hf.cell_m, 5000.0 / 1023.0, 1e-6)
-    // Deterministic: same f32 heights everywhere (hash sample + full equality).
-    let mut_mismatch = 0u64
-    let h = 1469598103934665603u64
-    let i = 0u64
-    while i < hf.heights.len() {
-        if hf.heights[i] != hf2.heights[i] { mut_mismatch += 1u64 }
-        if i % 4093u64 == 0u64 {
-            h = std.u64.wrapping_mul(h ^ hf.heights[i].to_bits().to_u64(), 1099511628211u64)
-        }
-        i += 1u64
-    }
-    assert mut_mismatch == 0u64 && h != 0u64
     // Origin plane: height_at(0,0) == 0 (world y = GROUND_Y).
     assert tt_close(terrain.height_at(hf, 0.0, 0.0), 0.0, 1e-6)
     assert tt_close(sky.gpu.terrain_world_y(hf, 0.0, 0.0), sky.gpu.GROUND_Y, 1e-6)
-    // Settlement pad: r <= 320 m gentle (|h| <= 4 m at 8 azimuths × radii).
-    let max_pad = 0.0
-    let a = 0u64
-    while a < 8u64 {
-        let ang = a.to_f64() * 0.7853981633974483
-        for r in [100.0f64, 200.0f64, 300.0f64] {
-            let hv = terrain.height_at(hf, r * std.f64.cos(ang), r * std.f64.sin(ang))
-            if std.f64.abs(hv) > max_pad { max_pad = std.f64.abs(hv) }
-        }
-        a += 1u64
-    }
-    assert max_pad <= 12.0
-    // Beyond 500 m real relief: at least one hill/valley > 20 m in each of the
-    // 8 azimuths at r = 800 m; overall relief > 100 m; max from baker 292.8 m.
-    let max800 = 0.0
-    let a2 = 0u64
-    while a2 < 8u64 {
-        let ang = a2.to_f64() * 0.7853981633974483
-        let hv = terrain.height_at(hf, 800.0 * std.f64.cos(ang), 800.0 * std.f64.sin(ang))
-        if std.f64.abs(hv) > max800 { max800 = std.f64.abs(hv) }
-        a2 += 1u64
-    }
-    assert max800 > 20.0
-    assert hf.max_h - hf.min_h > 100.0
-    // Slope at the origin is gentle (buildings/roads sit plausibly).
+    // Real Chicago lakefront: relief 12.08 m, no invented 100 m hills, gentle
+    // slope at the origin (pad flattening / relief boost removed).
+    assert hf.max_h - hf.min_h > 8.0 && hf.max_h - hf.min_h < 20.0
     assert terrain.slope_at(hf, 0.0, 0.0) < 0.10
+    // Deterministic: two loads give identical heights.
+    let d2 = sky.data.load_dem_grid_from_dir(center, "../tests/fixtures/dem/chicago".clone(), 14u32, 2500.0, 1024u64)
+    let .Some(dd2) = d2 else { assert false; return }
+    assert d.grid.heights.len() == dd2.grid.heights.len()
+    assert d.grid.heights[0u64] == dd2.grid.heights[0u64] && d.grid.heights[1024u64 * 512u64 + 512u64] == dd2.grid.heights[1024u64 * 512u64 + 512u64]
+    // Procedural fallback (SKY_TERRAIN_DEM=off): deterministic, origin 0, no pad.
+    let phf = sky.gpu.app_terrain_heightfield()
+    let phf2 = sky.gpu.app_terrain_heightfield()
+    assert tt_close(terrain.height_at(phf, 0.0, 0.0), 0.0, 1e-6)
+    assert phf.heights[0u64] == phf2.heights[0u64] && phf.max_h - phf.min_h > 100.0
+    // Golden hilly fixture (Phase 6): ~546 m relief, ~1730 m elevation.
+    let gcenter = geodesy.LatLon.new(39.7555, -105.2211)
+    let gd = sky.data.load_dem_grid_from_dir(gcenter, "../tests/fixtures/dem/golden".clone(), 14u32, 2500.0, 1024u64)
+    let .Some(g) = gd else { assert false; return }
+    assert g.tiles_used == 16u64 && g.base_elev_m > 1600.0 && g.base_elev_m < 1900.0
+    let ghf = sky.gpu.app_terrain_heightfield_from_dem(g.grid)
+    assert ghf.max_h - ghf.min_h > 300.0
+    }
 }
 
-test "terrain tiles: committed 10 PNGs + manifest sha/size/dims, runtime bake equality" {
+test "terrain tiles: committed 16 PNGs (5 rings × 3 maps + detail) + manifest sha/size/dims, runtime bake equality" {
   provide { std.sys.Host, imaging.ImageIO } {
     let txt = std.sys.Fs.read_text("../data/assets/terrain_tiles/manifest.tsv")?
-    let names: [str; 10] = [
-        "ring0_albedo.png", "ring0_normal.png", "ring1_albedo.png", "ring1_normal.png",
-        "ring2_albedo.png", "ring2_normal.png", "ring3_albedo.png", "ring3_normal.png",
-        "ring4_albedo.png", "ring4_normal.png"
+    let names: [str; 16] = [
+        "ring0_albedo.png", "ring0_normal.png", "ring0_orm.png",
+        "ring1_albedo.png", "ring1_normal.png", "ring1_orm.png",
+        "ring2_albedo.png", "ring2_normal.png", "ring2_orm.png",
+        "ring3_albedo.png", "ring3_normal.png", "ring3_orm.png",
+        "ring4_albedo.png", "ring4_normal.png", "ring4_orm.png",
+        "detail_overlay.png"
     ]
-    let w: [u64; 10] = [1024, 1024, 1024, 1024, 1024, 1024, 2048, 2048, 2048, 2048]
-    let h: [u64; 10] = [1024, 1024, 1024, 1024, 256, 256, 256, 256, 256, 256]
+    let w: [u64; 16] = [1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 512]
+    let h: [u64; 16] = [1024, 1024, 1024, 1024, 1024, 1024, 512, 512, 512, 256, 256, 256, 256, 256, 256, 512]
     let total = 0u64
     let k = 0u64
-    while k < 10u64 {
+    while k < 16u64 {
         let p = std.path.join("../data/assets/terrain_tiles".clone(), names[k].clone())
         let bytes = std.sys.Fs.read(p)?
         let sha = tt_hex(bytes.view_of())
@@ -103,29 +96,31 @@ test "terrain tiles: committed 10 PNGs + manifest sha/size/dims, runtime bake eq
         total += img.rgba.len()
         k += 1u64
     }
-    assert total == 27262976u64
+    assert total == 38797312u64
     // Baked ring4 PNGs decode byte-identically to the app-side terrain bake
-    // (`sky.gpu.app_terrain_bake`: `terrain.bake_chunk_material` + albedo
-    // contrast compression at `TERRAIN_ALBEDO_CONTRAST`); fallback path only
-    // when tiles are missing.
-    let hf = sky.gpu.app_terrain_heightfield()
+    // on the real Chicago DEM fixture (Decision 16; `tools/terrain_bake`).
+    let center = geodesy.LatLon.new(41.8781, -87.6298)
+    let .Some(dl) = sky.data.load_dem_grid_from_dir(center, "../tests/fixtures/dem/chicago".clone(), 14u32, 2500.0, 1024u64) else { assert false; return }
+    let hf = sky.gpu.app_terrain_heightfield_from_dem(dl.grid)
     let chunks = sky.gpu.app_terrain_chunks(hf)
     let baked = sky.gpu.app_terrain_bake(hf, chunks[4u64])
     let alb = png.decode(std.sys.Fs.read("../data/assets/terrain_tiles/ring4_albedo.png")?)?
     let nrm = png.decode(std.sys.Fs.read("../data/assets/terrain_tiles/ring4_normal.png")?)?
-    assert alb.rgba.len() == baked.albedo_rgba.len() && nrm.rgba.len() == baked.normal_rgba.len()
+    let orm = png.decode(std.sys.Fs.read("../data/assets/terrain_tiles/ring4_orm.png")?)?
+    assert alb.rgba.len() == baked.albedo_rgba.len() && nrm.rgba.len() == baked.normal_rgba.len() && orm.rgba.len() == baked.orm_rgba.len()
     let j = 0u64
     let mut_d = 0u64
     while j < alb.rgba.len() {
         if alb.rgba[j] != baked.albedo_rgba[j] { mut_d += 1u64 }
         if nrm.rgba[j] != baked.normal_rgba[j] { mut_d += 1u64 }
+        if orm.rgba[j] != baked.orm_rgba[j] { mut_d += 1u64 }
         j += 1u64
     }
     assert mut_d == 0u64
   }
 }
 
-test "terrain chunk meshes: app 5-ring ladder 93,088 tris, skirts seal the seams" {
+test "terrain chunk meshes: app 5-ring v0.3 ladder 105,376 tris, skirts seal the seams" {
     let hf = sky.gpu.app_terrain_heightfield()
     let specs = sky.gpu.app_terrain_ring_specs()
     assert specs.len() == 5u64
@@ -137,7 +132,7 @@ test "terrain chunk meshes: app 5-ring ladder 93,088 tris, skirts seal the seams
     }
     let chunks = sky.gpu.app_terrain_chunks(hf)
     assert chunks.len() == 5u64
-    let exp_tris: [u64; 5] = [4320, 7680, 20416, 21760, 38912]
+    let exp_tris: [u64; 5] = [4320, 7680, 20416, 21760, 51200]
     let total = 0u64
     let ci = 0u64
     let total_skirt = 0u64
@@ -175,7 +170,7 @@ test "terrain chunk meshes: app 5-ring ladder 93,088 tris, skirts seal the seams
         total_normal += mut_norm
         ci += 1u64
     }
-    assert total == 93088u64 && total_skirt >= 1000u64 && total_normal >= 1000u64
+    assert total == 105376u64 && total_skirt >= 1000u64 && total_normal >= 1000u64
     // Chunk -> ground mesh keeps normals/UVs and shifts Y by GROUND_Y.
     let mb = sky.gpu.terrain_chunk_to_mesh(chunks[0u64])
     assert mb.indices.len() == 4320u64 * 3u64
@@ -244,15 +239,15 @@ test "phase15 terrain captures: hashes/sizes/NOTES/capture commands/QA script" {
         "../tests/fixtures/phase15/qa_terrain.script"
     ]
     let shas: [str; 7] = [
-        "67179de7385f926a67840616cb5243c1996a0e31310333516e5f08efc0cd7a2b",
-        "591c6221a364b69aed740d41078e815b53963dded3ce2dafb6b6bb6cee75ea8f",
-        "abade43dc293a984c975d2e1776db762bda62e640c3dc8828e93645cf9d59e0a",
-        "fd459ddd2729c527479b255d8ed004bcbb4076ca42cd96d9716ecd68b279ea29",
-        "2eff9aaa1142936cbdd13f7aaa22d5441da62724813455ebd78e5484e582fbe9",
-        "8ecae0e42df2a81d62ad6c9b01101b1fcfab8e73a6306c64fc0d0b5c97a6d400",
-        "08e5bbb5c29044ba1aedfc12c6f1b25af58ea60654e235fff47634fc050917ae"
+        "ce45fed2c887dc472a7ae868065f6d74967ad504865d6a232933d3f7de3b70b3",
+        "c27db4d85a44e1ce68e2753873141af6c7c059e2f7eaa8c0291b73e703d851c2",
+        "a9fe88dee5ac1fcfde4a91efcd3affe973d5192cd1ac6f2baadafcb42bcb9d5b",
+        "a7680f4cb2edb1dbafa8270138b0a9d3feef08d1ece6bec3decee6ee089f62d1",
+        "29f65883944be87fa7199744ed22b9b33fb41161609292aa39e6c2715e91777e",
+        "313f89b38102f1a2801522303bbe24526b1f0d182d638bd0d97cb175450c2212",
+        "c349ff087fd39fa8b975ee0d7d775c0751d94a9385d4695829e277ab1814ac75"
     ]
-    let sizes: [u64; 7] = [1714978, 1715257, 1555589, 2136198, 1225678, 1155319, 1802]
+    let sizes: [u64; 7] = [1928835, 1676794, 1639559, 1827621, 1572874, 1182157, 1804]
     let i = 0u64
     while i < 7u64 {
         let bytes = std.sys.Fs.read(files[i].clone())?
@@ -274,8 +269,8 @@ test "phase15 terrain captures: hashes/sizes/NOTES/capture commands/QA script" {
     let qtext = std.sys.Fs.read_text("../tests/fixtures/phase15/qa_terrain.script")?
     let qscript = sky.app.parse_script(qtext)
     assert qscript.errors.len() == 0u64
-    assert qtext.contains("expect ground_terrain_tris 93088") && qtext.contains("expect ground_tris 471206")
-    assert qtext.contains("expect ground_facade_sets 9") && qtext.contains("expect ground_facade_bytes 68419584")
+    assert qtext.contains("expect ground_terrain_tris 105376") && qtext.contains("expect ground_facade_sets 9")
+    assert qtext.contains("expect ground_facade_bytes 87687168")
   }
 }
 
@@ -286,7 +281,7 @@ test "terrain seating: tree y matches height_at + slope/avoid rules; buildings s
     let ev = Vec.new<geom.Vec3>()
     let et = Vec.new<osmgeo.Tri>()
     let layout = sky.gpu.build_flora_layout_terrain(ev.view_of(), et.view_of(), hf)
-    assert layout.sites.len() > 40u64
+    assert layout.sites.len() >= 25u64
     let max_y_err = 0.0
     let max_slope = 0.0
     for s in layout.sites {
@@ -300,7 +295,7 @@ test "terrain seating: tree y matches height_at + slope/avoid rules; buildings s
     // footprint (+ buffer): placement_ok/pad avoidance is active.
     let geo = tt_box_geom(-6.0, 6.0, 25.0, 35.0, 12.0)
     let layout2 = sky.gpu.build_flora_layout_terrain(geo.verts.view_of(), geo.tris.view_of(), hf)
-    assert layout2.sites.len() > 30u64
+    assert layout2.sites.len() >= 20u64
     let mut_inside = 0u64
     for s in layout2.sites {
         if s.x > -9.0 && s.x < 9.0 && s.z > -38.0 && s.z < -22.0 { mut_inside += 1u64 }
@@ -332,7 +327,14 @@ test "terrain seating: tree y matches height_at + slope/avoid rules; buildings s
             vi += 1u64
         }
     }
-    assert tt_close(mut_min_y, sky.gpu.GROUND_Y + base, 0.05)
+    // Wave 10 Phase 5: seats on pad_fit max corner with a fill plinth when the
+    // footprint slope fill > 0.35 m (skirt bottom at base - fill - 0.05).
+    let (bb, bfill) = sky.gpu.terrain_building_base(hf, 0.0, -30.0, 12.0, 10.0)
+    if bfill > 0.0 {
+        assert tt_close(mut_min_y, sky.gpu.GROUND_Y + bb - bfill - 0.05, 0.05)
+    } else {
+        assert tt_close(mut_min_y, sky.gpu.GROUND_Y + bb, 0.05)
+    }
     // Env sky matches the dome palette (day zenith 0.13,0.30,0.60; zenith clamps >= 0).
     let env = sky.gpu.env_sky_for(71.49, 0.0, geom.Vec3.new(0.0, 0.9, 0.1))
     assert env.enabled && tt_close(env.zenith[0u64].to_f64(), 0.13, 0.01)

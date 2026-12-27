@@ -212,3 +212,277 @@ pub fn load_terrain(
         from_cache: cached_count == n
     }
 }
+
+// ---------------------------------------------------------------- Wave 10 DEM grid (Decision 16)
+
+/// Decoded terrarium tiles for a ±`half_extent_m` window at `zoom`, with
+/// per-tile cache counters. `grid` holds absolute elevations in metres.
+pub struct DemLoad {
+    pub grid: terrain.DemGrid
+    pub zoom: u32
+    pub tiles_used: u64
+    pub tiles_from_cache: u64
+    pub from_cache: bool
+    pub base_elev_m: f64
+}
+
+/// Seeds every terrarium tile `<z>_<x>_<y>.png` under `dir` into the shared
+/// cache `cache_root` under `tiles.cache_key(source, coord)` (Mapzen terrarium
+/// z14 fixtures: `tests/fixtures/dem/{chicago,golden}`). Missing files are
+/// skipped; returns `(seeded, expected)`.
+pub fn seed_dem_tiles_from_dir(cache_root: str, dir: str, source: tiles.TileSource) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock } {
+    let exists = std.sys.Fs.exists(dir.clone()) ?? false
+    if !exists {
+        return (0u64, 0u64)
+    }
+    let .Some(c) = open_shared_cache(cache_root, 67_108_864u64, 0u64) else {
+        return (0u64, 0u64)
+    }
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch { _ => Vec.new<std.sys.DirEntry>() }
+    let seeded = 0u64
+    let expected = 0u64
+    for e in entries {
+        let name = e.name.clone()
+        if !name.ends_with(".png") {
+            continue
+        }
+        let stem: str = name[0u64..name.len() - 4u64].clone()
+        let parts = std.text.split(stem.clone(), "_")
+        if parts.len() != 3u64 {
+            continue
+        }
+        let z = match parse_u32_or(parts[0u64].clone()) { .Some(v) => v, .None => continue }
+        let x = match parse_u32_or(parts[1u64].clone()) { .Some(v) => v, .None => continue }
+        let y = match parse_u32_or(parts[2u64].clone()) { .Some(v) => v, .None => continue }
+        expected += 1u64
+        let raw = try { std.sys.Fs.read(std.path.join(dir.clone(), name.clone()))? } catch { std.sys.IoError { .. } => [] }
+        if raw.len() == 0u64 {
+            continue
+        }
+        let coord = geodesy.TileCoord.new(z, x, y)
+        let ok = try {
+            cache.put(mut c, tiles.cache_key(source, coord), raw)?
+            true
+        } catch {
+            cache.CacheError.InvalidRoot => false,
+            cache.CacheError.Io { .. } => false,
+            cache.CacheError.TooLarge { .. } => false
+        }
+        if ok {
+            seeded += 1u64
+        }
+    }
+    (seeded, expected)
+}
+
+/// Bilinear height in metres at fractional global tile coordinates
+/// `(fx, fy)` across the located tiles at `zoom` (pixel centres at +0.5).
+priv fn dem_bilinear_at(located: [dem.LocatedTile], zoom: u32, fx: f64, fy: f64) -> Option<f64> {
+    if located.len() == 0u64 {
+        return .None
+    }
+    let tw_px = located[0u64].tile.w
+    let th_px = located[0u64].tile.h
+    if tw_px == 0u64 || th_px == 0u64 {
+        return .None
+    }
+    let gx = fx * tw_px.to_f64() - 0.5
+    let gy = fy * th_px.to_f64() - 0.5
+    let gx0f = std.f64.floor(gx)
+    let gy0f = std.f64.floor(gy)
+    let ax = gx - gx0f
+    let ay = gy - gy0f
+    let corners: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let ci = 0u64
+    while ci < 4u64 {
+        let ox = if ci == 1u64 || ci == 3u64 { 1.0 } else { 0.0 }
+        let oy = if ci == 2u64 || ci == 3u64 { 1.0 } else { 0.0 }
+        let px = gx0f + ox
+        let py = gy0f + oy
+        let tx_f = std.f64.floor(px / tw_px.to_f64())
+        let ty_f = std.f64.floor(py / th_px.to_f64())
+        if tx_f < 0.0 || ty_f < 0.0 {
+            return .None
+        }
+        let tx = tx_f.to_u32()
+        let ty = ty_f.to_u32()
+        let lx_raw = (px - tx_f * tw_px.to_f64()).round().to_i64()
+        let ly_raw = (py - ty_f * th_px.to_f64()).round().to_i64()
+        if lx_raw < 0i64 || ly_raw < 0i64 {
+            return .None
+        }
+        let lx = lx_raw.to_u64()
+        let ly = ly_raw.to_u64()
+        if lx >= tw_px || ly >= th_px {
+            return .None
+        }
+        let mut_found = false
+        for lt in located {
+            if lt.coord.z == zoom && lt.coord.x == tx && lt.coord.y == ty {
+                match lt.tile.height_at(lx, ly) {
+                    .Some(v) => {
+                        corners[ci] = v.to_f64()
+                        mut_found = true
+                    }
+                    .None => return .None
+                }
+            }
+        }
+        if !mut_found {
+            return .None
+        }
+        ci += 1u64
+    }
+    let top = corners[0] * (1.0 - ax) + corners[1] * ax
+    let bot = corners[2] * (1.0 - ax) + corners[3] * ax
+    .Some(top * (1.0 - ay) + bot * ay)
+}
+
+/// Builds a `terrain.DemGrid` (absolute metres, `grid_n × grid_n`, origin at
+/// `-half_extent_m` on both axes, `+x` east / `+z` south, flat-earth mapping
+/// `lat = lat0 − z/111320`, `lon = lon0 + x/metres_per_deg_lon(lat0)`) by
+/// bilinearly sampling the decoded terrarium tiles at `zoom`. `.None` when
+/// coverage is incomplete at any node (caller falls back to procedural).
+pub fn dem_grid_from_tiles(
+    center: geodesy.LatLon,
+    located: [dem.LocatedTile],
+    zoom: u32,
+    half_extent_m: f64,
+    grid_n: u64
+) -> Option<terrain.DemGrid> {
+    if grid_n < 2u64 || located.len() == 0u64 {
+        return .None
+    }
+    let cell = (2.0 * half_extent_m) / (grid_n - 1u64).to_f64()
+    let mpdl = geodesy.metres_per_deg_lon(center.lat_deg)
+    let heights = Vec.with_capacity<f32>(grid_n * grid_n)
+    let iz = 0u64
+    while iz < grid_n {
+        let z = -half_extent_m + iz.to_f64() * cell
+        let lat = center.lat_deg - z / geodesy.METRES_PER_DEGREE
+        let ix = 0u64
+        while ix < grid_n {
+            let x = -half_extent_m + ix.to_f64() * cell
+            let lon = center.lon_deg + x / mpdl
+            let fx = geodesy.lon_to_tile_x(lon, zoom)
+            let fy = geodesy.lat_to_tile_y(lat, zoom)
+            match dem_bilinear_at(located, zoom, fx, fy) {
+                .Some(h) => heights.push(h.to_f32()),
+                .None => return .None
+            }
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    .Some(terrain.DemGrid {
+        w: grid_n,
+        h: grid_n,
+        origin_x: -half_extent_m,
+        origin_z: -half_extent_m,
+        cell_m: cell,
+        heights: heights
+    })
+}
+
+/// Reads decoded terrarium tiles directly from a flat fixture directory
+/// (`<z>_<x>_<y>.png`, no cache) covering ±`half_extent_m` at `zoom` and
+/// builds the `DemGrid` (bake tool / tests). `.None` if any tile file is
+/// missing or undecodable.
+pub fn load_dem_grid_from_dir(
+    center: geodesy.LatLon,
+    dir: str,
+    zoom: u32,
+    half_extent_m: f64,
+    grid_n: u64
+) -> Option<DemLoad> needs { std.sys.Fs } {
+    let coords = tiles.tiles_for_radius(center, half_extent_m, zoom)
+    let n = coords.len()
+    if n == 0u64 || n > 64u64 {
+        return .None
+    }
+    let located = Vec.with_capacity<dem.LocatedTile>(n)
+    for coord in coords {
+        let path = std.path.join(dir.clone(), "${coord.z}_${coord.x}_${coord.y}.png".clone())
+        let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+        if raw.len() == 0u64 {
+            return .None
+        }
+        let tile = try {
+            dem.decode_terrarium_png(raw.view_of())?
+        } catch {
+            _ => return .None
+        }
+        located.push(dem.LocatedTile { coord: coord, tile: tile })
+    }
+    let grid = match dem_grid_from_tiles(center, located.view_of(), zoom, half_extent_m, grid_n) {
+        .Some(g) => g,
+        .None => return .None
+    }
+    let centre_idx = (grid_n / 2u64) * grid_n + (grid_n / 2u64)
+    let base = if centre_idx < grid.heights.len() { grid.heights[centre_idx].to_f64() } else { 0.0 }
+    .Some(DemLoad {
+        grid: grid,
+        zoom: zoom,
+        tiles_used: n,
+        tiles_from_cache: n,
+        from_cache: true,
+        base_elev_m: base
+    })
+}
+
+/// Cache-first DEM load: every terrarium tile covering ±`half_extent_m` at
+/// `zoom` (`tiles.tiles_for_radius`, cap `max_tiles`) via `tiles.fetch`
+/// (cache or network when `allow_network`), decoded with
+/// `dem.decode_terrarium_png` and bilinearly resampled into a `DemGrid`.
+/// `.None` when a tile is unavailable, decoding fails, the cap is exceeded or
+/// coverage is incomplete.
+pub fn load_dem_grid(
+    center: geodesy.LatLon,
+    cache_root: str,
+    source: tiles.TileSource,
+    zoom: u32,
+    half_extent_m: f64,
+    grid_n: u64,
+    max_tiles: u64,
+    allow_network: bool
+) -> Option<DemLoad> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let coords = tiles.tiles_for_radius(center, half_extent_m, zoom)
+    let n = coords.len()
+    if n == 0u64 || n > max_tiles {
+        return .None
+    }
+    let .Some(c) = open_shared_cache(cache_root, 67_108_864u64, 0u64) else {
+        return .None
+    }
+    let located = Vec.with_capacity<dem.LocatedTile>(n)
+    let cached_count = 0u64
+    for coord in coords {
+        let f = tiles.fetch(mut c, source, coord, allow_network)
+        let .Some(raw) = f.data else {
+            return .None
+        }
+        if f.from_cache {
+            cached_count += 1u64
+        }
+        let tile = try {
+            dem.decode_terrarium_png(raw.view_of())?
+        } catch {
+            _ => return .None
+        }
+        located.push(dem.LocatedTile { coord: coord, tile: tile })
+    }
+    let grid = match dem_grid_from_tiles(center, located.view_of(), zoom, half_extent_m, grid_n) {
+        .Some(g) => g,
+        .None => return .None
+    }
+    let centre_idx = (grid_n / 2u64) * grid_n + (grid_n / 2u64)
+    let base = if centre_idx < grid.heights.len() { grid.heights[centre_idx].to_f64() } else { 0.0 }
+    .Some(DemLoad {
+        grid: grid,
+        zoom: zoom,
+        tiles_used: n,
+        tiles_from_cache: cached_count,
+        from_cache: cached_count == n,
+        base_elev_m: base
+    })
+}

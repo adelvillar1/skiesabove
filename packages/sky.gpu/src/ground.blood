@@ -129,7 +129,7 @@ pub const SHADOW_MIN_SUN_ALT_DEG: f64 = 0.5
 /// Web shadow camera (`viewer.ts`): orthographic ±450 m around the observer,
 /// eye 1000 m toward the Sun (the web directional light position), near 1,
 /// far 1600, 4096² map, bias −0.0004, normal bias 0.06.
-pub const SHADOW_HALF_EXTENT_M: f64 = 280.0
+pub const SHADOW_HALF_EXTENT_M: f64 = 180.0
 pub const SHADOW_NEAR_M: f64 = 1.0
 pub const SHADOW_FAR_M: f64 = 1600.0
 pub const SHADOW_LIGHT_DIST_M: f64 = 1000.0
@@ -669,7 +669,9 @@ pub fn shadow_config(sun_dir: geom.Vec3) -> gpu3d.ShadowConfig {
         bias: SHADOW_BIAS,
         normal_bias: SHADOW_NORMAL_BIAS,
         slope_bias: SHADOW_SLOPE_BIAS,
-        pcf: gpu3d.Pcf.Normal
+        // Wave 10 Phase 5 (Decision 5): 5×5 PCF on all receivers (+0.3 ms GPU
+        // day, no acne; spike 0e GO).
+        pcf: gpu3d.Pcf.Wide
     }
 }
 
@@ -2296,6 +2298,88 @@ pub fn terrain_surface_y(hf: terrain.Heightfield, x: f64, z: f64) -> f64 {
     GROUND_Y + terrain.height_at(hf, x, z)
 }
 
+/// Wave 10 Phase 5 (Decision 16): real slopes need cut/fill plinths. When the
+/// 3×3 footprint `terrain.pad_fit` fill depth exceeds this (Golden CO
+/// 20×15 block p90 6.36 m; Chicago p90 0.97 m), the building seats at the
+/// cut pad elevation (`pad_h = max_h`) and a concrete plinth skirt is added
+/// down to the lowest footprint corner (`terrain_base_y`).
+pub const TERRAIN_PAD_FILL_THRESHOLD_M: f64 = 0.35
+
+/// Building seat on real DEM: `(base_rel, fill_m)`. `base_rel` is the
+/// terrain-local height the building base sits at; `fill_m > 0` means a
+/// plinth skirt must fill `base_rel - fill_m .. base_rel` down to the lowest
+/// corner. Gentle slopes keep the Wave 9 min-corner seat with no skirt.
+pub fn terrain_building_base(hf: terrain.Heightfield, x: f64, z: f64, w: f64, d: f64) -> (f64, f64) {
+    let fit = terrain.pad_fit(hf, x, z, w * 0.5, d * 0.5, 0.0, 0.45)
+    if fit.ok && fit.fill_m > TERRAIN_PAD_FILL_THRESHOLD_M {
+        (fit.pad_h, fit.fill_m)
+    } else {
+        (terrain_base_y(hf, x, z, w, d), 0.0)
+    }
+}
+
+/// Appends a concrete plinth skirt (4 side quads × 2 tris = 8 tris) around a
+/// footprint from `base - fill` to `base` as an extras `facade.SLOT_PLINTH`
+/// group (tint-only; drawn with the other extras). World-space y includes
+/// `GROUND_Y`; no-op for `fill <= 0`.
+priv fn add_plinth_skirt(
+    mut groups: Vec<OsmFacadeGroup>,
+    x: f64,
+    z: f64,
+    w: f64,
+    d: f64,
+    base: f64,
+    fill: f64
+) -> () {
+    if !(fill > 0.0) {
+        return
+    }
+    let mb = MeshBuf.new()
+    let hw = w * 0.5 + 0.05
+    let hd = d * 0.5 + 0.05
+    let y0 = (GROUND_Y + base - fill - 0.05).to_f32()
+    let y1 = (GROUND_Y + base + 0.02).to_f32()
+    // (ax, az, bx, bz, nx, nz) per side.
+    let sides: [f64; 24] = [
+        x - hw, z + hd, x + hw, z + hd, 0.0, 1.0,
+        x + hw, z - hd, x - hw, z - hd, 0.0, -1.0,
+        x + hw, z + hd, x + hw, z - hd, 1.0, 0.0,
+        x - hw, z - hd, x - hw, z + hd, -1.0, 0.0
+    ]
+    let si = 0u64
+    while si < 4u64 {
+        let o = si * 6u64
+        let ax = sides[o].to_f32()
+        let az = sides[o + 1u64].to_f32()
+        let bx = sides[o + 2u64].to_f32()
+        let bz = sides[o + 3u64].to_f32()
+        let nx = sides[o + 4u64].to_f32()
+        let nz = sides[o + 5u64].to_f32()
+        let p: [[f32; 3]; 4] = [[ax, y0, az], [bx, y0, bz], [bx, y1, bz], [ax, y1, az]]
+        let uv: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+        let tri: [u64; 6] = [0u64, 1u64, 2u64, 0u64, 2u64, 3u64]
+        for corner in tri {
+            mb.positions.push(p[corner][0])
+            mb.positions.push(p[corner][1])
+            mb.positions.push(p[corner][2])
+            mb.normals.push(nx)
+            mb.normals.push(0.0)
+            mb.normals.push(nz)
+            mb.uvs.push(uv[corner][0])
+            mb.uvs.push(uv[corner][1])
+        }
+        si += 1u64
+    }
+    let idx = 0u64
+    while idx < 24u64 {
+        mb.indices.push(idx.to_u32())
+        idx += 1u64
+    }
+    append_osm_group(mut groups, OsmFacadeGroup {
+        kind: OSM_GROUP_EXTRA, style: 0u64, variant: 0u64, slot: facade.SLOT_PLINTH, tris: 8u64, mesh: mb
+    })
+}
+
 /// Converts one `terrain.ChunkMesh` into the ground-pass `MeshBuf`: world
 /// positions with `GROUND_Y` added, lib smooth normals/UVs/indices preserved.
 pub fn terrain_chunk_to_mesh(ch: terrain.ChunkMesh) -> MeshBuf {
@@ -2720,10 +2804,11 @@ pub fn build_osm_ground_terrain(
         let cm = facade.city_mesh_new()
         let spec = facade.building_spec(r.x, r.z, r.w, r.d, r.h, su, v, r.seed)
         let st = facade.add_building(mut cm, spec)
-        let base = terrain_base_y(hf, r.x, r.z, r.w, r.d)
+        let (base, fill) = terrain_building_base(hf, r.x, r.z, r.w, r.d)
         for bg in city_mesh_groups_shifted(mut cm, v, (GROUND_Y + base).to_f32()) {
             append_osm_group(mut groups, bg)
         }
+        add_plinth_skirt(mut groups, r.x, r.z, r.w, r.d, base, fill)
         facade_set_tally_add(mut mut_tally, su, v, st)
         spills.push(OsmSpill {
             x: r.x,
@@ -2773,10 +2858,11 @@ pub fn build_standin_ground_terrain(hf: terrain.Heightfield) -> OsmGround {
         let cm = facade.city_mesh_new()
         let spec = facade.building_spec(b.x, b.z, b.w, b.d, b.h, b.style, v, b.seed)
         let st = facade.add_building(mut cm, spec)
-        let base = terrain_base_y(hf, b.x, b.z, b.w, b.d)
+        let (base, fill) = terrain_building_base(hf, b.x, b.z, b.w, b.d)
         for bg in city_mesh_groups_shifted(mut cm, v, (GROUND_Y + base).to_f32()) {
             append_osm_group(mut groups, bg)
         }
+        add_plinth_skirt(mut groups, b.x, b.z, b.w, b.d, base, fill)
         facade_set_tally_add(mut mut_tally, b.style, v, st)
     }
     let styles = facade_set_tally_styles(mut_tally)

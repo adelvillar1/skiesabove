@@ -373,12 +373,60 @@ vertex VOut vertex_main(uint vid [[vertex_id]]) {
     return o;
 }
 
+// --- Wave 10 Phase 5 (spike 0c): analytic hash-FBM clouds (no textures).
+inline float sb_hash(float2 p) {
+    float3 p3 = fract(float3(p.x, p.y, p.x) * 0.1031f);
+    p3 += dot(p3, p3.yzx + 33.33f);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+inline float sb_vnoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    float2 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    float a = sb_hash(i);
+    float b = sb_hash(i + float2(1.0f, 0.0f));
+    float c = sb_hash(i + float2(0.0f, 1.0f));
+    float d = sb_hash(i + float2(1.0f, 1.0f));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+inline float sb_fbm(float2 p, int oct) {
+    float s = 0.0f;
+    float a = 0.5f;
+    float wsum = 0.0f;
+    float2 q = p;
+    for (int i = 0; i < 4; i++) {
+        if (i >= oct) break;
+        s += a * sb_vnoise(q);
+        wsum += a;
+        q = float2(q.x * 1.618f - q.y * 1.176f, q.x * 1.176f + q.y * 1.618f) + float2(17.3f, 9.2f);
+        a *= 0.5f;
+    }
+    return s / wsum;
+}
+
+inline float sb_cloud_layer(float2 uv, float th, float soft, float2 sunOff, int oct, float litGain, float depthDark, thread float &lit) {
+    float2 wp = float2(
+        sb_fbm(uv * 0.45f + float2(3.7f, 8.1f), 2),
+        sb_fbm(uv * 0.45f + float2(9.4f, 2.6f), 2)
+    ) - 0.5f;
+    uv = uv + wp * 0.90f;
+    float n0 = 0.5f + (sb_fbm(uv, oct) - 0.5f) * 1.18f;
+    float nS = 0.5f + (sb_fbm(uv + sunOff, oct) - 0.5f) * 1.18f;
+    float alpha = smoothstep(th, th + soft, n0);
+    lit = clamp(0.62f + (n0 - nS) * litGain - (n0 - th) * depthDark, 0.0f, 1.0f);
+    return alpha;
+}
+
 // U[0] = (sunDir.xyz, sunAltRad)
 // U[1] = (widthPx, heightPx, tanHalfFov, aspect)
 // U[2] = camera basis col0 (world dir of camera-local +X), w unused
 // U[3] = camera basis col1 (world dir of camera-local +Y), w unused
 // U[4] = camera basis col2 (world dir of camera-local +Z), w unused
-// U[5] = (dim = 1 - cov*0.95, 0, 0, 0)
+// U[5] = (dim = 1 - cov*0.95, cloudsOn, 0, 0)
+// U[6] = (cloudTime s, coverage 0..1, density, cloudScale)
+// U[7] = reserved
 fragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {
     float2 res = float2(U[1].x, U[1].y);
     float2 frag = in.pos.xy;
@@ -414,6 +462,49 @@ fragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(
     float f = dAz / 0.85f;
     float facing = exp(-(f * f));
     col += float3(0.62f, 0.26f, 0.07f) * dusk * facing * exp(-h * 7.0f) * 1.9f;
+
+    // --- Wave 10 Phase 5 (spike 0c): analytic hash-FBM cloud canopy (2 layers).
+    // Day gate: zero at night/dusk (render Sun below ~3 deg), full by ~17 deg.
+    float cloudsOn = U[5].y;
+    float gate = smoothstep(0.05f, 0.30f, sunAlt);
+    float hfade = smoothstep(0.015f, 0.24f, d.y);
+    if (cloudsOn > 0.5f && gate * hfade > 0.002f) {
+        float cTime = U[6].x;
+        float cov = clamp(U[6].y, 0.0f, 1.0f);
+        float dens = max(U[6].z, 0.0f);
+        float cScale = U[6].w;
+        float2 cp = d.xz / (max(d.y, 0.0f) + 0.22f) * cScale;
+        float2 sunXZ = sunDir.xz;
+        float2 sunUv = sunXZ / max(length(sunXZ), 1e-3f);
+
+        float thA = 0.70f - 0.36f * cov;
+        float2 uvA = cp * 3.40f + float2(0.0140f, 0.0050f) * cTime;
+        float litA = 0.5f;
+        float aA = sb_cloud_layer(uvA, thA, 0.060f, sunUv * 0.16f, 4, 9.0f, 1.4f, litA);
+
+        float2 uvB = cp * 7.20f + float2(-0.0060f, 0.0110f) * cTime;
+        float litB = 0.5f;
+        float aB = sb_cloud_layer(uvB, thA + 0.035f, 0.075f, sunUv * 0.10f, 3, 7.0f, 1.0f, litB);
+
+        float wA = aA * 0.85f;
+        float wB = aB * 0.50f * (1.0f - wA);
+        float aTotal = clamp(wA + wB, 0.0f, 1.0f);
+        if (aTotal > 0.001f) {
+            float litMix = smoothstep(0.12f, 0.88f, (wA * litA + wB * litB) / max(wA + wB, 1e-4f));
+            float warm = 1.0f - smoothstep(0.15f, 0.55f, sunAlt);
+            float3 litCol = mix(float3(0.81f, 0.82f, 0.84f), float3(0.88f, 0.78f, 0.64f), warm);
+            float3 shadeCol = mix(float3(0.24f, 0.30f, 0.40f), float3(0.34f, 0.27f, 0.26f), warm * 0.6f);
+            float3 cloudCol = mix(shadeCol, litCol, litMix);
+            float sunFacing = max(dot(d, sunDir), 0.0f);
+            float fwd = sunFacing * sunFacing * sunFacing * sunFacing;
+            float edge = clamp(4.0f * aTotal * (1.0f - aTotal), 0.0f, 1.0f);
+            cloudCol += litCol * (0.22f * fwd + 0.55f * fwd * edge);
+            float hzMix = 1.0f - smoothstep(0.02f, 0.28f, d.y);
+            cloudCol = mix(cloudCol, hor, hzMix * 0.75f);
+            float alpha = clamp(aTotal * dens * gate * hfade, 0.0f, 1.0f);
+            col = mix(col, cloudCol, alpha);
+        }
+    }
 
     return float4(col * dim, 1.0f);
 }
@@ -482,6 +573,45 @@ pub fn dome_uniforms(
     u.push(0.0)
     u.push(0.0)
     u.push(0.0)
+    u
+}
+
+/// Wave 10 Phase 5 (spike 0c): 32-float dome uniform block (8 × float4) with
+/// the analytic cloud layer — U[5].y = cloudsOn, U[6] = (cloudTime s,
+/// coverage 0..1, density, cloudScale 1), U[7] reserved. The cloud code is
+/// guarded by U[5].y so the 24-float `dome_uniforms` callers stay byte-
+/// identical when clouds are off.
+pub fn dome_uniforms_clouds(
+    sun_alt_deg: f64,
+    sun_az_deg: f64,
+    render_sun_alt_deg: f64,
+    coverage: f64,
+    yaw_deg: f64,
+    pitch_deg: f64,
+    fov_deg: f64,
+    w: u64,
+    h: u64,
+    cloud_time: f64,
+    cloud_coverage: f64,
+    cloud_density: f64,
+    clouds_on: bool
+) -> Vec<f32> {
+    let upper = dome_uniforms(sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage, yaw_deg, pitch_deg, fov_deg, w, h)
+    let u = Vec.with_capacity<f32>(32u64)
+    let i = 0u64
+    while i < 24u64 {
+        u.push(upper[i])
+        i += 1u64
+    }
+    u[21u64] = if clouds_on { 1.0f32 } else { 0.0f32 }
+    u.push(geom.clamp(cloud_time, -100000.0, 100000.0).to_f32())
+    u.push(geom.clamp(cloud_coverage, 0.0, 1.0).to_f32())
+    u.push(geom.clamp(cloud_density, 0.0, 2.0).to_f32())
+    u.push(1.0f32)
+    u.push(0.0f32)
+    u.push(0.0f32)
+    u.push(0.0f32)
+    u.push(0.0f32)
     u
 }
 
@@ -805,24 +935,29 @@ pub fn push_milky_points_gated(
             col.r * MILKY_HDR_GAIN, col.g * MILKY_HDR_GAIN, col.b * MILKY_HDR_GAIN,
             rd_alpha, rd_size
         )
-        // broad halo (×170, 1/16 sampled at 16× alpha)
-        let s2 = m.index % MILKY_HDR_HALO2_SAMPLE == 0u64
-        let h2_size = if s2 { rad * 2.0 * MILKY_HDR_HALO2_SCALE } else { 1.0 }
-        let h2_alpha = if s2 { b * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_HALO2_ALPHA * 16.0 } else { 0.0 }
-        sky_cloud_push(
-            mut c, pos,
-            col.r * MILKY_HDR_GAIN, col.g * MILKY_HDR_GAIN, col.b * MILKY_HDR_GAIN,
-            h2_alpha, h2_size
-        )
-        // outer glow (×320, 1/64 sampled at 64× alpha)
-        let s3 = m.index % MILKY_HDR_HALO3_SAMPLE == 0u64
-        let h3_size = if s3 { rad * 2.0 * MILKY_HDR_HALO3_SCALE } else { 1.0 }
-        let h3_alpha = if s3 { b * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_HALO3_ALPHA * 64.0 } else { 0.0 }
-        sky_cloud_push(
-            mut c, pos,
-            col.r * MILKY_HDR_GAIN, col.g * MILKY_HDR_GAIN, col.b * MILKY_HDR_GAIN,
-            h3_alpha, h3_size
-        )
+        // broad halo (×155, 1/16 sampled at 16× alpha) — Wave 10 Phase 5
+        // dusk trim: skipped below gate 0.6 (the 8,000 × 5–6 huge additive
+        // sprites were ~6 ms of the dusk GPU pass at gate 0.26; the band keeps
+        // core + mid halo + ridge + grain at dusk, full suite restored at night).
+        if gate >= 0.6 {
+            let s2 = m.index % MILKY_HDR_HALO2_SAMPLE == 0u64
+            let h2_size = if s2 { rad * 2.0 * MILKY_HDR_HALO2_SCALE } else { 1.0 }
+            let h2_alpha = if s2 { b * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_HALO2_ALPHA * 16.0 } else { 0.0 }
+            sky_cloud_push(
+                mut c, pos,
+                col.r * MILKY_HDR_GAIN, col.g * MILKY_HDR_GAIN, col.b * MILKY_HDR_GAIN,
+                h2_alpha, h2_size
+            )
+            // outer glow (×320, 1/64 sampled at 64× alpha)
+            let s3 = m.index % MILKY_HDR_HALO3_SAMPLE == 0u64
+            let h3_size = if s3 { rad * 2.0 * MILKY_HDR_HALO3_SCALE } else { 1.0 }
+            let h3_alpha = if s3 { b * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_HALO3_ALPHA * 64.0 } else { 0.0 }
+            sky_cloud_push(
+                mut c, pos,
+                col.r * MILKY_HDR_GAIN, col.g * MILKY_HDR_GAIN, col.b * MILKY_HDR_GAIN,
+                h3_alpha, h3_size
+            )
+        }
         // two fine star-density grain sprites concentrated toward the band
         // centre (galactic mid-plane weight) and the galactic bulge, with
         // deterministic jitter.

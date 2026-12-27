@@ -10,20 +10,27 @@ namespace sky.gpu
 /// the 900–2500 m far ring). 1024² grid → 4.8876 m cell.
 pub const TERRAIN_HALF_EXTENT_M: f64 = 2500.0
 pub const TERRAIN_GRID_N: u64 = 1024u64
-/// Settlement pad: raw heightfield displacement is scaled by
-/// `TERRAIN_PAD_FLOOR` inside `r <= TERRAIN_PAD_R0_M` and ramps smoothly to
-/// full relief at `TERRAIN_PAD_R1_M` (smoothstep). Wave 9 Phase 2b.1: r0 300,
-/// r1 560 with a `TERRAIN_RELIEF_BOOST` (0.9×) in the 250–700 m band ramping
-/// out by 1400–2400 m — the 350 m OSM radius stays gentle (max |h| 8.3 m)
-/// while the 500–900 m ridges rise to 15–20° skyline in views toward E/SE/SW.
-pub const TERRAIN_PAD_FLOOR: f64 = 0.01
-pub const TERRAIN_PAD_R0_M: f64 = 240.0
-pub const TERRAIN_PAD_R1_M: f64 = 460.0
-pub const TERRAIN_RELIEF_BOOST: f64 = 1.35
-/// Scalar roughness handed to gpu3d v0.12 (`MeshOpts.roughness`): v0.12 has
-/// scalar roughness only (no roughness texture), so one value per material is
-/// used; terrain chunk bakes measure 0.85–0.89 mean roughness.
-pub const TERRAIN_ROUGHNESS: f32 = 0.88
+/// Wave 10 Phase 5 (Decision 16): real DEM terrain. Terrarium zoom 14 tiles
+/// cover ±2500 m at ~7.1–7.4 m/post (12 tiles Chicago / 16 Golden); the
+/// decoded elevation grid is resampled by `terrain.heightfield_from_dem_grid`
+/// onto the 1024² ±2500 m grid in absolute metres. The settlement pad
+/// flattening and generic relief boost of Wave 9 are REMOVED — the near
+/// heightfield is the real terrain of the OSM location.
+pub const TERRAIN_DEM_ZOOM: u32 = 14
+pub const TERRAIN_DEM_HALF_EXTENT_M: f64 = 2500.0
+pub const TERRAIN_DEM_MAX_TILES: u64 = 16
+/// Scalar roughness fallback handed to gpu3d v0.13 (`MeshOpts.roughness`);
+/// the per-chunk ORM map (R AO / G roughness / B metal) multiplies it.
+pub const TERRAIN_ROUGHNESS: f32 = 1.0
+/// Wave 10 Phase 5 detail overlay: 512² 32 m world-UV luma multiply (slot 9,
+/// `detail_world_uv = true`, `detail_scale = 32`, `detail_strength 0.25`).
+pub const TERRAIN_DETAIL_SCALE: f32 = 32.0
+pub const TERRAIN_DETAIL_STRENGTH: f32 = 0.25
+/// Wave 10 Phase 5 aerial perspective on terrain chunks + far ring (gpu3d
+/// v0.13 `MeshOpts.aerial`): in-scatter toward the sky horizon colour; eye
+/// distance fog (`Fog`) stays. Density tuned so the far ring blends into the
+/// horizon instead of cutting out.
+pub const TERRAIN_AERIAL_DENSITY: f32 = 0.00055
 pub const TERRAIN_NORMAL_STRENGTH: f32 = 0.65
 pub const TERRAIN_SPECULAR: f32 = 0.04
 pub const TERRAIN_ENV_REFLECT: f32 = 0.03
@@ -94,20 +101,11 @@ pub fn terrain_material_params() -> terrain.MaterialParams {
     }
 }
 
-/// Wave 9 Phase 4b.1 app-side ring ladder: same five polar rings as
-/// `terrain.ring_specs_default()` with texture aspect matched to each ring's
-/// angular/radial texel density (no stretched hillside smear): ring2 1024×256
-/// (was 512 rows), ring3 2048×256 / 32 rows (was 1024×256 / 24), ring4
-/// 2048×256 / 36 rows / 512 segments (was 512×128 / 18 / 384). Tris 64,416 →
-/// 93,088; tile upload 23,592,960 → 27,262,976 B.
+/// Wave 10 Phase 5 app-side ring ladder: the `terrain` v0.3.0 defaults — five
+/// polar rings, mid 320×32 / 1024×256 and far 512×48 / 1024×256 (105,376 tris,
+/// 54,149 verts; upload albedo+normal+ORM 36.0 MiB + detail 1.0 MiB = 38.8 MB).
 pub fn app_terrain_ring_specs() -> Vec<terrain.RingSpec> {
-    let v = Vec.with_capacity<terrain.RingSpec>(5u64)
-    v.push(terrain.RingSpec { ring_id: 0u64, r0: 0.5, r1: 16.0, radial_exp: 2.0, segments: 160u64, rows: 12u64, skirt_m: 3.0, tex_w: 1024u64, tex_h: 1024u64 })
-    v.push(terrain.RingSpec { ring_id: 1u64, r0: 16.0, r1: 60.0, radial_exp: 1.4, segments: 192u64, rows: 18u64, skirt_m: 8.0, tex_w: 1024u64, tex_h: 1024u64 })
-    v.push(terrain.RingSpec { ring_id: 2u64, r0: 60.0, r1: 400.0, radial_exp: 1.5, segments: 176u64, rows: 56u64, skirt_m: 14.0, tex_w: 1024u64, tex_h: 256u64 })
-    v.push(terrain.RingSpec { ring_id: 3u64, r0: 400.0, r1: 900.0, radial_exp: 1.0, segments: 320u64, rows: 32u64, skirt_m: 22.0, tex_w: 2048u64, tex_h: 256u64 })
-    v.push(terrain.RingSpec { ring_id: 4u64, r0: 900.0, r1: 2500.0, radial_exp: 1.0, segments: 512u64, rows: 36u64, skirt_m: 36.0, tex_w: 2048u64, tex_h: 256u64 })
-    v
+    terrain.ring_specs_default()
 }
 
 /// Builds the app's five polar terrain chunk meshes from `app_terrain_ring_specs`.
@@ -175,13 +173,14 @@ pub fn terrain_tone_albedo(rgba: [u8], n_px: u64) -> Vec<u8> {
 pub fn app_terrain_bake(hf: terrain.Heightfield, ch: terrain.ChunkMesh) -> terrain.ChunkTex {
     let mp = terrain_material_params()
     let tex = terrain.bake_chunk_material(hf, ch, mp)
-    let terrain.ChunkTex { w: tw, h: th, albedo_rgba: alb, normal_rgba: nrm, roughness_rgba: rough, mean_roughness: mr } = tex
+    let terrain.ChunkTex { w: tw, h: th, albedo_rgba: alb, normal_rgba: nrm, roughness_rgba: rough, orm_rgba: orm, mean_roughness: mr } = tex
     terrain.ChunkTex {
         w: tw,
         h: th,
         albedo_rgba: terrain_tone_albedo(alb.view_of(), tw * th),
         normal_rgba: nrm,
         roughness_rgba: rough,
+        orm_rgba: orm,
         mean_roughness: mr
     }
 }
@@ -199,41 +198,61 @@ pub fn terrain_road_opts() -> terrain.RoadOpts {
     }
 }
 
-/// Builds the app terrain heightfield: `terrain.heightfield_new(HeightParams,
-/// 0, 0, ±2500 m, 1024²)` (fBm/ridged/terrace + 3 thermal erosion passes),
-/// then applies the radial settlement pad and shifts the origin to y = 0
-/// (`height_at(0, 0) = 0`, so world y = `GROUND_Y + height_at`). Deterministic:
-/// same bytes every run. Grid: 1024² f32 (4 MiB), ~85–110 ms release.
+/// Wave 10 Phase 5 (Decision 16): builds the app terrain heightfield from a
+/// real DEM grid (`terrain.heightfield_from_dem_grid`, absolute metres) and
+/// shifts it so the observer origin is 0 (`height_at(0, 0) = 0`, world y =
+/// `GROUND_Y + height_at`). No pad flattening / relief boost — the real
+/// terrain. ~60–90 ms release for 1024².
+pub fn app_terrain_heightfield_from_dem(grid: terrain.DemGrid) -> terrain.Heightfield {
+    let abs_hf = terrain.heightfield_from_dem_grid(grid)
+    terrain_heightfield_shifted(abs_hf)
+}
+
+/// Shifts an absolute-metre heightfield so its origin height is 0, keeping the
+/// real relief (the DEM-faithful world frame; `height_at(0, 0) = 0`).
+pub fn terrain_heightfield_shifted(abs_hf: terrain.Heightfield) -> terrain.Heightfield {
+    let h0 = terrain.height_at(abs_hf, 0.0, 0.0)
+    let n = abs_hf.grid_n
+    if abs_hf.heights.len() != n * n || n < 2u64 {
+        return clone_heightfield(abs_hf)
+    }
+    let heights = Vec.with_capacity<f32>(n * n)
+    let min_h = std.f64.INFINITY
+    let max_h = std.f64.NEG_INFINITY
+    let i = 0u64
+    while i < n * n {
+        let h = abs_hf.heights[i].to_f64() - h0
+        heights.push(h.to_f32())
+        if h < min_h { min_h = h }
+        if h > max_h { max_h = h }
+        i += 1u64
+    }
+    let mn = if min_h == std.f64.INFINITY { 0.0 } else { min_h }
+    let mx = if max_h == std.f64.NEG_INFINITY { 0.0 } else { max_h }
+    terrain.Heightfield {
+        params: abs_hf.params,
+        origin_x: abs_hf.origin_x,
+        origin_z: abs_hf.origin_z,
+        half_extent_m: abs_hf.half_extent_m,
+        grid_n: n,
+        cell_m: abs_hf.cell_m,
+        heights: heights,
+        min_h: mn,
+        max_h: mx
+    }
+}
+
+/// Procedural fallback heightfield (Decision 16: only used when no DEM is
+/// available, with the visible `procedural terrain (no DEM)` status line).
+/// Wave 10 Phase 5 REMOVED the Wave 9 settlement pad flattening and relief
+/// boost: plain `terrain.heightfield_new` shifted to origin 0 (deterministic;
+/// ~85–110 ms release).
 pub fn app_terrain_heightfield() -> terrain.Heightfield {
     let params = terrain_height_params()
     let n = TERRAIN_GRID_N
     let half = TERRAIN_HALF_EXTENT_M
     let raw = terrain.heightfield_new(params, 0.0, 0.0, half, n)
-    let h00 = terrain.height_at(raw, 0.0, 0.0)
-    let shifted = h00 * TERRAIN_PAD_FLOOR
-    let heights = Vec.with_capacity<f32>(n * n)
-    let iz = 0u64
-    while iz < n {
-        let z = -half + (iz.to_f64() / (n - 1u64).to_f64()) * 2.0 * half
-        let ix = 0u64
-        while ix < n {
-            let x = -half + (ix.to_f64() / (n - 1u64).to_f64()) * 2.0 * half
-            let r = std.f64.hypot(x, z)
-            let t = std.f64.smoothstep(TERRAIN_PAD_R0_M, TERRAIN_PAD_R1_M, r)
-            let pad = TERRAIN_PAD_FLOOR + (1.0 - TERRAIN_PAD_FLOOR) * t
-            let band = std.f64.smoothstep(250.0, 700.0, r) * (1.0 - std.f64.smoothstep(1400.0, 2400.0, r))
-            let s = pad * (1.0 + TERRAIN_RELIEF_BOOST * band)
-            let h = raw.heights[iz * n + ix].to_f64() * s - shifted
-            heights.push(h.to_f32())
-            ix += 1u64
-        }
-        iz += 1u64
-    }
-    let out: Option<terrain.Heightfield> = terrain.heightfield_from_dem(heights, 0.0, 0.0, half, n)
-    match out {
-        .Some(hf) => hf,
-        .None => raw
-    }
+    terrain_heightfield_shifted(raw)
 }
 
 /// Deep copy of a heightfield (4 MiB heights + params); lets the ground pass

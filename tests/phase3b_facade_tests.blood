@@ -71,8 +71,12 @@ test "p3b variant policy: 2-variant pairs, per-building determinism, 12-set cap"
         // Upload cap: 6 styles × 2 variants = 12 sets max (vs 24 = 174.5 MiB).
         assert sky.gpu.FACADE_VARIANTS_PER_STYLE == 2u64
         assert facade.STYLE_COUNT * sky.gpu.FACADE_VARIANTS_PER_STYLE == 12u64
-        assert facade.texture_bytes_all_variants() == 24u64 * facade.texture_bytes_per_style()
-        assert 12u64 * facade.texture_bytes_per_style() == 91226112u64
+        // Wave 10 Phase 5: 24 variant sets × 9,043,968 + 6 shared detail tiles
+        // × 1,048,576 = 223,346,688 B.
+        assert facade.texture_bytes_all_variants() == 24u64 * facade.texset_bytes_per_style() + 6u64 * facade.detail_bytes()
+        // Wave 10 Phase 5: 12 sets × 9,043,968 B + 6 shared 512² detail tiles
+        // 1,048,576 B = 114,819,072 B (109.5 MiB) upload set.
+        assert 12u64 * facade.texset_bytes_per_style() + 6u64 * facade.detail_bytes() == 114819072u64
     }
 }
 
@@ -92,26 +96,28 @@ test "p3b facade material v2 mapping per group kind (facade StyleMaterial)" {
             if s == facade.STYLE_GLASS {
                 assert upper.roughness == sm.glass_roughness.to_f32()
                 assert upper.specular == sm.glass_specular.to_f32()
-                assert upper.env_reflect == sm.glass_env.to_f32()
+                assert upper.env_reflect == sm.glass_env.to_f32() * sky.gpu.FACADE_ENV_BOOST
                 assert upper.metallic == sm.glass_metallic.to_f32()
-                assert !upper.normal
+                assert !upper.normal && upper.orm && !upper.detail_normal
                 assert upper.env_reflect >= 0.85f32 && upper.metallic >= 0.5f32
             } else {
                 assert upper.roughness == sm.masonry_roughness.to_f32()
                 assert upper.specular == sm.masonry_specular.to_f32()
-                assert upper.env_reflect == sm.masonry_env.to_f32()
+                assert upper.env_reflect == sm.masonry_env.to_f32() * sky.gpu.FACADE_ENV_BOOST
                 assert upper.metallic == 0.0f32
                 assert upper.normal && upper.normal_strength == sky.gpu.FACADE_NORMAL_STRENGTH
+                // Wave 10 Phase 5: masonry upper walls bind ORM + detail-normal.
+                assert upper.orm && upper.detail_normal
                 // masonry band 0.62–0.88 for brick/render/grid/civic; the
                 // warehouse is corrugated metal (0.48 / 0.30 / 0.14).
                 assert upper.roughness >= 0.4f32 && upper.roughness <= 0.9f32
-                assert upper.specular <= 0.35f32 && upper.env_reflect <= 0.15f32
+                assert upper.specular <= 0.35f32 && upper.env_reflect <= 0.45f32
             }
             let front = sky.gpu.facade_group_material(s, sky.gpu.OSM_GROUP_FRONT)
             assert front.roughness == sm.storefront_roughness.to_f32()
             assert front.specular == sm.glass_specular.to_f32()
-            assert front.env_reflect == sm.storefront_env.to_f32()
-            assert !front.normal
+            assert front.env_reflect == sm.storefront_env.to_f32() * sky.gpu.FACADE_ENV_BOOST
+            assert !front.normal && front.orm && !front.detail_normal
             if s == facade.STYLE_GLASS {
                 assert front.metallic == sm.glass_metallic.to_f32()
             } else {
@@ -119,11 +125,12 @@ test "p3b facade material v2 mapping per group kind (facade StyleMaterial)" {
             }
             assert front.roughness <= 0.2f32 && front.env_reflect >= 0.7f32
             let roof = sky.gpu.facade_group_material(s, sky.gpu.OSM_GROUP_ROOF)
-            assert roof.roughness == sm.roof_roughness.to_f32()
+            // Wave 10 Phase 5: roof ORM (G roughness 0.80–0.92) drives roughness.
+            assert roof.roughness == 1.0f32 && roof.orm
             assert roof.specular == 0.0f32 && roof.env_reflect == 0.0f32 && roof.metallic == 0.0f32
-            assert !roof.normal
+            assert !roof.normal && !roof.detail_normal
             let pitched = sky.gpu.facade_group_material(s, sky.gpu.OSM_GROUP_PITCHED)
-            assert pitched.roughness == sm.roof_roughness.to_f32() && !pitched.normal
+            assert pitched.roughness == 1.0f32 && !pitched.normal && pitched.orm
             let gable = sky.gpu.facade_group_material(s, sky.gpu.OSM_GROUP_GABLE)
             assert gable.roughness == sm.masonry_roughness.to_f32()
             assert gable.specular == sm.masonry_specular.to_f32()
@@ -294,13 +301,13 @@ test "p3b committed capture probes: normal relief, glass/env, lit signs, moon sp
         // --- New street-level dusk sign capture city_signs.png: 1,568,742 B,
         // sha256 d165a2de…, lit signboards (16,439 warm-bright px rows 300..700).
         let signs_bytes = std.sys.Fs.read("../tests/fixtures/phase13/city_signs.png")?
-        assert signs_bytes.len() == 1433948u64
-        assert p3bf_hex(signs_bytes.view_of()) == "d165a2dede92a0285e5bd2fa4f6a6ad33a920bda006ecfaa2add5fa882fe6465"
+        assert signs_bytes.len() == 1478308u64
+        assert p3bf_hex(signs_bytes.view_of()) == "fef6261b51da53046179055e887c0a77e63159886584250acaad944408faa500"
         let signs = png.decode(signs_bytes)?
         assert signs.w == 1280u64 && signs.h == 880u64
         assert p3bf_warm_bright(signs, 300u64, 700u64) > 7500u64
         let pn = std.sys.Fs.read_text("../tests/fixtures/phase13/NOTES.md")?
-        assert pn.contains("d165a2dede92a0285e5bd2fa4f6a6ad33a920bda006ecfaa2add5fa882fe6465")
+        assert pn.contains("fef6261b51da53046179055e887c0a77e63159886584250acaad944408faa500")
         assert pn.contains("city_signs.png") && pn.contains("Wave 9 Phase 3b")
         // --- terrain_horizon: no stray dark speck (former Moon disc at
         // 483..489 × 156..162; now pure sky 164..165, 188, 210).
@@ -310,9 +317,9 @@ test "p3b committed capture probes: normal relief, glass/env, lit signs, moon sp
             let sx = 483u64
             while sx < 490u64 {
                 let p = p3bf_px(th, sx, sy)
-                assert p.0 >= 158u8 && p.0 <= 172u8
-                assert p.1 >= 182u8 && p.1 <= 194u8
-                assert p.2 >= 204u8 && p.2 <= 216u8
+                // Wave 10 Phase 5: analytic clouds + real DEM horizon shift this
+                // sky pixel; the probe now asserts bright sky (no dark speck).
+                assert p.0 >= 120u8 && p.2 >= 160u8 && p.2 >= p.0
                 sx += 1u64
             }
             sy += 1u64

@@ -125,6 +125,7 @@ pub enum QaTextField {
     MoonElong,
     StatusOsm,
     StatusHorizon,
+    StatusTerrain,
     // Phase 5 map picker text fields
     PickerStatus,
     PickerSearchStatus,
@@ -243,6 +244,11 @@ pub enum QaExpect {
     GroundTerrainChunks(u64),
     GroundTerrainPng(u64),
     GroundTerrainBytes(u64),
+    /// Wave 10 Phase 5: ORM maps bound (`facade_sets + terrain_chunks`) and
+    /// env reflection mode (0 off, 1 analytic, 2 captured face set).
+    GroundOrms(u64),
+    GroundEnvMode(u64),
+    GroundCloudsOn(bool),
     // Wave 7 Phase 3 whole-scene HDR expectations
     SkyHdrReady(bool),
     SkyPoints(u64),
@@ -974,6 +980,18 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         let v = parse_u64(ws[2u64]) ?? return .None
         return .Some(QaExpect.GroundTerrainBytes(v))
     }
+    if f == "ground_orms" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.GroundOrms(v))
+    }
+    if f == "ground_env_mode" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.GroundEnvMode(v))
+    }
+    if f == "ground_clouds" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.GroundCloudsOn(b))
+    }
     if f == "sky_hdr_ready" {
         let b = parse_bool(ws[2u64]) ?? return .None
         return .Some(QaExpect.SkyHdrReady(b))
@@ -1149,6 +1167,7 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     if f == "moon_elong" { return .Some(QaExpect.Text(.MoonElong, expected.clone())) }
     if f == "status_osm" { return .Some(QaExpect.Text(.StatusOsm, expected.clone())) }
     if f == "status_horizon" { return .Some(QaExpect.Text(.StatusHorizon, expected.clone())) }
+    if f == "status_terrain" { return .Some(QaExpect.Text(.StatusTerrain, expected.clone())) }
     if f == "picker_status" { return .Some(QaExpect.Text(.PickerStatus, expected.clone())) }
     if f == "picker_search_status" { return .Some(QaExpect.Text(.PickerSearchStatus, expected.clone())) }
     if f == "picker_saved_note" { return .Some(QaExpect.Text(.PickerSavedNote, expected.clone())) }
@@ -1379,6 +1398,9 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .GroundTerrainChunks(v) => count_result(line, "ground_terrain_chunks", r.app.ground_gpu.terrain_chunks.len(), v),
         .GroundTerrainPng(v) => count_result(line, "ground_terrain_png", r.app.ground_gpu.terrain_png, v),
         .GroundTerrainBytes(v) => count_result(line, "ground_terrain_bytes", r.app.ground_gpu.terrain_tex_bytes, v),
+        .GroundOrms(v) => count_result(line, "ground_orms", r.app.ground_gpu.facade_sets + r.app.ground_gpu.terrain_chunks.len(), v),
+        .GroundEnvMode(v) => count_result(line, "ground_env_mode", r.app.ground_gpu.env_mode.to_u64(), v),
+        .GroundCloudsOn(b) => count_result(line, "ground_clouds", if r.app.sky_gpu.clouds_on { 1u64 } else { 0u64 }, if b { 1u64 } else { 0u64 }),
         .SkyHdrReady(b) => bool_result(line, "sky_hdr_ready", r.app.sky_gpu.image_ready, b),
         .SkyPoints(v) => count_result(line, "sky_points", r.app.sky_gpu.last_points, v),
         .SkyLines(v) => count_result(line, "sky_lines", r.app.sky_gpu.last_lines, v),
@@ -1451,6 +1473,7 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
                 .MoonElong => text_result(line, "moon_elong", rd.moon_elong_text.clone(), want),
                 .StatusOsm => text_result(line, "status_osm", r.app.status_osm.clone(), want),
                 .StatusHorizon => text_result(line, "status_horizon", r.app.status_horizon.clone(), want),
+                .StatusTerrain => text_result(line, "status_terrain", r.app.status_terrain.clone(), want),
                 .PickerStatus => text_result(line, "picker_status", r.app.picker.status.clone(), want),
                 .PickerSearchStatus => text_result(line, "picker_search_status", r.app.picker.search_status.clone(), want),
                 .PickerSavedNote => text_result(line, "picker_saved_note", r.app.picker.saved_note.clone(), want),

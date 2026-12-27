@@ -55,6 +55,55 @@ pub struct SkyGpu {
     /// Wave 7 Phase 4: SSAO on the HDR whole-scene pass (`SKY_AO=off` →
     /// `ao_enabled = false`, reproduces the Phase 3 path byte-for-byte).
     pub ao_enabled: bool
+    /// Wave 10 Phase 5: opt-in full-resolution contact shadows (`SKY_CONTACT=on`,
+    /// gpu3d v0.13 `Ao.full_res`: 0.5 m radius, 10 samples, 0.35 strength,
+    /// sun-term multiply, day only). Default OFF — cut from the shipping
+    /// default per the plan cut order: the +0.8–2.8 ms GPU day cost can push
+    /// the day wall over the 8 ms target on a shared machine; probe stays
+    /// wired for Phase 6/7 headroom.
+    pub contact_shadows: bool,
+    /// Wave 10 Phase 5: analytic cloud layer switch + wind time + coverage
+    /// / density (`SKY_CLOUDS=off`, `SKY_CLOUD_T`, `SKY_CLOUD_COVER`,
+    /// `SKY_CLOUD_DENSITY`). Defaults = spike look (clouds ON, cover 0.45).
+    pub clouds_on: bool,
+    pub cloud_time: f64,
+    pub cloud_coverage: f64,
+    pub cloud_density: f64,
+    /// Wave 10 Phase 5 dusk trim: cached packed sky-cloud + line meshes keyed
+    /// on everything except the camera (observer, JD, sun, coverage, layers,
+    /// clouds) — camera-only changes reuse the uploaded GPU handles (0 CPU
+    /// build / 0 re-upload). Cleared on context change / release.
+    pub c_valid: bool,
+    pub c_ctx_gen: u64,
+    pub c_lat: f64,
+    pub c_lon: f64,
+    pub c_jd: f64,
+    pub c_sun_alt: f64,
+    pub c_sun_az: f64,
+    pub c_render_sun: f64,
+    pub c_cov: f64,
+    pub c_total: bool,
+    pub c_daylight: bool,
+    pub c_layers_bits: u64,
+    pub c_fov: f64,
+    pub c_h: f64,
+    pub c_sky_cloud: Option<gpu3d.PointCloud>,
+    pub c_dust_cloud: Option<gpu3d.PointCloud>,
+    pub c_sun_cloud: Option<gpu3d.PointCloud>,
+    pub c_line_meshes: Vec<Option<gpu3d.Mesh>>,
+    pub c_line_band: Vec<u64>,
+    pub c_line_bucket: Vec<u64>,
+    pub c_points_n: u64,
+    pub c_stars: u64,
+    pub c_milky: u64,
+    pub c_bodies: u64,
+    pub c_sun_n: u64,
+    pub c_line_segs: u64,
+    pub c_line_tris: u64,
+    pub c_glare: f64,
+    pub c_moon_visible: bool,
+    pub c_moon: MoonInfo,
+    pub c_sun_info: SunInfo,
     /// Wave 8 Phase 3a.1 probe switch (`SKY_BLOOM=off` → `bloom_enabled =
     /// false`): disables the UnrealBloom pass in `PostSettings` so captures
     /// with/without bloom can be differenced to measure halo energy.
@@ -109,6 +158,10 @@ pub struct SkyGpu {
     pub r_horizon_rev: u64
     pub r_layers_bits: u64
     pub r_moon_dist: f64
+    pub r_clouds_on: bool
+    pub r_cloud_time: f64
+    pub r_cloud_coverage: f64
+    pub r_cloud_density: f64
 }
 
 /// Empty HDR runtime: no context, no targets, no GPU work.
@@ -129,9 +182,45 @@ pub fn sky_gpu_new() -> SkyGpu {
         moon_mesh: .None,
         ao_pass: .None,
         ao_enabled: true,
+        contact_shadows: false,
         ao_ran: false,
         ao_gpu_ms: 0.0,
         ao_prepass_gpu_ms: 0.0,
+        clouds_on: true,
+        cloud_time: 30.0,
+        cloud_coverage: 0.45,
+        cloud_density: 1.0,
+        c_valid: false,
+        c_ctx_gen: 0u64,
+        c_lat: 0.0,
+        c_lon: 0.0,
+        c_jd: 0.0,
+        c_sun_alt: 0.0,
+        c_sun_az: 0.0,
+        c_render_sun: 0.0,
+        c_cov: 0.0,
+        c_total: false,
+        c_daylight: true,
+        c_layers_bits: 0u64,
+        c_fov: 0.0,
+        c_h: 0.0,
+        c_sky_cloud: .None,
+        c_dust_cloud: .None,
+        c_sun_cloud: .None,
+        c_line_meshes: Vec.new<Option<gpu3d.Mesh>>(),
+        c_line_band: Vec.new<u64>(),
+        c_line_bucket: Vec.new<u64>(),
+        c_points_n: 0u64,
+        c_stars: 0u64,
+        c_milky: 0u64,
+        c_bodies: 0u64,
+        c_sun_n: 0u64,
+        c_line_segs: 0u64,
+        c_line_tris: 0u64,
+        c_glare: 0.0,
+        c_moon_visible: false,
+        c_moon: MoonInfo { visible: false, alt_deg: 0.0, az_deg: 0.0, radius_px: 0.0 },
+        c_sun_info: SunInfo { visible: false, alt_deg: 0.0, az_deg: 0.0, radius_px: 0.0 },
         bloom_enabled: true,
         tex_loaded: false,
         tex_ms: 0.0,
@@ -172,7 +261,11 @@ pub fn sky_gpu_new() -> SkyGpu {
         r_osm_rev: 0u64,
         r_horizon_rev: 0u64,
         r_layers_bits: 0u64,
-        r_moon_dist: 0.0
+        r_moon_dist: 0.0,
+        r_clouds_on: false,
+        r_cloud_time: 0.0,
+        r_cloud_coverage: 0.0,
+        r_cloud_density: 0.0
     }
 }
 
@@ -281,6 +374,13 @@ pub fn sky_hdr_release(
     g.ground_wall_ms = 0.0
     g.build_cpu_ms = 0.0
     g.scene_cpu_ms = 0.0
+    g.c_valid = false
+    g.c_sky_cloud = .None
+    g.c_dust_cloud = .None
+    g.c_sun_cloud = .None
+    g.c_line_meshes = Vec.new<Option<gpu3d.Mesh>>()
+    g.c_line_band = Vec.new<u64>()
+    g.c_line_bucket = Vec.new<u64>()
     g.r_valid = false
     changed
 }
@@ -352,6 +452,8 @@ pub fn sky_hdr_pump(
         && g.r_osm == osm_on && g.r_horizon == horizon_on
         && g.r_osm_rev == osm_rev && g.r_horizon_rev == horizon_rev
         && g.r_layers_bits == layers_bits && g.r_moon_dist == moon_dist_km
+        && g.r_clouds_on == g.clouds_on && g.r_cloud_time == g.cloud_time
+        && g.r_cloud_coverage == g.cloud_coverage && g.r_cloud_density == g.cloud_density
     if key_same {
         return false
     }
@@ -461,7 +563,7 @@ pub fn sky_hdr_pump(
     // Dome CustomShader (compile once per context).
     if g.dome is .None {
         let sh_opt: Option<gpu3d.CustomShader> = try {
-            .Some(ctx.custom_shader(DOME_MSL, 24u64)?)
+            .Some(ctx.custom_shader(DOME_MSL, 32u64)?)
         } catch { _ => .None }
         match sh_opt {
             .Some(sh) => g.dome = .Some(sh),
@@ -514,58 +616,151 @@ pub fn sky_hdr_pump(
         g.tex_loaded = true
     }
 
-    // ---- pure scene build (CPU)
+    // ---- Wave 10 Phase 5 dusk trim: cache the packed sky cloud + line
+    // meshes + uploads across camera-only changes. Build key = everything
+    // except the look direction (yaw/pitch) and viewport width: rerun on
+    // observer/JD/sun/coverage/layers/cloud changes or fov/height changes.
     let sc0 = std.perf.now_ns()
-    let cam = camera_for_view(view)
-    let dome_u = dome_uniforms(
+    let build_same = g.c_valid && g.c_ctx_gen == g.ctx_gen
+        && g.c_lat == lat_deg && g.c_lon == lon_deg && g.c_jd == jd
+        && g.c_sun_alt == sun_alt_deg && g.c_sun_az == sun_az_deg
+        && g.c_render_sun == render_sun_alt_deg && g.c_cov == coverage && g.c_total == eclipse_total
+        && g.c_daylight == daylight && g.c_layers_bits == layers_bits
+        && g.c_fov == view.fov_y_deg && g.c_h == view.height
+    if !build_same {
+        release_opt_cloud(g.c_sky_cloud, ctx)
+        release_opt_cloud(g.c_dust_cloud, ctx)
+        release_opt_cloud(g.c_sun_cloud, ctx)
+        g.c_sky_cloud = .None
+        g.c_dust_cloud = .None
+        g.c_sun_cloud = .None
+        for lm in g.c_line_meshes.view_of() {
+            release_opt_mesh(lm, ctx)
+        }
+        g.c_line_meshes = Vec.new<Option<gpu3d.Mesh>>()
+        g.c_line_band = Vec.new<u64>()
+        g.c_line_bucket = Vec.new<u64>()
+
+        let obs = geodesy.LatLon.new(lat_deg, lon_deg)
+        let sky_c = sky_cloud_new()
+        push_star_points_twilight(mut sky_c, stars, render_sun_alt_deg, sun_az_deg, coverage)
+        // Wave 8 Phase 3c: the whole Milky Way (band cloud, grain, dust rifts) is
+        // night/twilight only — gated by rendered Sun altitude so daylight has no
+        // band/dust/grain (the web day fade hides the band; the dust filaments
+        // used to stay and streaked the daylight sky).
+        let milky_gate = milky_visibility(render_sun_alt_deg)
+        if milky_gate > 0.0 {
+            push_milky_points_gated(mut sky_c, milky, obs, jd, milky_gate)
+        }
+        // Wave 8 Phase 3c Milky Way dust: gentle soft rifts along the band (gated).
+        let dust_c = milky_dust_points_gated(obs, jd, milky_gate)
+        let dust_n = dust_c.count
+        let body_b = build_body_points(bodies, planets_on, comets_on)
+        let star_n = stars.len()
+        let milky_n = milky.len()
+        let body_n = body_b.points.count
+        let sun_b = build_sun_points(body_b.sun, coverage, eclipse_total, body_b.moon.radius_px)
+        let sun_n = sun_b.cloud.count
+        merge_sky_cloud(mut sky_c, body_b.points)
+        let points_n = sky_c.count
+        let line_groups: Vec<LineGroup> = if lines_on {
+            build_line_ribbons_twilight(constellations, obs, jd, view, render_sun_alt_deg, sun_az_deg, coverage)
+        } else {
+            Vec.with_capacity<LineGroup>(0u64)
+        }
+        let mut_line_tris = 0u64
+        for lg in line_groups.view_of() {
+            mut_line_tris += lg.mesh.indices.len() / 3u64
+        }
+        let line_tris = mut_line_tris
+        let line_segs = line_tris / 2u64
+        let moon_visible = sky.gpu.moon_render_visible(body_b.moon.visible, body_b.moon.radius_px, render_sun_alt_deg, coverage)
+        let moon_info = body_b.moon
+        let sun_info = body_b.sun
+        let line_col = line_colour_hdr_linear(line_alpha)
+        let line_dim = line_hdr_dim(render_sun_alt_deg)
+        let _ = line_col
+        let _ = line_dim
+
+        // ---- uploads into cached handles
+        let up_ok = try {
+            if sky_c.count > 0u64 {
+                g.c_sky_cloud = .Some(ctx.point_cloud(
+                    sky_c.positions.view_of(), sky_c.colors.view_of(), sky_c.sizes.view_of(), sky_c.alphas.view_of()
+                )?)
+            }
+            if dust_n > 0u64 {
+                g.c_dust_cloud = .Some(ctx.point_cloud(
+                    dust_c.positions.view_of(), dust_c.colors.view_of(), dust_c.sizes.view_of(), dust_c.alphas.view_of()
+                )?)
+            }
+            if sun_b.cloud.count > 0u64 {
+                g.c_sun_cloud = .Some(ctx.point_cloud(
+                    sun_b.cloud.positions.view_of(), sun_b.cloud.colors.view_of(), sun_b.cloud.sizes.view_of(), sun_b.cloud.alphas.view_of()
+                )?)
+            }
+            for lg in line_groups.view_of() {
+                let lm = lg.mesh
+                if lm.indices.len() > 0u64 {
+                    g.c_line_meshes.push(.Some(ctx.mesh(
+                        lm.positions.view_of(), lm.normals.view_of(), lm.uvs.view_of(), lm.indices.view_of()
+                    )?))
+                } else {
+                    g.c_line_meshes.push(.None)
+                }
+                g.c_line_band.push(lg.band)
+                g.c_line_bucket.push(lg.bucket)
+            }
+            true
+        } catch { _ => false }
+        if !up_ok {
+            g.failed = true
+            g.image_ready = false
+            return false
+        }
+        g.c_points_n = points_n
+        g.c_stars = star_n
+        g.c_milky = milky_n
+        g.c_bodies = body_n
+        g.c_sun_n = sun_n
+        g.c_line_segs = line_segs
+        g.c_line_tris = line_tris
+        g.c_glare = sun_b.glare_peak
+        g.c_moon_visible = moon_visible
+        g.c_moon = moon_info
+        g.c_sun_info = sun_info
+        g.c_lat = lat_deg
+        g.c_lon = lon_deg
+        g.c_jd = jd
+        g.c_sun_alt = sun_alt_deg
+        g.c_sun_az = sun_az_deg
+        g.c_render_sun = render_sun_alt_deg
+        g.c_cov = coverage
+        g.c_total = eclipse_total
+        g.c_daylight = daylight
+        g.c_layers_bits = layers_bits
+        g.c_fov = view.fov_y_deg
+        g.c_h = view.height
+        g.c_ctx_gen = g.ctx_gen
+        g.c_valid = true
+    }
+    let dome_u = dome_uniforms_clouds(
         sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage,
-        view.yaw_deg, view.pitch_deg, view.fov_y_deg, tw, th
+        view.yaw_deg, view.pitch_deg, view.fov_y_deg, tw, th,
+        g.cloud_time, g.cloud_coverage, g.cloud_density, g.clouds_on
     )
-    let obs = geodesy.LatLon.new(lat_deg, lon_deg)
-    let sky_c = sky_cloud_new()
-    push_star_points_twilight(mut sky_c, stars, render_sun_alt_deg, sun_az_deg, coverage)
-    // Wave 8 Phase 3c: the whole Milky Way (band cloud, grain, dust rifts) is
-    // night/twilight only — gated by rendered Sun altitude so daylight has no
-    // band/dust/grain (the web day fade hides the band; the dust filaments
-    // used to stay and streaked the daylight sky).
-    let milky_gate = milky_visibility(render_sun_alt_deg)
-    if milky_gate > 0.0 {
-        push_milky_points_gated(mut sky_c, milky, obs, jd, milky_gate)
-    }
-    // Wave 8 Phase 3c Milky Way dust: gentle soft rifts along the band (gated).
-    let dust_c = milky_dust_points_gated(obs, jd, milky_gate)
-    let dust_n = dust_c.count
-    let body_b = build_body_points(bodies, planets_on, comets_on)
-    let star_n = stars.len()
-    let milky_n = milky.len()
-    let body_n = body_b.points.count
-    let sun_b = build_sun_points(body_b.sun, coverage, eclipse_total, body_b.moon.radius_px)
-    let sun_n = sun_b.cloud.count
-    merge_sky_cloud(mut sky_c, body_b.points)
-    let points_n = sky_c.count
-    let line_groups: Vec<LineGroup> = if lines_on {
-        build_line_ribbons_twilight(constellations, obs, jd, view, render_sun_alt_deg, sun_az_deg, coverage)
-    } else {
-        Vec.with_capacity<LineGroup>(0u64)
-    }
-    let mut_line_tris = 0u64
-    for lg in line_groups.view_of() {
-        mut_line_tris += lg.mesh.indices.len() / 3u64
-    }
-    let line_tris = mut_line_tris
-    let line_segs = line_tris / 2u64
-    let moon_visible = sky.gpu.moon_render_visible(body_b.moon.visible, body_b.moon.radius_px, render_sun_alt_deg, coverage)
-    let moon_info = body_b.moon
-    let sun_info = body_b.sun
     let line_col = line_colour_hdr_linear(line_alpha)
-    // Wave 8 Phase 3a.2: dusk/night attenuation + twilight fade (1.0 at day).
     let line_dim = line_hdr_dim(render_sun_alt_deg)
     let line_opts_col: [f32; 3] = [
         (line_col[0] * line_dim).to_f32(),
         (line_col[1] * line_dim).to_f32(),
         (line_col[2] * line_dim).to_f32()
     ]
+    let moon_visible = g.c_moon_visible
+    let moon_info = g.c_moon
     g.scene_cpu_ms = (std.perf.now_ns() - sc0).to_f64() / 1_000_000.0
+    let cam = camera_for_view(view)
+    let obs = geodesy.LatLon.new(lat_deg, lon_deg)
 
     // ---- ground prepare BEFORE opening the HDR frame (uploads + shadow pass)
     if !ground_prepare(
@@ -619,6 +814,15 @@ pub fn sky_hdr_pump(
             let ao_set = gpu3d.Ao.new()
             ao_set.radius_m = AO_RADIUS_M
             ao_set.strength = AO_STRENGTH
+            // Wave 10 Phase 5 (Decision 5): full-res contact shadows opt-in
+            // (`SKY_CONTACT=on`), day only (render Sun above 0.5°).
+            if g.contact_shadows && render_sun_alt_deg >= 0.5 {
+                ao_set.full_res = true
+                ao_set.radius_m = 0.5f32
+                ao_set.bias_m = 0.015f32
+                ao_set.samples = 10u64
+                ao_set.strength = 0.35f32
+            }
             pass.compute(hdr, cam, ao_set)?
             true
         } catch { _ => false }
@@ -640,45 +844,7 @@ pub fn sky_hdr_pump(
         }
     }
 
-    // ---- uploads
-    let mut_sky_cloud: Option<gpu3d.PointCloud> = .None
-    let mut_dust_cloud: Option<gpu3d.PointCloud> = .None
-    let mut_sun_cloud: Option<gpu3d.PointCloud> = .None
-    let mut_line_meshes = Vec.with_capacity<Option<gpu3d.Mesh>>(line_groups.len())
-    let up_ok = try {
-        if sky_c.count > 0u64 {
-            mut_sky_cloud = .Some(ctx.point_cloud(
-                sky_c.positions.view_of(), sky_c.colors.view_of(), sky_c.sizes.view_of(), sky_c.alphas.view_of()
-            )?)
-        }
-        if dust_n > 0u64 {
-            mut_dust_cloud = .Some(ctx.point_cloud(
-                dust_c.positions.view_of(), dust_c.colors.view_of(), dust_c.sizes.view_of(), dust_c.alphas.view_of()
-            )?)
-        }
-        if sun_b.cloud.count > 0u64 {
-            mut_sun_cloud = .Some(ctx.point_cloud(
-                sun_b.cloud.positions.view_of(), sun_b.cloud.colors.view_of(), sun_b.cloud.sizes.view_of(), sun_b.cloud.alphas.view_of()
-            )?)
-        }
-        for lg in line_groups.view_of() {
-            let lm = lg.mesh
-            if lm.indices.len() > 0u64 {
-                mut_line_meshes.push(.Some(ctx.mesh(
-                    lm.positions.view_of(), lm.normals.view_of(), lm.uvs.view_of(), lm.indices.view_of()
-                )?))
-            } else {
-                mut_line_meshes.push(.None)
-            }
-        }
-        true
-    } catch { _ => false }
-    if !up_ok {
-        g.failed = true
-        g.image_ready = false
-        return false
-    }
-
+    // ---- uploads (cached handles — built above only when the cache key changed)
     let light = ground_lighting(render_sun_alt_deg, coverage)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     let moon_tex_opt = g.moon_tex
@@ -689,12 +855,12 @@ pub fn sky_hdr_pump(
         // 1. Dome (fullscreen DOME_FRAG port)
         hdr.draw_custom_fullscreen(dome_sh, dome_u.view_of())?
         // 2. Additive sky points: stars, Milky Way, planets/comets
-        match mut_sky_cloud {
+        match g.c_sky_cloud {
             .Some(c) => hdr.draw_points(c, cam, gpu3d.PointOpts.default())?,
             .None => ()
         }
         // 2b. Milky Way dust-rift lanes (normal-blend dark points over the band)
-        match mut_dust_cloud {
+        match g.c_dust_cloud {
             .Some(c) => {
                 let po = gpu3d.PointOpts.default()
                 po.additive = false
@@ -705,15 +871,15 @@ pub fn sky_hdr_pump(
         // 3. Constellation line ribbons per altitude band (unlit emissive,
         //    straight alpha, altitude extinction fade by band).
         let li = 0u64
-        while li < mut_line_meshes.len() {
-            match mut_line_meshes[li] {
+        while li < g.c_line_meshes.len() {
+            match g.c_line_meshes[li] {
                 .Some(m) => {
                     let o = gpu3d.MeshOpts.default()
                     o.emissive = line_opts_col
                     o.ambient = [0.0, 0.0, 0.0]
                     o.sun_color = [0.0, 0.0, 0.0]
-                    o.alpha = (line_alpha * line_band_alpha(line_groups[li].band)
-                        * line_group_alpha_scale(line_groups[li].bucket)).to_f32()
+                    o.alpha = (line_alpha * line_band_alpha(g.c_line_band[li])
+                        * line_group_alpha_scale(g.c_line_bucket[li])).to_f32()
                     o.blend_alpha = true
                     o.depth_test = true
                     o.cull_back = false
@@ -726,7 +892,7 @@ pub fn sky_hdr_pump(
             li += 1u64
         }
         // 4. Sun additive glow + disc (+ corona when total)
-        match mut_sun_cloud {
+        match g.c_sun_cloud {
             .Some(c) => hdr.draw_points(c, cam, gpu3d.PointOpts.default())?,
             .None => ()
         }
@@ -792,13 +958,6 @@ pub fn sky_hdr_pump(
     } catch { _ => false }
     let w1 = std.perf.now_ns()
 
-    // Release per-frame handles.
-    release_opt_cloud(mut_sky_cloud, ctx)
-    release_opt_cloud(mut_dust_cloud, ctx)
-    release_opt_cloud(mut_sun_cloud, ctx)
-    for lm in mut_line_meshes.view_of() {
-        release_opt_mesh(lm, ctx)
-    }
     if !frame_ok {
         g.failed = true
         g.image_ready = false
@@ -830,14 +989,14 @@ pub fn sky_hdr_pump(
     }
     let w2 = std.perf.now_ns()
 
-    g.last_points = points_n
-    g.last_stars = star_n
-    g.last_milky = milky_n
-    g.last_bodies = body_n
-    g.last_sun = sun_n
-    g.last_lines = line_segs
-    g.last_line_tris = line_tris
-    g.last_glare = sun_b.glare_peak
+    g.last_points = g.c_points_n
+    g.last_stars = g.c_stars
+    g.last_milky = g.c_milky
+    g.last_bodies = g.c_bodies
+    g.last_sun = g.c_sun_n
+    g.last_lines = g.c_line_segs
+    g.last_line_tris = g.c_line_tris
+    g.last_glare = g.c_glare
     g.bloom = true
     g.moon_visible = moon_visible
     g.frame_wall_ms = (w2 - frame_t0).to_f64() / 1_000_000.0
@@ -869,6 +1028,10 @@ pub fn sky_hdr_pump(
     g.r_horizon_rev = horizon_rev
     g.r_layers_bits = layers_bits
     g.r_moon_dist = moon_dist_km
+    g.r_clouds_on = g.clouds_on
+    g.r_cloud_time = g.cloud_time
+    g.r_cloud_coverage = g.cloud_coverage
+    g.r_cloud_density = g.cloud_density
     g.image_ready = true
     g.failed = false
     true

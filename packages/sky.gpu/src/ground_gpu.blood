@@ -38,6 +38,10 @@ pub struct FacadeStyleGpu {
     pub roof_pitched: Option<gpu3d.Texture>
     pub gable: Option<gpu3d.Texture>
     pub wall_normal: Option<gpu3d.Texture>
+    /// Wave 10 Phase 5 (facade v0.5.0): linear ORM maps (R AO / G rough / B metal).
+    pub orm: Option<gpu3d.Texture>
+    pub storefront_orm: Option<gpu3d.Texture>
+    pub roof_orm: Option<gpu3d.Texture>
     pub bytes: u64
 }
 
@@ -62,6 +66,8 @@ pub struct TerrainChunkGpu {
     pub mesh: gpu3d.Mesh,
     pub albedo: gpu3d.Texture,
     pub normal: gpu3d.Texture,
+    /// Wave 10 Phase 5: linear ORM map (R AO / G roughness / B metal).
+    pub orm: gpu3d.Texture,
 }
 
 /// One uploaded flora draw group (Wave 8 Phase 3b): kind 0 = textured bark
@@ -154,6 +160,22 @@ pub struct GroundGpu {
     pub terrain_tris: u64
     pub terrain_build_ms: f64
     pub terrain_hf_ms: f64
+    /// Wave 10 Phase 5: 512² 32 m world-UV detail overlay (slot 9 luma
+    /// multiply) + per-chunk ORM upload counters.
+    pub terrain_detail: Option<gpu3d.Texture>,
+    pub terrain_orm_bytes: u64,
+    /// Wave 10 Phase 5 env reflection mode: 2 face-set capture (default),
+    /// 1 analytic `EnvSky`, 0 off. `env_faces` is the current captured set
+    /// (re-captured on a new 5° sun-altitude bucket or coverage change).
+    pub env_mode: u8,
+    pub env_faces: Option<gpu3d.EnvFaceSet>,
+    pub env_faces_bucket: i64,
+    pub env_faces_cov: f64,
+    pub env_faces_ms: f64,
+    pub env_faces_captures: u64,
+    /// Wave 10 Phase 5: per-style 512² 2.4 m detail-normal tiles (6 slots).
+    pub facade_details: Vec<Option<gpu3d.Texture>>,
+    pub facade_detail_png: u64,
     /// Road asphalt/markings texture (mipmapped Aniso8 sRGB repeat).
     pub road_tex: Option<gpu3d.Texture>
     pub road_tex_bytes: u64
@@ -359,6 +381,16 @@ pub fn ground_gpu_new() -> GroundGpu {
         terrain_tris: 0u64,
         terrain_build_ms: 0.0,
         terrain_hf_ms: 0.0,
+        terrain_detail: .None,
+        terrain_orm_bytes: 0u64,
+        env_mode: 2u8,
+        env_faces: .None,
+        env_faces_bucket: -1000000i64,
+        env_faces_cov: -1.0,
+        env_faces_ms: 0.0,
+        env_faces_captures: 0u64,
+        facade_details: none_textures(facade.STYLE_COUNT),
+        facade_detail_png: 0u64,
         road_tex: .None,
         road_tex_bytes: 0u64,
         ridge_far_mesh: .None,
@@ -817,6 +849,7 @@ priv fn ensure_terrain(
     let i = 0u64
     let mut_png = 0u64
     let mut_tex_bytes = 0u64
+    let mut_orm_bytes = 0u64
     let mut_tris = 0u64
     while i < n {
         let ch = chunks[i]
@@ -827,38 +860,70 @@ priv fn ensure_terrain(
         let mb = terrain_chunk_to_mesh(ch)
         let mut_alb = Vec.new<u8>()
         let mut_nrm = Vec.new<u8>()
+        let mut_orm = Vec.new<u8>()
         let mut_loaded = false
         if tiles_dir.len() > 0u64 {
             let a_opt = load_rgba_png(std.path.join(tiles_dir.clone(), terrain_tile_name(ring_id, "albedo".clone())), w, h)
             let n_opt = load_rgba_png(std.path.join(tiles_dir.clone(), terrain_tile_name(ring_id, "normal".clone())), w, h)
-            if a_opt is .Some(a) && n_opt is .Some(nm) {
+            let o_opt = load_rgba_png(std.path.join(tiles_dir.clone(), terrain_tile_name(ring_id, "orm".clone())), w, h)
+            if a_opt is .Some(a) && n_opt is .Some(nm) && o_opt is .Some(o) {
                 let a_v = match a_opt { .Some(v) => v, .None => Vec.new<u8>() }
                 let n_v = match n_opt { .Some(v) => v, .None => Vec.new<u8>() }
+                let o_v = match o_opt { .Some(v) => v, .None => Vec.new<u8>() }
                 mut_alb = a_v
                 mut_nrm = n_v
+                mut_orm = o_v
                 mut_loaded = true
-                mut_png += 2u64
+                mut_png += 3u64
             }
         }
         if !mut_loaded {
             let tex = app_terrain_bake(hf, ch)
             mut_alb = tex.albedo_rgba
             mut_nrm = tex.normal_rgba
+            mut_orm = tex.orm_rgba
         }
         let Some(alb_tex) = upload_rgba_mip(ctx, mut_alb.view_of(), w, h, true, false) else { return false }
         let Some(nrm_tex) = upload_rgba_mip(ctx, mut_nrm.view_of(), w, h, false, false) else { return false }
+        let Some(orm_tex) = upload_rgba_mip(ctx, mut_orm.view_of(), w, h, false, false) else { return false }
         let Some(mesh) = upload_mesh(ctx, mb) else { return false }
-        mut_tex_bytes += w * h * 4u64 * 2u64
+        mut_orm_bytes += w * h * 4u64
+        mut_tex_bytes += w * h * 4u64 * 3u64
         mut_tris += ch.tris
         g.terrain_chunks.push(TerrainChunkGpu {
             ring_id: ring_id,
             tris: ch.tris,
             mesh: mesh,
             albedo: alb_tex,
-            normal: nrm_tex
+            normal: nrm_tex,
+            orm: orm_tex
         })
         i += 1u64
     }
+    // Wave 10 Phase 5: 512² 32 m world-UV detail overlay (slot 9 luma
+    // multiply) from `detail_overlay.png` (seed 42) or the runtime generator.
+    let det_opt: Option<Vec<u8>> =    if tiles_dir.len() > 0u64 {
+        load_rgba_png(std.path.join(tiles_dir.clone(), "detail_overlay.png".clone()), 512u64, 512u64)
+    } else {
+        .None
+    }
+    let det_rgba = match det_opt {
+        .Some(v) => { mut_png += 1u64; v }
+        .None => {
+            let dt = terrain.detail_overlay_texture(42u64)
+            let out = Vec.with_capacity<u8>(dt.rgba.len())
+            let k = 0u64
+            while k < dt.rgba.len() {
+                out.push(dt.rgba[k])
+                k += 1u64
+            }
+            out
+        }
+    }
+    let Some(detail_tex) = upload_rgba_mip(ctx, det_rgba.view_of(), 512u64, 512u64, false, true) else { return false }
+    g.terrain_detail = .Some(detail_tex)
+    g.terrain_orm_bytes = mut_orm_bytes
+    mut_tex_bytes += 512u64 * 512u64 * 4u64
     let rt = build_road_texture()
     let Some(road_t) = upload_tex_mip(ctx, rt, true, true) else { return false }
     g.road_tex = .Some(road_t)
@@ -1225,6 +1290,9 @@ priv fn ensure_facade_styles(
             release_tex(st.roof_pitched, ctx)
             release_tex(st.gable, ctx)
             release_tex(st.wall_normal, ctx)
+            release_tex(st.orm, ctx)
+            release_tex(st.storefront_orm, ctx)
+            release_tex(st.roof_orm, ctx)
         }
     }
     g.facade_styles = keep
@@ -1255,6 +1323,46 @@ priv fn ensure_facade_styles(
             }
         }
     }
+    // Wave 10 Phase 5: one shared 512² 2.4 m detail-normal tile per used style
+    // (facade v0.5.0 `detail_normal_texture`; loaded from the baked set's
+    // `<style>_v<variant>_detail_normal.png` or generated at runtime).
+    let si_d = 0u64
+    while si_d < facade.STYLE_COUNT {
+        let used = false
+        let first_variant = 0u64
+        for st in g.facade_styles.view_of() {
+            if st.style == si_d {
+                used = true
+                first_variant = st.variant
+            }
+        }
+        if used && g.facade_details[si_d] is .None {
+            let det_opt: Option<Vec<u8>> = if tiles_dir.len() > 0u64 {
+                let name = facade.style_name(si_d)
+                load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_v${first_variant}_detail_normal.png".clone()), 512u64, 512u64)
+            } else {
+                .None
+            }
+            let det_rgba = match det_opt {
+                .Some(v) => { g.facade_detail_png += 1u64; v }
+                .None => {
+                    let dt = facade.detail_normal_texture(si_d)
+                    let out = Vec.with_capacity<u8>(dt.rgba.len())
+                    let k = 0u64
+                    while k < dt.rgba.len() {
+                        out.push(dt.rgba[k])
+                        k += 1u64
+                    }
+                    out
+                }
+            }
+            match upload_rgba_mip(ctx, det_rgba.view_of(), 512u64, 512u64, false, true) {
+                .Some(t) => g.facade_details[si_d] = .Some(t),
+                .None => return false
+            }
+        }
+        si_d += 1u64
+    }
     let mut_sets = 0u64
     let mut_bytes = 0u64
     for st in g.facade_styles.view_of() {
@@ -1264,15 +1372,12 @@ priv fn ensure_facade_styles(
     // Distinct styles: count unique style ids (a style with 2 uploaded
     // variants contributes 1).
     let mut_distinct = 0u64
-    let si = 0u64
-    while si < facade.STYLE_COUNT {
-        let used = false
-        for st in g.facade_styles.view_of() {
-            if st.style == si { used = true }
-        }
-        if used { mut_distinct += 1u64 }
-        si += 1u64
+    for dd in g.facade_details.view_of() {
+        if dd is .Some(_) { mut_distinct += 1u64 }
     }
+    // Shared per-style detail tile counts toward the upload set (task: 12
+    // sets × 9,043,968 + 6 × 1,048,576 = 114,819,072 B = 109.5 MiB).
+    mut_bytes += mut_distinct * facade.detail_bytes()
     g.styles_used = mut_distinct
     g.facade_sets = mut_sets
     g.facade_tex_bytes = mut_bytes
@@ -1786,7 +1891,7 @@ priv fn upload_facade_style(
     tiles_dir: str,
     mut png_tiles: u64
 ) -> Option<FacadeStyleGpu> needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
-    let bytes = facade.texture_bytes_per_style()
+    let bytes = facade.texset_bytes_per_style()
     if tiles_dir.len() > 0u64 {
         let name = facade.style_name(info.style)
         let pre = "${name}_v${info.variant}_".clone()
@@ -1800,6 +1905,9 @@ priv fn upload_facade_style(
         let .Some(rp_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof_pitched.png".clone()), 256u64, 256u64) else { return .None }
         let .Some(gb_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}gable.png".clone()), 512u64, 256u64) else { return .None }
         let .Some(wn_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}wall_normal.png".clone()), 512u64, 512u64) else { return .None }
+        let .Some(orm_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}orm.png".clone()), 512u64, 512u64) else { return .None }
+        let .Some(sorm_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}storefront_orm.png".clone()), 256u64, 128u64) else { return .None }
+        let .Some(rom_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof_orm.png".clone()), 256u64, 256u64) else { return .None }
         let .Some(wall) = upload_rgba_mip(ctx, wall_rgba.view_of(), 1024u64, 1024u64, true, true) else { return .None }
         let .Some(wall_lights) = upload_rgba_mip(ctx, wl_rgba.view_of(), 512u64, 512u64, true, true) else { return .None }
         let .Some(storefront) = upload_rgba_mip(ctx, sf_rgba.view_of(), 256u64, 128u64, true, true) else { return .None }
@@ -1808,7 +1916,10 @@ priv fn upload_facade_style(
         let .Some(roof_pitched) = upload_rgba_mip(ctx, rp_rgba.view_of(), 256u64, 256u64, true, true) else { return .None }
         let .Some(gable) = upload_rgba_mip(ctx, gb_rgba.view_of(), 512u64, 256u64, true, true) else { return .None }
         let .Some(wall_normal) = upload_rgba_mip(ctx, wn_rgba.view_of(), 512u64, 512u64, false, true) else { return .None }
-        png_tiles += 8u64
+        let .Some(orm) = upload_rgba_mip(ctx, orm_rgba.view_of(), 512u64, 512u64, false, true) else { return .None }
+        let .Some(storefront_orm) = upload_rgba_mip(ctx, sorm_rgba.view_of(), 256u64, 128u64, false, true) else { return .None }
+        let .Some(roof_orm) = upload_rgba_mip(ctx, rom_rgba.view_of(), 256u64, 256u64, false, true) else { return .None }
+        png_tiles += 11u64
         return .Some(FacadeStyleGpu {
             style: info.style,
             variant: info.variant,
@@ -1821,6 +1932,9 @@ priv fn upload_facade_style(
             roof_pitched: .Some(roof_pitched),
             gable: .Some(gable),
             wall_normal: .Some(wall_normal),
+            orm: .Some(orm),
+            storefront_orm: .Some(storefront_orm),
+            roof_orm: .Some(roof_orm),
             bytes: bytes
         })
     }
@@ -1837,6 +1951,9 @@ priv fn upload_facade_style(
     let .Some(roof_pitched) = upload_rgba_mip(ctx, ts.roof_pitched.rgba.view_of(), ts.roof_pitched.w, ts.roof_pitched.h, true, true) else { return .None }
     let .Some(gable) = upload_rgba_mip(ctx, ts.gable.rgba.view_of(), ts.gable.w, ts.gable.h, true, true) else { return .None }
     let .Some(wall_normal) = upload_rgba_mip(ctx, ts.wall_normal.rgba.view_of(), ts.wall_normal.w, ts.wall_normal.h, false, true) else { return .None }
+    let .Some(orm) = upload_rgba_mip(ctx, ts.orm.rgba.view_of(), ts.orm.w, ts.orm.h, false, true) else { return .None }
+    let .Some(storefront_orm) = upload_rgba_mip(ctx, ts.storefront_orm.rgba.view_of(), ts.storefront_orm.w, ts.storefront_orm.h, false, true) else { return .None }
+    let .Some(roof_orm) = upload_rgba_mip(ctx, ts.roof_orm.rgba.view_of(), ts.roof_orm.w, ts.roof_orm.h, false, true) else { return .None }
     .Some(FacadeStyleGpu {
         style: info.style,
         variant: info.variant,
@@ -1849,6 +1966,9 @@ priv fn upload_facade_style(
         roof_pitched: .Some(roof_pitched),
         gable: .Some(gable),
         wall_normal: .Some(wall_normal),
+        orm: .Some(orm),
+        storefront_orm: .Some(storefront_orm),
+        roof_orm: .Some(roof_orm),
         bytes: bytes
     })
 }
@@ -2218,6 +2338,15 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.terrain_tex_bytes = 0u64
     g.terrain_tris = 0u64
     g.terrain_build_ms = 0.0
+    g.terrain_detail = .None
+    g.terrain_orm_bytes = 0u64
+    g.env_faces = .None
+    g.env_faces_bucket = -1000000i64
+    g.env_faces_cov = -1.0
+    g.env_faces_ms = 0.0
+    g.env_faces_captures = 0u64
+    g.facade_details = none_textures(facade.STYLE_COUNT)
+    g.facade_detail_png = 0u64
     g.ground_mesh = .None
     g.ridge_far_mesh = .None
     g.ridge_near_mesh = .None
@@ -2335,6 +2464,18 @@ pub const EXTRA_ENV: f32 = 0.03f32
 /// - `OSM_GROUP_GABLE`: masonry scalars (no normal map: the 512×256 gable
 ///   tile is the plain wall-base crop in metre UVs, not the wall tile grid).
 /// - `OSM_GROUP_EXTRA`: matte defaults (`EXTRA_ROUGHNESS`/`SPECULAR`/`ENV`).
+/// Wave 10 Phase 5: env_reflect boost on the captured face-set env
+/// (facade v0.5.0 recipe: 2.6–3.2× since dark glass albedo gives low metal F0;
+/// glass towers `orm_reflection_probe` expected 0.52–0.56, masonry 0.38–0.40).
+pub const FACADE_ENV_BOOST: f32 = 2.8f32
+/// Wave 10 Phase 5 detail-normal tile (facade v0.5.0 512² 2.4 m brick detail
+/// tile, gpu3d v0.13.1 `detail_normal` mode): the merged per-style upper wall
+/// group's UV unit is one 1024² wall tile = 4 bays × 4 floors ≈ 12 m, so
+/// `detail_scale = 12 / 2.4 = 5.0` (KI-53 recipe `wall_height_m/2.4` with a
+/// representative 12 m tile wall height).
+pub const FACADE_DETAIL_SCALE: f32 = 5.0f32
+pub const FACADE_DETAIL_STRENGTH: f32 = 0.75f32
+
 @derive(Copy, Eq)
 pub struct FacadeMatParams {
     pub roughness: f32
@@ -2343,6 +2484,10 @@ pub struct FacadeMatParams {
     pub metallic: f32
     pub normal: bool
     pub normal_strength: f32
+    /// Wave 10 Phase 5: bind the matching ORM map (upper/storefront/roof).
+    pub orm: bool
+    /// Wave 10 Phase 5: bind the style's detail-normal tile (upper walls).
+    pub detail_normal: bool
 }
 
 pub fn facade_group_material(style: u64, kind: u64) -> FacadeMatParams {
@@ -2350,44 +2495,44 @@ pub fn facade_group_material(style: u64, kind: u64) -> FacadeMatParams {
     if kind == OSM_GROUP_EXTRA {
         FacadeMatParams {
             roughness: EXTRA_ROUGHNESS, specular: EXTRA_SPECULAR, env_reflect: EXTRA_ENV,
-            metallic: 0.0f32, normal: false, normal_strength: 0.0f32
+            metallic: 0.0f32, normal: false, normal_strength: 0.0f32, orm: false, detail_normal: false
         }
     } else if kind == OSM_GROUP_UPPER {
         if style == facade.STYLE_GLASS {
             FacadeMatParams {
                 roughness: sm.glass_roughness.to_f32(), specular: sm.glass_specular.to_f32(),
-                env_reflect: sm.glass_env.to_f32(), metallic: sm.glass_metallic.to_f32(),
-                normal: false, normal_strength: 0.0f32
+                env_reflect: sm.glass_env.to_f32() * FACADE_ENV_BOOST, metallic: sm.glass_metallic.to_f32(),
+                normal: false, normal_strength: 0.0f32, orm: true, detail_normal: false
             }
         } else {
             FacadeMatParams {
                 roughness: sm.masonry_roughness.to_f32(), specular: sm.masonry_specular.to_f32(),
-                env_reflect: sm.masonry_env.to_f32(), metallic: 0.0f32,
-                normal: true, normal_strength: FACADE_NORMAL_STRENGTH
+                env_reflect: sm.masonry_env.to_f32() * FACADE_ENV_BOOST, metallic: 0.0f32,
+                normal: true, normal_strength: FACADE_NORMAL_STRENGTH, orm: true, detail_normal: true
             }
         }
     } else if kind == OSM_GROUP_FRONT {
         FacadeMatParams {
             roughness: sm.storefront_roughness.to_f32(), specular: sm.glass_specular.to_f32(),
-            env_reflect: sm.storefront_env.to_f32(),
+            env_reflect: sm.storefront_env.to_f32() * FACADE_ENV_BOOST,
             metallic: if style == facade.STYLE_GLASS { sm.glass_metallic.to_f32() } else { 0.0f32 },
-            normal: false, normal_strength: 0.0f32
+            normal: false, normal_strength: 0.0f32, orm: true, detail_normal: false
         }
     } else if kind == OSM_GROUP_ROOF || kind == OSM_GROUP_PITCHED {
         FacadeMatParams {
-            roughness: sm.roof_roughness.to_f32(), specular: 0.0f32, env_reflect: 0.0f32,
-            metallic: 0.0f32, normal: false, normal_strength: 0.0f32
+            roughness: 1.0f32, specular: 0.0f32, env_reflect: 0.0f32,
+            metallic: 0.0f32, normal: false, normal_strength: 0.0f32, orm: true, detail_normal: false
         }
     } else if kind == OSM_GROUP_GABLE {
         FacadeMatParams {
             roughness: sm.masonry_roughness.to_f32(), specular: sm.masonry_specular.to_f32(),
             env_reflect: sm.masonry_env.to_f32(), metallic: 0.0f32,
-            normal: false, normal_strength: 0.0f32
+            normal: false, normal_strength: 0.0f32, orm: false, detail_normal: false
         }
     } else {
         FacadeMatParams {
             roughness: 1.0f32, specular: 0.0f32, env_reflect: 0.0f32,
-            metallic: 0.0f32, normal: false, normal_strength: 0.0f32
+            metallic: 0.0f32, normal: false, normal_strength: 0.0f32, orm: false, detail_normal: false
         }
     }
 }
@@ -2418,6 +2563,7 @@ priv fn draw_facade_groups(
     cam: gpu3d.Camera,
     groups: [FacadeGroupGpu],
     styles: [FacadeStyleGpu],
+    details: [Option<gpu3d.Texture>],
     light: GroundLight,
     hemi: gpu3d.Hemi,
     fog: gpu3d.Fog,
@@ -2533,6 +2679,30 @@ priv fn draw_facade_groups(
                             .None => ()
                         }
                     }
+                    // Wave 10 Phase 5 ORM maps (facade v0.5.0) + detail-normal
+                    // tile on masonry upper walls (gpu3d v0.13.1).
+                    if mp.orm {
+                        if grp.kind == OSM_GROUP_FRONT {
+                            match st.storefront_orm { .Some(t) => o.orm_texture = .Some(t), .None => () }
+                        } else if grp.kind == OSM_GROUP_ROOF || grp.kind == OSM_GROUP_PITCHED {
+                            match st.roof_orm { .Some(t) => o.orm_texture = .Some(t), .None => () }
+                        } else {
+                            match st.orm { .Some(t) => o.orm_texture = .Some(t), .None => () }
+                        }
+                    }
+                    if mp.detail_normal && normal_on {
+                        if grp.style < details.len() {
+                            match details[grp.style] {
+                                .Some(t) => {
+                                    o.detail_texture = .Some(t)
+                                    o.detail_normal = true
+                                    o.detail_scale = FACADE_DETAIL_SCALE
+                                    o.detail_strength = FACADE_DETAIL_STRENGTH
+                                }
+                                .None => ()
+                            }
+                        }
+                    }
                     rt.draw_mesh(grp.mesh, cam, o)?
                     tris += grp.tris
                 }
@@ -2564,6 +2734,12 @@ pub fn terrain_haze_colour(render_sun_alt_deg: f64, coverage: f64) -> [f32; 3] {
     let g = 0.56 + (0.92 - 0.56) * tw
     let b = 0.68 + (1.00 - 0.68) * tw
     [(lum * r).to_f32(), (lum * g).to_f32(), (lum * b).to_f32()]
+}
+
+/// Terrain distance-haze colour as f32 for gpu3d `Aerial` in-scatter.
+pub fn sky_horizon_f32(render_sun_alt_deg: f64, coverage: f64) -> [f32; 3] {
+    let c = sky_horizon_linear(render_sun_alt_deg, coverage)
+    [c[0].to_f32(), c[1].to_f32(), c[2].to_f32()]
 }
 
 /// Terrain post-light distance haze: near the ground the 480..1900 m haze
@@ -2997,6 +3173,8 @@ priv fn draw_terrain(
     rt: gpu3d.RenderTarget,
     cam: gpu3d.Camera,
     chunks: [TerrainChunkGpu],
+    detail: Option<gpu3d.Texture>,
+    aerial: gpu3d.Aerial,
     light: GroundLight,
     hemi: gpu3d.Hemi,
     fog_t: gpu3d.Fog,
@@ -3030,9 +3208,22 @@ priv fn draw_terrain(
         o.albedo = .Some(ch.albedo)
         o.normal_texture = .Some(ch.normal)
         o.normal_strength = TERRAIN_NORMAL_STRENGTH
+        // Wave 10 Phase 5: per-chunk ORM map (R AO / G roughness / B metal),
+        // roughness scalar 1.0 so the ORM G channel drives roughness directly.
+        o.orm_texture = .Some(ch.orm)
         o.roughness = TERRAIN_ROUGHNESS
         o.specular = TERRAIN_SPECULAR
         o.env_reflect = TERRAIN_ENV_REFLECT
+        match detail {
+            .Some(t) => {
+                o.detail_texture = .Some(t)
+                o.detail_world_uv = true
+                o.detail_scale = TERRAIN_DETAIL_SCALE
+                o.detail_strength = TERRAIN_DETAIL_STRENGTH
+            }
+            .None => ()
+        }
+        o.aerial = .Some(aerial)
         o.tint = [mut_tr, mut_tg, mut_tb]
         o.sun_dir = sun_dir
         o.sun_color = light.sun_color
@@ -3095,20 +3286,80 @@ priv fn draw_roads(
     }
 }
 
-/// Sets the context-wide analytic sky environment (`gpu3d` v0.12
-/// `GpuContext.set_env`) from the app dome palette for material v2
-/// reflections. Fails silently (keeps previous env) if the context rejects it.
+/// Sun-altitude bucket size (degrees) for the env face-set refresh (Decision
+/// 2: ≥ 5° step) + face resolution (128², 3×2 sharp/rough atlases 196,608 B).
+pub const ENV_BUCKET_DEG: f64 = 5.0
+pub const ENV_FACE_PX: u64 = 128u64
+
+pub fn env_bucket(render_sun_alt_deg: f64) -> i64 {
+    let b = std.f64.floor(render_sun_alt_deg / ENV_BUCKET_DEG)
+    if b < -100000.0 { -100000i64 } else if b > 100000.0 { 100000i64 } else { b.to_i64() }
+}
+
+/// Sets the context-wide sky environment for material reflections (Wave 10
+/// Phase 5). `env_mode`: 0 off (clear), 1 analytic `EnvSky` (Wave 9 path),
+/// 2 captured 2D face set (`gpu3d.capture_env_faces`, sharp + rough 3×2
+/// atlases; re-captured on a new 5° sun-altitude bucket or coverage change,
+/// analytic fallback on capture failure). `SKY_ENV=off|analytic|faces`.
 priv fn apply_env(
+    mut g: GroundGpu,
     ctx: gpu3d.GpuContext,
     render_sun_alt_deg: f64,
     coverage: f64,
     sun_dir: geom.Vec3
 ) -> () needs { gpu3d.GpuMetal } {
-    let env = env_sky_for(render_sun_alt_deg, coverage, sun_dir)
-    let _ = try {
-        ctx.set_env(env.zenith, env.horizon, env.ground, env.sun_dir)?
-        true
-    } catch { _ => false }
+    if g.env_mode == 0u8 {
+        let _ = try { ctx.clear_env_faces()?; true } catch { _ => false }
+        let _ = try { ctx.clear_env()?; true } catch { _ => false }
+        return
+    }
+    if g.env_mode == 1u8 {
+        let env = env_sky_for(render_sun_alt_deg, coverage, sun_dir)
+        let _ = try {
+            ctx.set_env(env.zenith, env.horizon, env.ground, env.sun_dir)?
+            true
+        } catch { _ => false }
+        return
+    }
+    let cov = clamp(coverage, 0.0, 1.0)
+    let bucket = env_bucket(render_sun_alt_deg)
+    let need = g.env_faces is .None || g.env_faces_bucket != bucket || g.env_faces_cov != cov
+    if need {
+        let env = env_sky_for(render_sun_alt_deg, cov, sun_dir)
+        let cap: Option<(gpu3d.EnvFaceSet, f64)> = try {
+            .Some(gpu3d.capture_env_faces(ctx, env.zenith, env.horizon, env.ground, env.sun_dir, ENV_FACE_PX)?)
+        } catch { _ => .None }
+        match cap {
+            .Some(pair) => {
+                match g.env_faces {
+                    .Some(old) => {
+                        release_tex(.Some(old.sharp), ctx)
+                        release_tex(.Some(old.rough), ctx)
+                    }
+                    .None => ()
+                }
+                let (set, ms) = pair
+                g.env_faces = .Some(set)
+                g.env_faces_bucket = bucket
+                g.env_faces_cov = cov
+                g.env_faces_ms = ms
+                g.env_faces_captures += 1u64
+                let _ = try { ctx.set_env_faces(set)?; true } catch { _ => false }
+            }
+            .None => {
+                // Fallback: analytic EnvSky (bucket not ready / capture failed).
+                let _ = try {
+                    ctx.set_env(env.zenith, env.horizon, env.ground, env.sun_dir)?
+                    true
+                } catch { _ => false }
+            }
+        }
+    } else {
+        match g.env_faces {
+            .Some(set) => { let _ = try { ctx.set_env_faces(set)?; true } catch { _ => false } }
+            .None => ()
+        }
+    }
 }
 
 pub fn ground_pump(
@@ -3239,8 +3490,10 @@ pub fn ground_pump(
     let cam = camera_for_view(view)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     if g.env_on {
-        apply_env(ctx, render_sun_alt_deg, coverage, sun_dir)
+        apply_env(mut g, ctx, render_sun_alt_deg, coverage, sun_dir)
     } else {
+        g.env_mode = 0u8
+        let _ = try { ctx.clear_env_faces()?; true } catch { _ => false }
         let _ = try { ctx.clear_env()?; true } catch { _ => false }
     }
     // Web parity: aerial fade (20..420 m, uHaze = hz*0.95 linear) only on OSM
@@ -3289,7 +3542,11 @@ pub fn ground_pump(
         rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
         // 1. Wave 9 Phase 2b: terrain chunks (five polar rings, material v2).
         if terrain {
-            let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), light, hemi, terrain_fog, sun_dir, shadows_on, false)?
+            let aerial_t = gpu3d.Aerial.new(
+                sky_horizon_f32(render_sun_alt_deg, coverage), 1.0f32,
+                TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), 0.35f32
+            )
+            let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), g.terrain_detail, aerial_t, light, hemi, terrain_fog, sun_dir, shadows_on, false)?
             tris += t_tris
             // opaque flora bark + far silhouettes (legacy4) or instanced v5.1
             // canonical bark + ground cover, then the 6 stand-in buildings.
@@ -3302,7 +3559,7 @@ pub fn ground_pump(
                 mut_acc
             }
             tris += mut_ft_fl
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on)?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on)?
             tris += ft_st
         }
         // 2. OSM roads (draped) + building aprons + buildings (facade albedo,
@@ -3315,13 +3572,13 @@ pub fn ground_pump(
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64, g.normal_on)?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64, g.normal_on)?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64, g.normal_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64, g.normal_on)?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on)?
                     tris += ft
                 }
             }
@@ -3453,8 +3710,10 @@ pub fn ground_prepare(
     let b1 = std.perf.now_ns()
     g.build_ms = (b1 - b0).to_f64() / 1_000_000.0
     if g.env_on {
-        apply_env(ctx, render_sun_alt_deg, coverage, sun_dir_world(sun_alt_deg, sun_az_deg))
+        apply_env(mut g, ctx, render_sun_alt_deg, coverage, sun_dir_world(sun_alt_deg, sun_az_deg))
     } else {
+        g.env_mode = 0u8
+        let _ = try { ctx.clear_env_faces()?; true } catch { _ => false }
         let _ = try { ctx.clear_env()?; true } catch { _ => false }
     }
     let shadows_on = shadow_active(sun_alt_deg, daylight) && !g.shadows_off
@@ -3771,9 +4030,13 @@ pub fn ground_draw_prepared(
     let _ = horizon_on
     let w0 = std.perf.now_ns()
     let tris = 0u64
+    let aerial_h = gpu3d.Aerial.new(
+        sky_horizon_f32(render_sun_alt_deg, coverage), 1.0f32,
+        TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), 0.35f32
+    )
     let draw_res: Option<u64> = try {
         if terrain {
-            let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), light, hemi, terrain_fog, sun_dir, shadows_on, ao)?
+            let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), g.terrain_detail, aerial_h, light, hemi, terrain_fog, sun_dir, shadows_on, ao)?
             tris += t_tris
             // opaque flora bark + far silhouettes (legacy4) or instanced v5.1
             // canonical bark + ground cover, then the 6 stand-in buildings.
@@ -3786,7 +4049,7 @@ pub fn ground_draw_prepared(
                 mut_acc
             }
             tris += mut_ft_fl
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on)?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on)?
             tris += ft_st
         }
         if osm_on {
@@ -3797,13 +4060,13 @@ pub fn ground_draw_prepared(
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on)?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on)?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on)?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on)?
                     tris += ft
                 }
             }

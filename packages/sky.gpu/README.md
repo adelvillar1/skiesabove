@@ -1137,3 +1137,46 @@ tris 442,798), `phase11/gen_reference.py` (sun 1.95 → `reference.json`
   slot 82 kept; struct literals must name every field (pin bumps surface at
   `blood check`); translucent cards are shadow-gated (no self-light); no
   TAA/SSAA (A2C rides 4× MSAA).
+
+## Wave 10 Phase 5 — gpu3d v0.13.1 / facade v0.5.0 / terrain v0.3.0 (2026-12-27)
+
+- **Pins**: `plasma/gpu3d` v0.13.1 (`93c7f1c`), `plasma/facade` v0.5.0
+  (`e11121f`), `plasma/terrain` v0.3.0 (`28cf827`); flora stays v0.5.1.
+- **Facade v0.5.0**: 12 sets × 12 components = 144 baked PNGs (`tools/facade_bake`);
+  linear ORM maps (`orm`, `storefront_orm`, `roof_orm` + per-style 512² 2.4 m
+  `detail_normal` tile) uploaded Aniso8/sRGB-off: 12×9,043,968 + 6×1,048,576 =
+  **114,819,072 B (109.5 MiB)** base. Upper masonry binds ORM + `detail_normal`
+  (`detail_scale` 5.0 ≈ 12 m tile / 2.4 m, strength 0.75), glass ORM, storefront
+  ORM, roof ORM; `FACADE_ENV_BOOST = 2.8` on env_reflect (brick 0.47×, glass
+  ~1.30). Deeper facade v0.5.0 lights flow through (brick lights peak 246; QA
+  clip ≤ 2 px).
+- **Env face-set (Decision 2)**: `apply_env` mode 2 (default) captures a 6-face
+  128² sharp+rough atlas via `gpu3d.capture_env_faces` per 5° sun-altitude
+  bucket + coverage (`env_bucket`, `ENV_FACE_PX`), re-captures on change, falls
+  back to analytic `EnvSky` on `SKY_ENV=analytic` or capture failure;
+  `env_faces_captures/ms/bucket` counters.
+- **Analytic clouds (Decision 6)**: `DOME_MSL` 24 → 32 floats
+  (`dome_uniforms_clouds`): `U[5].y` cloudsOn, `U[6]` (time, coverage, density,
+  scale); day gate `smoothstep(0.05, 0.30, sunAltRad)` → byte-identical at
+  dusk/night. `Layers.clouds` default ON; `SKY_CLOUDS=off|on`,
+  `SKY_CLOUD_T/COVER/DENSITY`.
+- **Dusk trim (0e)**: sky cloud/line build + uploaded handles cached in `SkyGpu`
+  keyed on everything except look direction (`c_*`, camera-only moves reuse);
+  Milky Way ×155/×320 halo sprites skipped below gate 0.6.
+- **Terrain v0.3.0**: ring ladder mid 320×32 / far 512×48 = **105,376 tris**;
+  per-chunk ORM (12,582,912 B) + 512² 32 m detail overlay (world UV, strength
+  0.25) + aerial perspective (`Aerial`, `TERRAIN_AERIAL_DENSITY` 0.00055,
+  horizon linear, height scale 900 m); upload 38,797,312 B / 16 PNGs; ORM
+  recipe roughness 1.0, spec 0.04, env 0.03.
+- **DEM (Decision 16)**: `sky.data.load_dem_grid_from_dir/load_dem_grid` →
+  `terrain.DemGrid` → `app_terrain_heightfield_from_dem` (shifted to origin 0);
+  pad flattening / relief boost removed; `terrain_building_base` pad_fit plinth
+  skirt (`SLOT_PLINTH`, fill > 0.35 m). Golden CO fixture 16 tiles / Chicago 12.
+- **Shadows**: `ShadowConfig.pcf = .Wide`; `SHADOW_HALF_EXTENT_M = 180`.
+  `Ao.full_res` contact shadows wired opt-in `SKY_CONTACT=on` (0.5 m / 10
+  samples / 0.35, day only) — default cut per plan cut order.
+- **Status**: `status_terrain` shows `procedural terrain (no DEM)` only on
+  procedural fallback (`SKY_TERRAIN_DEM=off`).
+- Tests: `tests/phase10p5_tests.blood` (DEM vs fixture grid, Golden pad_fit,
+  ORM/detail/cloud/env config, env face-set + upload flags, clouds day gate
+  byte-identical dusk/night); suite 226/226 release.

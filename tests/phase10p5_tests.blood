@@ -1,0 +1,225 @@
+// Wave 10 Phase 5 tests: gpu3d v0.13.1 / facade v0.5.0 / terrain v0.3.0
+// integration — real DEM heightfield (Decision 16, Chicago + Golden fixtures,
+// pad_fit plinths), ORM/detail-normal wiring, analytic cloud dome uniforms
+// with day gate (dusk/night byte-identical), env face-set capture mode,
+// real Chicago horizon fixture, status-line fallback, sky-cache invariants.
+
+priv fn p10_5_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn p10_5_hex(b: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+test "p10p5 DEM heightfield: app heightfield matches fixture DemGrid samples (Chicago) and Golden hilly fixture" {
+    provide { std.sys.Host } {
+        let center = geodesy.LatLon.new(41.8781, -87.6298)
+        let .Some(d) = sky.data.load_dem_grid_from_dir(center, "../tests/fixtures/dem/chicago".clone(), 14u32, 2500.0, 1024u64) else { assert false; return }
+        assert d.tiles_used == 12u64
+        let hf = sky.gpu.app_terrain_heightfield_from_dem(d.grid)
+        let abs = terrain.heightfield_from_dem_grid(d.grid)
+        let h0 = terrain.height_at(hf, 0.0, 0.0)
+        assert p10_5_close(h0, 0.0, 1e-6)
+        let g0 = terrain.height_at(abs, 0.0, 0.0)
+        // App-level heightfield at sample points equals the fixture DemGrid
+        // sample (absolute) relative to the origin.
+        let pts: [[f64; 2]; 6] = [[120.0, -80.0], [-400.0, 250.0], [600.0, 500.0], [-900.0, -1200.0], [1500.0, 300.0], [-1800.0, 1750.0]]
+        let max_err = 0.0
+        for p in pts {
+            let h = terrain.height_at(hf, p[0u64], p[1u64]) - h0
+            let g = terrain.height_at(abs, p[0u64], p[1u64]) - g0
+            let e = std.f64.abs(h - g)
+            if e > max_err { max_err = e }
+        }
+        assert max_err < 0.001
+        assert hf.max_h - hf.min_h > 8.0 && hf.max_h - hf.min_h < 20.0
+        // Chicago lakefront building: gentle slope → min-corner seat, no skirt.
+        let (cb, cf) = sky.gpu.terrain_building_base(hf, 65.0, -30.0, 12.0, 10.0)
+        assert cf == 0.0 && p10_5_close(cb, sky.gpu.terrain_base_y(hf, 65.0, -30.0, 12.0, 10.0), 1e-9)
+        // Golden CO hilly fixture: pad_fit fill plinth when the 20×15 block sits
+        // on a real slope (> 0.35 m fill), base = pad_h (max footprint height).
+        let gcenter = geodesy.LatLon.new(39.7555, -105.2211)
+        let .Some(gd) = sky.data.load_dem_grid_from_dir(gcenter, "../tests/fixtures/dem/golden".clone(), 14u32, 2500.0, 1024u64) else { assert false; return }
+        assert gd.tiles_used == 16u64 && gd.base_elev_m > 1600.0
+        let ghf = sky.gpu.app_terrain_heightfield_from_dem(gd.grid)
+        assert ghf.max_h - ghf.min_h > 300.0
+        // Scan for a sloped footprint (the fixture has many).
+        let mut_found = false
+        let mut_fill_max = 0.0
+        let gx: f64 = -200.0
+        while gx <= 200.0 {
+            let gz: f64 = -200.0
+            while gz <= 200.0 {
+                let fit = terrain.pad_fit(ghf, gx, gz, 10.0, 7.5, 0.0, 0.45)
+                if fit.ok {
+                    if fit.fill_m > 0.35 { mut_found = true }
+                    if fit.fill_m > mut_fill_max { mut_fill_max = fit.fill_m }
+                }
+                gz += 20.0
+            }
+            gx += 20.0
+        }
+        assert mut_found
+        // Pick a known sloped spot and assert pad_h/min-corner contract.
+        let fit2 = terrain.pad_fit(ghf, 60.0, -80.0, 10.0, 7.5, 0.0, 0.45)
+        if fit2.ok && fit2.fill_m > 0.35 {
+            let (b2, f2) = sky.gpu.terrain_building_base(ghf, 60.0, -80.0, 20.0, 15.0)
+            assert p10_5_close(f2, fit2.fill_m, 1e-9) && p10_5_close(b2, fit2.pad_h, 1e-9)
+            assert sky.gpu.TERRAIN_PAD_FILL_THRESHOLD_M == 0.35
+        }
+    }
+}
+
+test "p10p5 real Chicago horizon fixture: max angle ~0.1° at 45°, observer 181 m" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let td = std.r#test.TempDir.with_prefix("p105hz")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let center = geodesy.LatLon.new(41.8781, -87.6298)
+        let opts = sky.data.TerrainOptions.default()
+        let seed = sky.data.seed_fixture_cache(td.path().clone(), "../tests/fixtures/phase3", center, sky.data.OSM_RADIUS_M, opts)
+        assert seed.tiles_seeded == 9u64
+        let out = sky.data.load_terrain(center, td.path().clone(), sky.data.terrarium_source(), opts, false)
+        match out {
+            .Ready { max_angle_deg, max_azimuth_deg, observer_elev_m, .. } => {
+                assert max_angle_deg > 0.05 && max_angle_deg < 0.35
+                assert max_azimuth_deg > 40.0 && max_azimuth_deg < 50.0
+                assert observer_elev_m > 180.0 && observer_elev_m < 183.0
+            }
+            .Unavailable { .. } => assert false
+        }
+    }
+}
+
+test "p10p5 config: ORM/detail-normal recipe constants, cloud dome uniforms, env buckets, clouds layer default, status line" {
+    // Facade v0.5.0 recipe: env_reflect boost 2.8×, detail-normal on brick
+    // upper walls (scale 5.0 = 12 m tile / 2.4 m detail tile, strength 0.75).
+    assert sky.gpu.FACADE_ENV_BOOST == 2.8f32
+    assert sky.gpu.FACADE_DETAIL_SCALE == 5.0f32 && sky.gpu.FACADE_DETAIL_STRENGTH == 0.75f32
+    let ub = sky.gpu.facade_group_material(facade.STYLE_BRICK, sky.gpu.OSM_GROUP_UPPER)
+    assert ub.orm && ub.detail_normal && ub.normal && ub.normal_strength > 0.0f32
+    let ug = sky.gpu.facade_group_material(facade.STYLE_GLASS, sky.gpu.OSM_GROUP_UPPER)
+    assert ug.orm && !ug.detail_normal && !ug.normal
+    let fr = sky.gpu.facade_group_material(facade.STYLE_RENDER, sky.gpu.OSM_GROUP_FRONT)
+    assert fr.orm && !fr.detail_normal
+    let rf = sky.gpu.facade_group_material(facade.STYLE_GRID, sky.gpu.OSM_GROUP_ROOF)
+    assert rf.orm && rf.roughness == 1.0f32
+    // Terrain v0.3 recipe constants.
+    assert sky.gpu.TERRAIN_DETAIL_SCALE == 32.0f32 && sky.gpu.TERRAIN_DETAIL_STRENGTH == 0.25f32
+    assert sky.gpu.TERRAIN_ROUGHNESS == 1.0f32 && sky.gpu.TERRAIN_AERIAL_DENSITY > 0.0f32
+    assert sky.gpu.SHADOW_HALF_EXTENT_M == 180.0
+    // Analytic clouds: 24-float legacy block identical when clouds off; 32
+    // floats with cloud params when on (U[5].y guard, U[6] time/cover/dens/scale).
+    let legacy = sky.gpu.dome_uniforms(30.0, 120.0, 30.0, 0.2, 0.0, 10.0, 60.0, 1280u64, 880u64)
+    let off = sky.gpu.dome_uniforms_clouds(30.0, 120.0, 30.0, 0.2, 0.0, 10.0, 60.0, 1280u64, 880u64, 30.0, 0.45, 1.0, false)
+    assert off.len() == 32u64 && legacy.len() == 24u64
+    let same = 0u64
+    let li = 0u64
+    while li < 24u64 {
+        if off[li] == legacy[li] { same += 1u64 }
+        li += 1u64
+    }
+    assert same == 24u64
+    let on = sky.gpu.dome_uniforms_clouds(30.0, 120.0, 30.0, 0.2, 0.0, 10.0, 60.0, 1280u64, 880u64, 30.0, 0.45, 1.0, true)
+    assert on[21u64] == 1.0f32 && on[24u64] == 30.0f32 && on[25u64] == 0.45f32 && on[26u64] == 1.0f32 && on[27u64] == 1.0f32
+    // Env face-set bucketting: 5° sun-altitude buckets.
+    assert sky.gpu.ENV_BUCKET_DEG == 5.0 && sky.gpu.ENV_FACE_PX == 128u64
+    assert sky.gpu.env_bucket(71.49) == 14i64 && sky.gpu.env_bucket(69.0) == 13i64
+    assert sky.gpu.env_bucket(-4.0) == -1i64 && sky.gpu.env_bucket(4.99) == 0i64
+    // Layers.clouds default ON + status line fallback copy.
+    let lay = sky.model.Layers.default()
+    assert lay.clouds && lay.is_on(.Clouds) && lay.with(.Clouds, false).is_on(.Clouds) == false
+    assert sky.app.TERRAIN_STATUS_PROCEDURAL == "procedural terrain (no DEM)"
+}
+
+test "p10p5 GPU: env face-set capture active, ORM/detail/clouds upload flags, clouds day gate byte-identical at dusk/night" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let sh = ui.Window.open(320.0, 220.0, "p105 gpu", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        let mut_sh = sh
+        let mut_app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets.clone(), 320.0, 220.0)
+        mut_app.gpu_dir = "../data/gpu".clone()
+        mut_app.ground_gpu.facade_tiles_dir = "../data/assets/facade_tiles".clone()
+        mut_app.ground_gpu.terrain_tiles_dir = "../data/assets/terrain_tiles".clone()
+        mut_app.ground_gpu.env_mode = 2u8
+        mut_app.sky_gpu.clouds_on = true
+        assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+        // Env face-set (Decision 2): captured sharp+rough atlases bound, bucket tracked.
+        assert mut_app.ground_gpu.env_mode == 2u8 && mut_app.ground_gpu.env_faces is .Some(_)
+        assert mut_app.ground_gpu.env_faces_captures == 1u64 && mut_app.ground_gpu.env_faces_ms >= 0.0
+        assert mut_app.ground_gpu.env_faces_bucket == 14i64
+        match mut_app.sky_gpu.ctx {
+            .Some(c) => assert c.env_faces_enabled(),
+            .None => assert false
+        }
+        // Facade v0.5.0 upload flags: linear ORM/detail (Aniso8 mips), 105 PNG
+        // decodes (9 sets × 11 + 6 style detail tiles), detail per used style.
+        let fs0 = mut_app.ground_gpu.facade_styles[0u64]
+        match fs0.orm {
+            .Some(t) => assert !t.srgb && t.mip_mode is gpu3d.MipMode.Aniso8 && t.mip_levels == 10u64,
+            .None => assert false
+        }
+        match fs0.storefront_orm {
+            .Some(t) => assert !t.srgb && t.mip_mode is gpu3d.MipMode.Aniso8,
+            .None => assert false
+        }
+        match fs0.roof_orm {
+            .Some(t) => assert !t.srgb && t.mip_mode is gpu3d.MipMode.Aniso8 && t.mip_levels == 9u64,
+            .None => assert false
+        }
+        // 4 stand-in sets across 3 distinct styles → 44 set PNGs + 3 shared
+        // detail tiles; bytes = 4 × 9,043,968 + 3 × 1,048,576 = 39,321,600.
+        assert mut_app.ground_gpu.facade_tiles_png == 44u64 && mut_app.ground_gpu.facade_detail_png == 3u64
+        assert mut_app.ground_gpu.facade_tex_bytes == 39321600u64
+        let mut_det = 0u64
+        for d in mut_app.ground_gpu.facade_details.view_of() {
+            if d is .Some(_) { mut_det += 1u64 }
+        }
+        assert mut_det == 3u64
+        // Terrain v0.3: per-chunk ORM (linear Aniso8), detail overlay (512²
+        // linear Aniso8 wrap), 16 PNG decodes, 38.8 MB upload bytes.
+        let tc0 = mut_app.ground_gpu.terrain_chunks[0u64]
+        assert !tc0.orm.srgb && tc0.orm.mip_mode is gpu3d.MipMode.Aniso8 && tc0.orm.mip_levels == 11u64
+        match mut_app.ground_gpu.terrain_detail {
+            .Some(t) => assert !t.srgb && t.mip_mode is gpu3d.MipMode.Aniso8 && t.mip_levels == 10u64,
+            .None => assert false
+        }
+        assert mut_app.ground_gpu.terrain_png == 16u64 && mut_app.ground_gpu.terrain_tex_bytes == 38797312u64
+        assert mut_app.ground_gpu.terrain_orm_bytes == 12582912u64
+        assert mut_app.ground_gpu.terrain_tris == 105376u64
+        // Restore the default tile dirs before the JD sweeps (fresh app).
+        let day_clouds = match mut_app.sky_gpu.out {
+            .Some(rt) => p10_5_hex((rt.readback_rgba8()?).rgba.view_of()),
+            .None => { assert false; "".clone() }
+        }
+        // Clouds off changes the daytime sky (visible canopy).
+        mut_app.state = sky.model.reduce(mut_app.state, sky.model.Action.ToggleLayer(.Clouds))
+        assert !mut_app.state.layers.clouds
+        assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+        let day_clear = match mut_app.sky_gpu.out {
+            .Some(rt) => p10_5_hex((rt.readback_rgba8()?).rgba.view_of()),
+            .None => { assert false; "".clone() }
+        }
+        assert day_clouds != day_clear
+        // Dusk / night: day gate = 0 → clouds on/off byte-identical.
+        let jds: [f64; 2] = [2461213.576388889, 2461395.75]
+        for jd in jds {
+            mut_app.state = sky.model.State.default(jd)
+            assert mut_app.state.layers.clouds
+            assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+            let a = match mut_app.sky_gpu.out {
+                .Some(rt) => p10_5_hex((rt.readback_rgba8()?).rgba.view_of()),
+                .None => { assert false; "".clone() }
+            }
+            mut_app.state = sky.model.reduce(mut_app.state, sky.model.Action.ToggleLayer(.Clouds))
+            assert !mut_app.state.layers.clouds
+            assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+            let b = match mut_app.sky_gpu.out {
+                .Some(rt) => p10_5_hex((rt.readback_rgba8()?).rgba.view_of()),
+                .None => { assert false; "".clone() }
+            }
+            assert a == b
+        }
+        let _ = sky.gpu.sky_hdr_release(mut mut_app.sky_gpu, mut mut_app.ground_gpu, mut mut_sh)
+    }
+}
