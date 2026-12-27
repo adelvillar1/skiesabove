@@ -5,31 +5,42 @@ and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
 Way and Solar System view cards, the Wave 5c on-sky constellation ART
 overlay, or the Wave 6b enhanced ground pass.
 
-Status: **v0.10.0** (Wave 8 Phase 3a facade integration; Wave 9 Phase 3b adopts
-`facade` v0.4.1 — per-building variants within a 2-variant-per-style upload
-cap, material v2 per group with linear wall normal maps + glass env, 96 baked
-tiles, `ground_facade_sets`, Moon sub-resolution daytime gate; v0.9.0 Views Stage B
-animation + showcase migration; v0.8.0
-Wave 7 Phase 5 HDR look polish + Phase 4 SSAO wiring + Phase 3.1 look
-alignment: window emissive gain 3.0, 8,000-point 3-sprite Milky Way with
-broadest ×48 halo + contrast compression, brightest-star HDR glint (`mag ≤ 2.5`,
-×3.5), squared eclipse glow dim + Moon dim + eclipse sky suppression;
-`ground_prepass` depth pre-pass → `AoPass.compute` → `MeshOpts.ao` on the HDR
-ground pass with `SKY_AO=off` Phase 3 byte parity; v0.7.0 Wave 7 Phase 3
-whole-scene HDR: dome `CustomShader`, additive HDR sky/Sun point clouds, Moon
-sphere, line ribbons, shared `Rgba16f` 4× MSAA `depth_readable` target +
-`PostChain` web defaults, slot-3 present; v0.6.1 Wave 6b.4 raw-linear ground
-texture; v0.6.0 Wave 6b.3 literal web physical lighting rig), Blood 0.0.19,
-macOS arm64. Depends on Plasma `geom` v0.2.0, `gpu3d` **v0.10.0**
-(`allow_ffi: true`; `PointOpts.model`/`CylSpin`, `TargetOpts`, `PostChain`,
-`CustomShader`, `PointCloud`, SSAO `Ao`/`AoPass`/`draw_mesh_depth`/`set_ao`,
-`MeshOpts.alpha_test`/`alpha_cutoff`/`double_sided` available for Phase 3b
-vegetation), **`facade` v0.4.1** (pure dep on geom + png: `styles`, `TexSet` incl.
-`wall_normal`, `facade_texture_set_wear`, `style_material` (`StyleMaterial`),
-`pick_variant_for_building`/`style_spec_variant`/`wall_fit_style_variant`,
-`storefront_sign_panel`/`sign_bay_probe`/`sign_light_mask_probe`,
-`hanging_sign`/`hanging_sign_code`, `extra_tint`,
-`CityMesh`/`city_mesh_new`/`add_building`, `building_spec`),
+Status: **v0.11.0** (Wave 9 realism leap complete: Wave 9 Phase 5 closeout
+star/line altitude gate + upper-window texel clamp; Phase 4b flora v0.5.1
+instanced growth-model trees, ground cover, aprons; Phase 3b `facade` v0.4.1
+per-building variant pairs within a 2-variant-per-style cap, material v2 per
+group with linear wall normal maps + glass env, 96 baked tiles,
+`ground_facade_sets`, Moon sub-resolution daytime gate; Phase 2b `terrain`
+v0.2.0 five-ring heightfield chunks, draped roads, material v2 adoption on
+gpu3d v0.12.0 (mipmaps/Aniso8, A2C, normal/roughness/specular/env/
+translucency, instancing); v0.9.0 Views Stage B animation + showcase
+migration; v0.8.0 Wave 7 Phase 5 HDR look polish + Phase 4 SSAO wiring +
+Phase 3.1 look alignment: window emissive gain 3.0, 8,000-point 3-sprite
+Milky Way with broadest ×48 halo + contrast compression, brightest-star HDR
+glint (`mag ≤ 2.5`, ×3.5), squared eclipse glow dim + Moon dim + eclipse sky
+suppression; `ground_prepass` depth pre-pass → `AoPass.compute` →
+`MeshOpts.ao` on the HDR ground pass with `SKY_AO=off` Phase 3 byte parity;
+v0.7.0 Wave 7 Phase 3 whole-scene HDR: dome `CustomShader`, additive HDR
+sky/Sun point clouds, Moon sphere, line ribbons, shared `Rgba16f` 4× MSAA
+`depth_readable` target + `PostChain` web defaults, slot-3 present; v0.6.1
+Wave 6b.4 raw-linear ground texture; v0.6.0 Wave 6b.3 literal web physical
+lighting rig), Blood 0.0.19, macOS arm64. Depends on Plasma `geom` v0.2.0,
+`gpu3d` **v0.12.0** (`allow_ffi: true`; `PointOpts.model`/`CylSpin`,
+`TargetOpts`, `PostChain`, `CustomShader`, `PointCloud`, SSAO
+`Ao`/`AoPass`/`draw_mesh_depth`/`set_ao`, mipmaps/Aniso/A2C
+(`TextureOpts.mip`/`texture_mip`, `MeshOpts.alpha_to_coverage`), material v2
+(`normal_texture`/`normal_strength`/`roughness`/`specular`/`metallic`/
+`env_reflect`/`translucency`, `EnvSky`/`set_env`), instancing
+(`InstanceBatch`, `draw_mesh_instanced`)), **`terrain` v0.2.0**
+(`Heightfield`/`height_at`/`slope_at`/`normal_at`, five-ring polar chunks,
+`drape_road`, `PlacementRules`), **`facade` v0.4.1** (pure dep on geom + png:
+`styles`, `TexSet` incl. `wall_normal`, `facade_texture_set_wear`,
+`style_material` (`StyleMaterial`), `pick_variant_for_building`/
+`style_spec_variant`/`wall_fit_style_variant`, `storefront_sign_panel`/
+`sign_bay_probe`/`sign_light_mask_probe`, `hanging_sign`/`hanging_sign_code`,
+`extra_tint`, `CityMesh`/`city_mesh_new`/`add_building`, `building_spec`),
+**`flora` v0.5.1** (growth-model trees, `TreeInstances`/record exports,
+9 atlases + 6 bark albedo/normal sets, `grass_tuft_mesh`/`rock_mesh`),
 **`showcase` v0.1.0** (`allow_ffi: true`; `PlaqueScene`, `Pose`, `Clock`,
 `SpinParams`, `project_labels`/`spin_labels`), `osmgeo`, `dem`, `imaging`
 (`allow_ffi: true`, ImageIO decode) and `sky.scene` (path dep `../sky.scene`,
@@ -1023,3 +1034,106 @@ tris 442,798), `phase11/gen_reference.py` (sun 1.95 → `reference.json`
   `TERRAIN_NORMAL_STRENGTH 0.65`, `detail_m 0.40`; ring2–4 tints; haze
   `lum*(0.50,0.56,0.68)` day → `(0.88,0.92,1.00)` dusk/night; fog 90..1200 m.
 - Aprons 1.30 m, paver joints 0.065 / ×0.66.
+
+## Wave 9 Phase 4c — storefront pane mask, shadow floor, road tone (2026-12-27)
+
+- `storefront_pane_process` (uploaded 256×128 `storefront_lights` strip): 4
+  sign-aligned bays × 2 cols × 2 rows = 16 pane cells, deterministic 9 dim
+  (0.08–0.25) / 5 medium (0.40–0.70) / 2 bright (0.85–1.00) + vertical
+  interior falloff (0.55 ceiling → 1.0 by 55 % → −12 % sill); sign band rows
+  0..28 untouched. `HDR_FACADE_FRONT_MULT` 0.40, glass upper ×0.42,
+  `HDR_FACADE_UPPER_MULT` 2.00; `HEMI_CLEAR_SCALE` 0.58,
+  `AMBIENT_CLEAR_SCALE` 0.50; `build_road_texture` 512² 3-band kerb/
+  sidewalk/carriageway.
+- Tests: `tests/phase4c_tests.blood`; QA 43/43, 48/48, 32/32; bench steady day
+  5.5/2.2, dusk 12.8/6.5, night 10.9/5.1; first frame 606/561/568 ms.
+
+## Wave 9 Phase 5 — star/line altitude gate + upper-window clamp (2026-12-27)
+
+- `sky_gpu.blood`: `STAR_VIS_ALT_START_DEG 0.0`, `STAR_VIS_ALT_FULL_DEG
+  -11.0`, `star_visibility(render_sun_alt)`: 1.0 at ≥ 0° and ≤ −11°, cubic
+  smoothstep between (0.309 at −4°, 0.913 at −9°). Multiplied into
+  `push_star_points_twilight` star alphas and `line_hdr_dim` (lines = 0.39 ×
+  `line_twilight_factor` × gate = 0.08595 at −4°); `milky_visibility` (3c,
+  −2°..−8°) unchanged. Day (alt ≥ 0) and astronomical night (alt ≤ −11°)
+  bit-identical — night captures at −71.4° unchanged.
+- `ground_gpu.blood`: `WINDOW_LIGHTS_MAX 185`, `window_lights_clamp(rgba, w,
+  h, cap)` (hue-preserving proportional RGB scale by `cap / max(r,g,b)` when
+  the widest channel exceeds the cap; alpha kept), applied to decoded/
+  generated `wall_lights` RGBA before `upload_rgba_mip` in both the
+  baked-PNG and runtime branches of `upload_facade_style`;
+  `HDR_FACADE_UPPER_MULT` 2.00 → **1.80** (effective gain 5.4).
+  `storefront_lights` (sign lightboxes + pane mask) and all baked PNGs are
+  untouched.
+- Probes: `hdr_dusk` sky luma > 80 px 138 → 20, > 140 21 → 2; `hdr_dusk`
+  right-sky line energy 48 px / 641; `hdr_night` unchanged (251 / 205 px,
+  glint (248,248,247)). Hot window max R: `city_signs` 242 (740..980 ×
+  300..420), `city_dusk`/`city_night` 240 (350..450 × 550..630); 0
+  near-white px (min RGB ≥ 230) in all three; `city_signs` warm-bright rows
+  300..700 8,002; `city_night` warm cores 3,446, upper halo 7,667 px (was
+  30,717); all captures 0 px ≥ 250 (night global 248 = star glint);
+  `hdr_night_osm` max warm R 242, halo 37,161 px / 5,225,920.
+- Tests: `tests/phase5_tests.blood` (2 tests) → **222/222** (`--release`,
+  fresh copy); QA unchanged (48/48, 20/20, 43/43, 32/32; full sweep 50/16/18/
+  18/60/54/34/48/20/30/43/32); matrix 6/6 byte-identical; bench steady day
+  5.4–5.7/2.1, dusk 13.7–14.0/7.0–7.1, night 11.2–11.4/5.1, first frame
+  559–603/546–564/557–587 ms.
+
+## Wave 9 integration summary — memory, assets, known limits
+
+**Terrain / cover / facade / flora wired into the ground pass:**
+- `terrain_cfg.blood` + `terrain` v0.2.0: seed-23 heightfield (1024², ±2500 m,
+  settlement pad r ≤ 240 m ramp 460 m), app ring ladder via
+  `app_terrain_ring_specs` (five rings, 93,088 tris, 5 chunks) from
+  `data/assets/terrain_tiles/` (10 PNGs, **27,262,976 B** decoded, built by
+  `tools/terrain_bake`), draped `terrain.drape_road` ribbons (lift 0.20 m,
+  1.2 m shoulders, 8 m UV tile, 512² 3-band texture), terrain-seated trees
+  (`TreeSite.y = height_at`, slope ≤ 0.18) and buildings (`terrain_base_y`),
+  height-following storefront spill quads, post-light haze 90..1200 m.
+- `cover.blood`: deterministic ground cover — boulders (11/12 from
+  `flora.rock_mesh`, 110 tris), shrubs, paver aprons (1.30 m ring, 8 tris per
+  building); grass tufts default OFF (`SKY_GROUND_COVER=tufts` opt-in probe,
+  228 clumps; terrain atlas then loaded → 20 vs 19 flora PNGs).
+- `facade` v0.4.1: per-building variant pairs (`facade_variant_pair`,
+  capped at 2 variants/style = 12 sets), 96 baked PNGs
+  (`tools/facade_bake`), 12 `FacadeStyleGpu` uploads in phase13 / 9 in
+  phase3; `facade_group_material` per group (masonry with `wall_normal`
+  strength 1.0, glass env, storefront, roofs, gables, extras 0.75/0.05/0.03);
+  `storefront_pane_process`; `window_lights_clamp`; `shift_storefront_bays`;
+  `moon_render_visible` day gate.
+- `flora` v0.5.1: `TreeInstances` → per-(species, LOD) `InstanceBatch`es
+  (112 trees / 72 draws / 20 batches phase3; 103 / 68 / 18 phase13), 22
+  baked PNGs (`tools/flora_bake`), bark normal maps, `flora_material`
+  per species, `card_shade_tint` v5 ramp, binary alpha cutoff default (A2C
+  probe only), `FLORA_CROWN_SPACING_K 1.02`, shadow casters near LOD + mid
+  trees within 150 m, AO prepass near rings + near-LOD trees.
+
+**Memory table (decoded RGBA / upload):**
+
+| Asset set | Files | Disk | Decoded | Notes |
+|---|---:|---:|---:|---|
+| `data/assets/facade_tiles` (12 sets phase13) | 96 PNGs | 16,687,836 B | **91,226,112 B (87.0 MiB)** | 8 components/set incl. 512² linear `wall_normal`; +~33 % mips (~121.6 MB GPU); phase3 9 sets = 68,419,584 B (65.3 MiB) |
+| `data/assets/flora_tiles` (v0.5.1) | 22 PNGs | 14,549,110 B | **47,448,064 B (45.3 MiB)** | 9 atlases + rock + 6 bark albedo + 6 bark normal; 20 decoded after tufts off (19 without ground atlas) |
+| `data/assets/terrain_tiles` (app ring ladder) | 10 PNGs | — | **27,262,976 B (26.0 MiB)** | 93,088 tris / 5 chunks; terrain v0.2.0 inner builder 64,416 tris / 22.5 MiB upload |
+| **Total decoded ground assets** | 128 PNGs | — | **≈ 158 MiB** | before mip chains; runtime texture generation 0 ms (baked tiles decoded via `imaging`) |
+
+**Known limits:**
+- Realism is REVIEW-level in strict photo terms: card foliage (crown forms
+  read as rounded masses, no branch architecture), analytic-gradient sky env
+  only (no local building/ground reflections), gpu3d scalar `roughness` (no
+  roughness texture), facade v0.4.1 uniform `storefront_lights` tiles (pane
+  mask is a per-cell gain mask, no interior art), interior mapping deferred
+  (spike failed quality gate), brick-scale normal limit KI-27 (1024² wall
+  tile + TBN epsilon below ~5 m view width), distant ridge simplification,
+  no wind animation, no street furniture/vehicles.
+- A2C halftone on dense crowns (binary cutoff default; `SKY_A2C=on` probe);
+  grass tufts read as pasted cutouts → default OFF.
+- Procedural terrain is smooth rounded landforms with flat ground detail at
+  grazing angles (no true erosion drainage); texture stretch on far lower
+  slopes.
+- Capture HUD overlay (`SKY_HUD=1`) and the bottom-left `OSM: …` status text
+  in captures are intentional, not debug leftovers.
+- gpu3d v0.12.0 API/layout notes: mesh uniform block 124 → 152 floats, AO
+  slot 82 kept; struct literals must name every field (pin bumps surface at
+  `blood check`); translucent cards are shadow-gated (no self-light); no
+  TAA/SSAA (A2C rides 4× MSAA).

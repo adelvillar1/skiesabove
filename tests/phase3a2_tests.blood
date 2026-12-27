@@ -288,7 +288,9 @@ test "p3a2 constellation lines: attenuated night/dusk energy + twilight fade" {
         assert p32_close(sky.gpu.line_hdr_dim(-12.0), 0.39, 1.0e-12)
         let d4 = sky.gpu.line_hdr_dim(-4.0)
         let d1 = sky.gpu.line_hdr_dim(-1.0)
-        assert d4 > 0.25 && d4 < 0.33
+        // Wave 9 Phase 5: multiplied by star_visibility (smoothstep 0..−11°,
+        // 0.309 at −4°) → 0.08595 at the shared dusk instant.
+        assert d4 > 0.07 && d4 < 0.11
         assert d1 < d4
         // Wave 8 Phase 3c: LINE_HDR_DIM_GAIN 0.39, 42 prominent constellations
         // only, 5 altitude bands fading to the horizon, PLUS per-segment
@@ -296,7 +298,8 @@ test "p3a2 constellation lines: attenuated night/dusk energy + twilight fade" {
         // bright orange twilight glow band are dropped at dusk).
         // Right sky (x 640..1280, rows 80..460) measured: city_night 1,939 px /
         // 22,977 energy (b >= 35, b >= max(r,g)+10); hdr_dusk with b >= 45+12:
-        // 75 px / 1,001 vs 387 / 5,208 before 3c (glow-band segments dropped).
+        // 48 px / 641 after the Wave 9 Phase 5 star/line altitude gate (75 /
+        // 1,001 in 3c with only the glow-band extinction).
         let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_night.png")?)?;
         let npx = 0u64
         let ne = 0.0
@@ -519,11 +522,11 @@ test "p3a2 Milky Way: wide low-contrast band profile + grain/dust builders" {
 
 test "p3a2 upper-window bloom tune: constants, upper halo energy, clipping bounds" {
     provide { std.sys.Host } {
-        // Wave 9 Phase 4b: front (storefront) multiplier 0.80 → 0.42, Phase 4c
-        // → 0.40 with the pane/room mask (HDR_FACADE_UPPER_MULT 2.40 → 2.00).
-        assert p32_close(sky.gpu.HDR_FACADE_UPPER_MULT.to_f64(), 2.00, 1.0e-5)
+        // Wave 9 Phase 5: upper mult 2.00 → 1.80 (effective 5.4) plus the
+        // wall_lights texel clamp 185; front unchanged 0.40.
+        assert p32_close(sky.gpu.HDR_FACADE_UPPER_MULT.to_f64(), 1.80, 1.0e-5)
         assert p32_close(sky.gpu.HDR_FACADE_FRONT_MULT.to_f64(), 0.40, 1.0e-5)
-        assert p32_close(sky.gpu.HDR_EMISSIVE_GAIN.to_f64() * sky.gpu.HDR_FACADE_UPPER_MULT.to_f64(), 6.0, 1.0e-5)
+        assert p32_close(sky.gpu.HDR_EMISSIVE_GAIN.to_f64() * sky.gpu.HDR_FACADE_UPPER_MULT.to_f64(), 5.4, 1.0e-5)
         assert p32_close(sky.gpu.HDR_EMISSIVE_GAIN.to_f64() * sky.gpu.HDR_FACADE_FRONT_MULT.to_f64(), 1.2, 1.0e-5)
         // city_night: upper-floor halo ring (Chebyshev <= 12 px around warm
         // cores in rows < 650; p31_halo span-equivalent lower bound) and
@@ -582,7 +585,9 @@ test "p3a2 upper-window bloom tune: constants, upper halo energy, clipping bound
             }
             cy += 1u64
         }
-        assert up_px >= 9000u64 && up_px <= 45000u64
+        // Wave 9 Phase 5: upper mult 2.00 → 1.80 + texel clamp 185 →
+        // measured 7,667 upper halo px (was 30,717 at 2.0).
+        assert up_px >= 6000u64 && up_px <= 45000u64
         // Clipping bounds + warm cores on city_night.
         let clipped = 0u64
         let total = w * h

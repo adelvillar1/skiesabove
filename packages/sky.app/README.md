@@ -1259,3 +1259,31 @@ phase15 **32/32**, phase11 **20/20**; selftest unchanged; matrix 6/6; tests
 2.5 ms wall / 1.7 GPU, HDR steady day 6.2 / 2.3 ms (160 fps), first frame
 567.7 ms (was 367). See `packages/sky.gpu/README.md` §Wave 9 Phase 4b and the
 phase13/14 NOTES for the A/B rationale and residual limits.
+
+## Wave 9 Phase 4c/5 — polish + closeout (2026-12-27)
+
+- **Phase 4c:** storefront pane/room mask + facade night emissive balance
+  (`HDR_FACADE_FRONT_MULT 0.40`, `HDR_FACADE_UPPER_MULT` 2.00 → later 1.80,
+  glass upper ×0.42), shadow floor (`HEMI_CLEAR_SCALE 0.58`,
+  `AMBIENT_CLEAR_SCALE 0.50`), 512² 3-band road texture, capture reframes
+  (`city_day` yaw −8° / pitch 12° / FOV 68° / eye 2.5 m at 10:30 CDT;
+  `city_signs` yaw −30.6° / pitch 0° / FOV 36° / eye 3.0 m; `trees_day` yaw
+  8° / pitch 10° / FOV 90°). `tests/phase4c_tests.blood` (1 test); 220/220.
+- **Phase 5 closeout:** `sky_gpu.star_visibility` (star/line altitude gate
+  0°..−11°, 0.309 at dusk −4°) + `ground_gpu.window_lights_clamp`
+  (`WINDOW_LIGHTS_MAX 185`, `wall_lights` only) + `HDR_FACADE_UPPER_MULT`
+  1.80. Dusk captures read as civil twilight (a few faint stars); hot upper
+  window max R ≤ 242 with no near-white core; night captures unchanged.
+  `tests/phase5_tests.blood` (2 tests: star-field probe + upper-window
+  clamp) → **222/222** (`--release`, `BLOOD_NO_VERDICT_CACHE=1`, fresh copy),
+  selftest 94/94 ×2, QA 50/16/18/18/60/54/34/48/20/30/43/32, matrix 6/6
+  byte-identical. Capture env hooks used by the Wave 9 reframes:
+  `SKY_CAPTURE_YAW`, `SKY_CAPTURE_PITCH` (honoured alone since Wave 8 3b),
+  `SKY_CAPTURE_FOV` (bypasses model clamp), `SKY_CAPTURE_EYE_Y` (camera eye
+  height in metres); all other Wave 9 A/B switches are listed in the root
+  `README.md` env table. Bench 1280×880 release OSM+horizon: HDR steady day
+  5.4–5.7 ms wall / 2.1 GPU, dusk 13.7–14.0 / 7.0–7.1, night 11.2–11.4 /
+  5.1; first frame 559–603 / 546–564 / 557–587 ms; ground bench first 544 ms,
+  steady day 2.2/1.3, night 1.9/1.2. Full Wave 9 summary (pins, features,
+  memory table, residual known limits) is in the root `README.md` and
+  `packages/sky.gpu/README.md`.

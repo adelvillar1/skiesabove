@@ -1,0 +1,258 @@
+// Wave 9 Phase 5 closeout tests:
+// 1) progressive star-field / constellation-line visibility gate by rendered
+//    Sun altitude (dusk −4° reads as civil twilight with a few faint stars;
+//    daylight and astronomical night unchanged);
+// 2) upper-window emissive texel clamp + reduced upper multiplier
+//    (composited hot window ≤ 242 R, no near-white core in city_signs/
+//    city_dusk/city_night; sign lightboxes and the storefront pane mask
+//    untouched — both live in `storefront_lights`).
+
+priv fn p5_px(img: png.Image, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * img.w + x) * 4u64
+    (img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64])
+}
+
+priv fn p5_luma(r: u8, g: u8, b: u8) -> f64 {
+    0.2126 * r.to_f64() + 0.7152 * g.to_f64() + 0.0722 * b.to_f64()
+}
+
+priv fn p5_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+// Counts pixels in a rectangle with luma > thr.
+priv fn p5_bright_count(img: png.Image, x0: u64, x1: u64, y0: u64, y1: u64, thr: f64) -> u64 {
+    let n = 0u64
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let p = p5_px(img, x, y)
+            if p5_luma(p.0, p.1, p.2) > thr { n += 1u64 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    n
+}
+
+// Max R and count of near-white pixels (min channel ≥ 230) in a rectangle.
+priv fn p5_hot_region(img: png.Image, x0: u64, x1: u64, y0: u64, y1: u64) -> (u64, u64) {
+    let maxr = 0u64
+    let white = 0u64
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let p = p5_px(img, x, y)
+            if p.0.to_u64() > maxr { maxr = p.0.to_u64() }
+            let mn = if p.0 < p.1 { p.0 } else { p.1 }
+            let mn2 = if mn < p.2 { mn } else { p.2 }
+            if mn2 >= 230u8 { white += 1u64 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    (maxr, white)
+}
+
+test "p5 star-field altitude gate: visibility curve, cloud scaling, sparse dusk captures" {
+    provide { std.sys.Host } {
+        // Smooth 0..1 curve: 1 in daylight (the scene day fade still hides the
+        // field), cubic fade 0..−11°, 1 again at/below −11° (night unchanged).
+        assert sky.gpu.STAR_VIS_ALT_START_DEG == 0.0 && sky.gpu.STAR_VIS_ALT_FULL_DEG == -11.0
+        assert sky.gpu.star_visibility(30.0) == 1.0 && sky.gpu.star_visibility(0.0) == 1.0
+        assert sky.gpu.star_visibility(-11.0) == 1.0 && sky.gpu.star_visibility(-12.0) == 1.0
+        assert sky.gpu.star_visibility(-71.4) == 1.0
+        let v1 = sky.gpu.star_visibility(-1.0)
+        let v4 = sky.gpu.star_visibility(-4.0)
+        let v6 = sky.gpu.star_visibility(-6.0)
+        let v9 = sky.gpu.star_visibility(-9.0)
+        assert v4 > 0.28 && v4 < 0.34 // 0.309 at the shared dusk instant
+        assert v9 > 0.85 && v9 < 0.97
+        assert v1 < v4 && v4 < v6 && v6 < v9 && v9 < 1.0
+        // Wave 8 Phase 3c Milky Way daylight gate kept as-is.
+        assert sky.gpu.MILKY_VIS_ALT_ZERO_DEG == -2.0 && sky.gpu.MILKY_VIS_ALT_FULL_DEG == -8.0
+        let mv4 = sky.gpu.milky_visibility(-4.0)
+        assert mv4 > 0.20 && mv4 < 0.32
+        // Lines follow the same gate: day/night exact, dusk = 0.39×0.733×0.309.
+        assert sky.gpu.line_hdr_dim(0.0) == 1.0 && sky.gpu.line_hdr_dim(30.0) == 1.0
+        assert p5_close(sky.gpu.line_hdr_dim(-12.0), sky.gpu.LINE_HDR_DIM_GAIN, 1.0e-12)
+        assert p5_close(sky.gpu.line_hdr_dim(-71.4), sky.gpu.LINE_HDR_DIM_GAIN, 1.0e-12)
+        assert p5_close(sky.gpu.line_hdr_dim(-4.0), 0.08595, 0.002)
+        assert sky.gpu.line_hdr_dim(-4.0) < sky.gpu.line_hdr_dim(-6.0)
+        assert sky.gpu.line_hdr_dim(-6.0) < sky.gpu.line_hdr_dim(-9.0)
+        // Cloud scaling on the real night scene: night (−71.4°) and daylight
+        // (30°) alpha arrays equal `star_points` bit-for-bit; at −4° every
+        // alpha is scaled ≤ 0.31× base while a few faint stars stay non-zero.
+        let assets = sky.data.load_assets("../data/assets")?
+        let state_n = sky.model.State.default(sky.app.NIGHT_JD)
+        let view_n = sky.app.view_for(state_n, 1280.0, 880.0)
+        let inp = sky.app.build_scene_hdr(state_n, view_n, assets, state_n.layers)
+        let base = sky.gpu.star_points(inp.stars.view_of())
+        let cn = sky.gpu.sky_cloud_new()
+        sky.gpu.push_star_points_twilight(mut cn, inp.stars.view_of(), -71.4, 300.0, 0.0)
+        let cd = sky.gpu.sky_cloud_new()
+        sky.gpu.push_star_points_twilight(mut cd, inp.stars.view_of(), 30.0, 300.0, 0.0)
+        assert cn.count == base.count && cd.count == base.count && base.count > 100u64
+        let i0 = 0u64
+        while i0 < base.count {
+            assert cn.alphas[i0] == base.alphas[i0] && cd.alphas[i0] == base.alphas[i0]
+            i0 += 1u64
+        }
+        let tw = sky.gpu.sky_cloud_new()
+        sky.gpu.push_star_points_twilight(mut tw, inp.stars.view_of(), -4.0, 300.0, 0.0)
+        assert tw.count == base.count
+        let mut_live = 0u64
+        let mut_maxr = 0.0
+        let si = 0u64
+        while si < tw.count {
+            let a0 = base.alphas[si].to_f64()
+            let a1 = tw.alphas[si].to_f64()
+            if a0 > 1.0e-9 {
+                let r = a1 / a0
+                if r > mut_maxr { mut_maxr = r }
+            }
+            if a1 > 0.01 { mut_live += 1u64 }
+            si += 1u64
+        }
+        assert mut_maxr > 0.25 && mut_maxr < 0.33
+        assert mut_live > 50u64 && mut_live <= tw.count
+        // Committed captures: hdr_dusk sky (rows 10..420) holds only a few
+        // faint stars — 20 px luma > 80 (was 138 before the gate), 2 px > 140.
+        // hdr_night is unchanged: 251 px > 80, 205 px > 140 and the brightest
+        // star glint pixel stays (248,248,247).
+        let dusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_dusk.png")?)?;
+        let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_night.png")?)?;
+        let d80 = p5_bright_count(dusk, 10u64, 1270u64, 10u64, 420u64, 80.0)
+        let d140 = p5_bright_count(dusk, 10u64, 1270u64, 10u64, 420u64, 140.0)
+        let n80 = p5_bright_count(night, 10u64, 1270u64, 10u64, 420u64, 80.0)
+        let n140 = p5_bright_count(night, 10u64, 1270u64, 10u64, 420u64, 140.0)
+        assert d80 >= 5u64 && d80 <= 60u64
+        assert d140 >= 1u64 && d140 <= 6u64
+        assert n80 >= 180u64 && n80 <= 330u64
+        assert n140 >= 150u64 && n140 <= 260u64
+        let cdusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_dusk.png")?)?;
+        let c80 = p5_bright_count(cdusk, 10u64, 1270u64, 10u64, 420u64, 80.0)
+        assert c80 >= 5u64 && c80 <= 60u64
+        // Night star glint pixel unchanged (city_night / hdr_night share the sky).
+        let cnight = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_night.png")?)?;
+        let ns = p5_px(cnight, 636u64, 284u64)
+        assert ns.0 == 248u8 && ns.1 == 248u8 && ns.2 == 247u8
+    }
+}
+
+test "p5 upper-window clamp: hue-preserving texel cap, upper mult 1.8, no near-white cores" {
+    provide { std.sys.Host } {
+        assert sky.gpu.WINDOW_LIGHTS_MAX == 185u64
+        assert sky.gpu.HDR_FACADE_UPPER_MULT == 1.8f32
+        assert sky.gpu.HDR_FACADE_FRONT_MULT == 0.4f32
+        // Synthetic 4×4 tile: hot warm texel (237,186,134) scales by 185/237
+        // (hue preserved, alpha kept); dim texel and texel at the cap are
+        // byte-identical; wrong length / zero cap are no-ops.
+        let n = 4u64 * 4u64 * 4u64
+        let buf = Vec.with_capacity<u8>(n)
+        let i = 0u64
+        while i < n { buf.push(200u8); i += 1u64 }
+        buf[0] = 237u8; buf[1] = 186u8; buf[2] = 134u8; buf[3] = 200u8
+        buf[4u64] = 50u8; buf[5u64] = 40u8; buf[6u64] = 30u8; buf[7u64] = 77u8
+        buf[8u64] = 185u8; buf[9u64] = 150u8; buf[10u64] = 110u8; buf[11u64] = 255u8
+        sky.gpu.window_lights_clamp(mut buf, 4u64, 4u64, 185u64)
+        assert buf[0] == 185u8 && buf[1] == 145u8 && buf[2] == 104u8 && buf[3] == 200u8
+        assert buf[4u64] == 50u8 && buf[5u64] == 40u8 && buf[6u64] == 30u8 && buf[7u64] == 77u8
+        assert buf[8u64] == 185u8 && buf[9u64] == 150u8 && buf[10u64] == 110u8 && buf[11u64] == 255u8
+        let bad = Vec.with_capacity<u8>(3u64)
+        bad.push(255u8); bad.push(255u8); bad.push(255u8)
+        sky.gpu.window_lights_clamp(mut bad, 4u64, 4u64, 185u64)
+        assert bad.len() == 3u64 && bad[0] == 255u8
+        let zero = Vec.with_capacity<u8>(16u64)
+        let z = 0u64
+        while z < 16u64 { zero.push(250u8); z += 1u64 }
+        sky.gpu.window_lights_clamp(mut zero, 2u64, 2u64, 0u64)
+        assert zero[0] == 250u8
+        // Baked wall_lights PNGs (12 uploaded sets) clamp to ≤ 185 max channel
+        // at upload; the committed baked PNG itself is untouched (brick_v1 max
+        // R 237), and the storefront_lights sign band (glyph lightboxes, max R
+        // 236) is never passed through this clamp.
+        let mut_clamped_total = 0u64
+        let s = 0u64
+        while s < facade.STYLE_COUNT {
+            let (va, vb) = sky.gpu.facade_variant_pair(s)
+            let vs: [u64; 2] = [va, vb]
+            let vi = 0u64
+            while vi < 2u64 {
+                let path = std.path.join("../data/assets/facade_tiles".clone(), "${facade.style_name(s)}_v${vs[vi]}_wall_lights.png".clone())
+                let img = png.decode(std.sys.Fs.read(path)?)?
+                let before_max = 0u64
+                let after_max = 0u64
+                let wl = img.rgba.clone()
+                sky.gpu.window_lights_clamp(mut wl, img.w, img.h, sky.gpu.WINDOW_LIGHTS_MAX)
+                let pi = 0u64
+                while pi < img.w * img.h {
+                    let o = pi * 4u64
+                    if img.rgba[o].to_u64() > before_max { before_max = img.rgba[o].to_u64() }
+                    if wl[o].to_u64() > after_max { after_max = wl[o].to_u64() }
+                    if wl[o] != img.rgba[o] { mut_clamped_total += 1u64 }
+                    pi += 1u64
+                }
+                assert after_max <= 185u64
+                assert img.rgba[img.rgba.len() - 4u64] == wl[wl.len() - 4u64]
+                assert img.rgba.len() == wl.len()
+                vi += 1u64
+            }
+            s += 1u64
+        }
+        assert mut_clamped_total > 100u64
+        let brick_meta = png.decode(std.sys.Fs.read("../data/assets/facade_tiles/brick_v1_wall_lights.png")?)?;
+        let bmax = 0u64
+        let bi = 0u64
+        while bi < brick_meta.w * brick_meta.h {
+            let r = brick_meta.rgba[bi * 4u64].to_u64()
+            if r > bmax { bmax = r }
+            bi += 1u64
+        }
+        assert bmax == 237u64
+        let sign_tile = png.decode(std.sys.Fs.read("../data/assets/facade_tiles/brick_v0_storefront_lights.png")?)?;
+        let smax = 0u64
+        let sy = 0u64
+        while sy < 28u64 {
+            let sx = 0u64
+            while sx < 256u64 {
+                let p = p5_px(sign_tile, sx, sy)
+                if p.0.to_u64() > smax { smax = p.0.to_u64() }
+                sx += 1u64
+            }
+            sy += 1u64
+        }
+        assert smax > 185u64 && smax <= 236u64
+        // Committed captures: hot window regions top out ≤ 242 R with zero
+        // near-white pixels (min channel ≥ 230), down from max R 245 and 985
+        // near-white pixels in city_signs before the clamp.
+        let signs = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_signs.png")?)?;
+        let sdusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_dusk.png")?)?;
+        let snight = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_night.png")?)?;
+        let (sm, sw) = p5_hot_region(signs, 740u64, 980u64, 300u64, 420u64)
+        assert sm <= 242u64 && sm >= 230u64 && sw == 0u64
+        let (dm, dw) = p5_hot_region(sdusk, 350u64, 450u64, 550u64, 630u64)
+        assert dm <= 242u64 && dm >= 225u64 && dw == 0u64
+        let (nm, nw) = p5_hot_region(snight, 350u64, 450u64, 550u64, 630u64)
+        assert nm <= 242u64 && nm >= 225u64 && nw == 0u64
+        // Sign lightboxes + storefront pane windows still warm-bright:
+        // city_signs rows 300..700 keep > 7500 warm-bright pixels.
+        let warm = 0u64
+        let wy = 300u64
+        while wy < 700u64 {
+            let wx = 0u64
+            while wx < 1280u64 {
+                let p = p5_px(signs, wx, wy)
+                let r = p.0.to_i64()
+                let g = p.1.to_i64()
+                let b = p.2.to_i64()
+                if r > 180i64 && r > g + 5i64 && g > b + 10i64 { warm += 1u64 }
+                wx += 1u64
+            }
+            wy += 1u64
+        }
+        assert warm > 7500u64
+    }
+}

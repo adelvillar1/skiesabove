@@ -1,4 +1,130 @@
-# Skies Above — Blood app (Wave 8 Phase 3a.1 vision fixes + baked facade tiles)
+# Skies Above — Blood app (Wave 9 realism leap complete: gpu3d v0.12.0, terrain v0.2.0, facade v0.4.1, flora v0.5.1)
+
+## Wave 9 Phase 5 — closeout: dusk star gate + hot-window clamp (2026-12-27)
+
+Two final app-side knobs from orchestrator vision of Phase 4c (Plasma pins
+unchanged: gpu3d v0.12.0, terrain v0.2.0, facade v0.4.1, flora v0.5.1):
+
+- **Dusk star / constellation-line altitude gate** (`sky.gpu.star_visibility`,
+  `STAR_VIS_ALT_START_DEG 0.0`, `STAR_VIS_ALT_FULL_DEG −11.0`): cubic
+  smoothstep 1.0 at Sun alt ≥ 0° → 0.309 at −4° → 1.0 at ≤ −11°, multiplied
+  into `push_star_points_twilight` and `line_hdr_dim` (lines: 0.39 × twilight
+  fade × gate = 0.086 at −4°). Daylight (alt ≥ 0) and astronomical night
+  (alt ≤ −11°, incl. all night captures at −71.4°) are bit-identical; the
+  Wave 8 Phase 3c Milky Way gate (−2°..−8°) is unchanged. Dusk now reads as
+  civil twilight: `hdr_dusk`/`city_dusk` sky bright-star pixels (luma > 80,
+  rows 10..420) drop 138 → 20 (luma > 140: 21 → 2); hdr_dusk right-sky line
+  energy 48 px / 641 (was 75 / 1,001); `hdr_night` unchanged (251 px > 80,
+  glint pixel (248,248,247)).
+- **Hot upper-window clamp** (`HDR_FACADE_UPPER_MULT` 2.00 → 1.80, effective
+  gain 5.4, plus `window_lights_clamp` — `WINDOW_LIGHTS_MAX 185`,
+  hue-preserving proportional texel clamp applied to `wall_lights` at upload
+  in both the baked-PNG and runtime paths): hot upper window max R
+  `city_signs` 242 (was 245), `city_dusk` 240 (was 245), `city_night` 240;
+  near-white px (min channel ≥ 230) in the hot-window boxes 0 (was 985 px
+  all > 200 in city_signs); `city_signs` warm-bright rows 300..700 8,002
+  (> 7,500); upper halo ring 7,667 px (was 30,717); warm cores dusk 3,726 /
+  night 3,446; 0 px ≥ 250 in all captures (night global max R 248 is the
+  single-pixel star glint). Sign lightboxes and the Phase 4c storefront pane
+  mask live in `storefront_lights` and are untouched (raw sign band max R
+  236, brick_v1 `wall_lights` baked PNG untouched at 237).
+- **Tests/QA/bench:** new `tests/phase5_tests.blood` (2 tests: star-field
+  probe + upper-window clamp) → tests **222/222** (`--release`,
+  `BLOOD_NO_VERDICT_CACHE=1`, fresh copy); selftest 94/94 ×2; QA 50/50 ·
+  16/16 · 18/18 · 18/18 · 60/60 · 54/54 · 34/34 · 48/48 · 20/20 · 30/30 ·
+  43/43 · 32/32; matrix 6/6 byte-identical (`report.json` `fa9081d8…`).
+  HDR bench 1280×880 release OSM+horizon: first frame day 559.4–603.2 ms /
+  dusk 546.2–564.4 / night 556.9–586.5; steady day **5.4–5.7 ms wall /
+  2.1 GPU**, dusk **13.7–14.0 / 7.0–7.1**, night **11.2–11.4 / 5.1**
+  (16 ms hard gate; dusk/night stay under the documented ≤14 ms target).
+  Ground bench: first 544.0 ms (build 504.5), steady day 2.2/1.3 ms
+  (frame 2.8 ms, 361 fps), night 1.9/1.2 (frame 2.4 ms, 409 fps).
+- **Changed captures (12 PNGs + NOTES hash/size tables, reproduced
+  byte-identically in a fresh copy):** `phase10/enhanced_dusk_osm`
+  `816b58fb`, `phase10/enhanced_night_osm` = `phase11/hdr_night_osm`
+  `af429807`, `phase11/hdr_dusk` `0bf3b5f3`, `phase13/city_dusk` `a0427a2f`,
+  `phase13/city_night` `4c490dd1`, `phase13/city_signs` `d165a2de`,
+  `phase14/trees_dusk` `3cd85e80`, `phase15/terrain_dusk` `591c6221`,
+  `phase15/qa_terrain_dusk` `8ecae0e4`, `phase4/matrix/dusk_1280x880`
+  `0c5ed22b`, `phase4/matrix/dusk_1024x768` `5278ca4d`; day/night-other
+  captures (incl. `city_day`, `city_closeup`, `hdr_night`, `hdr_day`,
+  `trees_day`, `terrain_day`, HUD/solar/art/view captures)
+  byte-identical.
+- **Remaining limits:** the star gate is a global altitude ramp layered on
+  top of the per-direction twilight extinction (no per-star magnitude
+  visibility beyond `day_fade`); the window clamp is a texel cap, not a
+  per-room exposure curve — large close-up panes still composite near
+  R 240–242; night single-pixel star glints remain R 248.
+
+## Wave 9 summary (complete — 2026-12-27)
+
+**Pins:** `gpu3d` **v0.12.0** (`cda0e40`), new `terrain` **v0.2.0**
+(`c57e5e0`), `facade` **v0.4.1** (`1d7882b`), `flora` **v0.5.1**
+(`e2a4e74`), `showcase` v0.1.0, `viewcard` v0.1.1 (26 Plasma libraries;
+all submodules under `plasma/`).
+
+**Shipped per phase:**
+- **1a/1b — renderer (`gpu3d` v0.11.0 → v0.12.0):** opt-in mipmaps +
+  Aniso4/8, alpha-to-coverage, material v2 (normal maps with derivative TBN,
+  scalar roughness + GGX specular, analytic sky-gradient env with Fresnel,
+  foliage translucency), `InstanceBatch` instanced draws (mesh + shadow/AO
+  depth).
+- **2a/2b/2b.1 — terrain (`terrain` v0.1.0 → v0.2.0 + app integration):**
+  seeded 1024² heightfield with five polar LOD rings (app ladder 93,088 tris
+  / 27,262,976 B baked tiles in `data/assets/terrain_tiles/`), splat-baked
+  albedo + normal + roughness maps, draped roads (3-band kerb/sidewalk/
+  carriageway texture), terrain-seated trees + buildings, post-light haze,
+  4096² sun shadow map over ±280 m, mip/Aniso8 on every asset, per-frame
+  `set_env`, material v2 ground pass.
+- **3a/3a.1/3a.2/3b — facades (`facade` v0.4.0 → v0.4.1 + adoption):**
+  512² linear wall normal maps, `StyleMaterial` per style, pixel-font
+  signage (unique per-bay tenants, glyph-shaped lit lightboxes, 3D hanging
+  blades), shaped corbels/glazed bays/variant families, per-building
+  2-variant pairs capped at 12 uploaded sets (96 baked PNGs in
+  `data/assets/facade_tiles/`), per-group material v2, day/dusk lighting
+  calibration, Moon sub-resolution day gate.
+- **4a/4a.1/4b/4b.1/4c — flora (`flora` v0.5.0 → v0.5.1 + adoption +
+  polish):** growth-skeleton trees with single-envelope crowns + visible
+  boles + bark normal maps (22 baked PNGs in `data/assets/flora_tiles/`),
+  instanced per (species, LOD) — 112 trees / 72 draws / 20 batches phase3,
+  103 / 68 / 18 phase13; boulders, shrubs, paver aprons, deterministic
+  scatter; storefront pane/room mask, brick-vs-glass night emissive balance,
+  reframed city/terrain/tree captures, road tone, shadow floor.
+- **5 — closeout:** dusk star/line altitude gate, hot upper-window clamp,
+  docs + NOTES + skill, fresh-copy verification.
+
+**Env switches (all honoured in `sky.app.main`):** `SKY_SKY=legacy`,
+`SKY_AO=off`, `SKY_BLOOM=off`, `SKY_NORMAL=off` (normal-map A/B),
+`SKY_ENV=off` (analytic sky env A/B), `SKY_SHADOWS=off`, `SKY_SPILL=off`,
+`SKY_A2C=on|off` (default cutoff for cards — A2C halftones on 4× MSAA),
+`SKY_TRANSLUCENCY=off`, `SKY_TERRAIN_TILES=off`, `SKY_FACADE_TILES=off`,
+`SKY_FLORA_TILES=off`, `SKY_FLORA=legacy4` (frozen v0.4 trees A/B),
+`SKY_FOLIAGE_SHADOW=off`, `SKY_GROUND_COVER=off|tufts` (default: boulders,
+shrubs, aprons on; tufts off), `SKY_CAPTURE_PNG/JD/SIZE/YAW/PITCH/FOV/
+EYE_Y`, `SKY_HDR_BENCH=1`, `SKY_GROUND_BENCH=1`, `SKY_BENCH=1`,
+`SKY_VIEW_BENCH=1`, `SKY_ART_BENCH=1`.
+
+**Memory (decoded):** facade `data/assets/facade_tiles/` 96 PNGs / 16.7 MB
+on disk → **91,226,112 B (87.0 MiB)** raw RGBA per 12-set phase13 (9 sets /
+68,419,584 B phase3; 4 sets stand-ins) + ~33 % mip chain (~121.6 MB GPU);
+flora `data/assets/flora_tiles/` 22 PNGs / 14.5 MB disk → **47,448,064 B
+(45.3 MiB)**; terrain tiles 10 PNGs → **27,262,976 B (26.0 MiB)** (22.5 MiB
+upload on the 5-ring terrain builder). Decoded ground assets ≈ **158 MiB**
+before mips; runtime **0** texture-generation ms (baked tiles decoded via
+`imaging`).
+
+**Bench (Apple M4, release, 1280×880, phase3 OSM+horizon):** HDR steady
+day **5.4–5.7 ms wall / 2.1 GPU**, dusk **13.7–14.0 / 7.0–7.1**, night
+**11.2–11.4 / 5.1**; first frame day **559–603 ms** / dusk **546–564** /
+night **557–587**; ground pass first 544 ms, steady day 2.2/1.3, night
+1.9/1.2 (frame 2.8/2.4 ms). All under the 16 ms hard gate (dusk/night under
+the documented ≤14 ms target; day ≤ ~6 ms).
+
+**Tests / QA:** tests **222/222** (`--release`, `BLOOD_NO_VERDICT_CACHE=1`,
+fresh copy), selftest **94/94** ×2; QA phase4 50 · phase5 16 · phase6
+18 + 18 · phase7 60 · phase8 54 · phase9 34 · phase10 48 · phase11 20 ·
+phase12 30 · phase13 43 · phase15 32; matrix 6/6 byte-identical; 84
+committed PNG fixtures.
 
 ## Wave 8 Phase 3a.1 (2026-12-26)
 
@@ -18,17 +144,21 @@ first frame 541.9 → 105–110 ms (ground bench), steady unchanged. Tests
 tables and the `plasma/sky.gpu` / `plasma/sky.app` READMEs.
 
 Native macOS `pkg/ui` app: the sky above an observer at an instant, rendered
-through the whole-scene gpu3d v0.10.0 HDR pipeline (dome `CustomShader`,
+through the whole-scene gpu3d v0.12.0 HDR pipeline (dome `CustomShader`,
 additive HDR stars/Milky Way/planets/Sun, lit Moon sphere, constellation
 ribbons, shared `Rgba16f` 4× MSAA ground pass → UnrealBloom + ACES →
-`Srgba8`), with textured/lit ground, illustrative ridges and structures, OSM
-buildings rendered as facade v0.3.1 procedural buildings (per-style wall,
-storefront, roof/pitched tiles, extras, lit-window emissive maps), the real
-horizon, and live
-`gpu3d` modal view cards for the Galaxy Atlas and Milky Way. Consumes the
-pinned Plasma libraries as git submodules under `plasma/` (`pkg/ui` v0.0.19 is
-locked in `package.lock`). `SKY_SKY=legacy` restores the Wave 6b micro3d-sky +
-RGBA8 ground path for A/B.
+`Srgba8`), with `plasma/terrain` v0.2.0 five-ring polar heightfield chunks
+(baked albedo/normal/roughness tiles, draped OSM roads + kerbs/sidewalks,
+terrain-seated flora/buildings, post-light haze), `plasma/facade` v0.4.1
+procedural OSM buildings (per-building variant pairs, material v2 with
+linear 512² wall normal maps + glass env, glyph-shaped lit sign lightboxes,
+masonry material v2), `plasma/flora` v0.5.1 instanced growth-model trees
+(9 leaf atlases + 6 bark albedo/normal sets, instanced per species/LOD,
+boulders/shrubs/paver aprons), the real horizon, and live `gpu3d` modal view
+cards for the Galaxy Atlas and Milky Way. Consumes the pinned Plasma
+libraries as git submodules under `plasma/` (`pkg/ui` v0.0.19 is locked in
+`package.lock`). `SKY_SKY=legacy` restores the Wave 6b micro3d-sky + RGBA8
+ground path for A/B.
 
 ## Layout
 
@@ -1162,6 +1292,16 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 | `SKY_ENV=off` | Wave 9 Phase 2b probe: do not `set_env` the analytic dome sky (material v2 env reflections off; glass/terrain A/B) |
 | `SKY_A2C=off` | Wave 9 Phase 2b probe: tree cards use binary alpha cutoff instead of hardware alpha-to-coverage |
 | `SKY_TRANSLUCENCY=off` | Wave 9 Phase 2b probe: tree card `MeshOpts.translucency = 0` (foliage back-lit transmission A/B) |
+| `SKY_NORMAL=off` | Wave 9 Phase 3b probe: skip `wall_normal` normal-map binding on facade groups (normal A/B) |
+| `SKY_SHADOWS=off` | Wave 8 Phase 3a probe: force `GroundGpu.shadows_off` (no sun shadow map pass; `shadow=off` in bench) |
+| `SKY_SPILL=off` | Wave 8 Phase 3a.2 probe: skip storefront ground light-spill quads (`GroundGpu.spills_off`) |
+| `SKY_BLOOM=off` | Wave 6b/HDR probe: skip `PostChain` bloom (raw ACES frame; used for window bloom-pixel A/B) |
+| `SKY_FACADE_TILES=off` | Wave 9 Phase 3b probe: skip `data/assets/facade_tiles` PNGs and run the runtime `facade` generators (byte-identical, slower) |
+| `SKY_FLORA_TILES=off` | Wave 9 Phase 4b probe: skip `data/assets/flora_tiles` PNGs and run the runtime `flora` generators |
+| `SKY_FLORA=legacy4` | Wave 9 Phase 4b A/B: frozen `flora.build_tree_v4` per-tree merged trees (pre-v0.5.1 look) |
+| `SKY_FOLIAGE_SHADOW=off` | Wave 9 Phase 4b KI-16 probe: drop shadow reception on leaf cards (translucency A/B; no visible gain → shadows stay on) |
+| `SKY_GROUND_COVER=off\|tufts` | `off`: disable ground cover (boulders/shrubs/aprons; default has them ON); `tufts`: build the 228-clump `SKY_GROUND_COVER=tufts` opt-in probe (grass tufts default OFF; 19 vs 20 flora PNGs) |
+| `SKY_CAPTURE_EYE_Y=<m>` | Wave 9 Phase 2b.1 capture-only camera eye height (e.g. `2.5`/`3.0`/`8.0`); `SKY_CAPTURE_PITCH` honoured on its own since Wave 8 Phase 3b |
 | `SKY_ART_BENCH=1` | Wave 5c ART bench: first-frame lazy decode/upload, 30 cached frames, same-key no-op and 8-azimuth sweep (`BENCH-VIEWS.md`) |
 | `SKY_VIEW_BENCH=1` | Wave 5a/5b per-view bench (galaxy m31/m51/ngc1300, Milky Way 4 presets, Solar overview/Earth/comets + bake breakdown): build, median wall/GPU ms and fps at 1098×828 (`BENCH-VIEWS.md`) |
 | `SKY_GPU_DIR=<dir>` | root of `data/gpu` (default `data/gpu` or `../data/gpu`) |

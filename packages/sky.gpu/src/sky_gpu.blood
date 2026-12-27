@@ -80,6 +80,30 @@ pub fn milky_visibility(render_sun_alt_deg: f64) -> f64 {
     u * u * (3.0 - 2.0 * u)
 }
 
+/// Wave 9 Phase 5: progressive star-field / constellation-line visibility by
+/// rendered Sun altitude. Wave 8 Phase 3c's twilight extinction only removed
+/// point sources where the local dome luminance was bright (the horizon glow
+/// band); at the shared dusk instant (Sun −4°) the dome model's zenith sky is
+/// already dark, so the full catalogue plus constellation lines showed beside
+/// the sunset glow. The whole field now fades in with the Sun's altitude:
+/// 1.0 at/above the horizon (daylight; `sky.scene` `day_fade` still hides the
+/// field), cubic smoothstep down through civil/nautical twilight (~0.31 at
+/// −4° → a few faint stars over the dusk sky), and 1.0 again at/below
+/// `STAR_VIS_ALT_FULL_DEG` (astronomical night unchanged).
+pub const STAR_VIS_ALT_START_DEG: f64 = 0.0
+pub const STAR_VIS_ALT_FULL_DEG: f64 = -11.0
+
+/// Smooth 0..1 star/constellation-line visibility factor from rendered Sun
+/// altitude: 1.0 for sun alt ≥ 0° and ≤ `STAR_VIS_ALT_FULL_DEG` (−11°),
+/// cubic smoothstep in between (4/11 → 0.309 at −4°, 9/11 → 0.913 at −9°).
+pub fn star_visibility(render_sun_alt_deg: f64) -> f64 {
+    if render_sun_alt_deg >= STAR_VIS_ALT_START_DEG { return 1.0 }
+    if render_sun_alt_deg <= STAR_VIS_ALT_FULL_DEG { return 1.0 }
+    let u = (STAR_VIS_ALT_START_DEG - render_sun_alt_deg)
+        / (STAR_VIS_ALT_START_DEG - STAR_VIS_ALT_FULL_DEG)
+    u * u * (3.0 - 2.0 * u)
+}
+
 /// Milky Way HDR path look (Wave 8 Phase 3c): 8,000 web points rendered with
 /// additive sprite layers per point. The band must read as a broad luminous
 /// galactic band: a bright central ridge (core + mid halo + grain) over a wide
@@ -247,11 +271,13 @@ pub fn line_twilight_factor(render_sun_alt_deg: f64) -> f64 {
 }
 
 /// Linear emissive multiplier for the HDR line ribbons: 1.0 in daylight
-/// (unchanged day path), `LINE_HDR_DIM_GAIN × line_twilight_factor` once the
-/// rendered Sun is below the horizon.
+/// (unchanged day path), `LINE_HDR_DIM_GAIN × line_twilight_factor ×
+/// star_visibility` once the rendered Sun is below the horizon (Wave 9
+/// Phase 5: constellation lines follow the same progressive star-field gate
+/// so they do not cross a sunset glow; astronomical night unchanged).
 pub fn line_hdr_dim(render_sun_alt_deg: f64) -> f64 {
     if render_sun_alt_deg >= 0.0 { return 1.0 }
-    LINE_HDR_DIM_GAIN * line_twilight_factor(render_sun_alt_deg)
+    LINE_HDR_DIM_GAIN * line_twilight_factor(render_sun_alt_deg) * star_visibility(render_sun_alt_deg)
 }
 
 /// Wave 8 Phase 3c: twilight extinction — stars and constellation lines fade
@@ -683,10 +709,11 @@ pub fn push_star_points_twilight(
     coverage: f64
 ) {
     let r = sky.scene.STAR_SPHERE_RADIUS
+    let gate = star_visibility(render_sun_alt_deg)
     for s in stars {
         let pos = sky_pos(s.alt_deg, s.az_deg, r)
         let ext = twilight_extinction_at(render_sun_alt_deg, sun_az_deg, coverage, s.alt_deg, s.az_deg)
-        let b = s.bright.to_f64() * ext
+        let b = s.bright.to_f64() * ext * gate
         if s.mag <= STAR_HDR_GLINT_MAG {
             // Bright-star HDR glint: linear colour × gain (crosses bloom).
             sky_cloud_push(

@@ -424,17 +424,22 @@ test "p3a1 constellation lines: web-matching HDR compensation, night energy drop
         assert std.f64.abs(sky.gpu.line_hdr_dim(-12.0) - sky.gpu.LINE_HDR_DIM_GAIN) < 1.0e-12
         assert std.f64.abs(sky.gpu.line_hdr_dim(-71.5) - sky.gpu.LINE_HDR_DIM_GAIN) < 1.0e-12
         let dim_dusk = sky.gpu.line_hdr_dim(-4.0)
-        assert dim_dusk < sky.gpu.LINE_HDR_DIM_GAIN * 0.9
-        assert dim_dusk > sky.gpu.LINE_HDR_DIM_GAIN * 0.5
+        // Wave 9 Phase 5: lines follow the star-field altitude gate
+        // (`star_visibility`, 0.309 at −4°), so the combined dim × twilight
+        // fade × gate is ~0.086 (0.23 × GAIN) at the shared dusk instant.
+        assert dim_dusk < sky.gpu.LINE_HDR_DIM_GAIN * 0.30
+        assert dim_dusk > sky.gpu.LINE_HDR_DIM_GAIN * 0.15
     }
 }
 
 test "p3a1 emissive gains: constants, no clipping, warm cores, halo ring energy" {
     provide { std.sys.Host } {
         assert sky.gpu.HDR_EMISSIVE_GAIN == 3.0f32
-        // Wave 9 Phase 4c: upper mult 2.40 → 2.00 (effective 6.0) so dusk/night
-        // facade window cores stay ≤ 245 R (city_signs max R 245, no clipping).
-        assert sky.gpu.HDR_FACADE_UPPER_MULT > 1.9f32 && sky.gpu.HDR_FACADE_UPPER_MULT < 2.1f32
+        // Wave 9 Phase 5: upper mult 2.00 → 1.80 (effective 5.4) plus the
+        // wall_lights pre-gain texel clamp (WINDOW_LIGHTS_MAX 185) cap the hot
+        // upper window at ≤ 242 R (city_dusk max R 240, city_signs 242, no
+        // near-white core).
+        assert sky.gpu.HDR_FACADE_UPPER_MULT > 1.7f32 && sky.gpu.HDR_FACADE_UPPER_MULT < 1.9f32
         // Wave 9 Phase 4c: storefront (front) multiplier 0.42 → 0.40 — the
         // pane mask shapes the strip (median pane dim over dark night glass).
         assert sky.gpu.HDR_FACADE_FRONT_MULT > 0.38f32 && sky.gpu.HDR_FACADE_FRONT_MULT < 0.42f32
@@ -443,7 +448,7 @@ test "p3a1 emissive gains: constants, no clipping, warm cores, halo ring energy"
         // the storefront tile (0.86 at gain 3.0) stays below it.
         let upper_gain = sky.gpu.HDR_EMISSIVE_GAIN * sky.gpu.HDR_FACADE_UPPER_MULT
         let front_gain = sky.gpu.HDR_EMISSIVE_GAIN * sky.gpu.HDR_FACADE_FRONT_MULT
-        assert upper_gain > 5.7f32 && upper_gain < 6.3f32
+        assert upper_gain > 5.2f32 && upper_gain < 5.6f32
         assert front_gain > 1.1f32 && front_gain < 1.3f32
         assert 0.52 * (upper_gain / sky.gpu.HDR_EMISSIVE_GAIN) > 0.85
         assert 0.86 * (front_gain / sky.gpu.HDR_EMISSIVE_GAIN) < 0.85
@@ -457,8 +462,9 @@ test "p3a1 emissive gains: constants, no clipping, warm cores, halo ring energy"
         let total_px = 1280u64 * 880u64
         assert dsat * 1000u64 < total_px * 15u64 && nsat * 1000u64 < total_px * 15u64
         assert dmax[0] <= 250u64 && nmax[0] <= 250u64 && dmax[1] <= 251u64 && nmax[1] <= 251u64 && dmax[2] <= 251u64 && nmax[2] <= 251u64
-        // Wave 9 Phase 4c: storefront pane mask + dimmer towers leave fewer
-        // warm bright cores (dusk 3,781 / night 3,550, all warm, zero clipped).
+        // Wave 9 Phase 4c/5: storefront pane mask + dimmer towers leave fewer
+        // warm bright cores (dusk 3,726 / night 3,446, all warm, zero clipped,
+        // zero near-white cores, max R 240 / 248 [star glint]).
         assert dwarm >= 2500u64 && nwarm >= 2500u64
         assert dwhite <= 5u64 && nwhite <= 5u64
         let (dhalo, dhe) = p31_halo(dusk)

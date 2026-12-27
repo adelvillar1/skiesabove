@@ -1735,6 +1735,42 @@ pub fn storefront_pane_process(mut rgba: Vec<u8>, style: u64, variant: u64, w: u
     }
 }
 
+// ---------------------------------------------------------------- upper-window emissive clamp (Wave 9 Phase 5)
+
+/// Wave 9 Phase 5: pre-gain clamp for the `wall_lights` emissive tile.
+/// facade v0.4.1 `wall_lights` texels peak at R 231–237; at the effective
+/// upper gain (`HDR_EMISSIVE_GAIN` 3.0 × `HDR_FACADE_UPPER_MULT` 1.8, times
+/// the night `emissive_strength` 0.55) the hottest upper panes composited to
+/// R 245 with a near-white core and wall bloom in `city_signs`/`city_dusk`.
+/// Any texel whose widest channel exceeds `WINDOW_LIGHTS_MAX` is scaled by
+/// `cap / max` (hue-preserving) so the composited core tops out ≤ 240 R with
+/// no near-white core while dim windows keep their tile values. `wall_lights`
+/// only — `storefront_lights` (glyph sign lightboxes + the storefront pane
+/// mask) is untouched.
+pub const WINDOW_LIGHTS_MAX: u64 = 185u64
+
+/// Clamps one `w × h` RGBA emissive tile in place: RGB scaled by
+/// `cap / max(r,g,b)` when the widest channel exceeds `cap` (alpha kept).
+pub fn window_lights_clamp(mut rgba: Vec<u8>, w: u64, h: u64, cap: u64) -> () {
+    if rgba.len() != w * h * 4u64 || cap == 0u64 { return }
+    let p = 0u64
+    while p < w * h {
+        let o = p * 4u64
+        let r = rgba[o].to_u64()
+        let g = rgba[o + 1u64].to_u64()
+        let b = rgba[o + 2u64].to_u64()
+        let m = r
+        if g > m { m = g }
+        if b > m { m = b }
+        if m > cap {
+            rgba[o] = (r * cap / m).to_u8()
+            rgba[o + 1u64] = (g * cap / m).to_u8()
+            rgba[o + 2u64] = (b * cap / m).to_u8()
+        }
+        p += 1u64
+    }
+}
+
 /// Uploads one (style, variant) set's eight facade tiles and returns the GPU
 /// handle bundle, or `.None` if any upload fails. Wall albedo, lights,
 /// storefront strips, roofs and gable upload sRGB wrapped; the 512² wall
@@ -1758,6 +1794,7 @@ priv fn upload_facade_style(
         let .Some(wl_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}wall_lights.png".clone()), 512u64, 512u64) else { return .None }
         let .Some(sf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}storefront.png".clone()), 256u64, 128u64) else { return .None }
         let .Some(sl_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}storefront_lights.png".clone()), 256u64, 128u64) else { return .None }
+        window_lights_clamp(mut wl_rgba, 512u64, 512u64, WINDOW_LIGHTS_MAX)
         storefront_pane_process(mut sl_rgba, info.style, info.variant, 256u64, 128u64)
         let .Some(rf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof.png".clone()), 256u64, 256u64) else { return .None }
         let .Some(rp_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof_pitched.png".clone()), 256u64, 256u64) else { return .None }
@@ -1789,7 +1826,9 @@ priv fn upload_facade_style(
     }
     let ts = facade.facade_texture_set_wear(info.style, info.variant, info.wear)
     let .Some(wall) = upload_rgba_mip(ctx, ts.wall.rgba.view_of(), ts.wall.w, ts.wall.h, true, true) else { return .None }
-    let .Some(wall_lights) = upload_rgba_mip(ctx, ts.wall_lights.rgba.view_of(), ts.wall_lights.w, ts.wall_lights.h, true, true) else { return .None }
+    let mut_wl_rgba = ts.wall_lights.rgba.clone()
+    window_lights_clamp(mut mut_wl_rgba, ts.wall_lights.w, ts.wall_lights.h, WINDOW_LIGHTS_MAX)
+    let .Some(wall_lights) = upload_rgba_mip(ctx, mut_wl_rgba.view_of(), ts.wall_lights.w, ts.wall_lights.h, true, true) else { return .None }
     let .Some(storefront) = upload_rgba_mip(ctx, ts.storefront.rgba.view_of(), ts.storefront.w, ts.storefront.h, true, true) else { return .None }
     let mut_sl_rgba = ts.storefront_lights.rgba.clone()
     storefront_pane_process(mut mut_sl_rgba, info.style, info.variant, ts.storefront_lights.w, ts.storefront_lights.h)
@@ -3596,7 +3635,12 @@ pub const HDR_EMISSIVE_GAIN: f32 = 3.0
 ///   the facade v0.4.1 wall_lights tile (max channel 246 vs v0.3.1's 238)
 ///   pushed peak R to 251 on 2 px at ×2.90 → ×2.86 (effective gain 8.58)
 ///   keeps max R ≤ 250 (measured 69 px at R=250, 0.0061 %, 0 px ≥ 251).
-pub const HDR_FACADE_UPPER_MULT: f32 = 2.00
+/// - Wave 9 Phase 5: 2.00 → 1.80 (effective gain 5.4) together with the
+///   `window_lights_clamp` pre-gain texel cap (`WINDOW_LIGHTS_MAX` 190) so
+///   the hot upper window in city_signs/city_dusk composites ≤ 240 R with
+///   no near-white core; sign lightboxes + pane mask live in
+///   `storefront_lights` and are unaffected.
+pub const HDR_FACADE_UPPER_MULT: f32 = 1.80
 /// Wave 9 Phase 4c: storefront emissive gain 0.42 → 0.40 — the pane mask
 /// (per-pane 0.08–1.0 lit factors + vertical falloff) shapes the strip, so
 /// the median pane sits near 0.1–0.2× (dim rooms over dark night glass)
