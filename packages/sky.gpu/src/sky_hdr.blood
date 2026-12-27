@@ -501,10 +501,17 @@ pub fn sky_hdr_pump(
     )
     let obs = geodesy.LatLon.new(lat_deg, lon_deg)
     let sky_c = sky_cloud_new()
-    push_star_points(mut sky_c, stars)
-    push_milky_points(mut sky_c, milky, obs, jd)
-    // Wave 8 Phase 3b Milky Way dust: long thin soft filaments along the band.
-    let dust_c = milky_dust_points(obs, jd)
+    push_star_points_twilight(mut sky_c, stars, render_sun_alt_deg, sun_az_deg, coverage)
+    // Wave 8 Phase 3c: the whole Milky Way (band cloud, grain, dust rifts) is
+    // night/twilight only — gated by rendered Sun altitude so daylight has no
+    // band/dust/grain (the web day fade hides the band; the dust filaments
+    // used to stay and streaked the daylight sky).
+    let milky_gate = milky_visibility(render_sun_alt_deg)
+    if milky_gate > 0.0 {
+        push_milky_points_gated(mut sky_c, milky, obs, jd, milky_gate)
+    }
+    // Wave 8 Phase 3c Milky Way dust: gentle soft rifts along the band (gated).
+    let dust_c = milky_dust_points_gated(obs, jd, milky_gate)
     let dust_n = dust_c.count
     let body_b = build_body_points(bodies, planets_on, comets_on)
     let star_n = stars.len()
@@ -514,20 +521,14 @@ pub fn sky_hdr_pump(
     let sun_n = sun_b.cloud.count
     merge_sky_cloud(mut sky_c, body_b.points)
     let points_n = sky_c.count
-    let line_bands = if lines_on {
-        build_line_ribbons_bands(constellations, obs, jd, view)
+    let line_groups: Vec<LineGroup> = if lines_on {
+        build_line_ribbons_twilight(constellations, obs, jd, view, render_sun_alt_deg, sun_az_deg, coverage)
     } else {
-        let none_bands = Vec.with_capacity<MeshBuf>(LINE_BAND_COUNT)
-        let nb = 0u64
-        while nb < LINE_BAND_COUNT {
-            none_bands.push(MeshBuf.new())
-            nb += 1u64
-        }
-        none_bands
+        Vec.with_capacity<LineGroup>(0u64)
     }
     let mut_line_tris = 0u64
-    for lm in line_bands.view_of() {
-        mut_line_tris += lm.indices.len() / 3u64
+    for lg in line_groups.view_of() {
+        mut_line_tris += lg.mesh.indices.len() / 3u64
     }
     let line_tris = mut_line_tris
     let line_segs = line_tris / 2u64
@@ -613,7 +614,7 @@ pub fn sky_hdr_pump(
     let mut_sky_cloud: Option<gpu3d.PointCloud> = .None
     let mut_dust_cloud: Option<gpu3d.PointCloud> = .None
     let mut_sun_cloud: Option<gpu3d.PointCloud> = .None
-    let mut_line_meshes = Vec.with_capacity<Option<gpu3d.Mesh>>(LINE_BAND_COUNT)
+    let mut_line_meshes = Vec.with_capacity<Option<gpu3d.Mesh>>(line_groups.len())
     let up_ok = try {
         if sky_c.count > 0u64 {
             mut_sky_cloud = .Some(ctx.point_cloud(
@@ -630,7 +631,8 @@ pub fn sky_hdr_pump(
                 sun_b.cloud.positions.view_of(), sun_b.cloud.colors.view_of(), sun_b.cloud.sizes.view_of(), sun_b.cloud.alphas.view_of()
             )?)
         }
-        for lm in line_bands.view_of() {
+        for lg in line_groups.view_of() {
+            let lm = lg.mesh
             if lm.indices.len() > 0u64 {
                 mut_line_meshes.push(.Some(ctx.mesh(
                     lm.positions.view_of(), lm.normals.view_of(), lm.uvs.view_of(), lm.indices.view_of()
@@ -651,7 +653,6 @@ pub fn sky_hdr_pump(
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     let moon_tex_opt = g.moon_tex
     let moon_mesh_opt = g.moon_mesh
-    let alpha_f = line_alpha.to_f32()
 
     let frame_ok = try {
         hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
@@ -681,7 +682,8 @@ pub fn sky_hdr_pump(
                     o.emissive = line_opts_col
                     o.ambient = [0.0, 0.0, 0.0]
                     o.sun_color = [0.0, 0.0, 0.0]
-                    o.alpha = alpha_f * line_band_alpha(li).to_f32()
+                    o.alpha = (line_alpha * line_band_alpha(line_groups[li].band)
+                        * line_group_alpha_scale(line_groups[li].bucket)).to_f32()
                     o.blend_alpha = true
                     o.depth_test = true
                     o.cull_back = false

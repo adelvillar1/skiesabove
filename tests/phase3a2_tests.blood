@@ -270,20 +270,22 @@ test "p3a2 night ground floor + storefront spill pools: pure gating/texture + ca
 
 test "p3a2 constellation lines: attenuated night/dusk energy + twilight fade" {
     provide { std.sys.Host } {
-        assert p32_close(sky.gpu.LINE_HDR_DIM_GAIN, 0.33, 1.0e-12)
+        assert p32_close(sky.gpu.LINE_HDR_DIM_GAIN, 0.39, 1.0e-12)
         assert sky.gpu.line_hdr_dim(71.49) == 1.0
         assert sky.gpu.line_hdr_dim(0.0) == 1.0
-        assert p32_close(sky.gpu.line_hdr_dim(-71.49), 0.33, 1.0e-12)
-        assert p32_close(sky.gpu.line_hdr_dim(-12.0), 0.33, 1.0e-12)
+        assert p32_close(sky.gpu.line_hdr_dim(-71.49), 0.39, 1.0e-12)
+        assert p32_close(sky.gpu.line_hdr_dim(-12.0), 0.39, 1.0e-12)
         let d4 = sky.gpu.line_hdr_dim(-4.0)
         let d1 = sky.gpu.line_hdr_dim(-1.0)
-        assert d4 > 0.24 && d4 < 0.34
+        assert d4 > 0.25 && d4 < 0.33
         assert d1 < d4
-        // Wave 8 Phase 3b: LINE_HDR_DIM_GAIN 0.33, 42 prominent
-        // constellations only, 5 altitude bands fading to the horizon. Right
-        // sky (x 640..1280, rows 80..460) measured: city_night 1,304 px /
-        // 14,590 energy vs 2,864 px / 37,001 on the Phase 3a.2 capture
-        // (-61%); hdr_dusk with b >= 45+12: 387 px / 5,208 vs 1,036 / 14,925.
+        // Wave 8 Phase 3c: LINE_HDR_DIM_GAIN 0.39, 42 prominent constellations
+        // only, 5 altitude bands fading to the horizon, PLUS per-segment
+        // twilight extinction by local sky luminance (line segments inside the
+        // bright orange twilight glow band are dropped at dusk).
+        // Right sky (x 640..1280, rows 80..460) measured: city_night 1,939 px /
+        // 22,977 energy (b >= 35, b >= max(r,g)+10); hdr_dusk with b >= 45+12:
+        // 75 px / 1,001 vs 387 / 5,208 before 3c (glow-band segments dropped).
         let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_night.png")?)?;
         let npx = 0u64
         let ne = 0.0
@@ -301,9 +303,9 @@ test "p3a2 constellation lines: attenuated night/dusk energy + twilight fade" {
             }
             y += 1u64
         }
-        assert npx >= 800u64 && npx <= 2000u64
-        assert ne >= 8000.0 && ne <= 22000.0
-        assert ne < 37001.0 * 0.6
+        assert npx >= 1400u64 && npx <= 2600u64
+        assert ne >= 16000.0 && ne <= 28000.0
+        assert ne < 37001.0 * 0.7
         let dusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_dusk.png")?)?;
         let dpx = 0u64
         let de = 0.0
@@ -321,8 +323,8 @@ test "p3a2 constellation lines: attenuated night/dusk energy + twilight fade" {
             }
             yy += 1u64
         }
-        assert dpx >= 150u64 && dpx <= 700u64
-        assert de > 2000.0 && de < 14925.0 * 0.5
+        assert dpx >= 30u64 && dpx <= 170u64
+        assert de > 400.0 && de < 14925.0 * 0.2
     }
 }
 
@@ -367,25 +369,37 @@ test "p3a2 Milky Way: wide low-contrast band profile + grain/dust builders" {
         }
         let base = bsum / bn.to_f64()
         let ratio = pk / base
-        assert ratio >= 1.45 && ratio <= 3.10
-        let half = base + (pk - base) * 0.5
-        let l = pkx
-        let rr = pkx
-        while l > 0u64 && sm[l] > half { l -= 1u64 }
-        while rr < 1279u64 && sm[rr] > half { rr += 1u64 }
-        let fwhm = rr - l
-        assert fwhm >= 300u64 && fwhm <= 400u64
-        // Wave 8 Phase 3b: broad band mean (target 1.6..2.2x the 11.5 luma
-        // Phase 3a.2 band mean) and outer halo shoulders at +-180 px.
+        // Wave 8 Phase 3c: brighter core ridge (peak/base 3.5–4.5) over the
+        // broad halo. Measured hdr_night: peak 32.5, base 7.3, ratio 4.43;
+        // hdr_night_osm 4.33; city_night 4.17.
+        assert ratio >= 3.40 && ratio <= 4.65
+        // Core ridge width at 80% of peak excess: 139 px (target 120–160;
+        // 75% level is 170 px — the halo plateau widens it).
+        let lvl80 = base + (pk - base) * 0.80
+        let l80 = pkx
+        let r80 = pkx
+        while l80 > 0u64 && sm[l80] > lvl80 { l80 -= 1u64 }
+        while r80 < 1279u64 && sm[r80] > lvl80 { r80 += 1u64 }
+        let ridge_w = r80 - l80
+        assert ridge_w >= 120u64 && ridge_w <= 160u64
+        // Broad outer halo width at 25% of peak excess: 355 px (320–380).
+        let lvl25 = base + (pk - base) * 0.25
+        let l25 = pkx
+        let r25 = pkx
+        while l25 > 0u64 && sm[l25] > lvl25 { l25 -= 1u64 }
+        while r25 < 1279u64 && sm[r25] > lvl25 { r25 += 1u64 }
+        let outer_w = r25 - l25
+        assert outer_w >= 320u64 && outer_w <= 380u64
+        // Band mean luma over ±180 px across the band (target ~24–34; was
+        // 19.4 in Phase 3b, 11.5 in Phase 3a.2): measured 24.28.
         let band_mean = p32_mean_luma(night, pkx - 180u64, pkx + 180u64, 40u64, 360u64)
-        assert band_mean >= 16.0 && band_mean <= 25.5
-        assert sm[pkx - 180u64] > base + 0.25 * (pk - base)
-        assert sm[pkx + 180u64] > base + 0.25 * (pk - base)
-        // No hard column edge: broad shoulders at +-100 px above 25% excess.
-        let shl = sm[pkx - 100u64]
-        let shr = sm[pkx + 100u64]
-        assert shl > base + 0.25 * (pk - base)
-        assert shr > base + 0.25 * (pk - base)
+        assert band_mean >= 24.0 && band_mean <= 34.0
+        // Luminous envelope around the dust: shoulders at ±100 px well above
+        // 25% excess and ±180 px still above 12% excess (no narrow spine).
+        assert sm[pkx - 100u64] > base + 0.25 * (pk - base)
+        assert sm[pkx + 100u64] > base + 0.25 * (pk - base)
+        assert sm[pkx - 180u64] > base + 0.12 * (pk - base)
+        assert sm[pkx + 180u64] > base + 0.12 * (pk - base)
         // hdr_night_osm same band within the ratio band.
         let night_osm = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_night_osm.png")?)?;
         let cols2 = Vec.with_capacity<f64>(1280u64)
@@ -424,29 +438,71 @@ test "p3a2 Milky Way: wide low-contrast band profile + grain/dust builders" {
             jj += 1u64
         }
         let ratio2 = pk2 / (bsum2 / bn2.to_f64())
-        assert ratio2 >= 1.45 && ratio2 <= 3.10
-        // Dust lanes (Wave 8 Phase 3b): 2 long wavy soft filament lanes with
-        // delimited longitude spans + smooth intensity envelopes.
-        assert sky.gpu.MILKY_DUST_LANES == 2u64 && sky.gpu.MILKY_DUST_STEP_DEG == 0.25
+        assert ratio2 >= 3.30 && ratio2 <= 4.65
+        // Milky Way visibility gate (Wave 8 Phase 3c): 0 in daylight/civil
+        // twilight (sun alt ≥ −2°), smooth cubic rise to 1 at ≤ −8°; city_night
+        // (sun −71°) and dusk (−4°) probes: gate(−1.5)=0, gate(−4)=0.259,
+        // gate(−8)=1, gate(−20)=1.
+        assert sky.gpu.MILKY_VIS_ALT_ZERO_DEG == -2.0 && sky.gpu.MILKY_VIS_ALT_FULL_DEG == -8.0
+        assert sky.gpu.milky_visibility(20.0) == 0.0 && sky.gpu.milky_visibility(-1.5) == 0.0
+        assert sky.gpu.milky_visibility(-8.0) == 1.0 && sky.gpu.milky_visibility(-20.0) == 1.0
+        let mg4 = sky.gpu.milky_visibility(-4.0)
+        assert mg4 > 0.20 && mg4 < 0.32
+        assert sky.gpu.milky_visibility(-6.0) > mg4 && sky.gpu.milky_visibility(-5.9) > mg4
+        // Dust lanes (Wave 8 Phase 3c): 3 gentle wavy soft rifts on separate
+        // longitude arcs (no single column read), 26 px sprites, low alpha.
+        assert sky.gpu.MILKY_DUST_LANES == 3u64 && sky.gpu.MILKY_DUST_STEP_DEG == 0.25
         let l0 = 0.0 * sky.scene.DEG
         let l1 = 10.0 * sky.scene.DEG
-        assert std.f64.abs(sky.gpu.milky_dust_lane_center(0u64, 0.0) - (2.0 + 3.5 * std.f64.sin(l0 * 3.1 + 0.4) + 1.5 * std.f64.sin(l0 * 7.3 + 1.9))) < 1.0e-9
-        assert std.f64.abs(sky.gpu.milky_dust_lane_center(1u64, 10.0) - (-1.0 + 3.0 * std.f64.sin(l1 * 2.6 + 2.4) + 2.0 * std.f64.sin(l1 * 6.1 + 0.3))) < 1.0e-9
-        assert sky.gpu.milky_dust_lane_env(0u64, 10.0) == 0.0
-        assert sky.gpu.milky_dust_lane_env(0u64, 160.0) > 0.0
-        assert sky.gpu.milky_dust_lane_env(1u64, 160.0) == 0.0
-        // Builders: 6 sprites/band point (core/halo/halo2/halo3/grain1/grain2);
-        // dust cloud is a separate normal-blend cloud; star cloud unchanged.
+        let l2 = 5.0 * sky.scene.DEG
+        assert std.f64.abs(sky.gpu.milky_dust_lane_center(0u64, 0.0) - (2.6 + 1.6 * std.f64.sin(l0 * 2.4 + 0.4) + 0.8 * std.f64.sin(l0 * 5.1 + 1.9))) < 1.0e-9
+        assert std.f64.abs(sky.gpu.milky_dust_lane_center(1u64, 10.0) - (-2.4 + 1.5 * std.f64.sin(l1 * 2.8 + 2.4) + 0.9 * std.f64.sin(l1 * 4.9 + 0.3))) < 1.0e-9
+        assert std.f64.abs(sky.gpu.milky_dust_lane_center(2u64, 5.0) - (0.8 + 1.4 * std.f64.sin(l2 * 2.2 + 4.1) + 0.7 * std.f64.sin(l2 * 5.3 + 2.2))) < 1.0e-9
+        assert sky.gpu.milky_dust_lane_env(0u64, 80.0) == 0.0
+        assert sky.gpu.milky_dust_lane_env(0u64, 130.0) > 0.0
+        assert sky.gpu.milky_dust_lane_env(0u64, 200.0) == 0.0
+        assert sky.gpu.milky_dust_lane_env(1u64, 140.0) == 0.0
+        assert sky.gpu.milky_dust_lane_env(1u64, 220.0) > 0.0
+        assert sky.gpu.milky_dust_lane_env(2u64, 60.0) > 0.0
+        assert sky.gpu.milky_dust_lane_env(2u64, 200.0) == 0.0
+        // Builders: 7 sprites/band point (core/halo/ridge/halo2/halo3/grain1/
+        // grain2); gated builders return an empty cloud in daylight; dust is a
+        // separate normal-blend cloud; star cloud unchanged.
         let assets = sky.data.load_assets("../data/assets")?
         let state = sky.model.State.default(sky.app.NIGHT_JD)
         let view = sky.app.view_for(state, 1280.0, 880.0)
         let inputs = sky.app.build_scene_hdr(state, view, assets, state.layers)
         let milky = sky.gpu.milky_points(inputs.milky.view_of(), geodesy.LatLon.new(41.8781, -87.6298), 2461395.75)
-        assert milky.count == 6u64 * inputs.milky.len() && milky.count > 300u64
+        assert milky.count == 7u64 * inputs.milky.len() && milky.count > 300u64
         let dust = sky.gpu.milky_dust_points(geodesy.LatLon.new(41.8781, -87.6298), sky.app.NIGHT_JD)
         assert dust.count > 200u64
+        let mday = sky.gpu.milky_points_gated(inputs.milky.view_of(), geodesy.LatLon.new(41.8781, -87.6298), 2461213.25, 0.0)
+        let dday = sky.gpu.milky_dust_points_gated(geodesy.LatLon.new(41.8781, -87.6298), 2461213.25, 0.0)
+        assert mday.count == 0u64 && dday.count == 0u64
+        let ddusk = sky.gpu.milky_dust_points_gated(geodesy.LatLon.new(41.8781, -87.6298), 2461213.576388889, 0.25925)
+        let dfull = sky.gpu.milky_dust_points(geodesy.LatLon.new(41.8781, -87.6298), 2461213.576388889)
+        assert ddusk.count == dfull.count && ddusk.count > 200u64
+        // Twilight fade scales dust alpha by the gate (0.259× at −4°).
+        let mut_max_a_dusk = 0.0
+        let mut_max_a_full = 0.0
+        let di = 0u64
+        while di < ddusk.count {
+            if ddusk.alphas[di] > mut_max_a_dusk { mut_max_a_dusk = ddusk.alphas[di] }
+            if dfull.alphas[di] > mut_max_a_full { mut_max_a_full = dfull.alphas[di] }
+            di += 1u64
+        }
+        assert mut_max_a_dusk > 0.0 && mut_max_a_dusk < mut_max_a_full * 0.5
+        // Star cloud unchanged in daylight (extinction is 1.0 above the horizon).
         let stars = sky.gpu.star_points(inputs.stars.view_of())
         assert stars.count == inputs.stars.len() && stars.count > 100u64
+        // Twilight extinction at dusk: glow low sky vanishes, dark sky stays.
+        let e_glow = sky.gpu.twilight_extinction(sky.gpu.dome_sky_luma(-4.0, 300.0, 0.0, 3.0, 300.0))
+        let e_up = sky.gpu.twilight_extinction_at(-4.0, 300.0, 0.0, 50.0, 120.0)
+        let e_anti = sky.gpu.twilight_extinction_at(-4.0, 300.0, 0.0, 3.0, 120.0)
+        assert e_glow == 0.0
+        assert e_up > 0.9 && e_anti > 0.4 && e_anti < e_up
+        assert sky.gpu.twilight_extinction_at(-71.0, 300.0, 0.0, 3.0, 120.0) == 1.0
+        assert sky.gpu.twilight_extinction_at(30.0, 300.0, 0.0, 3.0, 120.0) == 1.0
     }
 }
 

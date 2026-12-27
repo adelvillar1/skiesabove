@@ -67,6 +67,13 @@ pub const FLORA_KIND_SLOT: u64 = 2
 /// (ground floor is tuned for the ground texture tint and would over-brighten
 /// foliage albedo; 0.06 keeps night trees ~15–30 luma).
 pub const FLORA_FLOOR_SCALE: f32 = 0.06
+/// Wave 8 Phase 3c foliage card lighting: hemisphere lift for leaf cards
+/// (shaded sides keep readable green detail instead of crushed black; bark
+/// groups keep the unlifted rig) and a post-light distance haze toward the
+/// horizon colour so far trees fade with the ground/OSM atmosphere.
+pub const FLORA_CARD_HEMI_LIFT: f32 = 1.35
+pub const FLORA_FOG_NEAR_M: f32 = 150.0
+pub const FLORA_FOG_FAR_M: f32 = 520.0
 
 /// Ground-pass GPU state: context/target/binding, base textures and meshes,
 /// palette gradient textures, OSM facade style textures + mesh groups,
@@ -1503,6 +1510,15 @@ priv fn scale_rgb(a: [f32; 3], k: f32) -> [f32; 3] {
     [a[0] * k, a[1] * k, a[2] * k]
 }
 
+/// Wave 8 Phase 3c flora distance-haze colour: the rendered dome horizon sky
+/// (non-glow ring average, ACES-input linear) rather than the web `hz` ground
+/// lighting colour (`light.fog_colour` is much brighter than the dusk/night
+/// dome horizon, which turned far trees into pale ghosts at dusk).
+priv fn flora_fog_colour(render_sun_alt_deg: f64, coverage: f64) -> [f32; 3] {
+    let sh = sky_horizon_linear(render_sun_alt_deg, coverage)
+    [sh[0].to_f32(), sh[1].to_f32(), sh[2].to_f32()]
+}
+
 /// Ambient for flora trees: the light rig's ambient plus a small fraction of
 /// the dusk/night ground floor so tree shapes stay dark land forms instead of
 /// pure-black cutouts (day floor = 0 -> identical).
@@ -1511,8 +1527,10 @@ priv fn tree_ambient(light: GroundLight) -> [f32; 3] {
 }
 
 /// Draws the opaque flora groups (textured bark meshes + far-LOD tinted
-/// silhouettes) with the shared three-light rig, shadows and AO. Returns the
-/// triangle count submitted.
+/// silhouettes) with the shared three-light rig, shadows, AO and the post-light
+/// distance haze toward the horizon colour. Far silhouettes use the hazy
+/// lifted slot tints (`far_slot_tint`); bark keeps its darker texture. Returns
+/// the triangle count submitted.
 priv fn draw_flora_opaque(
     rt: gpu3d.RenderTarget,
     cam: gpu3d.Camera,
@@ -1520,6 +1538,7 @@ priv fn draw_flora_opaque(
     barks: [Option<gpu3d.Texture>],
     light: GroundLight,
     hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
     sun_dir: geom.Vec3,
     ao: bool
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
@@ -1535,13 +1554,14 @@ priv fn draw_flora_opaque(
                 o.tint = [1.0f32, 1.0f32, 1.0f32]
                 o.cull_back = true
             } else {
-                o.tint = flora.slot_tint(grp.slot)
+                o.tint = far_slot_tint(grp.slot)
                 o.cull_back = false
             }
             o.sun_dir = sun_dir
             o.sun_color = light.sun_color
             o.ambient = tree_ambient(light)
             o.hemi = .Some(hemi)
+            o.fog = .Some(fog)
             o.receive_shadow = true
             o.ao = ao
             o.depth_test = true
@@ -1553,8 +1573,10 @@ priv fn draw_flora_opaque(
 }
 
 /// Draws the alpha-tested leaf card groups (cutout material: `alpha_test`,
-/// `alpha_cutoff 0.5`, `double_sided`, per-band `card_shade_tint`). Drawn after
-/// the opaque scene + spill pools; opaque-with-cutout so depth handles order.
+/// `alpha_cutoff 0.5`, `double_sided`, lifted `card_shade_tint_lifted` band
+/// tints, hemisphere lift `FLORA_CARD_HEMI_LIFT`, post-light distance haze).
+/// Drawn after the opaque scene + spill pools; opaque-with-cutout so depth
+/// handles order.
 priv fn draw_flora_cards(
     rt: gpu3d.RenderTarget,
     cam: gpu3d.Camera,
@@ -1562,10 +1584,15 @@ priv fn draw_flora_cards(
     atlases: [Option<gpu3d.Texture>],
     light: GroundLight,
     hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
     sun_dir: geom.Vec3,
     ao: bool
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     let tris = 0u64
+    let hemi_c = gpu3d.Hemi.new(
+        scale_rgb(hemi.sky, FLORA_CARD_HEMI_LIFT),
+        scale_rgb(hemi.ground, FLORA_CARD_HEMI_LIFT)
+    )
     for grp in groups {
         if grp.kind == FLORA_KIND_CARD {
             match atlases[grp.a] {
@@ -1575,11 +1602,12 @@ priv fn draw_flora_cards(
                     o.alpha_test = true
                     o.alpha_cutoff = 0.5f32
                     o.double_sided = true
-                    o.tint = flora.card_shade_tint(grp.slot)
+                    o.tint = card_shade_tint_lifted(grp.slot)
                     o.sun_dir = sun_dir
                     o.sun_color = light.sun_color
                     o.ambient = tree_ambient(light)
-                    o.hemi = .Some(hemi)
+                    o.hemi = .Some(hemi_c)
+                    o.fog = .Some(fog)
                     o.receive_shadow = true
                     o.ao = ao
                     o.depth_test = true
@@ -1725,6 +1753,9 @@ pub fn ground_pump(
     let fog = gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
     let hfog = gpu3d.Fog.new(light.fog_colour, HORIZON_FOG_NEAR_M, HORIZON_FOG_FAR_M)
     let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
+    // Wave 8 Phase 3c: post-light distance haze for flora trees toward the
+    // horizon sky colour (same haze colour as OSM, 90..330 m).
+    let flora_fog = gpu3d.Fog.new(flora_fog_colour(render_sun_alt_deg, coverage), FLORA_FOG_NEAR_M, FLORA_FOG_FAR_M)
     // Unlit surfaces (ridges/horizon gradient textures) draw at ambient 1.
     let ground_amb: [f32; 3] = [1.0, 1.0, 1.0]
     let zero: [f32; 3] = [0.0, 0.0, 0.0]
@@ -1810,7 +1841,7 @@ pub fn ground_pump(
             //    the 6 small stand-in facade buildings (same positions as the
             //    old block boxes), lit by the three-light rig; no aerial fade
             //    on flora, stand-ins use the OSM-style fog.
-            let ft_fl = draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, sun_dir, false)?
+            let ft_fl = draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, flora_fog, sun_dir, false)?
             tris += ft_fl
             let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64)?
             tris += ft_st
@@ -1850,7 +1881,7 @@ pub fn ground_pump(
         // 4b. Wave 8 Phase 3b: alpha-test leaf cards drawn after the opaque
         //     scenery + spill pools (opaque-with-cutout; depth handles order).
         if terrain {
-            let ft_cards = draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, sun_dir, false)?
+            let ft_cards = draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false)?
             tris += ft_cards
         }
         // 5. DEM horizon curtain (elevation gradient + light haze).
@@ -2211,6 +2242,8 @@ pub fn ground_draw_prepared(
     let fog = gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
     let hfog = gpu3d.Fog.new(light.fog_colour, HORIZON_FOG_NEAR_M, HORIZON_FOG_FAR_M)
     let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
+    // Wave 8 Phase 3c: post-light distance haze for flora trees.
+    let flora_fog = gpu3d.Fog.new(flora_fog_colour(render_sun_alt_deg, coverage), FLORA_FOG_NEAR_M, FLORA_FOG_FAR_M)
     let ground_amb: [f32; 3] = [1.0, 1.0, 1.0]
     let zero: [f32; 3] = [0.0, 0.0, 0.0]
     let shadows_on = shadow_active(sun_alt_deg, daylight) && !g.shadows_off
@@ -2273,7 +2306,7 @@ pub fn ground_draw_prepared(
             }
             // Wave 8 Phase 3b: opaque flora bark + far silhouettes, then the
             // 6 small stand-in facade buildings.
-            let ft_fl = draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, sun_dir, ao)?
+            let ft_fl = draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, flora_fog, sun_dir, ao)?
             tris += ft_fl
             let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN, HDR_EMISSIVE_GAIN, ao, 0u64)?
             tris += ft_st
@@ -2311,7 +2344,7 @@ pub fn ground_draw_prepared(
         }
         // Wave 8 Phase 3b: alpha-test leaf cards after opaque scenery + spill.
         if terrain {
-            let ft_cards = draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, sun_dir, ao)?
+            let ft_cards = draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao)?
             tris += ft_cards
         }
         if horizon_on {

@@ -751,3 +751,46 @@ The halo2 1/8 sampling keeps dusk/night fill cost flat despite the ×170 halo.
   and warm store runs (pinned hash is one run; documented since Phase 13).
 - **KI-3a2-5:** upper-window gain clips 61 pane-centre pixels (max R 250,
   0.005 % < 1.5 % cap) on city_night; 0 clipped on phase3 night_osm.
+
+
+## Wave 8 Phase 3c — daylight Milky Way gate, night band rebuild, twilight extinction, dusk ridge (v0.11.0)
+
+App-only look pass (no library changes).
+
+- **Milky Way gate:** `MILKY_VIS_ALT_ZERO_DEG = -2.0`,
+  `MILKY_VIS_ALT_FULL_DEG = -8.0`, `milky_visibility(render_sun_alt_deg)`
+  (0 at ≥ −2°, cubic smoothstep to 1 at ≤ −8°). `push_milky_points_gated`,
+  `milky_points_gated`, `push_milky_dust_gated`, `milky_dust_points_gated`
+  multiply the band cloud, grain and dust alphas by the gate; the HDR runtime
+  skips the band/dust clouds entirely at gate 0, so daylight has no Milky Way
+  sprites (fixes the faint dust streaks at day). `push_milky_points` /
+  `milky_points` / `push_milky_dust` / `milky_dust_points` keep the ungated
+  behaviour (gate 1.0).
+- **Night band rebuild:** 7 sprites per band point: core ×5.5,
+  `MILKY_HDR_HALO_SCALE 20` alpha 0.095, new core **ridge** halo
+  `MILKY_HDR_RIDGE_SCALE 50` sampled 1/2 at 2× alpha 0.215, broad halo2
+  ×155 alpha 0.235 (1/16), outer halo3 ×320 alpha 0.038 (1/64), two grain
+  sprites alpha 0.058 weighted `(0.12+0.88·exp(−b²/6²))·(0.5+0.5·bulge)`;
+  `MILKY_HDR_ALPHA_SCALE 0.00063`, `MILKY_HDR_CONTRAST_BLEND 0.50`. Dust:
+  3 gentle lanes on separate longitude arcs (l 95–175°, 185–265°, 30–110°),
+  26 px soft sprites at alpha 0.032, rows ±1.4° (`MILKY_DUST_*`).
+- **Twilight extinction:** `TWILIGHT_LUMA_LO 0.014`, `TWILIGHT_LUMA_HI
+  0.055`, `dome_sky_luma(render_sun_alt, sun_az, coverage, alt, az)`,
+  `twilight_extinction(luma)`, `twilight_extinction_at(...)` (1.0 in daylight
+  and at sun alt ≤ −12°). `push_star_points_twilight` scales each star alpha
+  by local extinction; `build_line_ribbons_twilight` returns
+  `Vec<LineGroup>` (`band`, `bucket`, `mesh`) bucketed by altitude band ×
+  `LINE_EXTINCT_BUCKETS = 8` luminance buckets (`line_group_alpha_scale(b) =
+  b/8`, bucket 0 dropped). `LINE_HDR_DIM_GAIN 0.33 → 0.39`. The HDR runtime
+  always uses the bucketed builder (day/night collapse to bucket 8 = old
+  per-band meshes).
+- **Dusk ridge:** `AERIAL_DUSK_AVG_FACING = 0.0` (ring-average horizon colour
+  is the non-glow sky), `AERIAL_DUSK_FAR_TOP_GAIN 1.0`,
+  `AERIAL_DUSK_NEAR_TOP_GAIN 0.97`, desaturation scaled ×0.25 between
+  day_amt 0.35→0.25 so dusk ridges blend into the dusk sky (day unchanged).
+- **Flora ground pass:** `FLORA_LOD_MID_M 90 → 240`; `FLORA_FOG_NEAR_M 150`,
+  `FLORA_FOG_FAR_M 520` toward `sky_horizon_linear` (post-light haze on bark,
+  cards and far silhouettes); `far_slot_tint(slot)` lifts/desaturates far
+  foliage slots toward hazy green-grey; `card_shade_tint_lifted(band)` lifts
+  the leaf-card shade bands (band 0 ×1.49 … band 3 ×1.05) with
+  `FLORA_CARD_HEMI_LIFT 1.35`; bark unchanged.

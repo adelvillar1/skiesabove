@@ -61,50 +61,72 @@ pub const CORONA_HDR: f64 = 1.4
 pub const SUN_GLOW_HDR_WIDE: f64 = 3.0
 pub const SUN_GLOW_WIDE_SCALE: f64 = 1.9
 pub const SUN_GLOW_WIDE_ALPHA: f64 = 0.16
-/// Milky Way HDR path look (Wave 8 Phase 3b): 8,000 web points rendered with
-/// six additive sprite layers per point. The band must read as a broad
-/// diffuse dusty band (not a narrow vertical smoke column): core ×7 (slightly
-/// wider), mid halo ×24 (alpha 0.55), broad halo ×240 sampled at 1/16 with
-/// 16× alpha (same fill cost as the old ×170/1/8 layer, much wider), outer
-/// glow ×420 sampled at 1/64 with 64× alpha (very broad low-alpha wings),
-/// plus two fine grain sprites per point (2.0–5.2 px, deterministic jitter)
-/// concentrated toward the band centre (`gal_b` weight). Dark dust is drawn
-/// as long thin soft filaments along the band (`milky_dust_points`, normal
-/// blend) instead of round blobs. Legacy micro3d path unchanged (3,600
-/// points, web 1.6+u*1.6 sizes).
+/// Wave 8 Phase 3c: Milky Way visibility gate. The web shows the band through
+/// its day fade (`dayFade = clamp((-renderSunAlt - 0.02)/0.20 + cov*1.6, 0, 1)`,
+/// zero at sun altitude ≥ −1.15°), but the HDR dust filaments and grain
+/// sprites were drawn at all sun altitudes and painted two faint dark streaks
+/// across the daylight sky. The whole band (cloud points, grain sprites and
+/// dust rifts) is now gated by rendered Sun altitude: 0 at ≥ −2° (day/civil
+/// twilight), rising smoothly (cubic) to 1 at ≤ −8° (nautical dusk onward).
+pub const MILKY_VIS_ALT_ZERO_DEG: f64 = -2.0
+pub const MILKY_VIS_ALT_FULL_DEG: f64 = -8.0
+
+/// Smooth 0..1 Milky Way visibility factor from rendered Sun altitude.
+pub fn milky_visibility(render_sun_alt_deg: f64) -> f64 {
+    if render_sun_alt_deg >= MILKY_VIS_ALT_ZERO_DEG { return 0.0 }
+    if render_sun_alt_deg <= MILKY_VIS_ALT_FULL_DEG { return 1.0 }
+    let u = (MILKY_VIS_ALT_ZERO_DEG - render_sun_alt_deg)
+        / (MILKY_VIS_ALT_ZERO_DEG - MILKY_VIS_ALT_FULL_DEG)
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Milky Way HDR path look (Wave 8 Phase 3c): 8,000 web points rendered with
+/// additive sprite layers per point. The band must read as a broad luminous
+/// galactic band: a bright central ridge (core + mid halo + grain) over a wide
+/// diffuse halo envelope, with soft distributed dust rifts and no single dark
+/// column. Geometry: core ×5.5, mid halo ×20, broad halo ×200 sampled 1/16 at
+/// 16× alpha, outer glow ×340 sampled 1/64 at 64× alpha, plus two fine grain
+/// sprites per point (weighted toward the galactic mid-plane and bulge so the
+/// grain is denser along the core ridge). Legacy micro3d path unchanged.
 pub const MILKY_HDR_SIZE_SCALE: f64 = 5.5
 pub const MILKY_HDR_GAIN: f64 = 1.5
-pub const MILKY_HDR_ALPHA_SCALE: f64 = 0.00032
-pub const MILKY_HDR_HALO_SCALE: f64 = 24.0
-pub const MILKY_HDR_HALO_ALPHA: f64 = 0.080
-pub const MILKY_HDR_HALO2_SCALE: f64 = 200.0
-pub const MILKY_HDR_HALO2_ALPHA: f64 = 0.155
+pub const MILKY_HDR_ALPHA_SCALE: f64 = 0.00063
+pub const MILKY_HDR_HALO_SCALE: f64 = 20.0
+pub const MILKY_HDR_HALO_ALPHA: f64 = 0.095
+/// Wave 8 Phase 3c core ridge halo: ×58 sprite layer sampled 1/2 at 2× alpha
+/// (convolved with the band's own ±3.4° galactic-latitude spread this is the
+/// bright central ridge over the broad halo).
+pub const MILKY_HDR_RIDGE_SCALE: f64 = 50.0
+pub const MILKY_HDR_RIDGE_ALPHA: f64 = 0.215
+pub const MILKY_HDR_RIDGE_SAMPLE: u64 = 2u64
+pub const MILKY_HDR_HALO2_SCALE: f64 = 155.0
+pub const MILKY_HDR_HALO2_ALPHA: f64 = 0.235
 pub const MILKY_HDR_HALO2_SAMPLE: u64 = 16u64
-pub const MILKY_HDR_HALO3_SCALE: f64 = 340.0
-pub const MILKY_HDR_HALO3_ALPHA: f64 = 0.073
+pub const MILKY_HDR_HALO3_SCALE: f64 = 320.0
+pub const MILKY_HDR_HALO3_ALPHA: f64 = 0.038
 pub const MILKY_HDR_HALO3_SAMPLE: u64 = 64u64
-pub const MILKY_HDR_CONTRAST_BLEND: f64 = 0.85
+pub const MILKY_HDR_CONTRAST_BLEND: f64 = 0.50
 /// Milky Way grain layers: small sprites (diameter px ranges) with low alpha,
 /// deterministic per-index jitter, two sprites per point weighted toward the
 /// galactic mid-plane (band centre). Grain positions are re-projected from a
 /// widened galactic latitude (`b * MILKY_HDR_GRAIN_SPREAD_B` + jitter) so the
 /// fine grain fills the broad envelope instead of stippling a narrow spine.
-pub const MILKY_HDR_GRAIN_ALPHA: f64 = 0.026
+pub const MILKY_HDR_GRAIN_ALPHA: f64 = 0.058
 pub const MILKY_HDR_GRAIN_MIN_PX: f64 = 2.5
 pub const MILKY_HDR_GRAIN_MAX_PX: f64 = 6.0
-pub const MILKY_HDR_GRAIN_B_DEG: f64 = 12.0
-pub const MILKY_HDR_GRAIN_SPREAD_B: f64 = 4.2
-pub const MILKY_HDR_GRAIN_JITTER_B: f64 = 3.0
+pub const MILKY_HDR_GRAIN_B_DEG: f64 = 6.0
+pub const MILKY_HDR_GRAIN_SPREAD_B: f64 = 3.2
+pub const MILKY_HDR_GRAIN_JITTER_B: f64 = 2.6
 /// Dust-rift filaments (normal-blend dark sprites in dense thin chains along
-/// the band): 2 wavy lanes at galactic latitude `b(l)` (delimited longitude
-/// arcs so they do not read as full-height parallel rails), two soft rows
-/// each, sampled every `MILKY_DUST_STEP_DEG` degrees of galactic longitude
-/// (step 0.25° at ~14 px/deg with 10 px sprites → continuous smooth streak).
-pub const MILKY_DUST_ALPHA: f64 = 0.075
-pub const MILKY_DUST_SIZE_PX: f64 = 14.0
+/// the band): 3 gentle wavy lanes distributed across separate longitude arcs
+/// (no single column read), two soft rows each, sampled every
+/// `MILKY_DUST_STEP_DEG` degrees of galactic longitude with soft 26 px sprites
+/// at low alpha.
+pub const MILKY_DUST_ALPHA: f64 = 0.032
+pub const MILKY_DUST_SIZE_PX: f64 = 26.0
 pub const MILKY_DUST_STEP_DEG: f64 = 0.25
-pub const MILKY_DUST_LANES: u64 = 2u64
-pub const MILKY_DUST_ROW_OFFSET_DEG: f64 = 0.85
+pub const MILKY_DUST_LANES: u64 = 3u64
+pub const MILKY_DUST_ROW_OFFSET_DEG: f64 = 1.4
 /// Wave 7 Phase 5: brightest-star HDR glint — only catalogue stars at or
 /// brighter than `STAR_HDR_GLINT_MAG` (mag ≤ 2.5: 95 of 2,851 catalog stars,
 /// 14 inside the committed 1280×880 north-facing night view) get their linear
@@ -173,7 +195,7 @@ pub fn line_colour_hdr_linear(alpha: f64) -> [f64; 3] {
 /// 0..−12°) gets an extra fade (`LINE_TWILIGHT_EXTRA`) so lines do not cut
 /// across the bright sunset glow. Day (sun altitude ≥ 0, opacity floor path
 /// alpha 0.021) is exactly 1.0 → byte-identical day captures.
-pub const LINE_HDR_DIM_GAIN: f64 = 0.33
+pub const LINE_HDR_DIM_GAIN: f64 = 0.39
 pub const LINE_TWILIGHT_EXTRA: f64 = 0.40
 pub const LINE_TWILIGHT_SPAN_DEG: f64 = 12.0
 /// Wave 8 Phase 3b: constellation network thinning + altitude extinction.
@@ -230,6 +252,77 @@ pub fn line_twilight_factor(render_sun_alt_deg: f64) -> f64 {
 pub fn line_hdr_dim(render_sun_alt_deg: f64) -> f64 {
     if render_sun_alt_deg >= 0.0 { return 1.0 }
     LINE_HDR_DIM_GAIN * line_twilight_factor(render_sun_alt_deg)
+}
+
+/// Wave 8 Phase 3c: twilight extinction — stars and constellation lines fade
+/// by the local sky luminance (the DOME_FRAG formula) so nothing shows inside
+/// the bright orange twilight glow band while stars in the darker upper sky
+/// stay as faint specks, returning as the Sun sinks. `TWILIGHT_LUMA_LO` is the
+/// luminance at/below which point sources are untouched (night sky ~0.006–0.01);
+/// `TWILIGHT_LUMA_HI` is where they vanish completely (bright glow ~0.06–0.6).
+pub const TWILIGHT_LUMA_LO: f64 = 0.014
+pub const TWILIGHT_LUMA_HI: f64 = 0.055
+
+/// Local rendered dome luminance (Rec.709 luma of the DOME_MSL linear colour
+/// at `(alt_deg, az_deg)`) for the rendered Sun altitude `render_sun_alt_deg`
+/// (true `sun_az_deg` for the glow direction) and eclipse `coverage`.
+pub fn dome_sky_luma(
+    render_sun_alt_deg: f64,
+    sun_az_deg: f64,
+    coverage: f64,
+    alt_deg: f64,
+    az_deg: f64
+) -> f64 {
+    let alt_r = alt_deg * sky.scene.DEG
+    let sun_r = render_sun_alt_deg * sky.scene.DEG
+    let h = std.f64.max(std.f64.sin(alt_r), 0.0)
+    let day = std.f64.smoothstep(-0.10, 0.20, sun_r)
+    let dusk = std.f64.exp(-std.f64.pow((sun_r + 0.04) / 0.13, 2.0))
+    let d = az_deg - sun_az_deg
+    while d > 180.0 { d -= 360.0 }
+    while d < -180.0 { d += 360.0 }
+    let daz = std.f64.abs(d) * sky.scene.DEG
+    let facing = std.f64.exp(-std.f64.pow(daz / 0.85, 2.0))
+    let hp = std.f64.pow(h, 0.55)
+    // night/day zen & hor linear RGB (same palettes as DOME_MSL)
+    let nr = 0.004 + (0.13 - 0.004) * day
+    let ng = 0.007 + (0.30 - 0.007) * day
+    let nb = 0.016 + (0.60 - 0.016) * day
+    let hr = 0.010 + (0.60 - 0.010) * day
+    let hg = 0.016 + (0.73 - 0.016) * day
+    let hb = 0.030 + (0.86 - 0.030) * day
+    let r = hr + (nr - hr) * hp
+    let g = hg + (ng - hg) * hp
+    let b = hb + (nb - hb) * hp
+    let base = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    let glow_luma = (0.2126 * 0.62 + 0.7152 * 0.26 + 0.0722 * 0.07) * 1.9
+    let glow = glow_luma * dusk * facing * std.f64.exp(-h * 7.0)
+    let dim = 1.0 - geom.clamp(coverage, 0.0, 1.0) * 0.95
+    (base + glow) * dim
+}
+
+/// Extinction factor in `[0, 1]`: 1 when local sky luminance ≤
+/// `TWILIGHT_LUMA_LO`, 0 at/above `TWILIGHT_LUMA_HI` (smooth cubic between).
+pub fn twilight_extinction(luma: f64) -> f64 {
+    if luma <= TWILIGHT_LUMA_LO { return 1.0 }
+    if luma >= TWILIGHT_LUMA_HI { return 0.0 }
+    let u = (TWILIGHT_LUMA_HI - luma) / (TWILIGHT_LUMA_HI - TWILIGHT_LUMA_LO)
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Per-direction twilight extinction for stars/lines: 1.0 in daylight (the
+/// scene's day fade already hides them), 1.0 at astronomical night (sun
+/// altitude ≤ −12°, keeping night captures byte-identical), and the local
+/// sky-luminance extinction between 0° and −12°.
+pub fn twilight_extinction_at(
+    sun_alt_deg: f64,
+    sun_az_deg: f64,
+    coverage: f64,
+    alt_deg: f64,
+    az_deg: f64
+) -> f64 {
+    if sun_alt_deg >= 0.0 || sun_alt_deg <= -LINE_TWILIGHT_SPAN_DEG { return 1.0 }
+    twilight_extinction(dome_sky_luma(sun_alt_deg, sun_az_deg, coverage, alt_deg, az_deg))
 }
 
 // ---------------------------------------------------------------- dome MSL
@@ -578,6 +671,41 @@ pub fn push_star_points(mut c: SkyCloud, stars: [sky.scene.StarSpec]) {
     }
 }
 
+/// Wave 8 Phase 3c: `push_star_points` with per-star twilight extinction by
+/// local sky luminance (the orange twilight glow band hides stars completely;
+/// dark upper sky keeps faint ones; 1.0 in daylight and at astronomical night
+/// so day/night captures are unchanged).
+pub fn push_star_points_twilight(
+    mut c: SkyCloud,
+    stars: [sky.scene.StarSpec],
+    render_sun_alt_deg: f64,
+    sun_az_deg: f64,
+    coverage: f64
+) {
+    let r = sky.scene.STAR_SPHERE_RADIUS
+    for s in stars {
+        let pos = sky_pos(s.alt_deg, s.az_deg, r)
+        let ext = twilight_extinction_at(render_sun_alt_deg, sun_az_deg, coverage, s.alt_deg, s.az_deg)
+        let b = s.bright.to_f64() * ext
+        if s.mag <= STAR_HDR_GLINT_MAG {
+            // Bright-star HDR glint: linear colour × gain (crosses bloom).
+            sky_cloud_push(
+                mut c, pos,
+                s.rgb.r * STAR_HDR_GLINT_GAIN, s.rgb.g * STAR_HDR_GLINT_GAIN, s.rgb.b * STAR_HDR_GLINT_GAIN,
+                b,
+                s.radius_px.to_f64() * 2.0
+            )
+        } else {
+            sky_cloud_push(
+                mut c, pos,
+                s.rgb.r, s.rgb.g, s.rgb.b,
+                b,
+                s.radius_px.to_f64() * 2.0
+            )
+        }
+    }
+}
+
 pub fn star_points(stars: [sky.scene.StarSpec]) -> SkyCloud {
     let c = sky_cloud_new()
     push_star_points(mut c, stars)
@@ -596,8 +724,22 @@ pub fn star_points(stars: [sky.scene.StarSpec]) -> SkyCloud {
 /// and radius contrast-compressed toward the visible-band means. Legacy
 /// micro3d keeps the web 1.6+u*1.6 single sprites.
 pub fn push_milky_points(mut c: SkyCloud, milky: [sky.scene.MilkySpec], observer: geodesy.LatLon, jd: f64) {
+    push_milky_points_gated(mut c, milky, observer, jd, 1.0)
+}
+
+/// Wave 8 Phase 3c: `push_milky_points` with the sun-altitude visibility
+/// `gate` (`milky_visibility`; multiplies every alpha so the band fades out
+/// smoothly toward twilight and is absent in daylight).
+pub fn push_milky_points_gated(
+    mut c: SkyCloud,
+    milky: [sky.scene.MilkySpec],
+    observer: geodesy.LatLon,
+    jd: f64,
+    gate: f64
+) {
     let r = sky.scene.STAR_SPHERE_RADIUS * sky.scene.MILKY_RADIUS_FACTOR
     let col = sky.scene.milky_rgb()
+    let g = geom.clamp(gate, 0.0, 1.0)
     // Mean alpha + radius of the visible band (contrast compression reference).
     let sum = 0.0
     let rsum = 0.0
@@ -611,7 +753,7 @@ pub fn push_milky_points(mut c: SkyCloud, milky: [sky.scene.MilkySpec], observer
     let rmean = if n > 0u64 { rsum / n.to_f64() } else { 0.0 }
     for m in milky {
         let pos = sky_pos(m.alt_deg, m.az_deg, r)
-        let b = milky_hdr_bright(m.bright.to_f64(), mean)
+        let b = milky_hdr_bright(m.bright.to_f64(), mean) * g
         let rad = milky_hdr_radius(m.radius_px.to_f64(), rmean)
         // core (×7)
         sky_cloud_push(
@@ -620,14 +762,23 @@ pub fn push_milky_points(mut c: SkyCloud, milky: [sky.scene.MilkySpec], observer
             b * MILKY_HDR_ALPHA_SCALE,
             rad * 2.0 * MILKY_HDR_SIZE_SCALE
         )
-        // mid halo (×24)
+        // mid halo (×20)
         sky_cloud_push(
             mut c, pos,
             col.r * MILKY_HDR_GAIN, col.g * MILKY_HDR_GAIN, col.b * MILKY_HDR_GAIN,
             b * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_HALO_ALPHA,
             rad * 2.0 * MILKY_HDR_HALO_SCALE
         )
-        // broad halo (×240, 1/16 sampled at 16× alpha)
+        // core ridge halo (×60, 1/2 sampled at 2× alpha)
+        let sr = m.index % MILKY_HDR_RIDGE_SAMPLE == 0u64
+        let rd_size = if sr { rad * 2.0 * MILKY_HDR_RIDGE_SCALE } else { 1.0 }
+        let rd_alpha = if sr { b * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_RIDGE_ALPHA * MILKY_HDR_RIDGE_SAMPLE.to_f64() } else { 0.0 }
+        sky_cloud_push(
+            mut c, pos,
+            col.r * MILKY_HDR_GAIN, col.g * MILKY_HDR_GAIN, col.b * MILKY_HDR_GAIN,
+            rd_alpha, rd_size
+        )
+        // broad halo (×170, 1/16 sampled at 16× alpha)
         let s2 = m.index % MILKY_HDR_HALO2_SAMPLE == 0u64
         let h2_size = if s2 { rad * 2.0 * MILKY_HDR_HALO2_SCALE } else { 1.0 }
         let h2_alpha = if s2 { b * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_HALO2_ALPHA * 16.0 } else { 0.0 }
@@ -636,7 +787,7 @@ pub fn push_milky_points(mut c: SkyCloud, milky: [sky.scene.MilkySpec], observer
             col.r * MILKY_HDR_GAIN, col.g * MILKY_HDR_GAIN, col.b * MILKY_HDR_GAIN,
             h2_alpha, h2_size
         )
-        // outer glow (×420, 1/64 sampled at 64× alpha)
+        // outer glow (×320, 1/64 sampled at 64× alpha)
         let s3 = m.index % MILKY_HDR_HALO3_SAMPLE == 0u64
         let h3_size = if s3 { rad * 2.0 * MILKY_HDR_HALO3_SCALE } else { 1.0 }
         let h3_alpha = if s3 { b * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_HALO3_ALPHA * 64.0 } else { 0.0 }
@@ -646,10 +797,12 @@ pub fn push_milky_points(mut c: SkyCloud, milky: [sky.scene.MilkySpec], observer
             h3_alpha, h3_size
         )
         // two fine star-density grain sprites concentrated toward the band
-        // centre (galactic mid-plane weight) with deterministic jitter.
+        // centre (galactic mid-plane weight) and the galactic bulge, with
+        // deterministic jitter.
         let bw = m.gal_b_deg.to_f64()
         let centre = std.f64.exp(-(bw * bw) / (MILKY_HDR_GRAIN_B_DEG * MILKY_HDR_GRAIN_B_DEG))
-        let gw = 0.50 + 0.50 * centre
+        let bulge_w = geom.clamp(m.bright.to_f64() / (sky.scene.MILKY_MAX_ALPHA * sky.scene.MILKY_FADE_SCALE), 0.0, 1.0)
+        let gw = (0.12 + 0.88 * centre) * (0.50 + 0.50 * bulge_w)
         let h1 = milky_hash_unit(m.index * 5u64 + 1u64)
         let h2 = milky_hash_unit(m.index * 5u64 + 2u64)
         let h3 = milky_hash_unit(m.index * 5u64 + 3u64)
@@ -676,7 +829,7 @@ pub fn push_milky_points(mut c: SkyCloud, milky: [sky.scene.MilkySpec], observer
             )
         } else {
             // Below-horizon grain keeps two transparent placeholders so every
-            // band point contributes exactly 6 sprites (stable indexing).
+            // band point contributes exactly 7 sprites (stable indexing).
             sky_cloud_push(mut c, pos, 0.0, 0.0, 0.0, 0.0, 1.0)
             sky_cloud_push(mut c, pos, 0.0, 0.0, 0.0, 0.0, 1.0)
         }
@@ -697,16 +850,20 @@ pub fn milky_hash_unit(x: u64) -> f64 {
 pub fn milky_dust_lane_center(lane: u64, l_deg: f64) -> f64 {
     let l = l_deg * sky.scene.DEG
     if lane == 0u64 {
-        2.0 + 3.5 * std.f64.sin(l * 3.1 + 0.4) + 1.5 * std.f64.sin(l * 7.3 + 1.9)
+        2.6 + 1.6 * std.f64.sin(l * 2.4 + 0.4) + 0.8 * std.f64.sin(l * 5.1 + 1.9)
+    } else if lane == 1u64 {
+        -2.4 + 1.5 * std.f64.sin(l * 2.8 + 2.4) + 0.9 * std.f64.sin(l * 4.9 + 0.3)
     } else {
-        -1.0 + 3.0 * std.f64.sin(l * 2.6 + 2.4) + 2.0 * std.f64.sin(l * 6.1 + 0.3)
+        0.8 + 1.4 * std.f64.sin(l * 2.2 + 4.1) + 0.7 * std.f64.sin(l * 5.3 + 2.2)
     }
 }
 
-/// Longitude arc each dust lane covers (degrees) so the filaments break into
-/// separate angled streaks rather than full-height parallel rails.
+/// Longitude arc each dust lane covers (degrees): three separate arcs so the
+/// rifts read as gentle separate streaks rather than one continuous column.
 pub fn milky_dust_lane_span(lane: u64) -> (f64, f64) {
-    if lane == 0u64 { (90.0, 230.0) } else { (170.0, 320.0) }
+    if lane == 0u64 { (95.0, 175.0) }
+    else if lane == 1u64 { (185.0, 265.0) }
+    else { (30.0, 110.0) }
 }
 
 /// Smooth intensity envelope along a lane: fades in/out at the arc ends with
@@ -720,18 +877,24 @@ pub fn milky_dust_lane_env(lane: u64, l_deg: f64) -> f64 {
     }
     let u = (l_deg - la) / (lb - la)
     let edge = geom.clamp(std.f64.min(u, 1.0 - u) * 7.0, 0.0, 1.0)
-    let ph = if lane == 0u64 { 0.0 } else { 1.7 }
+    let ph = if lane == 0u64 { 0.0 } else if lane == 1u64 { 1.7 } else { 3.4 }
     let slow = 0.5 + 0.5 * std.f64.sin(l_deg * sky.scene.DEG * 3.2 + ph)
     edge * (0.42 + 0.58 * slow)
 }
 
-/// Builds the dust-filament cloud (Wave 8 Phase 3b): instead of round dark
-/// blobs sampled on the band points, 3 long thin wavy lanes run ALONG the
-/// band at `milky_dust_lane_center(lane, l)` with two close parallel soft
-/// rows each (`MILKY_DUST_ROW_OFFSET_DEG`), sampled every
+/// Builds the dust-filament cloud (Wave 8 Phase 3c): 3 gentle wavy lanes run
+/// along the band at `milky_dust_lane_center(lane, l)` with two close parallel
+/// soft rows each (`MILKY_DUST_ROW_OFFSET_DEG`), sampled every
 /// `MILKY_DUST_STEP_DEG` degrees of galactic longitude → dense chains of soft
-/// 5.5 px normal-blend near-black sprites that read as smooth long filaments.
+/// normal-blend near-black sprites that read as gentle distributed rifts.
 pub fn push_milky_dust(mut c: SkyCloud, observer: geodesy.LatLon, jd: f64) {
+    push_milky_dust_gated(mut c, observer, jd, 1.0)
+}
+
+/// Wave 8 Phase 3c: `push_milky_dust` with the sun-altitude visibility `gate`
+/// (no dust rifts in daylight/civil twilight; scaled smoothly in twilight).
+pub fn push_milky_dust_gated(mut c: SkyCloud, observer: geodesy.LatLon, jd: f64, gate: f64) {
+    let g = geom.clamp(gate, 0.0, 1.0)
     let r = sky.scene.STAR_SPHERE_RADIUS * sky.scene.MILKY_RADIUS_FACTOR
     let steps = (360.0 / MILKY_DUST_STEP_DEG).to_u64()
     let lane = 0u64
@@ -752,7 +915,7 @@ pub fn push_milky_dust(mut c: SkyCloud, observer: geodesy.LatLon, jd: f64) {
                     if h.alt_deg > -1.0 {
                         let pos = sky_pos(h.alt_deg, h.az_deg, r)
                         let hh = milky_hash_unit(lane * 131071u64 + i * 13u64 + row * 5u64)
-                        let a = MILKY_DUST_ALPHA * env * (0.70 + 0.30 * mod_h) * (if row == 0u64 { 1.0 } else { 0.80 }) * (0.80 + 0.20 * hh)
+                        let a = MILKY_DUST_ALPHA * g * env * (0.70 + 0.30 * mod_h) * (if row == 0u64 { 1.0 } else { 0.80 }) * (0.80 + 0.20 * hh)
                         let size = MILKY_DUST_SIZE_PX * (0.85 + 0.30 * hh)
                         // Near-black colour: normal blend (`additive = false`)
                         // darkens the destination by the sprite alpha.
@@ -768,14 +931,30 @@ pub fn push_milky_dust(mut c: SkyCloud, observer: geodesy.LatLon, jd: f64) {
 }
 
 pub fn milky_dust_points(observer: geodesy.LatLon, jd: f64) -> SkyCloud {
+    milky_dust_points_gated(observer, jd, 1.0)
+}
+
+pub fn milky_dust_points_gated(observer: geodesy.LatLon, jd: f64, gate: f64) -> SkyCloud {
     let c = sky_cloud_new()
-    push_milky_dust(mut c, observer, jd)
+    if gate > 0.0 {
+        push_milky_dust_gated(mut c, observer, jd, gate)
+    }
     c
 }
 
 pub fn milky_points(milky: [sky.scene.MilkySpec], observer: geodesy.LatLon, jd: f64) -> SkyCloud {
     let c = sky_cloud_new()
     push_milky_points(mut c, milky, observer, jd)
+    c
+}
+
+/// Wave 8 Phase 3c: gated Milky Way cloud builder; an empty cloud when `gate`
+/// is 0 (daylight/civil twilight).
+pub fn milky_points_gated(milky: [sky.scene.MilkySpec], observer: geodesy.LatLon, jd: f64, gate: f64) -> SkyCloud {
+    let c = sky_cloud_new()
+    if gate > 0.0 {
+        push_milky_points_gated(mut c, milky, observer, jd, gate)
+    }
     c
 }
 
@@ -1166,6 +1345,114 @@ pub fn build_line_ribbons_bands(
 }
 
 priv fn line_band_index_high() -> u64 { LINE_BAND_COUNT - 1u64 }
+
+/// Wave 8 Phase 3c: constellation-line alpha groups for twilight. Each
+/// segment is assigned its altitude band and a twilight extinction bucket
+/// (`LINE_EXTINCT_BUCKETS` levels 0..=buckets, computed from the segment
+/// midpoint's local dome luminance so lines vanish inside the bright twilight
+/// glow while dark-sky lines stay). Bucket 0 (invisible) segments are dropped.
+pub const LINE_EXTINCT_BUCKETS: u64 = 8
+
+/// One non-empty line group: altitude `band` (0..5) × extinction `bucket`
+/// (1..=LINE_EXTINCT_BUCKETS); draw alpha scale = `line_group_alpha_scale`.
+pub struct LineGroup {
+    pub band: u64
+    pub bucket: u64
+    pub mesh: MeshBuf
+}
+
+/// Alpha multiplier for a line group's extinction bucket (1 at bucket ==
+/// LINE_EXTINCT_BUCKETS, 0 at bucket 0).
+pub fn line_group_alpha_scale(bucket: u64) -> f64 {
+    if bucket >= LINE_EXTINCT_BUCKETS { 1.0 } else { bucket.to_f64() / LINE_EXTINCT_BUCKETS.to_f64() }
+}
+
+/// Builds extinction-bucketed line ribbons for twilight frames (0° > sun alt >
+/// −12°). Same geometry/filters as `build_line_ribbons_bands`; segments whose
+/// midpoint falls in the bright glow band (extinction rounds to 0) are
+/// dropped, the rest grouped by (altitude band, luminance extinction bucket).
+pub fn build_line_ribbons_twilight(
+    constellations: [sky.scene.Constellation],
+    observer: geodesy.LatLon,
+    jd: f64,
+    view: sky.scene.View,
+    render_sun_alt_deg: f64,
+    sun_az_deg: f64,
+    coverage: f64
+) -> Vec<LineGroup> {
+    let groups = Vec.with_capacity<LineGroup>(LINE_BAND_COUNT * 2u64)
+    let radius = sky.scene.LINE_SPHERE_RADIUS
+    let half_w = 0.5 * radius * (view.fov_y_deg * sky.scene.DEG / view.height) * LINE_WIDTH_PX
+    for c in constellations {
+        if constellation_prominent(c.name) {
+            for poly in c.lines {
+                let n = poly.points.len()
+                if n >= 2u64 {
+                    let i = 0u64
+                    while i + 1u64 < n {
+                        let a = poly.points[i]
+                        let b = poly.points[i + 1u64]
+                        let ha = sky.scene.j2000_alt_az(observer, jd, a.ra_deg, a.dec_deg)
+                        let hb = sky.scene.j2000_alt_az(observer, jd, b.ra_deg, b.dec_deg)
+                        if ha.alt_deg * sky.scene.DEG >= sky.scene.CULL_ALT_RAD
+                            && hb.alt_deg * sky.scene.DEG >= sky.scene.CULL_ALT_RAD {
+                            let amin = std.f64.min(ha.alt_deg, hb.alt_deg)
+                            if amin > 0.0 {
+                                let band = if amin >= LINE_ALT_FADE_DEG { line_band_index_high() }
+                                    else { (amin / LINE_ALT_BAND_DEG).to_u64() }
+                                let bi = if band >= LINE_BAND_COUNT { LINE_BAND_COUNT - 1u64 } else { band }
+                                let da = sky.scene.dir_from_alt_az(ha.alt_deg, ha.az_deg)
+                                let db = sky.scene.dir_from_alt_az(hb.alt_deg, hb.az_deg)
+                                let pa = geom.Vec3.new(da.x.to_f64() * radius, da.y.to_f64() * radius, da.z.to_f64() * radius)
+                                let pb = geom.Vec3.new(db.x.to_f64() * radius, db.y.to_f64() * radius, db.z.to_f64() * radius)
+                                let seg = pb.sub(pa)
+                                let mid = geom.Vec3.normalize(pa.add(pb))
+                                let side0 = geom.Vec3.cross(seg, mid)
+                                if std.f64.sqrt(side0.dot(side0)) > 1.0e-9 {
+                                    let mid_alt = std.f64.asin(geom.clamp(mid.y, -1.0, 1.0)) / sky.scene.DEG
+                                    let mid_az = std.f64.atan2(mid.x, -mid.z) / sky.scene.DEG
+                                    let ext = if render_sun_alt_deg >= 0.0
+                                        || render_sun_alt_deg <= -LINE_TWILIGHT_SPAN_DEG { 1.0 }
+                                        else {
+                                            twilight_extinction(dome_sky_luma(
+                                                render_sun_alt_deg, sun_az_deg, coverage, mid_alt, mid_az
+                                            ))
+                                        }
+                                    let bucket = (ext * LINE_EXTINCT_BUCKETS.to_f64() + 0.5).to_u64()
+                                    if bucket >= 1u64 {
+                                        let bk = if bucket > LINE_EXTINCT_BUCKETS { LINE_EXTINCT_BUCKETS } else { bucket }
+                                        let found = -1i64
+                                        let g = 0u64
+                                        while g < groups.len() {
+                                            if groups[g].band == bi && groups[g].bucket == bk { found = g.to_i64() }
+                                            g += 1u64
+                                        }
+                                        let gi = if found >= 0i64 {
+                                            found.to_u64()
+                                        } else {
+                                            groups.push(LineGroup { band: bi, bucket: bk, mesh: MeshBuf.new() })
+                                            groups.len() - 1u64
+                                        }
+                                        let side = geom.Vec3.normalize(side0).scale(half_w)
+                                        let a0 = pa.sub(side)
+                                        let a1 = pa.add(side)
+                                        let c0 = pb.sub(side)
+                                        let c1 = pb.add(side)
+                                        let uv: [f32; 2] = [0.0, 0.0]
+                                        groups[gi].mesh.flat_tri(a0, a1, c1, mid, uv, uv, uv)
+                                        groups[gi].mesh.flat_tri(a0, c1, c0, mid, uv, uv, uv)
+                                    }
+                                }
+                            }
+                        }
+                        i += 1u64
+                    }
+                }
+            }
+        }
+    }
+    groups
+}
 
 /// Concatenated ribbon mesh across all altitude bands (kept for tests and
 /// callers that want a single mesh; runtime uses `build_line_ribbons_bands`

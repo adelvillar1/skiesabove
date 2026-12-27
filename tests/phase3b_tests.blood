@@ -92,9 +92,10 @@ test "p3b flora scatter + LOD determinism, species mix and near belt" {
     let l2 = sky.gpu.build_flora_layout(ev.view_of(), et.view_of())
     assert l1.near == l2.near && l1.mid == l2.mid && l1.far == l2.far && l1.shrubs == l2.shrubs
     assert l1.sites.len() == l2.sites.len()
-    // LOD bands (terrain-free layout): near 20-40, mid 50-80, far 60-100,
-    // shrubs 15-30 → measured 22 / 52 / 72 / 28.
-    assert l1.near == 22u64 && l1.mid == 52u64 && l1.far == 72u64 && l1.shrubs == 28u64
+    // LOD bands (terrain-free layout): near 20-40, mid 80-130, far 15-45,
+    // shrubs 15-40 → measured 22 / 98 / 26 / 28 (Wave 8 Phase 3c moved the
+    // far LOD out to 240 m, so 90–240 m trees are now mid LOD).
+    assert l1.near == 22u64 && l1.mid == 98u64 && l1.far == 26u64 && l1.shrubs == 28u64
     assert l1.sites.len() == 174u64
     let species_seen = [0u64; 7]
     let by = 0u64
@@ -123,26 +124,32 @@ test "p3b flora scatter + LOD determinism, species mix and near belt" {
         si += 1u64
     }
     assert cy >= 30u64
-    assert sky.gpu.FLORA_LOD_NEAR_M == 38.0 && sky.gpu.FLORA_LOD_MID_M == 90.0
+    assert sky.gpu.FLORA_LOD_NEAR_M == 38.0 && sky.gpu.FLORA_LOD_MID_M == 240.0
     assert sky.gpu.FLORA_SCATTER_RADIUS_M == 350.0
 }
 
 test "p3b Milky Way: broad diffuse band probes, outer halo, dust filaments and grain" {
     provide { std.sys.Host, imaging.ImageIO } {
-        // Pure constants: broad envelope + softened dust filaments.
-        assert sky.gpu.MILKY_HDR_HALO2_SCALE == 200.0 && sky.gpu.MILKY_HDR_HALO3_SCALE == 340.0
+        // Pure constants: broad envelope + core ridge halo + soft ridges
+        // (Wave 8 Phase 3c: ridge halo ×50 sampled 1/2, halo2 ×155, halo3
+        // ×320, contrast 0.50, 3 dust rift lanes of 26 px at alpha 0.032).
+        assert sky.gpu.MILKY_HDR_HALO2_SCALE == 155.0 && sky.gpu.MILKY_HDR_HALO3_SCALE == 320.0
+        assert sky.gpu.MILKY_HDR_RIDGE_SCALE == 50.0 && sky.gpu.MILKY_HDR_RIDGE_SAMPLE == 2u64
+        assert sky.gpu.MILKY_HDR_RIDGE_ALPHA > 0.0
         assert sky.gpu.MILKY_HDR_HALO2_SAMPLE == 16u64 && sky.gpu.MILKY_HDR_HALO3_SAMPLE == 64u64
-        assert sky.gpu.MILKY_HDR_CONTRAST_BLEND == 0.85
-        assert sky.gpu.MILKY_DUST_LANES == 2u64 && sky.gpu.MILKY_DUST_ALPHA <= 0.10
-        assert sky.gpu.MILKY_DUST_SIZE_PX >= 12.0
+        assert sky.gpu.MILKY_HDR_CONTRAST_BLEND == 0.50
+        assert sky.gpu.MILKY_DUST_LANES == 3u64 && sky.gpu.MILKY_DUST_ALPHA <= 0.05
+        assert sky.gpu.MILKY_DUST_SIZE_PX >= 20.0
         assert sky.gpu.milky_dust_lane_env(0u64, 80.0) == 0.0
-        assert sky.gpu.milky_dust_lane_env(0u64, 160.0) > 0.0
+        assert sky.gpu.milky_dust_lane_env(0u64, 130.0) > 0.0
         assert sky.gpu.milky_dust_lane_env(1u64, 160.0) == 0.0
         assert sky.gpu.milky_dust_lane_env(1u64, 250.0) > 0.0
         // Cross-band profile on the committed night captures (rows 40..360,
-        // 21-col box smoothing): FWHM 300..400 px, peak/base <= 3.1 (target
-        // ~2.5-3.0), band mean 16..25.5 luma (1.6-2.2x the 11.5 Phase 3a.2
-        // mean), shoulders at +-100 and +-180 above 25% excess.
+        // 21-col box smoothing): Wave 8 Phase 3c targets — peak/base 3.5..4.5
+        // (measured 4.43), core ridge width at 80% peak excess 120..160 px
+        // (139), outer halo width at 25% excess 320..380 px (355), band mean
+        // 24..34 luma (24.28), shoulders ±100 px above 25% excess and ±180
+        // above 12% (luminous envelope around the dust rifts).
         let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_night.png")?)?;
         let cols = Vec.with_capacity<f64>(1280u64)
         let x = 0u64
@@ -180,20 +187,27 @@ test "p3b Milky Way: broad diffuse band probes, outer halo, dust filaments and g
             j += 1u64
         }
         let base = bsum / bn.to_f64()
-        assert pk / base >= 1.45 && pk / base <= 3.10
-        let half = base + (pk - base) * 0.5
+        assert pk / base >= 3.40 && pk / base <= 4.65
+        let lvl80 = base + (pk - base) * 0.80
         let l = pkx
-        let rr = pkx
-        while l > 0u64 && sm[l] > half { l -= 1u64 }
-        while rr < 1279u64 && sm[rr] > half { rr += 1u64 }
-        let fwhm = rr - l
-        assert fwhm >= 300u64 && fwhm <= 400u64
+        let r80 = pkx
+        while l > 0u64 && sm[l] > lvl80 { l -= 1u64 }
+        while r80 < 1279u64 && sm[r80] > lvl80 { r80 += 1u64 }
+        let ridge_w = r80 - l
+        assert ridge_w >= 120u64 && ridge_w <= 160u64
+        let lvl25 = base + (pk - base) * 0.25
+        let l25 = pkx
+        let r25 = pkx
+        while l25 > 0u64 && sm[l25] > lvl25 { l25 -= 1u64 }
+        while r25 < 1279u64 && sm[r25] > lvl25 { r25 += 1u64 }
+        let outer_w = r25 - l25
+        assert outer_w >= 320u64 && outer_w <= 380u64
         let band_mean = p3b_mean_luma(night, pkx - 180u64, pkx + 180u64, 40u64, 360u64)
-        assert band_mean >= 16.0 && band_mean <= 25.5
+        assert band_mean >= 24.0 && band_mean <= 34.0
         assert sm[pkx - 100u64] > base + 0.25 * (pk - base)
         assert sm[pkx + 100u64] > base + 0.25 * (pk - base)
-        assert sm[pkx - 180u64] > base + 0.25 * (pk - base)
-        assert sm[pkx + 180u64] > base + 0.25 * (pk - base)
+        assert sm[pkx - 180u64] > base + 0.12 * (pk - base)
+        assert sm[pkx + 180u64] > base + 0.12 * (pk - base)
         // hdr_night_osm and city_night share the broad band.
         let night_osm = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_night_osm.png")?)?;
         let npk = 0.0
@@ -233,21 +247,22 @@ test "p3b Milky Way: broad diffuse band probes, outer halo, dust filaments and g
             if d > 300u64 { nsum += sm2[k4]; nn += 1u64 }
             k4 += 1u64
         }
-        assert npk / (nsum / nn.to_f64()) <= 3.10
+        assert npk / (nsum / nn.to_f64()) >= 3.30 && npk / (nsum / nn.to_f64()) <= 4.65
         let city = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_night.png")?)?;
         let lsum = 0.0
         let lmean = p3b_mean_luma(city, 140u64, 500u64, 40u64, 360u64)
         let y = 0u64
         while y < 1u64 { lsum += lmean; y += 1u64 }
-        assert lsum >= 16.0 && lsum <= 25.5
+        assert lsum >= 23.0 && lsum <= 34.0
     }
 }
 
 test "p3b sky cleanup probes: lines, spill, day shadows, distance haze, night ridge" {
     provide { std.sys.Host, imaging.ImageIO } {
-        // Constellation lines: dimmer (-39%), banded altitude extinction
-        // (5 bands, last 1.0, band 0 <= 0.2), prominent filter.
-        assert sky.gpu.LINE_HDR_DIM_GAIN == 0.33
+        // Constellation lines: dimmer (−61% vs 3a.2), banded altitude
+        // extinction (5 bands, last 1.0, band 0 <= 0.2), prominent filter;
+        // Wave 8 Phase 3c raised the night gain 0.33 → 0.39.
+        assert sky.gpu.LINE_HDR_DIM_GAIN == 0.39
         assert sky.gpu.LINE_BAND_COUNT == 5u64
         let a0 = sky.gpu.line_band_alpha(0u64)
         let a1 = sky.gpu.line_band_alpha(1u64)
@@ -350,10 +365,10 @@ test "p3b phase14 tree captures: hashes/sizes/NOTES, foliage, tree shadows and d
             "../tests/fixtures/phase14/trees_dusk.png"
         ]
         let shas: [str; 2] = [
-            "a38400e917ffcb3f84d1fe2f6884164ab68e069761e8dbfa50f9df6e9e1e8010",
-            "8d08ff4049950df504dee00ff19d20b53876159b8d7c5575b06951b349fade6c"
+            "f90416a2b4596102452c91f4d04f1044e8851b843857e5cd6add475bf721e496",
+            "701de2d42b8743cc8d465afcb5529635d84dfc16982816e478caf3b877bd8dcb"
         ]
-        let sizes: [u64; 2] = [725697, 753477]
+        let sizes: [u64; 2] = [725593, 743149]
         let i = 0u64
         while i < 2u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?
@@ -398,5 +413,333 @@ test "p3b phase14 tree captures: hashes/sizes/NOTES, foliage, tree shadows and d
         let dsky = p3b_mean_luma(dusk, 0u64, 1280u64, 0u64, 200u64)
         let dskyd = p3b_mean_luma(day, 0u64, 1280u64, 0u64, 200u64)
         assert dsky < dskyd * 0.6
+    }
+}
+
+// Wave 8 Phase 3c helpers ---------------------------------------------------
+
+/// Mean luma of an RGB triple.
+priv fn p3c_luma3(c: [f32; 3]) -> f64 {
+    0.2126 * c[0].to_f64() + 0.7152 * c[1].to_f64() + 0.0722 * c[2].to_f64()
+}
+
+/// Saturation proxy (max - min) / max of an RGB triple.
+priv fn p3c_sat(c: [f32; 3]) -> f64 {
+    let hi = std.f64.max(c[0].to_f64(), std.f64.max(c[1].to_f64(), c[2].to_f64()))
+    let lo = std.f64.min(c[0].to_f64(), std.f64.min(c[1].to_f64(), c[2].to_f64()))
+    if hi > 0.0 { (hi - lo) / hi } else { 0.0 }
+}
+
+/// Horizontal 21-px box residual over a region: returns (std, p01, min, p99).
+priv fn p3c_hres(img: png.Image, x0: u64, x1: u64, y0: u64, y1: u64) -> (f64, f64, f64, f64) {
+    let w = x1 - x0
+    let h = y1 - y0
+    let res = Vec.with_capacity<f64>(w * h)
+    let y = 0u64
+    while y < h {
+        let x = 0u64
+        while x < w {
+            let a = if x > 10u64 { x - 10u64 } else { 0u64 }
+            let b = if x + 11u64 < w { x + 11u64 } else { w }
+            let s = 0.0
+            let k = a
+            while k < b {
+                let p = p3b_px(img, x0 + k, y0 + y)
+                s += p3b_luma(p.0, p.1, p.2)
+                k += 1u64
+            }
+            let p0 = p3b_px(img, x0 + x, y0 + y)
+            res.push(p3b_luma(p0.0, p0.1, p0.2) - s / (b - a).to_f64())
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let n = res.len()
+    let sum = 0.0
+    let mut_min = 1.0e9
+    let mut_max = -1.0e9
+    for v in res.view_of() {
+        sum += v
+        if v < mut_min { mut_min = v }
+        if v > mut_max { mut_max = v }
+    }
+    let mean = sum / n.to_f64()
+    let ss = 0.0
+    for v in res.view_of() {
+        let d = v - mean
+        ss += d * d
+    }
+    let std = std.f64.sqrt(ss / n.to_f64())
+    // p01 / p99 from a 0.02-luma histogram.
+    let hist = [0u64; 1024]
+    for v in res.view_of() {
+        let bi = ((v + 8.0) * 64.0).to_i64()
+        let bidx = if bi < 0i64 { 0u64 } else if bi > 1023i64 { 1023u64 } else { bi.to_u64() }
+        hist[bidx] += 1u64
+    }
+    let mut_acc = 0u64
+    let mut_p1 = 0u64
+    let mut_p99 = 0u64
+    let bi2 = 0u64
+    while bi2 < 1024u64 {
+        mut_acc += hist[bi2]
+        if mut_p1 == 0u64 && mut_acc >= (n + 99u64) / 100u64 { mut_p1 = bi2 }
+        if mut_p99 == 0u64 && mut_acc >= (n * 99u64) / 100u64 { mut_p99 = bi2 }
+        bi2 += 1u64
+    }
+    (std, mut_p1.to_f64() / 64.0 - 8.0, mut_min, mut_p99.to_f64() / 64.0 - 8.0)
+}
+
+test "p3c daylight sky clean: Milky Way band/dust/grain gated out (no streaks)" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        // Horizontal 21-px box residual in the upper-left sky. Before Phase
+        // 3c the ungated dust rifts left faint dark diagonal streaks:
+        // trees_day std 0.601 / p01 −2.43 / min −5.23; city_day std 0.761 /
+        // p01 −3.75 / min −7.00. After gating: 0.115 / −0.34 / −0.95 and
+        // 0.108 / −0.34 / −0.92 — flat sky, no dark lines.
+        let trees = png.decode(std.sys.Fs.read("../tests/fixtures/phase14/trees_day.png")?)?;
+        let rt = p3c_hres(trees, 0u64, 360u64, 10u64, 260u64)
+        assert rt.0 < 0.30 && rt.1 > -1.0 && rt.2 > -2.0
+        let city = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_day.png")?)?;
+        let rc = p3c_hres(city, 0u64, 640u64, 0u64, 180u64)
+        assert rc.0 < 0.30 && rc.1 > -1.0 && rc.2 > -2.0
+        let hd = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_day.png")?)?;
+        let rh = p3c_hres(hd, 640u64, 1280u64, 20u64, 260u64)
+        assert rh.0 < 0.30 && rh.1 > -1.0
+        let ho = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_day_osm.png")?)?;
+        let ro = p3c_hres(ho, 640u64, 1280u64, 20u64, 260u64)
+        assert ro.0 < 0.30 && ro.1 > -1.0
+    }
+}
+
+test "p3c twilight extinction and line-group builders" {
+    provide { std.sys.Host } {
+        // Sun-altitude Milky Way gate (0 at ≥ −2°, cubic rise to 1 at −8°)
+        // and per-direction twilight extinction thresholds.
+        assert sky.gpu.TWILIGHT_LUMA_LO == 0.014 && sky.gpu.TWILIGHT_LUMA_HI == 0.055
+        assert sky.gpu.LINE_EXTINCT_BUCKETS == 8u64
+        assert sky.gpu.line_group_alpha_scale(0u64) == 0.0
+        assert sky.gpu.line_group_alpha_scale(8u64) == 1.0
+        let q = sky.gpu.line_group_alpha_scale(4u64)
+        assert q > 0.49 && q < 0.51
+        assert sky.gpu.twilight_extinction(0.005) == 1.0
+        assert sky.gpu.twilight_extinction(0.5) == 0.0
+        assert sky.gpu.twilight_extinction_at(-71.0, 0.0, 0.0, 2.0, 300.0) == 1.0
+        assert sky.gpu.twilight_extinction_at(30.0, 0.0, 0.0, 2.0, 300.0) == 1.0
+        let e_glow = sky.gpu.twilight_extinction_at(-4.0, 300.0, 0.0, 3.0, 300.0)
+        let e_up = sky.gpu.twilight_extinction_at(-4.0, 300.0, 0.0, 50.0, 120.0)
+        let e_anti = sky.gpu.twilight_extinction_at(-4.0, 300.0, 0.0, 3.0, 120.0)
+        assert e_glow == 0.0 && e_up > 0.9 && e_anti > 0.4 && e_anti < e_up
+        let assets = sky.data.load_assets("../data/assets")?
+        let obs = geodesy.LatLon.new(41.8781, -87.6298)
+        let state = sky.model.State.default(2461213.576388889)
+        let view = sky.app.view_for(state, 1280.0, 880.0)
+        // Dusk (sun −4°): segments inside the bright glow band are dropped —
+        // 466 → 378 triangles in 17 (band × extinction bucket) groups, no
+        // bucket 0 groups.
+        let bands_dusk = 0u64
+        for m in sky.gpu.build_line_ribbons_bands(assets.constellations, obs, 2461213.576388889, view).view_of() {
+            bands_dusk += m.indices.len() / 3u64
+        }
+        let gd = sky.gpu.build_line_ribbons_twilight(assets.constellations, obs, 2461213.576388889, view, -4.0, 300.0, 0.0)
+        let td = 0u64
+        for gr in gd.view_of() {
+            td += gr.mesh.indices.len() / 3u64
+            assert gr.bucket >= 1u64 && gr.bucket <= sky.gpu.LINE_EXTINCT_BUCKETS
+            assert gr.band < sky.gpu.LINE_BAND_COUNT
+        }
+        assert bands_dusk == 466u64 && td == 378u64 && gd.len() == 17u64
+        assert td < bands_dusk
+        // Night (sun −71°): extinction 1 everywhere → same triangle count as
+        // the bands builder, one group per altitude band (bucket 8).
+        let bands_night = 0u64
+        for m in sky.gpu.build_line_ribbons_bands(assets.constellations, obs, 2461395.75, view).view_of() {
+            bands_night += m.indices.len() / 3u64
+        }
+        let gn = sky.gpu.build_line_ribbons_twilight(assets.constellations, obs, 2461395.75, view, -71.4, 300.0, 0.0)
+        let tn = 0u64
+        for gr in gn.view_of() {
+            tn += gr.mesh.indices.len() / 3u64
+            assert gr.bucket == sky.gpu.LINE_EXTINCT_BUCKETS
+        }
+        assert tn == bands_night && tn == 516u64 && gn.len() == 5u64
+        // Star extinction scales per-star alpha by local luminance: at dusk
+        // glow-facing low stars vanish, dark upper stars and anti-solar stars
+        // survive dimmed; daylight (sun +30°) matches star_points exactly.
+        let state_n = sky.model.State.default(sky.app.NIGHT_JD)
+        let view_n = sky.app.view_for(state_n, 1280.0, 880.0)
+        let inp = sky.app.build_scene_hdr(state_n, view_n, assets, state_n.layers)
+        let base = sky.gpu.star_points(inp.stars.view_of())
+        let tw = sky.gpu.sky_cloud_new()
+        sky.gpu.push_star_points_twilight(mut tw, inp.stars.view_of(), -4.0, 300.0, 0.0)
+        assert tw.count == base.count && tw.count > 100u64
+        let mut_dim = 0u64
+        let mut_hi = 0u64
+        let si = 0u64
+        while si < tw.count {
+            let a0 = base.alphas[si].to_f64()
+            let a1 = tw.alphas[si].to_f64()
+            if a0 > 1.0e-9 {
+                if a1 < a0 * 0.999 { mut_dim += 1u64 }
+                if a1 > a0 * 0.85 { mut_hi += 1u64 }
+            }
+            si += 1u64
+        }
+        assert mut_dim > 10u64 && mut_hi > 0u64 && mut_dim <= tw.count
+        let twd = sky.gpu.sky_cloud_new()
+        sky.gpu.push_star_points_twilight(mut twd, inp.stars.view_of(), 30.0, 300.0, 0.0)
+        let si2 = 0u64
+        while si2 < twd.count {
+            assert std.f64.abs(twd.alphas[si2].to_f64() - base.alphas[si2].to_f64()) < 1.0e-9
+            si2 += 1u64
+        }
+    }
+}
+
+test "p3c dusk ridge blend, foliage shade lift and far-LOD haze" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        assert sky.gpu.FLORA_LOD_NEAR_M == 38.0 && sky.gpu.FLORA_LOD_MID_M == 240.0
+        assert sky.gpu.FLORA_FOG_NEAR_M == 150.0 && sky.gpu.FLORA_FOG_FAR_M == 520.0
+        assert sky.gpu.FLORA_CARD_HEMI_LIFT == 1.35
+        assert sky.gpu.AERIAL_DUSK_AVG_FACING == 0.0
+        assert sky.gpu.AERIAL_DUSK_FAR_TOP_GAIN == 1.0 && sky.gpu.AERIAL_DUSK_NEAR_TOP_GAIN == 0.97
+        // Far-LOD tints: foliage slots lifted 2.5×+ toward hazy green-grey and
+        // desaturated; bark slots (0, 1, 8, 9) untouched.
+        let t2 = flora.slot_tint(2u64)
+        let h2 = sky.gpu.far_slot_tint(2u64)
+        assert p3c_luma3(h2) > p3c_luma3(t2) * 2.5
+        assert p3c_sat(h2) < p3c_sat(t2)
+        let t5 = flora.slot_tint(5u64)
+        let h5 = sky.gpu.far_slot_tint(5u64)
+        assert p3c_luma3(h5) > p3c_luma3(t5) * 1.5
+        assert sky.gpu.far_slot_tint(0u64) == flora.slot_tint(0u64)
+        assert sky.gpu.far_slot_tint(1u64) == flora.slot_tint(1u64)
+        assert sky.gpu.far_slot_tint(8u64) == flora.slot_tint(8u64)
+        // Shade-band lift: darkest band most lifted, bright bands nearly
+        // unchanged (monotonic decreasing lift ratio).
+        let l0 = p3c_luma3(sky.gpu.card_shade_tint_lifted(0u64)) / p3c_luma3(flora.card_shade_tint(0u64))
+        let l1 = p3c_luma3(sky.gpu.card_shade_tint_lifted(1u64)) / p3c_luma3(flora.card_shade_tint(1u64))
+        let l2 = p3c_luma3(sky.gpu.card_shade_tint_lifted(2u64)) / p3c_luma3(flora.card_shade_tint(2u64))
+        let l3 = p3c_luma3(sky.gpu.card_shade_tint_lifted(3u64)) / p3c_luma3(flora.card_shade_tint(3u64))
+        assert l0 > 1.40 && l1 > 1.15 && l2 > 1.05 && l3 >= 0.98
+        assert l0 > l1 && l1 > l2 && l2 > l3
+        // Dusk right horizon: ridge blends into the dusk sky — no pale salmon
+        // strip (was RGB (114,85,68) R−B +46, luma 90–105 vs sky 40; now
+        // (29,36,48) R−B −19, luma 35.5 vs sky 39.9 → |delta| 4.3, edge step
+        // at the ridge top ≤ 4).
+        let cd = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_dusk.png")?)?;
+        let sky_l = p3b_mean_luma(cd, 1140u64, 1280u64, 646u64, 658u64)
+        let ridge_l = p3b_mean_luma(cd, 1140u64, 1280u64, 664u64, 708u64)
+        assert std.f64.abs(sky_l - ridge_l) < 10.0
+        assert ridge_l > 20.0 && ridge_l < 55.0
+        let rs = 0.0
+        let gs = 0.0
+        let bs = 0.0
+        let cnt = 0u64
+        let ry = 664u64
+        while ry < 708u64 {
+            let rx = 1140u64
+            while rx < 1280u64 {
+                let p = p3b_px(cd, rx, ry)
+                rs += p.0.to_f64()
+                gs += p.1.to_f64()
+                bs += p.2.to_f64()
+                cnt += 1u64
+                rx += 1u64
+            }
+            ry += 1u64
+        }
+        let dr = rs / cnt.to_f64() - bs / cnt.to_f64()
+        assert dr < -5.0
+        let mut_mxd = 0.0
+        let p600 = p3b_px(cd, 1240u64, 600u64)
+        let mut_prev = p3b_luma(p600.0, p600.1, p600.2)
+        let dy = 601u64
+        while dy < 711u64 {
+            let pp = p3b_px(cd, 1240u64, dy)
+            let ll = p3b_luma(pp.0, pp.1, pp.2)
+            let d = std.f64.abs(ll - mut_prev)
+            if d > mut_mxd { mut_mxd = d }
+            mut_prev = ll
+            dy += 1u64
+        }
+        // Ridge top edge step (rows 660..666) is ~3 luma; no soft vertical
+        // gradient blow-out above the ground boundary (ground starts y≈711).
+        assert mut_mxd < 8.0
+        // Foliage: near-foliage shade lift — trees_day green-pixel p05 luma
+        // 29.0 (was 18.8), p01 17.5 (was 11.5), <12 luma fraction 0.16% (was
+        // 1.2%); city_day p05 25.4 (was 17.3), <12 0.21% (was 1.6%).
+        let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase14/trees_day.png")?)?;
+        let hist = [0u64; 140]
+        let total = 0u64
+        let yy = 381u64
+        while yy < 880u64 {
+            let xx = 0u64
+            while xx < 1280u64 {
+                let p = p3b_px(day, xx, yy)
+                let l = p3b_luma(p.0, p.1, p.2)
+                if p.1.to_i64() > p.0.to_i64() + 4i64 && p.1.to_i64() > p.2.to_i64() + 8i64 && l > 3.0 && l < 140.0 {
+                    let bi = (l.to_i64()).to_u64()
+                    hist[if bi > 139u64 { 139u64 } else { bi }] += 1u64
+                    total += 1u64
+                }
+                xx += 1u64
+            }
+            yy += 1u64
+        }
+        assert total > 390000u64
+        let mut_acc = 0u64
+        let mut_p5 = 0u64
+        let mut_p1 = 0u64
+        let low = 0u64
+        let hi = 0u64
+        while hi < 140u64 {
+            mut_acc += hist[hi]
+            if mut_p1 == 0u64 && mut_acc >= total / 100u64 { mut_p1 = hi }
+            if mut_p5 == 0u64 && mut_acc >= total / 20u64 { mut_p5 = hi }
+            if hi < 12u64 { low += hist[hi] }
+            hi += 1u64
+        }
+        assert mut_p5 >= 24u64 && mut_p1 >= 15u64
+        assert low * 1000u64 < total * 6u64
+        // Far-LOD coherence: far tree silhouettes in the right haze band
+        // (x 800..1000, rows 400..600) read luma 76.6 (was 65.5) vs horizon
+        // sky 198.7 → delta 122 (was 133), tint RGB (67,81,58) hazy green.
+        let far_n = 0u64
+        let far_l = 0.0
+        let far_r = 0.0
+        let far_g = 0.0
+        let far_b = 0.0
+        let sky_s = 0.0
+        let fy = 400u64
+        while fy < 600u64 {
+            let fx = 800u64
+            while fx < 1000u64 {
+                let cs = 0.0
+                let sz = 0u64
+                while sz < 20u64 {
+                    let q = p3b_px(day, fx, 380u64 + sz)
+                    cs += p3b_luma(q.0, q.1, q.2)
+                    sz += 1u64
+                }
+                let skyl = cs / 20.0
+                let p = p3b_px(day, fx, fy)
+                let l = p3b_luma(p.0, p.1, p.2)
+                if std.f64.abs(l - skyl) > 10.0 {
+                    far_n += 1u64
+                    far_l += l
+                    far_r += p.0.to_f64()
+                    far_g += p.1.to_f64()
+                    far_b += p.2.to_f64()
+                }
+                sky_s += skyl
+                fx += 1u64
+            }
+            fy += 1u64
+        }
+        let far_mean = far_l / far_n.to_f64()
+        assert far_n > 8000u64
+        assert far_mean > 60.0 && far_mean < 95.0
+        assert far_g / far_n.to_f64() > far_r / far_n.to_f64() && far_r / far_n.to_f64() > far_b / far_n.to_f64()
     }
 }

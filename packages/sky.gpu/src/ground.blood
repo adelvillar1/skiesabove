@@ -97,14 +97,23 @@ pub const AERIAL_FAR_TOP_GAIN: f64 = 0.86
 pub const AERIAL_FAR_DESAT: f64 = 0.30
 pub const AERIAL_FAR_BASE_FOG_MIX: f64 = 0.70
 pub const AERIAL_NEAR_TOP_GAIN: f64 = 0.64
+/// Dusk/twilight gains (Wave 8 Phase 3c): ridge rings blend into the dusk
+/// horizon sky (softened far/near silhouettes, no flat slab edge).
+pub const AERIAL_DUSK_FAR_TOP_GAIN: f64 = 1.0
+pub const AERIAL_DUSK_NEAR_TOP_GAIN: f64 = 0.97
 pub const AERIAL_NEAR_DESAT: f64 = 0.32
 pub const AERIAL_NEAR_BASE_FOG_MIX: f64 = 0.62
 pub const AERIAL_HORIZON_LOW_GAIN: f64 = 0.74
 pub const AERIAL_HORIZON_HIGH_GAIN: f64 = 0.90
 pub const AERIAL_HORIZON_DESAT: f64 = 0.25
-/// Mean dusk-glow facing factor included in the ring-average horizon colour
-/// (the dome glow is azimuth-dependent; a ridge ring spans 360°).
-pub const AERIAL_DUSK_AVG_FACING: f64 = 0.22
+/// Mean dusk-glow facing factor included in the ring-average horizon colour.
+/// Wave 8 Phase 3c: the ridge rings span 360° while the dome dusk glow is
+/// azimuth-localized; averaging the glow into the single ring gradient painted
+/// a flat pale salmon strip on the dark (anti-solar) side at dusk. The ridge
+/// palette now uses the non-glow horizon sky (`AERIAL_DUSK_AVG_FACING = 0`) so
+/// dusk ridges read as soft dark land silhouettes that blend into the navy
+/// horizon on the dark side and silhouette against the glow on the sun side.
+pub const AERIAL_DUSK_AVG_FACING: f64 = 0.0
 pub const AERIAL_NIGHT_LIFT: f64 = 1.14
 /// Haze colour multiplier for the ridge base blend (sky horizon × 0.95).
 pub const AERIAL_FOG_GAIN: f64 = 0.95
@@ -458,10 +467,20 @@ pub fn aerial_gradients(
     let sky = sky_horizon_linear(render_sun_alt_deg, coverage)
     let lift_w = clamp((DAY_BALANCE_START_AMT - day_amt) / DAY_BALANCE_START_AMT, 0.0, 1.0)
     let lift = 1.0 + (AERIAL_NIGHT_LIFT - 1.0) * lift_w
+    // Wave 8 Phase 3c: dusk/twilight ridge blend — the non-glow ring palette
+    // at dusk read as a flat dark slab against the slightly brighter dusk sky.
+    // Between day_amt 0.35 and 0.25 (dusk 0.2, night 0) the far/near ring
+    // gains rise to ~sky level so the ridge blends into the horizon with no
+    // hard edge (day is untouched: soft = 0 at day_amt >= 0.35).
+    let dusk_soft = clamp((0.35 - day_amt) / 0.10, 0.0, 1.0)
+    let far_gain = AERIAL_FAR_TOP_GAIN + (AERIAL_DUSK_FAR_TOP_GAIN - AERIAL_FAR_TOP_GAIN) * dusk_soft
+    let near_gain = AERIAL_NEAR_TOP_GAIN + (AERIAL_DUSK_NEAR_TOP_GAIN - AERIAL_NEAR_TOP_GAIN) * dusk_soft
+    let far_desat = AERIAL_FAR_DESAT * (1.0 - 0.75 * dusk_soft)
+    let near_desat = AERIAL_NEAR_DESAT * (1.0 - 0.75 * dusk_soft)
     let haze = scale_linear(sky, AERIAL_FOG_GAIN * lift)
-    let far_top = scale_linear(desat_linear(sky, AERIAL_FAR_DESAT), AERIAL_FAR_TOP_GAIN * lift)
+    let far_top = scale_linear(desat_linear(sky, far_desat), far_gain * lift)
     let far_base = mix_linear(far_top, haze, AERIAL_FAR_BASE_FOG_MIX)
-    let near_top = scale_linear(desat_linear(sky, AERIAL_NEAR_DESAT), AERIAL_NEAR_TOP_GAIN * lift)
+    let near_top = scale_linear(desat_linear(sky, near_desat), near_gain * lift)
     let near_base = mix_linear(near_top, haze, AERIAL_NEAR_BASE_FOG_MIX)
     let hor_low = scale_linear(desat_linear(sky, AERIAL_HORIZON_DESAT), AERIAL_HORIZON_LOW_GAIN * lift)
     let hor_high = scale_linear(desat_linear(sky, AERIAL_HORIZON_DESAT), AERIAL_HORIZON_HIGH_GAIN * lift)
@@ -703,7 +722,11 @@ pub fn build_ridge_ring(pts: [sky.scene.RidgePoint], radius_m: f64, base_y: f64)
 /// facade buildings at the same far positions (`standin_buildings`).
 pub const FLORA_SCATTER_RADIUS_M: f64 = 350.0
 pub const FLORA_LOD_NEAR_M: f64 = 38.0
-pub const FLORA_LOD_MID_M: f64 = 90.0
+/// Wave 8 Phase 3c: mid LOD (bark + leaf cards) up to 240 m so far silhouettes
+/// only take over near the horizon band (was 90 m — low-poly domes read as
+/// pasted-on lollipops against the haze); far LOD beyond 240 m is fogged and
+/// hazy-tinted.
+pub const FLORA_LOD_MID_M: f64 = 240.0
 pub const FLORA_LOD_FAR_M: f64 = 350.0
 pub const FLORA_ROAD_CLEAR_M: f64 = 4.5
 pub const FLORA_BUILDING_CLEAR_M: f64 = 3.5
@@ -711,6 +734,39 @@ pub const FLORA_CAMERA_CLEAR_M: f64 = 9.0
 pub const FLORA_TREE_SPACING_M: f64 = 3.2
 pub const FLORA_SHRUB_SPACING_M: f64 = 1.8
 pub const FLORA_SEED: u64 = 0x5B1E5A7E20261226u64
+
+/// Wave 8 Phase 3c far-LOD silhouette tint: foliage far slots (2..=7) are
+/// mixed toward a hazy green-grey (`#8a9784`, display sRGB) so distant
+/// silhouettes read as hazy foliage instead of dark faceted domes / lime
+/// dots; bark slots (0, 1, 8, 9) stay darker.
+pub fn far_slot_tint(slot: u64) -> [f32; 3] {
+    let t = flora.slot_tint(slot)
+    if slot >= 2u64 && slot <= 7u64 {
+        let hr = srgb_to_linear(0.541)
+        let hg = srgb_to_linear(0.592)
+        let hb = srgb_to_linear(0.518)
+        let k = FLORA_FAR_HAZE_MIX
+        [
+            (t[0].to_f64() + (hr - t[0].to_f64()) * k).to_f32(),
+            (t[1].to_f64() + (hg - t[1].to_f64()) * k).to_f32(),
+            (t[2].to_f64() + (hb - t[2].to_f64()) * k).to_f32()
+        ]
+    } else {
+        t
+    }
+}
+pub const FLORA_FAR_HAZE_MIX: f64 = 0.42
+
+/// Wave 8 Phase 3c foliage shade-band tint lift: the v0.4.0 `card_shade_tint`
+/// ramp (band 0 [0.52,0.56,0.58] … band 3 [1.24,1.22,1.12]) multiplied the
+/// leaf atlas into near-black on shaded sides. Darker bands are lifted most
+/// and nudged toward leaf green; sunlit bands stay close to the library ramp.
+pub fn card_shade_tint_lifted(band: u64) -> [f32; 3] {
+    if band == 0u64 { [0.78, 0.86, 0.66] }
+    else if band == 1u64 { [0.96, 1.02, 0.78] }
+    else if band == 2u64 { [1.12, 1.14, 0.90] }
+    else { [1.30, 1.28, 1.10] }
+}
 
 /// One scattered tree/shrub instance: ground `(x, z)` in metres (east/south),
 /// `flora` species id (0 broadleaf, 1 conifer, 2 shrub, 3 columnar, 4 maple,

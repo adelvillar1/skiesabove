@@ -297,8 +297,10 @@ test "ph7 sky builders: stars, Milky Way, planets/comets, Sun layers, Moon, line
         assert sky.gpu.MILKY_HDR_SIZE_SCALE > 5.0 && sky.gpu.MILKY_HDR_GAIN == 1.5
         assert sky.gpu.MILKY_HDR_ALPHA_SCALE > 0.0 && sky.gpu.MILKY_HDR_HALO_SCALE > 12.0
         assert sky.gpu.MILKY_HDR_HALO_ALPHA > 0.0
-        assert sky.gpu.MILKY_HDR_HALO2_SCALE > 170.0 && sky.gpu.MILKY_HDR_HALO2_ALPHA > 0.0
-        assert sky.gpu.MILKY_HDR_CONTRAST_BLEND >= 0.80 && sky.gpu.MILKY_HDR_CONTRAST_BLEND <= 0.95
+        assert sky.gpu.MILKY_HDR_HALO2_SCALE > 140.0 && sky.gpu.MILKY_HDR_HALO2_ALPHA > 0.0
+        assert sky.gpu.MILKY_HDR_RIDGE_SCALE > 20.0 && sky.gpu.MILKY_HDR_RIDGE_ALPHA > 0.0
+        assert sky.gpu.MILKY_HDR_RIDGE_SAMPLE == 2u64
+        assert sky.gpu.MILKY_HDR_CONTRAST_BLEND >= 0.40 && sky.gpu.MILKY_HDR_CONTRAST_BLEND <= 0.70
         assert sky.gpu.MILKY_HDR_GRAIN_ALPHA > 0.0 && sky.gpu.MILKY_HDR_GRAIN_MIN_PX > 0.0 && sky.gpu.MILKY_HDR_GRAIN_MAX_PX > sky.gpu.MILKY_HDR_GRAIN_MIN_PX
         assert sky.gpu.MILKY_DUST_ALPHA > 0.0 && sky.gpu.MILKY_DUST_SIZE_PX > 0.0
         assert sky.gpu.STAR_HDR_GLINT_MAG == 2.5 && sky.gpu.STAR_HDR_GLINT_GAIN == 3.5
@@ -350,12 +352,13 @@ test "ph7 sky builders: stars, Milky Way, planets/comets, Sun layers, Moon, line
         let mi_leg = sky.scene.milky_way(state.observer.lat_lon(), state.time.jd, view, 1.0)
         let mi_hdr = sky.scene.milky_way_n(state.observer.lat_lon(), state.time.jd, view, 1.0, 8000u64)
         assert mi_hdr.len() > mi_leg.len() + 500u64
-        // Milky builders (Wave 8 Phase 3b): six additive sprites per band
-        // point (core, halo, broad halo2, outer halo3, two fine grain sprites
-        // re-projected over a widened galactic latitude), contrast-compressed
-        // alpha/radius, HDR colour gain 1.5.
+        // Milky builders (Wave 8 Phase 3c): seven additive sprites per band
+        // point (core, halo, core ridge halo ×50 sampled 1/2, broad halo2
+        // ×155, outer halo3 ×320, two fine grain sprites re-projected over a
+        // widened galactic latitude), contrast-blended alpha/radius (0.50),
+        // HDR colour gain 1.5.
         let milky = sky.gpu.milky_points(inputs.milky.view_of(), geodesy.LatLon.new(41.8781, -87.6298), 2461395.75)
-        assert milky.count == 6u64 * inputs.milky.len() && milky.count > 300u64
+        assert milky.count == 7u64 * inputs.milky.len() && milky.count > 300u64
         let msum = 0.0
         let rsum = 0.0
         for m in inputs.milky {
@@ -367,12 +370,13 @@ test "ph7 sky builders: stars, Milky Way, planets/comets, Sun layers, Moon, line
         let mi = 0u64
         while mi < 20u64 && mi < inputs.milky.len() {
             let m = inputs.milky[mi]
-            let core = mi * 6u64
+            let core = mi * 7u64
             let halo = core + 1u64
-            let halo2 = core + 2u64
-            let halo3 = core + 3u64
-            let grain = core + 4u64
-            let grain2 = core + 5u64
+            let ridge = core + 2u64
+            let halo2 = core + 3u64
+            let halo3 = core + 4u64
+            let grain = core + 5u64
+            let grain2 = core + 6u64
             let b_eff = sky.gpu.milky_hdr_bright(m.bright.to_f64(), mean_b)
             let r_eff = sky.gpu.milky_hdr_radius(m.radius_px.to_f64(), mean_r)
             assert b_eff > 0.0
@@ -385,24 +389,32 @@ test "ph7 sky builders: stars, Milky Way, planets/comets, Sun layers, Moon, line
             assert p7_close(milky.colors[core * 4u64].to_f64(), 0.78 * 1.5, 1.0e-6)
             assert p7_close(milky.colors[core * 4u64 + 1u64].to_f64(), 0.80 * 1.5, 1.0e-6)
             assert p7_close(milky.colors[core * 4u64 + 2u64].to_f64(), 0.86 * 1.5, 1.0e-6)
-            assert p7_close(milky.colors[core * 4u64 + 3u64].to_f64(), b_eff * 0.00032, 1.0e-8)
+            assert p7_close(milky.colors[core * 4u64 + 3u64].to_f64(), b_eff * 0.00063, 1.0e-8)
             assert p7_close(milky.sizes[core].to_f64(), r_eff * 2.0 * 5.5, 1.0e-3)
-            assert p7_close(milky.colors[halo * 4u64 + 3u64].to_f64(), b_eff * 0.00032 * 0.08, 1.0e-8)
-            assert p7_close(milky.sizes[halo].to_f64(), r_eff * 2.0 * 24.0, 1.0e-3)
-            // Halo2 (×200) sampled every 16th band point at 16× alpha; other
-            // points carry a 1 px alpha-0 placeholder so the 6-sprites/point
+            assert p7_close(milky.colors[halo * 4u64 + 3u64].to_f64(), b_eff * 0.00063 * 0.095, 1.0e-8)
+            assert p7_close(milky.sizes[halo].to_f64(), r_eff * 2.0 * 20.0, 1.0e-3)
+            // Core ridge halo (×50) sampled every 2nd band point at 2× alpha.
+            if m.index % 2u64 == 0u64 {
+                assert p7_close(milky.colors[ridge * 4u64 + 3u64].to_f64(), b_eff * 0.00063 * 0.215 * 2.0, 1.0e-8)
+                assert p7_close(milky.sizes[ridge].to_f64(), r_eff * 2.0 * 50.0, 1.0e-3)
+            } else {
+                assert milky.colors[ridge * 4u64 + 3u64].to_f64() == 0.0
+                assert p7_close(milky.sizes[ridge].to_f64(), 1.0, 1.0e-6)
+            }
+            // Halo2 (×155) sampled every 16th band point at 16× alpha; other
+            // points carry a 1 px alpha-0 placeholder so the 7-sprites/point
             // count stays stable.
             if m.index % 16u64 == 0u64 {
-                assert p7_close(milky.colors[halo2 * 4u64 + 3u64].to_f64(), b_eff * 0.00032 * 0.155 * 16.0, 1.0e-8)
-                assert p7_close(milky.sizes[halo2].to_f64(), r_eff * 2.0 * 200.0, 1.0e-3)
+                assert p7_close(milky.colors[halo2 * 4u64 + 3u64].to_f64(), b_eff * 0.00063 * 0.235 * 16.0, 1.0e-8)
+                assert p7_close(milky.sizes[halo2].to_f64(), r_eff * 2.0 * 155.0, 1.0e-3)
             } else {
                 assert milky.colors[halo2 * 4u64 + 3u64].to_f64() == 0.0
                 assert p7_close(milky.sizes[halo2].to_f64(), 1.0, 1.0e-6)
             }
-            // Outer glow halo3 (×340) sampled every 64th point at 64× alpha.
+            // Outer glow halo3 (×320) sampled every 64th point at 64× alpha.
             if m.index % 64u64 == 0u64 {
-                assert p7_close(milky.colors[halo3 * 4u64 + 3u64].to_f64(), b_eff * 0.00032 * 0.073 * 64.0, 1.0e-8)
-                assert p7_close(milky.sizes[halo3].to_f64(), r_eff * 2.0 * 340.0, 1.0e-3)
+                assert p7_close(milky.colors[halo3 * 4u64 + 3u64].to_f64(), b_eff * 0.00063 * 0.038 * 64.0, 1.0e-8)
+                assert p7_close(milky.sizes[halo3].to_f64(), r_eff * 2.0 * 320.0, 1.0e-3)
             } else {
                 assert milky.colors[halo3 * 4u64 + 3u64].to_f64() == 0.0
                 assert p7_close(milky.sizes[halo3].to_f64(), 1.0, 1.0e-6)
@@ -413,7 +425,7 @@ test "ph7 sky builders: stars, Milky Way, planets/comets, Sun layers, Moon, line
             assert gs >= 2.5 && gs <= 6.0
             assert p7_close(milky.colors[grain * 4u64].to_f64(), 0.78 * 1.5, 1.0e-6)
             let ga = milky.colors[grain * 4u64 + 3u64].to_f64()
-            assert ga > b_eff * 0.026 * 0.15 - 1.0e-9 && ga < b_eff * 0.026 + 1.0e-9
+            assert ga >= 0.0 && ga <= b_eff * 0.058 * 2.0 + 1.0e-9
             assert p7_close(milky.sizes[grain2].to_f64(), gs * 1.65, 1.0e-3)
             mi += 1u64
         }
@@ -664,7 +676,7 @@ test "ph7 app HDR pump + SKY_SKY legacy switch parity, counts and determinism" {
         assert changed && mut_app.sky_gpu.image_ready && !mut_app.sky_gpu.failed
         assert sky.app.using_hdr(mut_app)
         assert mut_app.ground_gpu.image_ready && !mut_app.ground_gpu.failed
-        assert mut_app.ground_gpu.tris_last == 105017u64
+        assert mut_app.ground_gpu.tris_last == 127813u64
         assert mut_app.sky_gpu.last_points == 7u64
         assert mut_app.sky_gpu.last_lines == 258u64
         assert mut_app.sky_gpu.last_glare == 4.0
@@ -700,13 +712,13 @@ test "ph7 app HDR pump + SKY_SKY legacy switch parity, counts and determinism" {
         assert rel
         assert !mut_app.sky_gpu.image_ready && mut_app.sky_gpu.ctx is .None && !sky.app.using_hdr(mut_app)
         assert mut_app.sky_gpu.ao_pass is .None && !mut_app.sky_gpu.ao_ran
-        assert mut_app.ground_gpu.image_ready && mut_app.ground_gpu.tris_last == 105017u64
+        assert mut_app.ground_gpu.image_ready && mut_app.ground_gpu.tris_last == 127813u64
         // Back to HDR: legacy ground released, HDR renders again.
         mut_app.sky_legacy = false
         assert sky.app.pump_ground(mut mut_app, mut mut_sh)
         assert mut_app.sky_gpu.image_ready && sky.app.using_hdr(mut_app)
         assert mut_app.sky_gpu.ao_ran && mut_app.sky_gpu.ao_pass is .Some(_)
-        assert mut_app.ground_gpu.image_ready && mut_app.ground_gpu.tris_last == 105017u64
+        assert mut_app.ground_gpu.image_ready && mut_app.ground_gpu.tris_last == 127813u64
         // Release everything.
         let _ = sky.gpu.sky_hdr_release(mut mut_app.sky_gpu, mut mut_app.ground_gpu, mut mut_sh)
         let _ = sky.gpu.sky_hdr_release(mut mut_app2.sky_gpu, mut mut_app2.ground_gpu, mut mut_sh)
@@ -790,15 +802,15 @@ test "ph7 phase11 captures: hash/size table, NOTES, QA script, calibration pixel
             "../tests/fixtures/phase11/hdr_eclipse.png"
         ]
         let shas: [str; 7] = [
-            "d64ccf63fd498df1e0558c02f9faa4aa000fb6f5633de212f164f2f0212f3537",
-            "9d8c9724dc50e53a214c10f3373b0ff0bef295a761c78c3ea2896b4926df1edb",
-            "568b9897a2d8d828efe9a4cf0e0d8b6cd9d45a83460cb684f198271505b533a2",
-            "b84d1cbf8456bf32c679c45ea48bbdcf1c3053addcc15a5532c3805a50aee84a",
-            "d02ce62de6c9ec20545f00cbc18895f0c15d4320b2849919ee8d9a0b1fdfdcea",
-            "674ce8db3a8f42f6d43f92a2715ec0a7eb6c4ecd1faa4c033eac51b2fef75529",
-            "f0ad08fcd9805a5f60f653669c04005e41a5aac8e4d2b0f62aa349baefaf2650"
+            "dc5e9a9aa50c1fe9f3a3d0d306ef28a245619a2b40b06b4bf32453bc21ee7ee5",
+            "753f3a11cc39afb6fa49ef2f132fbdf0e51961d82e85a56cdcf5f198d8b052ee",
+            "a5d4e8d939a6d702a91be8d970d2732015b2a992db82c5e0a6846b8aba964cd6",
+            "8db0f4cbae7435a91ddfc68688372847d2da1c265c3842dbf2491f22d80ae340",
+            "5dafd40cad24ed97e3956df1cff8922272436ecef15a680cf9bc0190de442ed2",
+            "94c74f534b4e170d42951d6fe38313b03e203082a613515fae7cfb215f4ba801",
+            "0395983292f21287b14c54999ab96e69edece2700303aae61491d77963b28a85"
         ]
-        let sizes: [u64; 7] = [683514, 688835, 602778, 899572, 688443, 540754, 323793]
+        let sizes: [u64; 7] = [679451, 673845, 642215, 880856, 715681, 498318, 344094]
         let i = 0u64
         while i < 7u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?
@@ -818,9 +830,10 @@ test "ph7 phase11 captures: hash/size table, NOTES, QA script, calibration pixel
         // QA script and reference fixture present + documented.
         let qscript = std.sys.Fs.read_text("../tests/fixtures/phase11/qa_hdr.script")?
         assert qscript.contains("expect sky_engine hdr") && qscript.contains("expect sky_glare 4.0 0.001")
-        // Wave 8 Phase 3a.2: Milky Way grain adds a 4th sprite per band point
-        // (dusk 10,222 → 13,328; night 8,697 → 11,303 sky_points).
-        assert qscript.contains("expect sky_points 19540") && qscript.contains("expect sky_points 16515")
+        // Wave 8 Phase 3c: dusk 22,646 (core ridge halo adds 3,106 band
+        // sprites), night 19,121 (7 sprites/band point → +2,606); day 7 and
+        // eclipse 11 unchanged.
+        assert qscript.contains("expect sky_points 22646") && qscript.contains("expect sky_points 19121")
         assert qscript.contains("expect post_ao on") && qscript.contains("expect sky_points 7")
         let refj = std.sys.Fs.read_text("../tests/fixtures/phase11/reference.json")?
         assert refj.contains("dome_cases") && refj.contains("ground_cases") && refj.contains("aces_cases")
@@ -929,7 +942,7 @@ test "ph7 Phase 4 AO escape hatch reproduces Phase 3 day capture; contact and wi
             .Some(rt) => rt.readback_rgba8()?,
             .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
         }
-        assert p7_sha_img(a_off) == "429648c09f7c4d735b8eedcc4c417f0cf3b2199e9ab3367eb52e2bccd6a9d2e7"
+        assert p7_sha_img(a_off) == "202ca44cf0cd952eeed926c1838dd7381df8abfa3a6da415c54276f522948bde"
         // Default (AO on) renders the new Phase 4 day capture: AO really changes pixels.
         let mut_b = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
         mut_b.gpu_dir = "../data/gpu".clone()
@@ -939,7 +952,7 @@ test "ph7 Phase 4 AO escape hatch reproduces Phase 3 day capture; contact and wi
             .Some(rt) => rt.readback_rgba8()?,
             .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
         }
-        assert p7_sha_img(b_on) == "d219707f1ed10074b49dd371e6f08b83594ae47c3ff952ca432f0b0b78b7ea5b"
+        assert p7_sha_img(b_on) == "8654362baf191ea86d62d19709c6dd8754a649059a1b85af1a98877bcca40d0c"
         assert p7_sha_img(a_off) != p7_sha_img(b_on)
         // Toggling ao_enabled off on the same app clears the pass + binding
         // and reproduces the AO-off hash on the same view state.
@@ -953,7 +966,7 @@ test "ph7 Phase 4 AO escape hatch reproduces Phase 3 day capture; contact and wi
             .Some(rt) => rt.readback_rgba8()?,
             .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
         }
-        assert p7_sha_img(b_off) == "429648c09f7c4d735b8eedcc4c417f0cf3b2199e9ab3367eb52e2bccd6a9d2e7"
+        assert p7_sha_img(b_off) == "202ca44cf0cd952eeed926c1838dd7381df8abfa3a6da415c54276f522948bde"
         // Release both runtimes.
         let _ = sky.gpu.sky_hdr_release(mut mut_a.sky_gpu, mut mut_a.ground_gpu, mut mut_sh)
         let _ = sky.gpu.sky_hdr_release(mut mut_b.sky_gpu, mut mut_b.ground_gpu, mut mut_sh)
@@ -1164,8 +1177,9 @@ test "ph7 Phase 3.1 Milky Way look/count, Sun glare energy and eclipse geometry"
         // above-80 frac ~0.09% (was mean 29.2, p99 83, above-80 1.98% after
         // Phase 7 Phase 5; the broad soft band is deliberately dimmer).
         let mean = sum / n.to_f64()
-        assert mean > 16.0 && mean < 26.0
-        // p99 <= ~60: no bright speckle column.
+        assert mean > 24.0 && mean < 36.0
+        // p99 <= ~65: no bright speckle column (measured p99 44.9, mean 28.5,
+        // above-80 frac 0.09% after the Phase 3c core ridge / halo boost).
         let mut_acc = 0u64
         let mut_p99 = 0u64
         let bi = 0u64
@@ -1174,7 +1188,7 @@ test "ph7 Phase 3.1 Milky Way look/count, Sun glare energy and eclipse geometry"
             if mut_p99 == 0u64 && mut_acc >= (n * 99u64) / 100u64 { mut_p99 = bi }
             bi += 1u64
         }
-        assert mut_p99 <= 60u64
+        assert mut_p99 <= 65u64
         assert above80 * 100u64 < n * 6u64
         // Sun glare: bright core, strong bloom ring 10..40 px, broad soft halo
         // 40..80 px above sky mean, no whiteout (few >=250 pixels).
