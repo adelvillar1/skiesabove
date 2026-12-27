@@ -272,12 +272,16 @@ test "p3a1 city_day shadow probe: ground shadow band measurably darker than sunl
         // are sunlit foreground at the same depth band.
         let shadow = p31_mean_luma(img, 400u64, 900u64, 700u64, 736u64)
         let fg = p31_mean_luma(img, 400u64, 900u64, 755u64, 791u64)
-        // Wave 9 Phase 2b: terrain grass/shadow bands (measured fg 80.1, shadow 74.0
-        // luma; terrain albedo + normal map replace the flat olive ground).
-        assert fg >= 55.0 && fg <= 125.0
-        assert shadow >= 45.0 && shadow <= 130.0
-        assert shadow < fg * 1.30
-        assert shadow > fg * 0.55
+        // Wave 9 Phase 4c reframe (yaw -8°, pitch 12°, FOV 68°, eye 2.5 m):
+        // building/tree cast shadows fall across the lower-right lawn at rows
+        // 780..850 (x 680..1000); rows 720..790 x 160..480 are sunlit lawn at
+        // the same depth band (measured shadow 41.6 vs sun 128.3 luma).
+        let shadow = p31_mean_luma(img, 680u64, 1000u64, 780u64, 850u64)
+        let fg = p31_mean_luma(img, 160u64, 480u64, 720u64, 790u64)
+        assert fg >= 100.0 && fg <= 160.0
+        assert shadow >= 25.0 && shadow <= 75.0
+        assert shadow < fg * 0.60
+        assert shadow > fg * 0.25
         // The band is not a uniform fill: texture variance across the band.
         let mut_min = 255.0
         let mut_max = 0.0
@@ -428,20 +432,19 @@ test "p3a1 constellation lines: web-matching HDR compensation, night energy drop
 test "p3a1 emissive gains: constants, no clipping, warm cores, halo ring energy" {
     provide { std.sys.Host } {
         assert sky.gpu.HDR_EMISSIVE_GAIN == 3.0f32
-        // Wave 9 Phase 3b: facade v0.4.1 wall_lights max 246 (was 238) raised
-        // the bloom halo peak to R 251 at 2.86–2.90; 2.40 keeps max R 250.
-        assert sky.gpu.HDR_FACADE_UPPER_MULT > 2.3f32 && sky.gpu.HDR_FACADE_UPPER_MULT < 2.5f32
-        // Wave 9 Phase 4b: storefront (front) multiplier 0.80 → 0.42 (dusk
-        // storefront cream wash: 1.26 effective gain keeps lit room/sign
-        // details readable and below bloom).
-        assert sky.gpu.HDR_FACADE_FRONT_MULT > 0.40f32 && sky.gpu.HDR_FACADE_FRONT_MULT < 0.44f32
+        // Wave 9 Phase 4c: upper mult 2.40 → 2.00 (effective 6.0) so dusk/night
+        // facade window cores stay ≤ 245 R (city_signs max R 245, no clipping).
+        assert sky.gpu.HDR_FACADE_UPPER_MULT > 1.9f32 && sky.gpu.HDR_FACADE_UPPER_MULT < 2.1f32
+        // Wave 9 Phase 4c: storefront (front) multiplier 0.42 → 0.40 — the
+        // pane mask shapes the strip (median pane dim over dark night glass).
+        assert sky.gpu.HDR_FACADE_FRONT_MULT > 0.38f32 && sky.gpu.HDR_FACADE_FRONT_MULT < 0.42f32
         // Upper wall lights (peak R 185 → Rec.601 HDR luma ~0.52 at gain 3.0,
         // below the 0.85 bloom threshold) cross it at the effective upper gain;
-        // the storefront tile (0.86 at gain 3.0) is lowered back below it.
+        // the storefront tile (0.86 at gain 3.0) stays below it.
         let upper_gain = sky.gpu.HDR_EMISSIVE_GAIN * sky.gpu.HDR_FACADE_UPPER_MULT
         let front_gain = sky.gpu.HDR_EMISSIVE_GAIN * sky.gpu.HDR_FACADE_FRONT_MULT
-        assert upper_gain > 7.1f32 && upper_gain < 7.3f32
-        assert front_gain > 1.2f32 && front_gain < 1.35f32
+        assert upper_gain > 5.7f32 && upper_gain < 6.3f32
+        assert front_gain > 1.1f32 && front_gain < 1.3f32
         assert 0.52 * (upper_gain / sky.gpu.HDR_EMISSIVE_GAIN) > 0.85
         assert 0.86 * (front_gain / sky.gpu.HDR_EMISSIVE_GAIN) < 0.85
         // Committed dusk/night captures: clipped (any channel ≥250) fraction
@@ -454,7 +457,9 @@ test "p3a1 emissive gains: constants, no clipping, warm cores, halo ring energy"
         let total_px = 1280u64 * 880u64
         assert dsat * 1000u64 < total_px * 15u64 && nsat * 1000u64 < total_px * 15u64
         assert dmax[0] <= 250u64 && nmax[0] <= 250u64 && dmax[1] <= 251u64 && nmax[1] <= 251u64 && dmax[2] <= 251u64 && nmax[2] <= 251u64
-        assert dwarm >= 5000u64 && nwarm >= 5000u64
+        // Wave 9 Phase 4c: storefront pane mask + dimmer towers leave fewer
+        // warm bright cores (dusk 3,781 / night 3,550, all warm, zero clipped).
+        assert dwarm >= 2500u64 && nwarm >= 2500u64
         assert dwhite <= 5u64 && nwhite <= 5u64
         let (dhalo, dhe) = p31_halo(dusk)
         let (nhalo, nhe) = p31_halo(night)

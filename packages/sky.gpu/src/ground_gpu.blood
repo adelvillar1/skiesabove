@@ -1632,6 +1632,109 @@ priv fn ensure_trees(
     true
 }
 
+// ---------------------------------------------------------------- storefront pane mask (Wave 9 Phase 4c)
+
+/// Storefront pane/room mask (Wave 9 Phase 4c, app-side post-process on the
+/// uploaded `storefront_lights` RGBA strip): the facade v0.4.1 emissive tiles
+/// fill whole bays with a uniform warm gradient, so at dusk/night every
+/// storefront pane read as a cream slab. The 256×128 strip holds 4 bays
+/// (64 px each) aligned with the sign fascia; the pane region below the
+/// fascia (`SF_PANE_TOP..SF_PANE_BOTTOM`) is split into 2 columns × 2 rows
+/// per bay = 16 pane cells, each with a deterministic lit/unlit factor from
+/// a style/variant-seeded permutation: 9 dim/near-off (0.08–0.25, 56.25 %),
+/// 5 medium (0.40–0.70, 31.25 %), 2 bright (0.85–1.00, 12.5 %). A smooth
+/// vertical interior falloff darkens the top of each pane and lifts the
+/// lower/mid rows. The sign band (rows 0..28, covering every style's
+/// lightbox fascia: warehouse 0..12, civic 2..22, others 4..26) is left
+/// untouched so glyph-shaped sign lightboxes stay readable.
+pub const SF_PANE_TOP: u64 = 28u64
+pub const SF_PANE_BOTTOM: u64 = 122u64
+pub const SF_PANE_MID_Y: u64 = 75u64
+pub const SF_PANE_BAY_W: u64 = 64u64
+pub const SF_PANE_COL_W: u64 = 32u64
+pub const SF_PANE_DIM_COUNT: u64 = 9u64
+pub const SF_PANE_MED_COUNT: u64 = 5u64
+pub const SF_PANE_DIM_LO: f64 = 0.08
+pub const SF_PANE_DIM_HI: f64 = 0.25
+pub const SF_PANE_MED_LO: f64 = 0.40
+pub const SF_PANE_MED_HI: f64 = 0.70
+pub const SF_PANE_BRIGHT_LO: f64 = 0.85
+pub const SF_PANE_BRIGHT_HI: f64 = 1.00
+pub const SF_VFALL_TOP: f64 = 0.55
+pub const SF_VFALL_RISE_T: f64 = 0.55
+pub const SF_VFALL_BOT_DROP: f64 = 0.12
+
+/// Pane cell index for pixel (x, y): bay (x / 64) × 4 + row × 2 + col,
+/// where col splits the bay at its centre mullion (x % 64 < 32) and row
+/// splits at `SF_PANE_MID_Y`.
+pub fn storefront_pane_index(x: u64, y: u64) -> u64 {
+    let bay = x / SF_PANE_BAY_W
+    let col = (x % SF_PANE_BAY_W) / SF_PANE_COL_W
+    let row = if y < SF_PANE_MID_Y { 0u64 } else { 1u64 }
+    bay * 4u64 + row * 2u64 + col
+}
+
+/// Deterministic rank 0..15 for pane `pane` of strip (style, variant):
+/// a permutation seeded by style/variant (step 11 is coprime with 16).
+pub fn storefront_pane_rank(style: u64, variant: u64, pane: u64) -> u64 {
+    let seed = (style * 131u64 + variant * 17u64 + 5u64) % 16u64
+    (pane * 11u64 + seed) % 16u64
+}
+
+/// Per-pane lit/unlit factor in 0.08..1.0 (9 dim, 5 medium, 2 bright per
+/// 16-pane strip; exact counts, deterministic in style/variant/pane).
+pub fn storefront_pane_factor(style: u64, variant: u64, pane: u64) -> f64 {
+    let rank = storefront_pane_rank(style, variant, pane)
+    let h = flora.hash_unit(style * 131u64 + variant * 17u64 + 1u64, pane, 7u64)
+    if rank < SF_PANE_DIM_COUNT {
+        SF_PANE_DIM_LO + (SF_PANE_DIM_HI - SF_PANE_DIM_LO) * h
+    } else if rank < SF_PANE_DIM_COUNT + SF_PANE_MED_COUNT {
+        SF_PANE_MED_LO + (SF_PANE_MED_HI - SF_PANE_MED_LO) * h
+    } else {
+        SF_PANE_BRIGHT_LO + (SF_PANE_BRIGHT_HI - SF_PANE_BRIGHT_LO) * h
+    }
+}
+
+/// Smooth vertical interior falloff over the pane region: darker at the
+/// ceiling/top (0.55), rising to 1.0 by 55 % down the pane (mid/lower rows
+/// brighter like lit interiors), easing 12 % at the floor/sill.
+pub fn storefront_vertical_falloff(y: u64) -> f64 {
+    if y < SF_PANE_TOP || y >= SF_PANE_BOTTOM {
+        return 1.0
+    }
+    let t = (y - SF_PANE_TOP).to_f64() / (SF_PANE_BOTTOM - SF_PANE_TOP).to_f64()
+    let up = clamp(t / SF_VFALL_RISE_T, 0.0, 1.0)
+    let rise = SF_VFALL_TOP + (1.0 - SF_VFALL_TOP) * (up * up * (3.0 - 2.0 * up))
+    let bot = clamp((t - 0.86) / 0.14, 0.0, 1.0)
+    rise * (1.0 - SF_VFALL_BOT_DROP * bot)
+}
+
+/// Applies the Wave 9 Phase 4c pane/room mask to one 256×128 RGBA
+/// `storefront_lights` strip in place (deterministic; rows 0..28 sign band
+/// and all non-pane pixels untouched; only RGB is scaled, alpha preserved).
+pub fn storefront_pane_process(mut rgba: Vec<u8>, style: u64, variant: u64, w: u64, h: u64) -> () {
+    if w != 256u64 || h != 128u64 || rgba.len() != w * h * 4u64 {
+        return
+    }
+    let y = SF_PANE_TOP
+    while y < SF_PANE_BOTTOM {
+        let vf = storefront_vertical_falloff(y)
+        let x = 0u64
+        while x < w {
+            let pane = storefront_pane_index(x, y)
+            let f = storefront_pane_factor(style, variant, pane) * vf
+            if f < 0.9999 {
+                let o = (y * w + x) * 4u64
+                rgba[o] = (rgba[o].to_f64() * f + 0.5).to_u64().to_u8()
+                rgba[o + 1u64] = (rgba[o + 1u64].to_f64() * f + 0.5).to_u64().to_u8()
+                rgba[o + 2u64] = (rgba[o + 2u64].to_f64() * f + 0.5).to_u64().to_u8()
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+}
+
 /// Uploads one (style, variant) set's eight facade tiles and returns the GPU
 /// handle bundle, or `.None` if any upload fails. Wall albedo, lights,
 /// storefront strips, roofs and gable upload sRGB wrapped; the 512² wall
@@ -1655,6 +1758,7 @@ priv fn upload_facade_style(
         let .Some(wl_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}wall_lights.png".clone()), 512u64, 512u64) else { return .None }
         let .Some(sf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}storefront.png".clone()), 256u64, 128u64) else { return .None }
         let .Some(sl_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}storefront_lights.png".clone()), 256u64, 128u64) else { return .None }
+        storefront_pane_process(mut sl_rgba, info.style, info.variant, 256u64, 128u64)
         let .Some(rf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof.png".clone()), 256u64, 256u64) else { return .None }
         let .Some(rp_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof_pitched.png".clone()), 256u64, 256u64) else { return .None }
         let .Some(gb_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}gable.png".clone()), 512u64, 256u64) else { return .None }
@@ -1687,7 +1791,9 @@ priv fn upload_facade_style(
     let .Some(wall) = upload_rgba_mip(ctx, ts.wall.rgba.view_of(), ts.wall.w, ts.wall.h, true, true) else { return .None }
     let .Some(wall_lights) = upload_rgba_mip(ctx, ts.wall_lights.rgba.view_of(), ts.wall_lights.w, ts.wall_lights.h, true, true) else { return .None }
     let .Some(storefront) = upload_rgba_mip(ctx, ts.storefront.rgba.view_of(), ts.storefront.w, ts.storefront.h, true, true) else { return .None }
-    let .Some(storefront_lights) = upload_rgba_mip(ctx, ts.storefront_lights.rgba.view_of(), ts.storefront_lights.w, ts.storefront_lights.h, true, true) else { return .None }
+    let mut_sl_rgba = ts.storefront_lights.rgba.clone()
+    storefront_pane_process(mut mut_sl_rgba, info.style, info.variant, ts.storefront_lights.w, ts.storefront_lights.h)
+    let .Some(storefront_lights) = upload_rgba_mip(ctx, mut_sl_rgba.view_of(), ts.storefront_lights.w, ts.storefront_lights.h, true, true) else { return .None }
     let .Some(roof) = upload_rgba_mip(ctx, ts.roof.rgba.view_of(), ts.roof.w, ts.roof.h, true, true) else { return .None }
     let .Some(roof_pitched) = upload_rgba_mip(ctx, ts.roof_pitched.rgba.view_of(), ts.roof_pitched.w, ts.roof_pitched.h, true, true) else { return .None }
     let .Some(gable) = upload_rgba_mip(ctx, ts.gable.rgba.view_of(), ts.gable.w, ts.gable.h, true, true) else { return .None }
@@ -2327,7 +2433,10 @@ priv fn draw_facade_groups(
                             // Wave 9 Phase 4b.1: dim the glass tower's upper
                             // windows at dusk/night (per-style gain ×0.70) so
                             // the glass slab no longer outshines the subject.
-                            let mut_up = if st.style == facade.STYLE_GLASS { emissive_upper * 0.70f32 } else { emissive_upper }
+                            // Wave 9 Phase 4c: dimmed further 0.70 → 0.42 so the
+                            // dusk/night glass towers no longer outshine the
+                            // storefront subject (capture max R ≤ 245, no clipped cores).
+                            let mut_up = if st.style == facade.STYLE_GLASS { emissive_upper * 0.42f32 } else { emissive_upper }
                             o.emissive_strength = light.emissive_strength * mut_up
                         }
                         .None => ()
@@ -3487,8 +3596,12 @@ pub const HDR_EMISSIVE_GAIN: f32 = 3.0
 ///   the facade v0.4.1 wall_lights tile (max channel 246 vs v0.3.1's 238)
 ///   pushed peak R to 251 on 2 px at ×2.90 → ×2.86 (effective gain 8.58)
 ///   keeps max R ≤ 250 (measured 69 px at R=250, 0.0061 %, 0 px ≥ 251).
-pub const HDR_FACADE_UPPER_MULT: f32 = 2.40
-pub const HDR_FACADE_FRONT_MULT: f32 = 0.42
+pub const HDR_FACADE_UPPER_MULT: f32 = 2.00
+/// Wave 9 Phase 4c: storefront emissive gain 0.42 → 0.40 — the pane mask
+/// (per-pane 0.08–1.0 lit factors + vertical falloff) shapes the strip, so
+/// the median pane sits near 0.1–0.2× (dim rooms over dark night glass)
+/// while the 2-in-16 bright panes still read as warm lit interiors.
+pub const HDR_FACADE_FRONT_MULT: f32 = 0.40
 
 /// Draws the storefront light-spill pools on the ground (Wave 8 Phase 3a.2):
 /// for each `OsmSpill` footprint a screen-space soft-gradient quad (warm

@@ -98,9 +98,9 @@ test "ground lighting: literal web physical rig (1/pi lights, hz hemisphere, lin
     let sb_day = sky.gpu.SUN_CLEAR_GAIN
     let hb_day = sky.gpu.HEMI_CLEAR_SCALE
     let ab_day = sky.gpu.AMBIENT_CLEAR_SCALE
-    // Wave 9 Phase 4b: sun clear gain 1.75 -> 1.95 for shadow readability
-    // (day captures shadow on/off ratio ~0.44–0.54); hemi/ambient unchanged.
-    assert sb_day > 1.9 && sb_day < 2.1 && hb_day > 0.40 && hb_day < 0.50 && ab_day > 0.35 && ab_day < 0.45
+    // Wave 9 Phase 4c: hemi/ambient raised (0.45→0.58, 0.40→0.50) to lift the
+    // day shadow floor so cast shadows keep lawn detail; sun unchanged 1.95.
+    assert sb_day > 1.9 && sb_day < 2.1 && hb_day > 0.50 && hb_day < 0.65 && ab_day > 0.45 && ab_day < 0.55
     let sun_exp = [warm[0] * 2.4 * inv_pi * sb_day, warm[1] * 2.4 * inv_pi * sb_day, warm[2] * 2.4 * inv_pi * sb_day]
     assert gt_close(day.sun_color[0].to_f64(), sun_exp[0], 1.0e-4)
     assert gt_close(day.sun_color[1].to_f64(), sun_exp[1], 1.0e-4)
@@ -200,41 +200,42 @@ test "expected day ground display: mid olive from the raw-linear texture (indepe
     assert gt_close(mean[1], 0.177197, 2.0e-4)
     assert gt_close(mean[2], 0.149802, 2.0e-4)
     // 13:00 default day (Sun alt 71.4889): Wave 8 Phase 3a.2 clear-afternoon
-    // rebalance with Wave 9 Phase 4b sun gain 1.95 (independent Python calc):
-    // mean texel lit = (134,137,111) display, shadowed (no sun term) =
-    // (49,57,52).
+    // rebalance with Wave 9 Phase 4b sun gain 1.95 and Phase 4c hemi 0.58 /
+    // ambient 0.50 shadow-floor lift (independent Python calc):
+    // mean texel lit = (136,140,114) display, shadowed (no sun term) =
+    // (56,65,60).
     let day = sky.gpu.ground_lighting(71.48889630191226, 0.0)
     let ndl = std.f64.sin(71.48889630191226 * sky.scene.DEG)
     let lit = sky.gpu.lit_display_rgb(day, day.ground_tint, mean, ndl, 1.0, 1.0)
     let shd = sky.gpu.lit_display_rgb(day, day.ground_tint, mean, ndl, 1.0, 0.0)
-    assert lit[0] == 134u8 && lit[1] == 137u8 && lit[2] == 111u8
-    assert shd[0] == 49u8 && shd[1] == 57u8 && shd[2] == 52u8
+    assert lit[0] == 136u8 && lit[1] == 140u8 && lit[2] == 114u8
+    assert shd[0] == 56u8 && shd[1] == 65u8 && shd[2] == 60u8
     let lit13_lum = 0.2126 * lit[0].to_f64() + 0.7152 * lit[1].to_f64() + 0.0722 * lit[2].to_f64()
-    assert lit13_lum >= 105.0 && lit13_lum <= 135.0
-    // 09:00 capture (Sun alt 37.3): lit (113,116,95), shadow (49,57,52).
+    assert lit13_lum >= 105.0 && lit13_lum <= 145.0
+    // 09:00 capture (Sun alt 37.3): lit (115,119,98), shadow (56,65,60).
     let m = sky.gpu.ground_lighting(37.3, 0.0)
     let ndl9 = std.f64.sin(37.3 * sky.scene.DEG)
     let lit9 = sky.gpu.lit_display_rgb(m, m.ground_tint, mean, ndl9, 1.0, 1.0)
     let shd9 = sky.gpu.lit_display_rgb(m, m.ground_tint, mean, ndl9, 1.0, 0.0)
-    assert lit9[0] == 113u8 && lit9[1] == 116u8 && lit9[2] == 95u8
-    assert shd9[0] == 49u8 && shd9[1] == 57u8 && shd9[2] == 52u8
+    assert lit9[0] == 115u8 && lit9[1] == 119u8 && lit9[2] == 98u8
+    assert shd9[0] == 56u8 && shd9[1] == 65u8 && shd9[2] == 60u8
     let lit_lum = 0.2126 * lit9[0].to_f64() + 0.7152 * lit9[1].to_f64() + 0.0722 * lit9[2].to_f64()
     let shd_lum = 0.2126 * shd9[0].to_f64() + 0.7152 * shd9[1].to_f64() + 0.0722 * shd9[2].to_f64()
     assert shd_lum / lit_lum < 0.70
     assert shd_lum / lit_lum > 0.40
-    // Road (+Y, albedo white): day 13:00 (115,114,111), 09:00 (96,96,95).
+    // Road (+Y, albedo white): day 13:00 (117,116,114), 09:00 (98,99,99).
     let road = sky.gpu.lit_display_rgb(day, day.road_tint, [1.0, 1.0, 1.0], ndl, 1.0, 1.0)
-    assert road[0] == 115u8 && road[1] == 114u8 && road[2] == 111u8
+    assert road[0] == 117u8 && road[1] == 116u8 && road[2] == 114u8
     let road9 = sky.gpu.lit_display_rgb(m, m.road_tint, [1.0, 1.0, 1.0], ndl9, 1.0, 1.0)
-    assert road9[0] == 96u8 && road9[1] == 96u8 && road9[2] == 95u8
+    assert road9[0] == 98u8 && road9[1] == 99u8 && road9[2] == 99u8
     // Facade wall fill #585f68 (tint white) vertical south face at 13:00
-    // (ny 0 → w 0.5 hemisphere midpoint): lit (70,75,80), shade (34,41,49)
+    // (ny 0 → w 0.5 hemisphere midpoint): lit (73,79,84), shade (39,47,56)
     // — clearly separated faces.
     let wall = [sky.gpu.srgb_to_linear(88.0 / 255.0), sky.gpu.srgb_to_linear(95.0 / 255.0), sky.gpu.srgb_to_linear(104.0 / 255.0)]
     let wlit = sky.gpu.lit_display_rgb(day, [1.0, 1.0, 1.0], wall, std.f64.cos(71.48889630191226 * sky.scene.DEG), 0.0, 1.0)
     let wshd = sky.gpu.lit_display_rgb(day, [1.0, 1.0, 1.0], wall, std.f64.cos(71.48889630191226 * sky.scene.DEG), 0.0, 0.0)
-    assert wlit[0] == 70u8 && wlit[1] == 75u8 && wlit[2] == 80u8
-    assert wshd[0] == 34u8 && wshd[1] == 41u8 && wshd[2] == 49u8
+    assert wlit[0] == 73u8 && wlit[1] == 79u8 && wlit[2] == 84u8
+    assert wshd[0] == 39u8 && wshd[1] == 47u8 && wshd[2] == 56u8
     // Dusk / night follow automatically: dusk mean texel (3,4,4) at ndl 0
     // (dark but above black), night (0,0,0) in this LDR sRGB8 pass.
     let dusk = sky.gpu.ground_lighting(-4.0, 0.0)
@@ -1045,14 +1046,14 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
             "../tests/fixtures/phase10/qa_ground_night_plain.png"
         ]
         let shas: [str; 9] = [
-            "e13c16142027931a13158293334cd977edb6272a43de2bdff2599dae4d4c1122",
+            "c306a24272d2c0e4fe577132a101a6beaf7e0fd3463a880997ee66dd54d834e3",
             "23cefec933c7f801a7e9b8b830270466f4d56a319501c86a2e1397e0a75e693d",
-            "91b31eac2f708b2db1a085588889239d1893620140a78bec05e7c2927e8137b0",
-            "292138d047425a7003f9304446c945b27e6e6594aed2f1ca1aeff1600bc71689",
-            "074feaa8563fe036390bcd1501b3e8c48bc5e8ef3c8f2b511aba81d7a8ef6004",
-            "217f580efa3a56dc8f82e604a339a682874376d30b084d055fdac82b0a799bbb",
-            "feede0cc56791a11e47e9c02ad36e58c1bf668ee41a046c01786f6865040639b",
-            "15163f60d06249dd0b4ae62fa181f01ae4beecba6833218199487084c45a9133",
+            "40715bc3bbc7033283971c921e1e140c28aa498126488403e628958323b4ccd4",
+            "bf2635f6274e49fb9c1271f3b2510730775e08a88a7d8a64bdb62971999f8045",
+            "a889699bc0d179e421c8fbfbdab565ef7837a8b5810d0fc126d11b5f1601bc5c",
+            "9e58c96cf102e0359146aa72a362f6b282388afe4812d63b2a744ebc0dcaf8df",
+            "132930b5fef284da54b2e31592917fa21341f6af6643b5de4407f35055d79f4e",
+            "a02a37134f0e5e8ff825fb57795022a0aa0eeeead8cc0a682d55018653310f86",
             "7de059bceff670581781ee492b7852d533a034825eb196ee963f97acd4452080"
         ]
         let i = 0u64
@@ -1130,13 +1131,16 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
         let day_bw = gt_bright_warm_count(day_osm)
         let night_bw = gt_bright_warm_count(night_osm)
         let dusk_bw = gt_bright_warm_count(dusk_osm)
-        assert day_bw > 0u64 && night_bw > day_bw && dusk_bw > night_bw
-        // Wave 9 Phase 3b (facade v0.4.1 wall_lights max 246): the upper gain
-        // 2.40 clips a sparse fraction at dusk/night (77 / 70 px = 0.007 % <
-        // 1.5 %, max any channel 250); day still 0.
+        // Wave 9 Phase 4c: pane mask dims night/dusk cores below the day brick
+        // albedo's warm-bright count (day 2,083; dusk 3,735; night 1,918);
+        // overall warm-glow pixels stay strongly above day (night > 23k).
+        assert day_bw > 0u64 && night_bw > 1000u64 && dusk_bw > night_bw
+        assert gt_warm_count(night_osm) > 3000u64 && gt_warm_count(dusk_osm) > 3000u64
+        // Wave 9 Phase 4c: upper gain dimming removes all ≥250 clipping in
+        // day/dusk/night OSM captures (max R 245–248).
         assert gt_sat_count(day_osm) == 0u64
-        assert gt_sat_count(dusk_osm) > 0u64 && gt_sat_count(dusk_osm) < 900u64
-        assert gt_sat_count(night_osm) > 0u64 && gt_sat_count(night_osm) < 900u64
+        assert gt_sat_count(dusk_osm) == 0u64
+        assert gt_sat_count(night_osm) == 0u64
         assert gt_warm_count(night_osm) > 30u64
         assert gt_warm_count(dusk_osm) > 10u64
         assert gt_img_hash(day_osm) != gt_img_hash(day)
@@ -1402,12 +1406,12 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
             "../tests/fixtures/phase13/city_closeup.png"
         ]
         let shas: [str; 4] = [
-            "d606aaed52480eeba52a78da1d384ae82f95ff7e1202c9d281aca837e9b649a0",
-            "11b9b562700734d2517a584a4ba84f6e52d286740071e6602c97f17ea7be8c27",
-            "1fad5723613e8a6cde80e03d98d77fb45234e381e1698932176917c04b62788d",
-            "7383a04559a2b8d84a2877e721ce9ac3139418c06e2825495adab8449e157f57"
+            "0dec9d37849afbc721021c30a8f4b61caf6f5b59915d06dea3c18f05ace4a83d",
+            "5f776d2c238d80c8ecc72071473c465477206da54947de017894fe676daa7fe8",
+            "b892578e832b7cbe8b892a3104cd93b23939cdfaae3de2ab049d3f5dcb95bcb2",
+            "e2f0a03f8a5b91c385c3e04b6ae3f7240d02e8cb0221f78aed8fda1a1279bc1d"
         ]
-        let sizes: [u64; 4] = [1709301, 1306715, 1256265, 1664065]
+        let sizes: [u64; 4] = [1550458, 1295151, 1232467, 1679437]
         let fi = 0u64
         while fi < 4u64 {
             let bytes = std.sys.Fs.read(files[fi].clone())?
@@ -1433,8 +1437,10 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
         // Phase 3a.1: day capture moved to 16:00 side light (4,950 warm px),
         // night 9,784, dusk 21,527 → night ≥ 1.7× and dusk ≥ 3× day.
         assert bwd > 5000u64 && bwd < 12000u64
-        assert gt_bright_warm_count(dusk) > 5000u64
-        assert gt_bright_warm_count(night) > 5000u64
+        // Wave 9 Phase 4c: pane-masked storefronts + dimmed glass towers put
+        // dusk/night bright-warm cores at 3,781 / 3,550.
+        assert gt_bright_warm_count(dusk) > 2500u64
+        assert gt_bright_warm_count(night) > 2500u64
         // Wave 9 Phase 3b (upper gain 2.40, facade v0.4.1 wall_lights): no
         // clipped pixels at all in city day/dusk/night/closeup (max R 249).
         assert gt_sat_count(day) == 0u64 && gt_sat_count(close) == 0u64

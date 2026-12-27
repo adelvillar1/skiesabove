@@ -59,8 +59,8 @@ priv fn p32_lin_luma(c: [f64; 3]) -> f64 {
 test "p3a2 sun vs fill rebalance: constants, pure linear ratios, facade/warm tint, day captures" {
     provide { std.sys.Host } {
         assert p32_close(sky.gpu.SUN_CLEAR_GAIN, 1.95, 1.0e-9)
-        assert p32_close(sky.gpu.HEMI_CLEAR_SCALE, 0.45, 1.0e-9)
-        assert p32_close(sky.gpu.AMBIENT_CLEAR_SCALE, 0.40, 1.0e-9)
+        assert p32_close(sky.gpu.HEMI_CLEAR_SCALE, 0.58, 1.0e-9)
+        assert p32_close(sky.gpu.AMBIENT_CLEAR_SCALE, 0.50, 1.0e-9)
         assert p32_close(sky.gpu.DAY_BALANCE_START_AMT, 0.2, 1.0e-9)
         assert p32_close(sky.gpu.day_balance_weight(0.0), 0.0, 1.0e-12)
         assert p32_close(sky.gpu.day_balance_weight(0.2), 0.0, 1.0e-12)
@@ -130,14 +130,15 @@ test "p3a2 sun vs fill rebalance: constants, pure linear ratios, facade/warm tin
         let grgb = p32_mean_rgb(hdr_day, 100u64, 1180u64, 720u64, 860u64)
         assert grgb[1] > grgb[0] && grgb[0] > grgb[2]
         assert grgb[0] / grgb[1] > 0.60
-        // city_day shadow band vs sunlit foreground (Wave 9 terrain: measured
-        // band 74.0 vs fg 80.1 luma; terrain grass albedo replaces olive disc).
+        // Wave 9 Phase 4c reframe: lower-right cast-shadow band 680..1000 x
+        // 780..850 vs sunlit lawn 160..480 x 720..790 (measured band 41.6, fg
+        // 128.3 luma; ratio 0.32 — readable shadow, lawn still textured).
         let city_day = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_day.png")?)?;
-        let band = p32_mean_luma(city_day, 400u64, 900u64, 700u64, 736u64)
-        let fg = p32_mean_luma(city_day, 400u64, 900u64, 755u64, 791u64)
-        assert fg >= 55.0 && fg <= 125.0
-        assert band >= 45.0 && band <= 130.0
-        assert band / fg < 1.30 && band / fg > 0.55
+        let band = p32_mean_luma(city_day, 680u64, 1000u64, 780u64, 850u64)
+        let fg = p32_mean_luma(city_day, 160u64, 480u64, 720u64, 790u64)
+        assert fg >= 100.0 && fg <= 160.0
+        assert band >= 25.0 && band <= 75.0
+        assert band / fg < 0.60 && band / fg > 0.25
     }
 }
 
@@ -518,17 +519,12 @@ test "p3a2 Milky Way: wide low-contrast band profile + grain/dust builders" {
 
 test "p3a2 upper-window bloom tune: constants, upper halo energy, clipping bounds" {
     provide { std.sys.Host } {
-        // Wave 9 Phase 3b: upper mult 2.90 → 2.40 (effective 7.2) because the
-        // facade v0.4.1 wall_lights tile peaks at 246 (was 238) and clipped
-        // R 251 on 2–218 px at dusk/night; front 0.80 unchanged.
-        assert p32_close(sky.gpu.HDR_FACADE_UPPER_MULT.to_f64(), 2.40, 1.0e-5)
-        // Wave 9 Phase 4b: front (storefront) multiplier 0.80 → 0.42 — at dusk
-        // the storefront light tile (0.86) at gain 2.4 washed the ground floor
-        // to flat cream slabs; 1.26 keeps room lights/signs readable below the
-        // bloom threshold and max R ≤ 250.
-        assert p32_close(sky.gpu.HDR_FACADE_FRONT_MULT.to_f64(), 0.42, 1.0e-5)
-        assert p32_close(sky.gpu.HDR_EMISSIVE_GAIN.to_f64() * sky.gpu.HDR_FACADE_UPPER_MULT.to_f64(), 7.2, 1.0e-5)
-        assert p32_close(sky.gpu.HDR_EMISSIVE_GAIN.to_f64() * sky.gpu.HDR_FACADE_FRONT_MULT.to_f64(), 1.26, 1.0e-5)
+        // Wave 9 Phase 4b: front (storefront) multiplier 0.80 → 0.42, Phase 4c
+        // → 0.40 with the pane/room mask (HDR_FACADE_UPPER_MULT 2.40 → 2.00).
+        assert p32_close(sky.gpu.HDR_FACADE_UPPER_MULT.to_f64(), 2.00, 1.0e-5)
+        assert p32_close(sky.gpu.HDR_FACADE_FRONT_MULT.to_f64(), 0.40, 1.0e-5)
+        assert p32_close(sky.gpu.HDR_EMISSIVE_GAIN.to_f64() * sky.gpu.HDR_FACADE_UPPER_MULT.to_f64(), 6.0, 1.0e-5)
+        assert p32_close(sky.gpu.HDR_EMISSIVE_GAIN.to_f64() * sky.gpu.HDR_FACADE_FRONT_MULT.to_f64(), 1.2, 1.0e-5)
         // city_night: upper-floor halo ring (Chebyshev <= 12 px around warm
         // cores in rows < 650; p31_halo span-equivalent lower bound) and
         // clipping: 61 px any-channel >=250 = 0.005 % < 1.5 %, max R 250.
@@ -609,9 +605,9 @@ test "p3a2 upper-window bloom tune: constants, upper halo energy, clipping bound
         }
         assert mut_maxr <= 250u64
         assert clipped * 1000u64 < total * 15u64
-        // Wave 9 Phase 3b: at upper gain 2.40 city_night has zero pixels ≥ 250
-        // (max R 249) and 13,244 warm cores / 0 near-white cores.
+        // Wave 9 Phase 4c: pane mask dims night windows (3,550 warm cores, 0
+        // near-white cores, 0 clipped pixels at gain ≤245).
         assert clipped < 900u64
-        assert mut_warm >= 5000u64 && mut_white <= 5u64
+        assert mut_warm >= 2500u64 && mut_white <= 5u64
     }
 }

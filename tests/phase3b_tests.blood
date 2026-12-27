@@ -331,15 +331,15 @@ test "p3b sky cleanup probes: lines, spill, day shadows, distance haze, night ri
         assert nw.0.to_i64() > nw.1.to_i64() + 4i64 && nw.1.to_i64() > nw.2.to_i64() + 8i64
         let dp = p3b_px(day, 261u64, 750u64)
         assert !(dp.0.to_i64() > dp.1.to_i64() + 15i64 && p3b_luma(dp.0, dp.1, dp.2) > 60.0)
-        // Day cast shadows (city_day 17:45 / 16:00 camera with pitch 16 now
-        // honoured): shadow band rows 700..735 vs sunlit rows 755..790 at
-        // x 400..900 → 88.3 vs 113.5 (ratio 0.78).
-        let sband = p3b_mean_luma(day, 400u64, 900u64, 700u64, 736u64)
-        let fg = p3b_mean_luma(day, 400u64, 900u64, 755u64, 791u64)
-        // Wave 9 Phase 2b terrain grass bands (measured 74.0 vs 80.1 luma).
-        assert sband >= 45.0 && sband <= 130.0
-        assert fg >= 55.0 && fg <= 125.0
-        assert sband / fg < 1.30 && sband / fg > 0.55
+        // Day cast shadows (city_day Wave 9 Phase 4c reframe yaw -8°, pitch
+        // 12°, FOV 68°, eye 2.5 m): lower-right shadow band 680..1000 x
+        // 780..850 vs sunlit lawn 160..480 x 720..790 → 41.6 vs 128.3 luma
+        // (ratio 0.32, textured: p5 24.4 / p95 62.9).
+        let sband = p3b_mean_luma(day, 680u64, 1000u64, 780u64, 850u64)
+        let fg = p3b_mean_luma(day, 160u64, 480u64, 720u64, 790u64)
+        assert sband >= 25.0 && sband <= 75.0
+        assert fg >= 100.0 && fg <= 160.0
+        assert sband / fg < 0.60 && sband / fg > 0.25
         // Wave 9 Phase 4b.1 re-anchored the probe regions: crown-spaced tree
         // layout moved the foreground foliage; hazy far tower box
         // (350..450, 460..560) reads (92,110,131) blue-grey vs near dark
@@ -398,10 +398,10 @@ test "p3b phase14 tree captures: hashes/sizes/NOTES, foliage, tree shadows and d
             "../tests/fixtures/phase14/trees_dusk.png"
         ]
         let shas: [str; 2] = [
-            "6799964f358a80bf687e7d6ef5069bb8f45a423cd7745ea3472fefb365b085b1",
-            "8f7468a67fe33bd3b35b7f903bb4157f6e10448071725ad6914626890948c70c"
+            "37e788868c132564d53e90cba2b3188656de486e2d20ef56611d7f580f241b1e",
+            "b64ae89fd5a653552d81f7658a9b2b8317596b6ce6ad0b7488c9605bf24f4ff8"
         ]
-        let sizes: [u64; 2] = [1605830, 1588120]
+        let sizes: [u64; 2] = [1604191, 1582603]
         let i = 0u64
         while i < 2u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?
@@ -412,8 +412,9 @@ test "p3b phase14 tree captures: hashes/sizes/NOTES, foliage, tree shadows and d
             assert img.w == 1280u64 && img.h == 880u64
             i += 1u64
         }
+        assert notes.contains("SKY_CAPTURE_YAW=8 SKY_CAPTURE_PITCH=10 SKY_CAPTURE_FOV=90")
         assert notes.contains("SKY_CAPTURE_YAW=0 SKY_CAPTURE_PITCH=10 SKY_CAPTURE_FOV=66")
-        assert notes.contains("2461213.083333333") && notes.contains("2461213.576388889")
+        assert notes.contains("2461213.25") && notes.contains("2461213.576388889")
         assert notes.contains("byte-identical")
         let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase14/trees_day.png")?)?;
         let dusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase14/trees_dusk.png")?)?;
@@ -434,16 +435,15 @@ test "p3b phase14 tree captures: hashes/sizes/NOTES, foliage, tree shadows and d
             }
             yy += 1u64
         }
-        assert gday >= 300000u64 && gdusk >= 280000u64
-        // Day tree cast shadows: sunlit foreground rows 800..860 x 400..900
-        // mean 100.0 vs mid-ground tree-shadow band rows 650..720 mean 58.2.
+        // Wave 9 Phase 4c reframe (yaw 8°, pitch 10°, FOV 90°): wider framing
+        // reduces foliage pixels to ~226k day / 437k dusk; day shadow region
+        // x 720..880 y 540..600 mean 82.4 vs sunlit foreground 125.8.
+        assert gday >= 200000u64 && gdusk >= 280000u64
         let fg = p3b_mean_luma(day, 400u64, 900u64, 800u64, 860u64)
-        let shadow = p3b_mean_luma(day, 400u64, 900u64, 650u64, 720u64)
-        // Wave 9 Phase 2b terrain grass bands (measured fg 48.8, shadow 53.7
-        // luma; grass splat texture variance replaces the flat ground).
-        assert fg >= 25.0 && fg <= 120.0
+        let shadow = p3b_mean_luma(day, 720u64, 880u64, 540u64, 600u64)
+        assert fg >= 25.0 && fg <= 150.0
         assert shadow >= 25.0 && shadow <= 120.0
-        assert shadow < fg * 2.0
+        assert shadow < fg * 1.0 && shadow > fg * 0.40
         // Dusk: trees stay dark land forms (not blown warm); sky mean lower.
         let dsky = p3b_mean_luma(dusk, 0u64, 1280u64, 0u64, 200u64)
         let dskyd = p3b_mean_luma(day, 0u64, 1280u64, 0u64, 200u64)

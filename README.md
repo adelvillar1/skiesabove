@@ -1405,3 +1405,50 @@ walls, far-terrain white/dark cutouts, fused tree crowns, dusk frame over 16 ms)
   facade v0.4.1 `storefront_lights` tiles fill panes with a uniform warm gradient
   (per-pane interior variation needs facade v0.5); the probe tufts still read as
   pasted cutouts under vision; far lower slopes still show mild texture stretch.
+
+## Wave 9 Phase 4c — final polish round, app-side only (2026-12-27)
+
+Plasma pins unchanged (gpu3d v0.12.0, terrain v0.2.0, facade v0.4.1, flora
+v0.5.1). All fixes app-side in `packages/sky.gpu/src/ground_gpu.blood` and
+`ground.blood`:
+
+- **Storefront pane/room mask** (`storefront_pane_process` on each uploaded
+  `storefront_lights` 256×128 RGBA strip): 4 sign-aligned bays × 2 cols × 2
+  rows = 16 pane cells (`SF_PANE_TOP 28`, `SF_PANE_MID_Y 75`, bottom 122,
+  bay 64 px, col 32 px) with deterministic style/variant-seeded factors —
+  **9 dim 0.08–0.25 (56.25 %) / 5 medium 0.40–0.70 (31.25 %) / 2 bright
+  0.85–1.00 (12.5 %)** — plus vertical interior falloff (0.55 ceiling → 1.0
+  by 55 % down → −12 % sill). Sign band rows 0..28 untouched (lightbox
+  glyphs preserved). `HDR_FACADE_FRONT_MULT 0.42 → 0.40`,
+  `HDR_FACADE_UPPER_MULT 2.40 → 2.00`, glass-style upper emissive ×0.70 →
+  ×0.42. A/B `brick_v0_storefront_lights` 16-cell means: pre 47.1 luma
+  (std 24.2, CV 0.51) → post **16.0** (std 12.3, CV 0.77, ×1.50 relative
+  spread), max cell 39.4 / min 0.3, no byte ≥250.
+- **Dusk/night towers:** glass towers dimmer; `city_signs` max RGB
+  (245,240,246), **0 px ≥250**, warm-bright 9,208; `city_dusk` 3,781 /
+  `city_night` 3,550 (max R 245 / star 248), 0 px ≥250 in all three.
+- **Shadow floor:** `HEMI_CLEAR_SCALE 0.45 → 0.58`, `AMBIENT_CLEAR_SCALE
+  0.40 → 0.50` (sun 1.95). `city_day` shadow box mean 41.6 vs sunlit 128.3
+  (ratio 0.32, p5 24.4 / p95 62.9); `SKY_SHADOWS=off` A/B 114,714 shadowed
+  px mean 51.1 vs 120.6 (57.6 % drop, dark<25 4.6 % vs off 0.1 %); `trees_day`
+  A/B 31,567 px 54.9 vs 111.1 (50.6 % drop).
+- **Reframes:** `city_day` yaw −8° / pitch 12° / FOV 68° / eye 2.5 m at JD
+  2461213.145833333 (both buildings + signs unobstructed; diagonal road,
+  kerb 3-band and mid-grey sidewalk visible); `city_signs` yaw −30.6° /
+  pitch 0° / FOV 36° / eye 3.0 m (fascia + panes + sidewalk/road); `trees_day`
+  yaw 8° / pitch 10° / FOV 90° at JD 2461213.25 (hero tree fully in frame,
+  shadow anchored at trunk, shop + towers visible). Road texture toned kerb
+  0.50 / sidewalk 0.40–0.48 / asphalt 0.088 (measured sidewalk luma 146.6
+  = 0.575, asphalt median 59, dashes p95 209).
+- **Tests/QA/bench:** tests **220/220** (`--release`,
+  `BLOOD_NO_VERDICT_CACHE=1`, fresh copy; + `p4c storefront pane mask` test);
+  selftest 94/94 ×2; `qa_city` 43/43, `qa_ground` 48/48, `qa_terrain` 32/32,
+  matrix 6/6. HDR bench 1280×880 release OSM+horizon: steady day **5.5 ms**
+  wall / 2.2 GPU, dusk **12.8 / 6.5**, night **10.9 / 5.1** (gate day ≤5.5,
+  dusk ≤14). All captures regenerated (`phase13/14/15` + dependent day/night
+  captures across phases 2–12; hashes in each phase NOTES.md).
+- **Remaining limits:** storefront pane variation is a per-cell gain mask
+  (no new interior art — facade v0.5 content would add clutter/reflections);
+  pane factor grid is 2×2 per bay rather than individual mullion panes;
+  night stars still hit R 248 (single-pixel glints; not facade clipping);
+  `city_day` right tree still grazes the ornate building roof edge.

@@ -1,0 +1,185 @@
+/// Wave 9 Phase 4c tests — app-side storefront pane/room mask + dusk facade
+/// emissive calibration + day shadow floor + road texture tone.
+test "p4c storefront pane mask: constants, distribution, falloff, sign-band preservation and A/B tile probe" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        assert sky.gpu.SF_PANE_TOP == 28u64 && sky.gpu.SF_PANE_BOTTOM == 122u64
+        assert sky.gpu.SF_PANE_MID_Y == 75u64 && sky.gpu.SF_PANE_BAY_W == 64u64 && sky.gpu.SF_PANE_COL_W == 32u64
+        assert sky.gpu.SF_PANE_DIM_COUNT == 9u64 && sky.gpu.SF_PANE_MED_COUNT == 5u64
+        assert sky.gpu.SF_PANE_DIM_LO == 0.08 && sky.gpu.SF_PANE_DIM_HI == 0.25
+        assert sky.gpu.SF_PANE_MED_LO == 0.40 && sky.gpu.SF_PANE_MED_HI == 0.70
+        assert sky.gpu.SF_PANE_BRIGHT_LO == 0.85 && sky.gpu.SF_PANE_BRIGHT_HI == 1.00
+        assert sky.gpu.SF_VFALL_TOP == 0.55 && sky.gpu.SF_VFALL_RISE_T == 0.55 && sky.gpu.SF_VFALL_BOT_DROP == 0.12
+        // Pane index geometry: 4 bays × 2 columns × 2 rows, split at x%64<32 and y 75.
+        assert sky.gpu.storefront_pane_index(0u64, 28u64) == 0u64
+        assert sky.gpu.storefront_pane_index(31u64, 74u64) == 0u64
+        assert sky.gpu.storefront_pane_index(32u64, 28u64) == 1u64
+        assert sky.gpu.storefront_pane_index(0u64, 75u64) == 2u64
+        assert sky.gpu.storefront_pane_index(32u64, 75u64) == 3u64
+        assert sky.gpu.storefront_pane_index(255u64, 121u64) == 15u64
+        // Distribution for all 6 styles × 2 variants: exactly 9 dim / 5 med /
+        // 2 bright panes per 16-cell strip, deterministic in style/variant.
+        let s = 0u64
+        while s < facade.STYLE_COUNT {
+            let v = 0u64
+            while v < 2u64 {
+                let dim = 0u64
+                let med = 0u64
+                let bright = 0u64
+                let p = 0u64
+                while p < 16u64 {
+                    let f = sky.gpu.storefront_pane_factor(s, v, p)
+                    assert f >= 0.08 && f <= 1.0
+                    assert f == sky.gpu.storefront_pane_factor(s, v, p)
+                    if f < 0.26 { dim += 1u64 } else if f < 0.71 { med += 1u64 } else { bright += 1u64 }
+                    p += 1u64
+                }
+                assert dim == 9u64 && med == 5u64 && bright == 2u64
+                v += 1u64
+            }
+            s += 1u64
+        }
+        // Vertical interior falloff: 0.55 at top, rises to 1.0 by 55 % down,
+        // 12 % floor/sill drop; exactly 1.0 outside the pane band.
+        let ftop = sky.gpu.storefront_vertical_falloff(28u64)
+        assert ftop >= 0.54 && ftop <= 0.56
+        let fmid = sky.gpu.storefront_vertical_falloff(80u64)
+        assert fmid >= 0.99 && fmid <= 1.0
+        assert fmid > sky.gpu.storefront_vertical_falloff(60u64)
+        assert sky.gpu.storefront_vertical_falloff(60u64) > ftop
+        let fbot = sky.gpu.storefront_vertical_falloff(121u64)
+        assert fbot >= 0.87 && fbot <= 0.89 && fbot < fmid
+        assert sky.gpu.storefront_vertical_falloff(27u64) == 1.0 && sky.gpu.storefront_vertical_falloff(122u64) == 1.0
+
+        // Synthetic white strip: sign band exact, alpha preserved, exact scaled
+        // bytes, no clipping, deterministic.
+        let n = 256u64 * 128u64 * 4u64
+        let orig = Vec.with_capacity<u8>(n)
+        let fi = 0u64
+        while fi < n { orig.push(255u8); fi += 1u64 }
+        let pxi = 0u64
+        while pxi < 256u64 * 128u64 { orig[pxi * 4u64 + 3u64] = 128u8; pxi += 1u64 }
+        let mut_proc = orig.clone()
+        sky.gpu.storefront_pane_process(mut mut_proc, 0u64, 0u64, 256u64, 128u64)
+        let sy = 0u64
+        while sy < 28u64 {
+            let sx = 0u64
+            while sx < 256u64 {
+                let o = (sy * 256u64 + sx) * 4u64
+                assert mut_proc[o] == 255u8 && mut_proc[o + 1u64] == 255u8 && mut_proc[o + 2u64] == 255u8 && mut_proc[o + 3u64] == 128u8
+                sx += 1u64
+            }
+            sy += 1u64
+        }
+        let maxch = 0u8
+        let reduced = 0u64
+        let py = 28u64
+        while py < 122u64 {
+            let vf = sky.gpu.storefront_vertical_falloff(py)
+            let px = 0u64
+            while px < 256u64 {
+                let o = (py * 256u64 + px) * 4u64
+                let pane = sky.gpu.storefront_pane_index(px, py)
+                let f = sky.gpu.storefront_pane_factor(0u64, 0u64, pane) * vf
+                assert mut_proc[o + 3u64] == 128u8
+                let exp = (255.0 * f + 0.5).to_u64().to_u8()
+                if f < 0.9999 {
+                    assert mut_proc[o] == exp && mut_proc[o + 1u64] == exp && mut_proc[o + 2u64] == exp
+                }
+                if mut_proc[o] < 255u8 { reduced += 1u64 }
+                if mut_proc[o] > maxch { maxch = mut_proc[o] }
+                px += 1u64
+            }
+            py += 1u64
+        }
+        assert reduced > 23000u64 && maxch < 255u8
+        let mut_proc2 = orig.clone()
+        sky.gpu.storefront_pane_process(mut mut_proc2, 0u64, 0u64, 256u64, 128u64)
+        let di = 0u64
+        while di < n { assert mut_proc2[di] == mut_proc[di]; di += 1u64 }
+
+        // Real baked brick_v0_storefront_lights.png A/B: rows 0..28 byte-exact
+        // (glyph-shaped sign lightboxes preserved); pane cells get mixed
+        // dim/medium/bright means (relative spread up, mean 16.0, max cell
+        // 39.4, min 0.3 luma; no byte ≥ 250).
+        let img = png.decode(std.sys.Fs.read("../data/assets/facade_tiles/brick_v0_storefront_lights.png")?)?;
+        assert img.w == 256u64 && img.h == 128u64
+        let mut_post = img.rgba.clone()
+        sky.gpu.storefront_pane_process(mut mut_post, 0u64, 0u64, 256u64, 128u64)
+        let si = 0u64
+        while si < 256u64 * 28u64 * 4u64 { assert mut_post[si] == img.rgba[si]; si += 1u64 }
+        let mut_pre: [f64; 16] = [0.0; 16]
+        let mut_cellpost: [f64; 16] = [0.0; 16]
+        let pane = 0u64
+        while pane < 16u64 {
+            let bay = pane / 4u64
+            let sub = pane % 4u64
+            let row = sub / 2u64
+            let col = sub % 2u64
+            let x0 = bay * 64u64 + col * 32u64
+            let y0 = if row == 0u64 { 28u64 } else { 75u64 }
+            let y1 = if row == 0u64 { 75u64 } else { 122u64 }
+            let sp = 0.0
+            let so = 0.0
+            let cnt = 0u64
+            let cy = y0
+            while cy < y1 {
+                let cx = x0
+                while cx < x0 + 32u64 {
+                    let o = (cy * 256u64 + cx) * 4u64
+                    let lr = 0.2126 * img.rgba[o].to_f64() + 0.7152 * img.rgba[o + 1u64].to_f64() + 0.0722 * img.rgba[o + 2u64].to_f64()
+                    let lp = 0.2126 * mut_post[o].to_f64() + 0.7152 * mut_post[o + 1u64].to_f64() + 0.0722 * mut_post[o + 2u64].to_f64()
+                    sp += lr
+                    so += lp
+                    cnt += 1u64
+                    cx += 1u64
+                }
+                cy += 1u64
+            }
+            mut_pre[pane] = sp / cnt.to_f64()
+            mut_cellpost[pane] = so / cnt.to_f64()
+            pane += 1u64
+        }
+        let mut_pm = 0.0
+        let mut_qm = 0.0
+        let pj = 0u64
+        while pj < 16u64 { mut_pm += mut_pre[pj]; mut_qm += mut_cellpost[pj]; pj += 1u64 }
+        mut_pm = mut_pm / 16.0
+        mut_qm = mut_qm / 16.0
+        let mut_pvar = 0.0
+        let mut_qvar = 0.0
+        let mut_qmax = 0.0
+        let mut_qmin = 255.0
+        let vj = 0u64
+        while vj < 16u64 {
+            mut_pvar += (mut_pre[vj] - mut_pm) * (mut_pre[vj] - mut_pm)
+            mut_qvar += (mut_cellpost[vj] - mut_qm) * (mut_cellpost[vj] - mut_qm)
+            if mut_cellpost[vj] > mut_qmax { mut_qmax = mut_cellpost[vj] }
+            if mut_cellpost[vj] < mut_qmin { mut_qmin = mut_cellpost[vj] }
+            vj += 1u64
+        }
+        let pstd = std.f64.sqrt(mut_pvar / 16.0)
+        let qstd = std.f64.sqrt(mut_qvar / 16.0)
+        assert pstd / mut_pm > 0.40 && qstd / mut_qm > 0.60
+        assert qstd / mut_qm > (pstd / mut_pm) * 1.2
+        assert qstd >= 10.0
+        assert mut_qm >= 10.0 && mut_qm <= 25.0
+        assert mut_qmax >= 30.0 && mut_qmax <= 45.0
+        assert mut_qmax - mut_qmin >= 25.0
+        let bi = 0u64
+        while bi < mut_post.len() {
+            if bi % 4u64 < 3u64 { assert mut_post[bi] < 250u8 }
+            bi += 1u64
+        }
+        // Road texture tone: kerb 0.50 + grain*0.07 ± jitter, sidewalk
+        // 0.40..0.48, asphalt 0.088..~0.15 + stone; kerb > pavement > asphalt
+        // and kerb now mid-grey rather than near-white.
+        let tex = sky.gpu.build_road_texture()
+        let kerb = tex.rgba[(300u64 * 512u64 + 120u64) * 4u64]
+        let pavement = tex.rgba[(300u64 * 512u64 + 60u64) * 4u64]
+        let asphalt = tex.rgba[(300u64 * 512u64 + 200u64) * 4u64]
+        assert kerb >= 115u8 && kerb <= 150u8
+        assert pavement >= 95u8 && pavement <= 135u8
+        assert asphalt >= 15u8 && asphalt <= 42u8
+        assert kerb > pavement && pavement > asphalt
+    }
+}
