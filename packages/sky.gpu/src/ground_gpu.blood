@@ -81,16 +81,19 @@ pub const FLORA_KIND_SLOT: u64 = 2
 pub const FLORA_FLOOR_SCALE: f32 = 0.06
 /// Wave 8 Phase 3c foliage card lighting: hemisphere lift for leaf cards
 /// (shaded sides keep readable green detail instead of crushed black; bark
-/// groups keep the unlifted rig) and a post-light distance haze toward the
-/// horizon colour so far trees fade with the ground/OSM atmosphere.
+/// groups keep the unlifted rig) and a capped post-light distance haze toward
+/// a desaturated green-grey so only far silhouettes (≥260 m) fade slightly and
+/// never wash out to the pale sky colour (Wave 9 Phase 2b.1: 260..480 m, max
+/// blend ~0.40 at the 350 m scatter radius).
 pub const FLORA_CARD_HEMI_LIFT: f32 = 1.35
-pub const FLORA_FOG_NEAR_M: f32 = 150.0
-pub const FLORA_FOG_FAR_M: f32 = 520.0
-/// Wave 9 Phase 2b leaf-card material v2 translucency (wrap + back-lit
-/// transmission; tuned 0.40 so backlit foliage glows without white clipping;
-/// shade-band tints unchanged). Cards also use alpha_to_coverage on the HDR
-/// 4× MSAA target (shadow/AO depth keep the binary cutoff automatically).
-pub const FLORA_CARD_TRANSLUCENCY: f32 = 0.40
+pub const FLORA_FOG_NEAR_M: f32 = 260.0
+pub const FLORA_FOG_FAR_M: f32 = 480.0
+/// Wave 9 Phase 2b.1 leaf-card material v2 translucency (wrap + back-lit
+/// transmission): lowered 0.40 -> 0.28 so back-lit foliage keeps a warm-green
+/// glow without washing to pale near-sky colour. Cards use the binary alpha
+/// cutoff by default (A2C produced pale sky-mixed ghost crowns); `SKY_A2C=on`
+/// re-enables alpha-to-coverage on the HDR 4× MSAA target for A/B probes.
+pub const FLORA_CARD_TRANSLUCENCY: f32 = 0.28
 /// Terrain tile playback defaults: tile PNG paths come from
 /// `GroundGpu.terrain_tiles_dir`; `SKY_TERRAIN_TILES=off` forces runtime bake.
 pub const TERRAIN_TILE_COUNT: u64 = 10u64
@@ -1668,12 +1671,17 @@ priv fn draw_facade_groups(
                     o.ao = ao
                     // Wave 9 Phase 2b material v2: masonry roughness 0.75 /
                     // specular 0.06 / env 0.05; glass style groups get smooth
-                    // sky reflections (roughness 0.15, specular 0.5, env 0.6).
+                    // sky reflections (Wave 9 Phase 2b.1: roughness 0.10,
+                    // specular 1.0, env_reflect 0.8, metallic 0.35 so the
+                    // Fresnel sky lobe is visibly readable on the glass /
+                    // storefront groups under set_env while keeping the
+                    // facade albedo clip control).
                     if grp.kind == OSM_GROUP_UPPER || grp.kind == OSM_GROUP_FRONT {
                         if grp.style == facade.STYLE_GLASS {
-                            o.roughness = 0.15f32
-                            o.specular = 0.5f32
-                            o.env_reflect = 0.6f32
+                            o.roughness = 0.10f32
+                            o.specular = 1.0f32
+                            o.env_reflect = 1.0f32
+                            o.metallic = 0.5f32
                         } else {
                             o.roughness = 0.75f32
                             o.specular = 0.06f32
@@ -1695,13 +1703,43 @@ priv fn scale_rgb(a: [f32; 3], k: f32) -> [f32; 3] {
     [a[0] * k, a[1] * k, a[2] * k]
 }
 
-/// Wave 8 Phase 3c flora distance-haze colour: the rendered dome horizon sky
-/// (non-glow ring average, ACES-input linear) rather than the web `hz` ground
-/// lighting colour (`light.fog_colour` is much brighter than the dusk/night
-/// dome horizon, which turned far trees into pale ghosts at dusk).
-priv fn flora_fog_colour(render_sun_alt_deg: f64, coverage: f64) -> [f32; 3] {
+/// Wave 8 Phase 3c terrain distance-haze colour: the rendered dome horizon
+/// sky (non-glow ring average, ACES-input linear) so far terrain rings blend
+/// into the sky horizon (Wave 9 Phase 2b.1 keeps this for terrain only).
+pub fn terrain_haze_colour(render_sun_alt_deg: f64, coverage: f64) -> [f32; 3] {
     let sh = sky_horizon_linear(render_sun_alt_deg, coverage)
     [sh[0].to_f32(), sh[1].to_f32(), sh[2].to_f32()]
+}
+
+/// Terrain post-light distance haze: near the ground the 480..1900 m haze
+/// blends far rings into the sky horizon; top-down map captures (raised eye
+/// `view.eye_y_m > 50`) skip the distance haze so the whole terrain plan stays
+/// readable instead of fogging to white.
+pub fn terrain_fog_for(view: sky.scene.View, render_sun_alt_deg: f64, coverage: f64) -> gpu3d.Fog {
+    let col = terrain_haze_colour(render_sun_alt_deg, coverage)
+    if view.eye_y_m > 50.0 {
+        gpu3d.Fog.new(col, 20000.0, 40000.0)
+    } else {
+        gpu3d.Fog.new(col, TERRAIN_FOG_NEAR_M, TERRAIN_FOG_FAR_M)
+    }
+}
+
+/// Wave 8 Phase 3c / Phase 2b.1 flora distance-haze colour: a desaturated
+/// green-grey tinted at the rendered dome horizon luminance (70 % neutral
+/// foliage haze, 30 % horizon sky) rather than the pale sky colour itself —
+/// blending foliage toward the sky turned far/mid crowns into pale blue ghosts.
+priv fn flora_fog_colour(render_sun_alt_deg: f64, coverage: f64) -> [f32; 3] {
+    let sh = sky_horizon_linear(render_sun_alt_deg, coverage)
+    let lum = 0.2126 * sh[0] + 0.7152 * sh[1] + 0.0722 * sh[2]
+    let gr = lum * 0.86
+    let gg = lum * 0.94
+    let gb = lum * 0.74
+    let k = 0.70
+    [
+        (sh[0] + (gr - sh[0]) * k).to_f32(),
+        (sh[1] + (gg - sh[1]) * k).to_f32(),
+        (sh[2] + (gb - sh[2]) * k).to_f32()
+    ]
 }
 
 /// Ambient for flora trees: the light rig's ambient plus a small fraction of
@@ -2052,13 +2090,22 @@ pub fn ground_pump(
     // buildings/roads (`applyAerialFade`, pre-light order); terrain chunks use
     // post-light distance haze toward the dome horizon colour so the far ring
     // (2.5 km) blends into the sky horizon.
-    let fog = gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
-    let terrain_fog_col = flora_fog_colour(render_sun_alt_deg, coverage)
-    let terrain_fog = gpu3d.Fog.new(terrain_fog_col, TERRAIN_FOG_NEAR_M, TERRAIN_FOG_FAR_M)
+    let map_view = view.eye_y_m > 50.0
+    let fog = if map_view {
+        gpu3d.Fog.new_pre_light(light.fog_colour, 20000.0, 40000.0)
+    } else {
+        gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
+    }
+    let terrain_fog = terrain_fog_for(view, render_sun_alt_deg, coverage)
     let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
-    // Wave 8 Phase 3c: post-light distance haze for flora trees toward the
-    // horizon sky colour (same haze colour as OSM, 150..520 m).
-    let flora_fog = gpu3d.Fog.new(terrain_fog_col, FLORA_FOG_NEAR_M, FLORA_FOG_FAR_M)
+    // Wave 9 Phase 2b.1: capped green-grey foliage haze (260..480 m, max blend
+    // ~0.4 on the 350 m scatter radius) instead of the pale sky colour; top-down
+    // map captures skip it like terrain haze.
+    let flora_fog = if map_view {
+        gpu3d.Fog.new(flora_fog_colour(render_sun_alt_deg, coverage), 20000.0, 40000.0)
+    } else {
+        gpu3d.Fog.new(flora_fog_colour(render_sun_alt_deg, coverage), FLORA_FOG_NEAR_M, FLORA_FOG_FAR_M)
+    }
     let ground_amb: [f32; 3] = [1.0, 1.0, 1.0]
     let zero: [f32; 3] = [0.0, 0.0, 0.0]
 
@@ -2457,12 +2504,20 @@ pub fn ground_draw_prepared(
     let light = ground_lighting(render_sun_alt_deg, coverage)
     let cam = camera_for_view(view)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
-    let fog = gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
-    let terrain_fog_col = flora_fog_colour(render_sun_alt_deg, coverage)
-    let terrain_fog = gpu3d.Fog.new(terrain_fog_col, TERRAIN_FOG_NEAR_M, TERRAIN_FOG_FAR_M)
+    let map_view = view.eye_y_m > 50.0
+    let fog = if map_view {
+        gpu3d.Fog.new_pre_light(light.fog_colour, 20000.0, 40000.0)
+    } else {
+        gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
+    }
+    let terrain_fog = terrain_fog_for(view, render_sun_alt_deg, coverage)
     let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
-    // Wave 8 Phase 3c: post-light distance haze for flora trees.
-    let flora_fog = gpu3d.Fog.new(terrain_fog_col, FLORA_FOG_NEAR_M, FLORA_FOG_FAR_M)
+    // Wave 9 Phase 2b.1: capped green-grey foliage haze; skipped for map views.
+    let flora_fog = if map_view {
+        gpu3d.Fog.new(flora_fog_colour(render_sun_alt_deg, coverage), 20000.0, 40000.0)
+    } else {
+        gpu3d.Fog.new(flora_fog_colour(render_sun_alt_deg, coverage), FLORA_FOG_NEAR_M, FLORA_FOG_FAR_M)
+    }
     let shadows_on = shadow_active(sun_alt_deg, daylight) && !g.shadows_off
     g.shadow_enabled = shadows_on
     let _ = ctx

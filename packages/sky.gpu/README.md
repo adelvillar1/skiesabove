@@ -443,8 +443,8 @@ Pure ports (`ground.blood`, deterministic, no services):
     (52,63,74); dusk (3,4,4); night (0,0,0).
   - shadow config helpers `shadow_active(sun_alt_deg, daylight)` (daylight and
     alt > `SHADOW_MIN_SUN_ALT_DEG` 0.5°) and `shadow_config(sun_dir) ->
-    gpu3d.ShadowConfig` (web shadow camera: ortho ±450 m, eye 1000 m toward the
-    Sun, near 1, far 1600, 2048², `bias -0.0004`, `normal_bias 0.06`,
+    gpu3d.ShadowConfig` (shadow camera: ortho ±280 m, eye 1000 m toward the
+    Sun, near 1, far 1600, 4096², `bias -0.0004`, `normal_bias 0.06`,
     `slope_bias 0.00035`; re-render threshold `SHADOW_SUN_MOVE_DEG` 0.02°).
   - Removed in 6b.3: `SUN_GAIN`/`HEMI_GAIN`/`AMBIENT_GAIN` exposure calibration,
     `GROUND_TINT_GAIN`/`GROUND_TEX_MEAN_LINEAR`/`GROUND_TEX_CONTRAST`,
@@ -674,8 +674,8 @@ v0.3.1 unchanged), fixing the orchestrator vision review of Phase 3a.1.
    literal web parity rig).** The literal three-light rig rendered an overcast
    day (Sun a small share of ground luma, ambient+hemisphere dominating). At
    `day_amt > 0.2` (dusk `day_amt` 0.2 and night 0 are untouched) the day
-   light is rebalanced: sun × `SUN_CLEAR_GAIN` 1.40, hemisphere ×
-   `HEMI_CLEAR_SCALE` 0.55, ambient × `AMBIENT_CLEAR_SCALE` 0.50
+   light is rebalanced: sun × `SUN_CLEAR_GAIN` 1.75, hemisphere ×
+   `HEMI_CLEAR_SCALE` 0.45, ambient × `AMBIENT_CLEAR_SCALE` 0.40
    (`day_balance_weight`); warm sun `#fff4e0` preserved. Probes: ground
    sunlit:shaded linear ratio 3.39× at 16:00 (2.98× 09:00, 4.09× 13:00; was
    1.94×), pure 13:00 mean-texel display shadow/sunlit 0.50 (was 0.63),
@@ -789,7 +789,7 @@ App-only look pass (no library changes).
   `AERIAL_DUSK_NEAR_TOP_GAIN 0.97`, desaturation scaled ×0.25 between
   day_amt 0.35→0.25 so dusk ridges blend into the dusk sky (day unchanged).
 - **Flora ground pass:** `FLORA_LOD_MID_M 90 → 240`; `FLORA_FOG_NEAR_M 150`,
-  `FLORA_FOG_FAR_M 520` toward `sky_horizon_linear` (post-light haze on bark,
+  `FLORA_FOG_FAR_M 480` toward a capped green-grey foliage haze (post-light haze on bark,
   cards and far silhouettes); `far_slot_tint(slot)` lifts/desaturates far
   foliage slots toward hazy green-grey; `card_shade_tint_lifted(band)` lifts
   the leaf-card shade bands (band 0 ×1.49 … band 3 ×1.05) with
@@ -810,7 +810,7 @@ New `src/terrain_cfg.blood` (app params, settlement pad, road opts, base y);
 asset textures with `upload_rgba_mip` (Aniso8; terrain normals `srgb=false`),
 draws the 5 chunks with material v2, sets `EnvSky` per frame, draws draped
 roads with the road texture, draws tree cards with `alpha_to_coverage` +
-`translucency = FLORA_CARD_TRANSLUCENCY (0.40)`, casts shadows from rings
+`translucency = FLORA_CARD_TRANSLUCENCY (0.28)`, casts shadows from rings
 0–3, includes terrain in the AO prepass, and keeps `GroundGpu` probe toggles
 (`env_on`/`a2c_on`/`translucency_on`, read by `sky.app` `SKY_ENV`/`SKY_A2C`/
 `SKY_TRANSLUCENCY`). Retired: ground disc, ridge rings, DEM horizon curtain

@@ -29,7 +29,7 @@ pub const RIDGE_AZ_GPU: u64 = 240
 /// to OSM buildings and roads only (web's ground, ridges and illustrative
 /// structures have no aerial fade).
 pub const FOG_NEAR_M: f32 = 20.0
-pub const FOG_FAR_M: f32 = 420.0
+pub const FOG_FAR_M: f32 = 700.0
 /// DEM horizon haze (gentle: the curtain sits ~1250 m out).
 pub const HORIZON_FOG_NEAR_M: f32 = 300.0
 pub const HORIZON_FOG_FAR_M: f32 = 4000.0
@@ -78,9 +78,9 @@ pub const HAZE_GAIN: f64 = 0.95
 /// sun:fill ratio rises (ground sunlit:shadow linear ~2.5–3×, facade sun vs
 /// shade face contrast ~1.8×, warm sun tint preserved). Probed in
 /// `tests/phase3a2_tests.blood` + phase13 NOTES.
-pub const SUN_CLEAR_GAIN: f64 = 1.40
-pub const HEMI_CLEAR_SCALE: f64 = 0.55
-pub const AMBIENT_CLEAR_SCALE: f64 = 0.50
+pub const SUN_CLEAR_GAIN: f64 = 1.75
+pub const HEMI_CLEAR_SCALE: f64 = 0.45
+pub const AMBIENT_CLEAR_SCALE: f64 = 0.40
 /// `day_amt` below which the literal web rig is untouched (dusk day_amt 0.2).
 pub const DAY_BALANCE_START_AMT: f64 = 0.2
 /// Aerial perspective for the GPU ridges/horizon (Phase 3a.2): the literal web
@@ -123,19 +123,18 @@ pub const AERIAL_FOG_GAIN: f64 = 0.95
 pub const SHADOW_MIN_SUN_ALT_DEG: f64 = 0.5
 /// Web shadow camera (`viewer.ts`): orthographic ±450 m around the observer,
 /// eye 1000 m toward the Sun (the web directional light position), near 1,
-/// far 1600, 2048² map, bias −0.0004, normal bias 0.06.
-pub const SHADOW_HALF_EXTENT_M: f64 = 450.0
+/// far 1600, 4096² map, bias −0.0004, normal bias 0.06.
+pub const SHADOW_HALF_EXTENT_M: f64 = 280.0
 pub const SHADOW_NEAR_M: f64 = 1.0
 pub const SHADOW_FAR_M: f64 = 1600.0
 pub const SHADOW_LIGHT_DIST_M: f64 = 1000.0
-pub const SHADOW_MAP_SIZE: u64 = 2048
+pub const SHADOW_MAP_SIZE: u64 = 4096
 pub const SHADOW_BIAS: f32 = -0.0004
 pub const SHADOW_NORMAL_BIAS: f32 = 0.06
 /// Slope-scaled bias (gpu3d v0.6.0 `ShadowConfig.slope_bias`): ~1.2 shadow
-/// texels per unit slope for the 2048² map over ±450 m (0.44 m texel / 1599 m
-/// depth range = 0.000275, with margin). Removes self-shadow banding on the
-/// grazing south facades (ndl 0.315 at 13:00) while flat ground adds only a
-/// small pull; web `bias -0.0004` alone left diagonal acne stripes there.
+/// texels per unit slope for the 4096² map over ±280 m (0.14 m texel /
+/// 1599 m depth range ≈ 0.000137, with margin). Removes self-shadow banding
+/// on grazing facades while flat ground adds only a small pull.
 pub const SHADOW_SLOPE_BIAS: f32 = 0.00035
 /// Shadow pass is re-rendered when the Sun direction moved past this (web
 /// `shadowMap.needsUpdate` threshold 0.02°).
@@ -596,12 +595,19 @@ pub fn block_linear() -> [f32; 3] { hex3("#3d444d") }
 /// same vertical FOV and near/far as the micro3d sky camera.
 pub fn camera_for_view(view: sky.scene.View) -> gpu3d.Camera {
     let fwd = sky.scene.dir_from_alt_az(view.pitch_deg, view.yaw_deg)
-    let eye = geom.Vec3.new(0.0, 0.0, 0.0)
-    let target = geom.Vec3.new(fwd.x.to_f64(), fwd.y.to_f64(), fwd.z.to_f64())
+    let eye = geom.Vec3.new(0.0, view.eye_y_m, 0.0)
+    let target = geom.Vec3.new(fwd.x.to_f64(), view.eye_y_m + fwd.y.to_f64(), fwd.z.to_f64())
+    // Looking straight down (top-down map capture): use -z as screen-up so the
+    // camera basis stays well-defined and north (=-z) points up.
+    let up = if std.f64.abs(fwd.y.to_f64()) > 0.95 {
+        geom.Vec3.new(0.0, 0.0, -1.0)
+    } else {
+        geom.Vec3.new(0.0, 1.0, 0.0)
+    }
     gpu3d.Camera.new(
         eye,
         target,
-        geom.Vec3.new(0.0, 1.0, 0.0),
+        up,
         (view.fov_y_deg * DEG).to_f32(),
         0.5,
         6000.0
@@ -623,8 +629,8 @@ pub fn shadow_active(sun_alt_deg: f64, daylight: bool) -> bool {
 }
 
 /// Builds the web's directional shadow camera (`src/viewer.ts`): orthographic
-/// ±450 m around the observer (eye = `sun_dir * 1000` m toward the Sun,
-/// looking at the observer), near 1, far 1600, 2048² map, bias −0.0004,
+/// ±280 m around the observer (eye = `sun_dir * 1000` m toward the Sun,
+/// looking at the observer), near 1, far 1600, 4096² map, bias −0.0004,
 /// normal bias 0.06. `sun_dir` points toward the Sun.
 pub fn shadow_config(sun_dir: geom.Vec3) -> gpu3d.ShadowConfig {
     let eye = sun_dir.scale(SHADOW_LIGHT_DIST_M)
@@ -728,11 +734,17 @@ pub const FLORA_LOD_NEAR_M: f64 = 38.0
 /// hazy-tinted.
 pub const FLORA_LOD_MID_M: f64 = 240.0
 pub const FLORA_LOD_FAR_M: f64 = 350.0
-pub const FLORA_ROAD_CLEAR_M: f64 = 4.5
+pub const FLORA_ROAD_CLEAR_M: f64 = 4.0
 pub const FLORA_BUILDING_CLEAR_M: f64 = 3.5
 pub const FLORA_CAMERA_CLEAR_M: f64 = 9.0
 pub const FLORA_TREE_SPACING_M: f64 = 3.2
 pub const FLORA_SHRUB_SPACING_M: f64 = 1.8
+/// Street-tree rows along OSM roads (Wave 9 Phase 2b.1): spacing along the
+/// road and lateral offset from the road-ribbon edge (byte-deterministic,
+/// no grove gate so trees appear in the built area).
+pub const FLORA_STREET_SPACING_M: f64 = 34.0
+pub const FLORA_STREET_OFFSET_M: f64 = 4.5
+pub const FLORA_STREET_SHRUB_OFFSET_M: f64 = 4.6
 pub const FLORA_SEED: u64 = 0x5B1E5A7E20261226u64
 /// Wave 9 Phase 2b terrain scatter gates: steep slopes excluded via
 /// `terrain.PlacementRules.max_slope` (0.18), and the deterministic
@@ -874,7 +886,8 @@ priv fn site_clear(
     x: f64,
     z: f64,
     spacing: f64,
-    ctx: Option<TerrainScatterCtx>
+    ctx: Option<TerrainScatterCtx>,
+    street: bool
 ) -> bool {
     let r = std.f64.hypot(x, z)
     if r > FLORA_SCATTER_RADIUS_M || r < FLORA_CAMERA_CLEAR_M {
@@ -891,16 +904,29 @@ priv fn site_clear(
             return false
         }
     }
-    match ctx {
-        .Some(c) => {
-            if !terrain.placement_ok(c.hf, x, z, c.rules) {
-                return false
+    if street {
+        // Street rows / near-camera plantings skip the grove noise gate (the
+        // built area sits at low grove noise) but still obey the slope limit.
+        match ctx {
+            .Some(c) => {
+                if terrain.slope_at(c.hf, x, z) > FLORA_MAX_SLOPE {
+                    return false
+                }
             }
-            if terrain.tree_density(c.hf, c.density, x, z) < FLORA_TERRAIN_DENSITY_MIN {
-                return false
-            }
+            .None => ()
         }
-        .None => ()
+    } else {
+        match ctx {
+            .Some(c) => {
+                if !terrain.placement_ok(c.hf, x, z, c.rules) {
+                    return false
+                }
+                if terrain.tree_density(c.hf, c.density, x, z) < FLORA_TERRAIN_DENSITY_MIN {
+                    return false
+                }
+            }
+            .None => ()
+        }
     }
     for s in sites {
         if std.f64.hypot(x - s.x, z - s.z) < spacing {
@@ -926,9 +952,10 @@ priv fn place_site(
     seed: u64,
     scale: f64,
     spacing: f64,
-    ctx: Option<TerrainScatterCtx>
+    ctx: Option<TerrainScatterCtx>,
+    street: bool
 ) -> bool {
-    if !site_clear(avoid, sites.view_of(), x, z, spacing, ctx) {
+    if !site_clear(avoid, sites.view_of(), x, z, spacing, ctx, street) {
         return false
     }
     let lod = flora_lod_for(std.f64.hypot(x, z))
@@ -1065,47 +1092,110 @@ priv fn build_flora_layout_impl(
     }
     let ctx = ctx_opt
 
-    // 1. Roadside rows: one tree each side of every road triangle, offset
-    //    9 m from the triangle centroid perpendicular to its longest edge
-    //    (street trees outside the 4.5 m road buffer).
+    // 1. Street rows (Wave 9 Phase 2b.1): every OSM road ribbon quad
+    //    (road_ribbon vertex order A=p0-left, B=p0-right, C=p1-right,
+    //    D=p1-left) gets a row of smaller street trees on both sides every
+    //    `FLORA_STREET_SPACING_M` at `FLORA_STREET_OFFSET_M` beyond the road
+    //    edge, plus alternating street shrubs. Street sites skip the grove
+    //    noise gate (the built area sits at low grove noise) but still clear
+    //    roads, building footprints and steep slopes.
+    let qidx = 0u64
     let ridx = 0u64
-    for t in tris {
-        let is_road = match t.surface { .Road => true, _ => false }
-        if is_road && t.building_id == 0i64 && t.a.to_u64() < verts.len()
-            && t.b.to_u64() < verts.len() && t.c.to_u64() < verts.len() {
-            let va = verts[t.a.to_u64()]
-            let vb = verts[t.b.to_u64()]
-            let vc = verts[t.c.to_u64()]
-            let cx = (va.x + vb.x + vc.x) / 3.0
-            let cz = (va.z + vb.z + vc.z) / 3.0
-            let e1 = std.f64.hypot(vb.x - va.x, vb.z - va.z)
-            let e2 = std.f64.hypot(vc.x - vb.x, vc.z - vb.z)
-            let e3 = std.f64.hypot(va.x - vc.x, va.z - vc.z)
-            let ax = if e1 >= e2 && e1 >= e3 { va.x } else if e2 >= e3 { vb.x } else { vc.x }
-            let az = if e1 >= e2 && e1 >= e3 { va.z } else if e2 >= e3 { vb.z } else { vc.z }
-            let bx = if e1 >= e2 && e1 >= e3 { vb.x } else if e2 >= e3 { vc.x } else { va.x }
-            let bz = if e1 >= e2 && e1 >= e3 { vb.z } else if e2 >= e3 { vc.z } else { va.z }
-            let dx = bx - ax
-            let dz = bz - az
-            let dl = std.f64.hypot(dx, dz)
-            if dl > 1.0e-6 {
-                let nx = -dz / dl
-                let nz = dx / dl
-                let street_sp = [flora.SPECIES_BROADLEAF, flora.SPECIES_MAPLE, flora.SPECIES_COLUMNAR, flora.SPECIES_CONIFER][ridx % 4u64]
-                let sc = 0.88 + 0.22 * flora.hash_unit(ridx, 41u64, 3u64)
-                let side = 0u64
-                while side < 2u64 {
-                    let sign = if side == 0u64 { 1.0 } else { -1.0 }
-                    let px = cx + nx * 9.0 * sign
-                    let pz = cz + nz * 9.0 * sign
-                    let _ = place_site(
-                        mut sites, avoid, px, pz, street_sp,
-                        20000u64 + ridx * 29u64 + side * 7u64, sc, FLORA_TREE_SPACING_M, ctx
-                    )
-                    side += 1u64
+    while qidx + 1u64 < tris.len() {
+        let ta = tris[qidx]
+        let tb = tris[qidx + 1u64]
+        let ra = match ta.surface { .Road => ta.building_id == 0i64, _ => false }
+        let rb = match tb.surface { .Road => tb.building_id == 0i64, _ => false }
+        if ra && rb && ta.a.to_u64() + 3u64 < verts.len() && ta.c.to_u64() < verts.len() {
+            let va = verts[ta.a.to_u64()]
+            let vb = verts[ta.b.to_u64()]
+            let vc = verts[ta.c.to_u64()]
+            // D is the unique vertex of tb not in {A, B, C}
+            let vd_id = if tb.a != ta.a && tb.a != ta.b && tb.a != ta.c { tb.a.to_u64() }
+                else if tb.b != ta.a && tb.b != ta.b && tb.b != ta.c { tb.b.to_u64() }
+                else if tb.c != ta.a && tb.c != ta.b && tb.c != ta.c { tb.c.to_u64() }
+                else { 0xFFFFFFFFFFFFFFFFu64 }
+            if tb.a.to_u64() < verts.len() && tb.b.to_u64() < verts.len() && tb.c.to_u64() < verts.len()
+                && vd_id < verts.len() {
+                let vd = verts[vd_id]
+                // Midpoints of the two width edges (A-B at p0, C-D at p1).
+                let mx0 = (va.x + vb.x) * 0.5
+                let mz0 = (va.z + vb.z) * 0.5
+                let mx1 = (vc.x + vd.x) * 0.5
+                let mz1 = (vc.z + vd.z) * 0.5
+                let dx = mx1 - mx0
+                let dz = mz1 - mz0
+                let slen = std.f64.hypot(dx, dz)
+                let half_w = std.f64.hypot(vb.x - va.x, vb.z - va.z) * 0.5
+                if slen > 4.0 && half_w > 0.5 && half_w < 20.0 {
+                    let ux = dx / slen
+                    let uz = dz / slen
+                    let lat_x = -uz
+                    let lat_z = ux
+                    let off = half_w + FLORA_STREET_OFFSET_M
+                    let n_trees = (slen / FLORA_STREET_SPACING_M).to_u64()
+                    let tk = 0u64
+                    while tk < n_trees {
+                        let s = 4.0 + tk.to_f64() * FLORA_STREET_SPACING_M
+                        if s < slen - 2.0 {
+                            let side = 0u64
+                            while side < 2u64 {
+                                let sign = if side == 0u64 { 1.0 } else { -1.0 }
+                                let px = mx0 + ux * s + lat_x * off * sign
+                                let pz = mz0 + uz * s + lat_z * off * sign
+                                let hv = flora.hash_unit(ridx * 131u64 + tk * 17u64 + side, 59u64, 7u64)
+                                let sp = pick_tree_species(hv)
+                                let sc = 0.40 + 0.20 * flora.hash_unit(ridx * 97u64 + tk * 23u64 + side, 61u64, 9u64)
+                                let _ = place_site(
+                                    mut sites, avoid, px, pz, sp,
+                                    20000u64 + ridx * 229u64 + tk * 37u64 + side * 7u64, sc, FLORA_TREE_SPACING_M, ctx, true
+                                )
+                                side += 1u64
+                            }
+                            // Alternate street shrubs on the west/left edge.
+                            if (tk % 4u64) == 0u64 {
+                                let sx = mx0 + ux * (s + 5.0) - lat_x * (half_w + FLORA_STREET_SHRUB_OFFSET_M - 0.1)
+                                let sz = mz0 + uz * (s + 5.0) - lat_z * (half_w + FLORA_STREET_SHRUB_OFFSET_M - 0.1)
+                                let ssc = 0.52 + 0.22 * flora.hash_unit(ridx * 71u64 + tk, 67u64, 3u64)
+                                let _ = place_site(
+                                    mut sites, avoid, sx, sz, flora.SPECIES_SHRUB,
+                                    23000u64 + ridx * 89u64 + tk * 13u64, ssc, FLORA_SHRUB_SPACING_M, ctx, true
+                                )
+                            }
+                        }
+                        tk += 1u64
+                    }
+                    ridx += 1u64
                 }
             }
-            ridx += 1u64
+        }
+        qidx += 1u64
+    }
+
+    // 1b. Near-camera street trees (foreground sides of the default view) and
+    //     a few shrubs so the settlement frame has nearby vegetation. Only in
+    //     built-up scenes (avoid geometry present) so the empty default view
+    //     keeps its sky/ground composition.
+    if avoid.rects.len() + avoid.edges.len() > 0u64 {
+        let near_xy: [f64; 6] = [-15.5, -8.5, -17.0, -18.0, 16.0, -22.0]
+        let near_sp: [u64; 3] = [flora.SPECIES_BROADLEAF, flora.SPECIES_MAPLE, flora.SPECIES_BROADLEAF]
+        let near_sc: [f64; 3] = [0.58, 0.62, 0.60]
+        let ni = 0u64
+        while ni < 3u64 {
+            let _ = place_site(
+                mut sites, avoid, near_xy[ni * 2u64], near_xy[ni * 2u64 + 1u64], near_sp[ni],
+                81001u64 + ni * 19u64, near_sc[ni], FLORA_TREE_SPACING_M, ctx, true
+            )
+            ni += 1u64
+        }
+        let near_sh: [f64; 6] = [-12.5, -13.0, 9.0, -14.5, 18.0, -15.0]
+        let shi = 0u64
+        while shi < 3u64 {
+            let _ = place_site(
+                mut sites, avoid, near_sh[shi * 2u64], near_sh[shi * 2u64 + 1u64], flora.SPECIES_SHRUB,
+                82001u64 + shi * 11u64, 0.56, FLORA_SHRUB_SPACING_M, ctx, true
+            )
+            shi += 1u64
         }
     }
 
@@ -1126,7 +1216,7 @@ priv fn build_flora_layout_impl(
             let z = gz + std.f64.sin(oa) * orr
             let sp = pick_tree_species(flora.rng_unit(mut rng))
             let sc = 0.85 + flora.rng_unit(mut rng) * 0.30
-            let _ = place_site(mut sites, avoid, x, z, sp, 31000u64 + c * 97u64 + k * 13u64, sc, FLORA_TREE_SPACING_M, ctx)
+            let _ = place_site(mut sites, avoid, x, z, sp, 31000u64 + c * 97u64 + k * 13u64, sc, FLORA_TREE_SPACING_M, ctx, false)
             k += 1u64
         }
         c += 1u64
@@ -1148,7 +1238,7 @@ priv fn build_flora_layout_impl(
             let z = gz + std.f64.sin(oa) * orr
             let sp = pick_tree_species(flora.rng_unit(mut rng))
             let sc = 0.85 + flora.rng_unit(mut rng) * 0.30
-            let _ = place_site(mut sites, avoid, x, z, sp, 41000u64 + mc * 89u64 + k * 11u64, sc, FLORA_TREE_SPACING_M, ctx)
+            let _ = place_site(mut sites, avoid, x, z, sp, 41000u64 + mc * 89u64 + k * 11u64, sc, FLORA_TREE_SPACING_M, ctx, false)
             k += 1u64
         }
         mc += 1u64
@@ -1170,7 +1260,7 @@ priv fn build_flora_layout_impl(
             let z = gz + std.f64.sin(oa) * orr
             let sp = pick_tree_species(flora.rng_unit(mut rng))
             let sc = 0.85 + flora.rng_unit(mut rng) * 0.30
-            let _ = place_site(mut sites, avoid, x, z, sp, 51000u64 + g * 101u64 + k * 19u64, sc, FLORA_TREE_SPACING_M, ctx)
+            let _ = place_site(mut sites, avoid, x, z, sp, 51000u64 + g * 101u64 + k * 19u64, sc, FLORA_TREE_SPACING_M, ctx, false)
             k += 1u64
         }
         g += 1u64
@@ -1185,7 +1275,7 @@ priv fn build_flora_layout_impl(
         let z = -std.f64.cos(ang) * rr
         let sp = pick_tree_species(flora.rng_unit(mut rng))
         let sc = 0.85 + flora.rng_unit(mut rng) * 0.30
-        let _ = place_site(mut sites, avoid, x, z, sp, 71000u64 + s * 31u64, sc, FLORA_TREE_SPACING_M, ctx)
+        let _ = place_site(mut sites, avoid, x, z, sp, 71000u64 + s * 31u64, sc, FLORA_TREE_SPACING_M, ctx, false)
         s += 1u64
     }
 
@@ -1197,7 +1287,7 @@ priv fn build_flora_layout_impl(
         let x = std.f64.sin(ang) * rr
         let z = -std.f64.cos(ang) * rr
         let sc = 0.80 + flora.rng_unit(mut rng) * 0.45
-        let _ = place_site(mut sites, avoid, x, z, flora.SPECIES_SHRUB, 91000u64 + h * 37u64, sc, FLORA_SHRUB_SPACING_M, ctx)
+        let _ = place_site(mut sites, avoid, x, z, flora.SPECIES_SHRUB, 91000u64 + h * 37u64, sc, FLORA_SHRUB_SPACING_M, ctx, false)
         h += 1u64
     }
 
@@ -2007,11 +2097,12 @@ pub fn env_sky_for(render_sun_alt_deg: f64, coverage: f64, sun_dir: geom.Vec3) -
 
 // ---------------------------------------------------------------- Wave 9 Phase 2b terrain support
 
-/// Procedural asphalt road texture (256×256 RGBA8 sRGB): gravel shoulders on
-/// the outer 14 % of `u`, dark noisy asphalt carriageway, worn white edge
-/// lines just inside the carriageway edges, and a dashed centre line (3 m
-/// dash / 5 m gap over the 8 m `v` tile) — the markings come from the
-/// `terrain.drape_road` UVs (`u` across the full ribbon, `v = d / 8 m`).
+/// Wave 9 Phase 2b.1 asphalt road texture (256×256 RGBA8 sRGB): 17 % gravel
+/// shoulders on each outer edge, darker worn asphalt carriageway with
+/// low-frequency wear patches + aggregate grain, bright solid edge lines just
+/// inside the carriageway edges and a wider dashed centre line (3 m dash /
+/// 5 m gap over the 8 m `v` tile) — markings come from `terrain.drape_road`
+/// UVs (`u` across the full ribbon, `v = d / 8 m`).
 pub fn build_road_texture() -> TexRgba {
     let n = 256u64
     let rgba = Vec.with_capacity<u8>(n * n * 4u64)
@@ -2023,29 +2114,32 @@ pub fn build_road_texture() -> TexRgba {
             let u = (x.to_f64() + 0.5) / n.to_f64()
             let grain = vnoise2(x.to_f64() * 0.09, y.to_f64() * 0.09) * 0.65
                 + hash2(x.to_f64() * 0.37, y.to_f64() * 0.37) * 0.35
-            let shoulder = u < 0.14 || u > 0.86
+            let wear = vnoise2(x.to_f64() * 0.024 + 11.0, y.to_f64() * 0.019 + 3.0)
+            let pat = vnoise2(x.to_f64() * 0.055 + 5.0, y.to_f64() * 0.047 + 7.0)
+            let shoulder = u < 0.17 || u > 0.83
             let mut_r = 0.0
             let mut_g = 0.0
             let mut_b = 0.0
             if shoulder {
-                let s = 0.34 + grain * 0.16
-                mut_r = s + 0.04
-                mut_g = s + 0.015
+                let s = 0.25 + grain * 0.12 + wear * 0.05
+                mut_r = s + 0.035
+                mut_g = s + 0.012
                 mut_b = s - 0.035
             } else {
-                let a = 0.165 + grain * 0.075
+                let stone = if hash2(x.to_f64() * 0.91 + 5.0, y.to_f64() * 0.91) > 0.92 { 0.045 } else { 0.0 }
+                let a = 0.112 + grain * 0.055 + wear * 0.045 + pat * 0.030 + stone
                 mut_r = a
                 mut_g = a + 0.004
-                mut_b = a + 0.012
-                // Edge lines (solid) just inside the carriageway edges.
-                let edge_l = u >= 0.155 && u <= 0.175
-                let edge_r = u >= 0.825 && u <= 0.845
-                let center = u >= 0.486 && u <= 0.514 && v < 0.375
+                mut_b = a + 0.014
+                // Edge lines (solid, 0.030 wide) just inside carriageway edges.
+                let edge_l = u >= 0.196 && u <= 0.234
+                let edge_r = u >= 0.766 && u <= 0.804
+                let center = u >= 0.472 && u <= 0.528 && v < 0.42
                 if edge_l || edge_r || center {
-                    let w = 0.74 + grain * 0.14
-                    mut_r = w
+                    let w = 0.84 + grain * 0.10
+                    mut_r = w + 0.01
                     mut_g = w - 0.01
-                    mut_b = w - 0.03
+                    mut_b = w - 0.045
                 }
             }
             rgba.push(byte_from_unit(clamp(mut_r, 0.0, 1.0)))
@@ -2057,6 +2151,20 @@ pub fn build_road_texture() -> TexRgba {
         y += 1u64
     }
     TexRgba { w: n, h: n, rgba: rgba }
+}
+
+/// App carriageway width: widens narrow residential/service lanes to
+/// `TERRAIN_ROAD_MIN_NARROW_M` (7 m) while wider classes keep the feed's
+/// `osmgeo.RoadPolicy` width.
+pub fn app_road_width(policy: osmgeo.RoadPolicy, class: str) -> f64 {
+    let w = policy.width_for(class)
+    let narrow = class == "residential" || class == "unclassified"
+        || class == "living_street" || class == "service"
+    if narrow && w < TERRAIN_ROAD_MIN_NARROW_M {
+        TERRAIN_ROAD_MIN_NARROW_M
+    } else {
+        w
+    }
 }
 
 /// Drapes every OSM road centreline on the app heightfield with
@@ -2079,7 +2187,7 @@ pub fn build_road_mesh(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> MeshBuf
         // Slight per-road lift step avoids coplanar z-fighting where two
         // ribbons cross at an OSM junction (0.004 m per road index).
         opts.lift_m = TERRAIN_ROAD_LIFT_M + pi.to_f64() * 0.004
-        let width = policy.width_for(p.class)
+        let width = app_road_width(policy, p.class)
         let rm = terrain.drape_road(hf, p.points_xz.view_of(), width, opts)
         if rm.tris == 0u64 {
             continue

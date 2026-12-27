@@ -393,9 +393,13 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => v != "off",
         .None => true
     }
+    // Wave 9 Phase 2b.1: tree cards default to binary alpha cutoff (A2C off);
+    // raw-alpha hardware coverage on the 4× MSAA target mixed low-coverage leaf
+    // fringe with sky at pixel scale, producing pale blue-gray ghost crowns.
+    // `SKY_A2C=on` re-enables the A2C probe.
     app.ground_gpu.a2c_on = match std.sys.Env.var_non_empty("SKY_A2C") {
-        .Some(v) => v != "off",
-        .None => true
+        .Some(v) => v == "on",
+        .None => false
     }
     app.ground_gpu.translucency_on = match std.sys.Env.var_non_empty("SKY_TRANSLUCENCY") {
         .Some(v) => v != "off",
@@ -1455,11 +1459,23 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                     .None => mut_app.state.look.pitch_deg
                 }
                 mut_app.state = sky.model.reduce(mut_app.state, sky.model.Action.LookAt(yv, pv))
+                // Wave 9 Phase 2b.1: the raw capture pitch bypasses the model
+                // pitch clamp (-17.19°..89°) so top-down map captures work.
+                match cp {
+                    .Some(ps) => { mut_app.capture_pitch = .Some(parse_f64_or(ps, pv)) }
+                    .None => ()
+                }
             }
             // Wave 7 Phase 5: `SKY_CAPTURE_FOV=<deg>` overrides View.fov_y_deg
             // directly (bypasses the 20..110° model clamp; used for hdr_eclipse).
             match std.sys.Env.var_non_empty("SKY_CAPTURE_FOV") {
                 .Some(fs) => { mut_app.capture_fov = .Some(parse_f64_or(fs, sky.model.FOV_DEFAULT_DEG)) }
+                .None => ()
+            }
+            // Wave 9 Phase 2b.1: `SKY_CAPTURE_EYE_Y=<m>` raises the camera to a
+            // top-down map altitude (used with SKY_CAPTURE_PITCH=-89.9).
+            match std.sys.Env.var_non_empty("SKY_CAPTURE_EYE_Y") {
+                .Some(es) => { mut_app.capture_eye_y = .Some(parse_f64_or(es, 0.0)) }
                 .None => ()
             }
             capture_once(path, mut mut_app)

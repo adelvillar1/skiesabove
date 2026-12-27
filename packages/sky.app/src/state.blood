@@ -130,11 +130,15 @@ pub struct AppState {
     pub gpu_dir: str,
     /// Root directory of `data/assets` (set once in `prepare_app`).
     pub assets_dir: str,
-    /// Wave 7 Phase 5 capture-only view override: `SKY_CAPTURE_FOV=<deg>` sets
-    /// `View.fov_y_deg` directly (bypasses the interactive 20..110° FOV clamp
-    /// so the eclipse capture can zoom to the Sun/Moon disc). `.None` = model
-    /// `look.fov_deg`.
+    /// Wave 7 Phase 5 + Wave 9 Phase 2b.1 capture-only view overrides:
+    /// `SKY_CAPTURE_FOV=<deg>` sets `View.fov_y_deg` directly (bypasses the
+    /// interactive 20..110° clamp so the eclipse capture can zoom to the
+    /// Sun/Moon disc); `SKY_CAPTURE_PITCH=<deg>` raw pitch and
+    /// `SKY_CAPTURE_EYE_Y=<m>` raise the camera to a top-down map altitude
+    /// (`View.pitch_deg` / `View.eye_y_m`, bypassing the model pitch clamp).
     pub capture_fov: Option<f64>
+    pub capture_pitch: Option<f64>
+    pub capture_eye_y: Option<f64>
 }
 
 /// Runtime data configuration (store/cache root, optional fixtures dir, and
@@ -201,7 +205,9 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         horizon_rev: 0u64,
         gpu_dir: "data/gpu".clone(),
         assets_dir: "data/assets".clone(),
-        capture_fov: .None
+        capture_fov: .None,
+        capture_pitch: .None,
+        capture_eye_y: .None
     }
 }
 
@@ -1432,15 +1438,16 @@ pub fn pump_art(mut app: AppState, mut window: ui.Window) -> bool needs {
 /// look clamp). `.None` = plain `view_for(state, w, h)`.
 priv fn app_view(app: AppState, width: f64, height: f64) -> sky.scene.View {
     let v = view_for(app.state, width, height)
-    match app.capture_fov {
-        .Some(f) => sky.scene.View {
-            yaw_deg: v.yaw_deg,
-            pitch_deg: v.pitch_deg,
-            fov_y_deg: f,
-            width: v.width,
-            height: v.height
-        },
-        .None => v
+    let fov = match app.capture_fov { .Some(f) => f, .None => v.fov_y_deg }
+    let pitch = match app.capture_pitch { .Some(p) => p, .None => v.pitch_deg }
+    let eye_y = match app.capture_eye_y { .Some(e) => e, .None => 0.0 }
+    sky.scene.View {
+        yaw_deg: v.yaw_deg,
+        pitch_deg: pitch,
+        fov_y_deg: fov,
+        width: v.width,
+        height: v.height,
+        eye_y_m: eye_y
     }
 }
 

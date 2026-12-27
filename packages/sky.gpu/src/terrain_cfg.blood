@@ -12,37 +12,43 @@ pub const TERRAIN_HALF_EXTENT_M: f64 = 2500.0
 pub const TERRAIN_GRID_N: u64 = 1024u64
 /// Settlement pad: raw heightfield displacement is scaled by
 /// `TERRAIN_PAD_FLOOR` inside `r <= TERRAIN_PAD_R0_M` and ramps smoothly to
-/// full relief at `TERRAIN_PAD_R1_M` (smoothstep). Chosen so OSM/stand-in
-/// buildings inside the 350 m data radius sit within a few metres of the
-/// origin plane while 500 m+ hills keep real relief.
-pub const TERRAIN_PAD_FLOOR: f64 = 0.05
-pub const TERRAIN_PAD_R0_M: f64 = 320.0
-pub const TERRAIN_PAD_R1_M: f64 = 620.0
+/// full relief at `TERRAIN_PAD_R1_M` (smoothstep). Wave 9 Phase 2b.1: r0 300,
+/// r1 560 with a `TERRAIN_RELIEF_BOOST` (0.9×) in the 250–700 m band ramping
+/// out by 1400–2400 m — the 350 m OSM radius stays gentle (max |h| 8.3 m)
+/// while the 500–900 m ridges rise to 15–20° skyline in views toward E/SE/SW.
+pub const TERRAIN_PAD_FLOOR: f64 = 0.01
+pub const TERRAIN_PAD_R0_M: f64 = 240.0
+pub const TERRAIN_PAD_R1_M: f64 = 460.0
+pub const TERRAIN_RELIEF_BOOST: f64 = 1.35
 /// Scalar roughness handed to gpu3d v0.12 (`MeshOpts.roughness`): v0.12 has
 /// scalar roughness only (no roughness texture), so one value per material is
 /// used; terrain chunk bakes measure 0.85–0.89 mean roughness.
 pub const TERRAIN_ROUGHNESS: f32 = 0.88
-pub const TERRAIN_NORMAL_STRENGTH: f32 = 1.0
+pub const TERRAIN_NORMAL_STRENGTH: f32 = 1.35
 pub const TERRAIN_SPECULAR: f32 = 0.04
 pub const TERRAIN_ENV_REFLECT: f32 = 0.03
-/// Draped road ribbon options (terrain.drape_road): 1.2 m gravel shoulders,
-/// 2 m sampling, 3 cm crown, 0.20 m lift (clears the coarse terrain mesh at
-/// grazing and avoids the z-fight/black wedge seen at flush 0.05 m), outer
-/// shoulder sunk 0.10 m, 8 m UV tile (one texture repeat per 8 m of road).
-pub const TERRAIN_ROAD_SHOULDER_M: f64 = 1.2
+/// Draped road ribbon options (terrain.drape_road): 2.0 m gravel shoulders,
+/// 2 m sampling, 4 cm crown, 0.28 m lift (clears the coarse terrain mesh at
+/// grazing and widened carriageway), outer shoulder sunk 0.12 m, 8 m UV tile.
+pub const TERRAIN_ROAD_SHOULDER_M: f64 = 2.0
 pub const TERRAIN_ROAD_STEP_M: f64 = 2.0
-pub const TERRAIN_ROAD_CROWN_M: f64 = 0.03
-pub const TERRAIN_ROAD_LIFT_M: f64 = 0.20
-pub const TERRAIN_ROAD_SHOULDER_DROP_M: f64 = 0.10
+pub const TERRAIN_ROAD_CROWN_M: f64 = 0.04
+pub const TERRAIN_ROAD_LIFT_M: f64 = 0.28
+pub const TERRAIN_ROAD_SHOULDER_DROP_M: f64 = 0.12
 pub const TERRAIN_ROAD_UV_TILE_M: f64 = 8.0
+/// App minimum carriageway width for narrow residential/service classes (m):
+/// the app widens 4–6 m lanes to 7 m (plus 2 m shoulders) so the ribbon reads
+/// clearly from the ground; wider classes keep the osmgeo policy width.
+pub const TERRAIN_ROAD_MIN_NARROW_M: f64 = 7.0
 /// Road material v2 scalars (asphalt).
 pub const ROAD_V2_ROUGHNESS: f32 = 0.92
 pub const ROAD_V2_SPECULAR: f32 = 0.06
 pub const ROAD_V2_ENV_REFLECT: f32 = 0.02
-/// Terrain haze: far ring (900–2500 m) fades to the dome horizon colour
-/// (post-light smoothstep fog) so 2.5 km terrain blends into the sky horizon.
-pub const TERRAIN_FOG_NEAR_M: f32 = 520.0
-pub const TERRAIN_FOG_FAR_M: f32 = 2400.0
+/// Terrain haze: terrain blends toward the dome horizon colour (post-light
+/// smoothstep fog) with stronger distance haze so far rings (≥~600 m) fade
+/// into the sky horizon.
+pub const TERRAIN_FOG_NEAR_M: f32 = 260.0
+pub const TERRAIN_FOG_FAR_M: f32 = 950.0
 
 /// App height parameters (chosen for the Chicago-style settlement scene):
 /// gentle padded foreground, pronounced ridged hills/valleys out to 2.5 km.
@@ -62,20 +68,22 @@ pub fn terrain_height_params() -> terrain.HeightParams {
     }
 }
 
-/// App material parameters: muted grass/dry/soil/rock/gravel/snow splat bake
-/// with the snow line lowered to 96 m so the 500 m+ ridges show rock and high
-/// peaks carry snow along the horizon; terrain library defaults otherwise.
+/// App material parameters: lifted/desaturated grass + dry/soil breakup
+/// palette with snow disabled (`snow_enabled false`: snow lines 96–250 m read
+/// as pale white slivers on ridge slopes while the relief-boosted terrain
+/// max is ~328 m), rock/scree strata on steep slopes, and a stronger normal
+/// map (1.4×).
 pub fn terrain_material_params() -> terrain.MaterialParams {
     terrain.MaterialParams {
         seed: 11u64,
-        snow_enabled: true,
-        snow_alt_m: 96.0,
-        snow_soft_m: 6.0,
+        snow_enabled: false,
+        snow_alt_m: 250.0,
+        snow_soft_m: 10.0,
         rock_slope: 0.17,
         rock_soft: 0.022,
         dry_bias: 0.0,
         path_amount: 0.45,
-        normal_strength: 1.0,
+        normal_strength: 1.4,
         wet_bias: 0.0,
         detail_m: 1.0
     }
@@ -115,7 +123,9 @@ pub fn app_terrain_heightfield() -> terrain.Heightfield {
             let x = -half + (ix.to_f64() / (n - 1u64).to_f64()) * 2.0 * half
             let r = std.f64.hypot(x, z)
             let t = std.f64.smoothstep(TERRAIN_PAD_R0_M, TERRAIN_PAD_R1_M, r)
-            let s = TERRAIN_PAD_FLOOR + (1.0 - TERRAIN_PAD_FLOOR) * t
+            let pad = TERRAIN_PAD_FLOOR + (1.0 - TERRAIN_PAD_FLOOR) * t
+            let band = std.f64.smoothstep(250.0, 700.0, r) * (1.0 - std.f64.smoothstep(1400.0, 2400.0, r))
+            let s = pad * (1.0 + TERRAIN_RELIEF_BOOST * band)
             let h = raw.heights[iz * n + ix].to_f64() * s - shifted
             heights.push(h.to_f32())
             ix += 1u64

@@ -36,7 +36,7 @@ RGBA8 ground path for A/B.
 - `packages/sky.scene` — pure micro3d scene builders (stars, Milky Way band, lines, bodies, ground, horizon, OSM)
 - `packages/sky.data` — OSM/terrain/geocode clients, local clock (`tz`) lookups, cache, settings store, assets
 - `packages/sky.hud` — pkg/ui views: dock, gauges, sky-state panel, toggles, map picker, local civil-clock formatting, top-right `GALAXIES`/`MILKY WAY`/`SOLAR SYSTEM` view entries
-- `packages/sky.gpu` — `gpu3d` scene builders and the main-scene foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, the Wave 6b ground pass (ground texture + literal web physical lighting rig — all light colours /π-scaled on CPU, horizon-driven hemisphere, linear ground/road material colours, raw-linear ground texture upload (`srgb = false`, web NoColorSpace parity); ridge/trees/blocks/horizon geometry; Wave 8 Phase 3a.1 facade v0.3.1 procedural OSM buildings: style policy, 17-slot extras (concrete `SLOT_PLINTH`), baked default tiles in `data/assets/facade_tiles/` + textured gable ends, per-style 1024²/512²/256×128/256²/512×256 tile uploads, groups + `draw_facade_groups`; `ground_gpu.blood` runtime + directional sun shadows via a 2048² depth pass, 3×3 PCF, bias/normal/slope bias) and **Wave 7 Phase 3 whole-scene HDR** (`sky_gpu.blood` DOME_FRAG MSL `CustomShader`, additive HDR star/Milky Way/planet/comet/Sun point clouds with web sizes/brightness, Moon 40×28 lit textured sphere at true angular size, constellation line ribbons, ACES calibration helpers; `sky_hdr.blood` `SkyGpu` runtime owning the `Rgba16f` 4× MSAA `depth_readable` target, shared ground draws, `PostChain` bloom+ACES → `Srgba8` on slot 3) on gpu3d v0.10.0
+- `packages/sky.gpu` — `gpu3d` scene builders and the main-scene foreground: JSON model parsing, deterministic Galaxy Atlas/Milky Way/Solar System sampling, CPU diffuse + Solar procedural bakes, camera/pose/projection/scale math, upload/draw/free, Wave 5c on-sky ART overlay, the Wave 6b ground pass (ground texture + literal web physical lighting rig — all light colours /π-scaled on CPU, horizon-driven hemisphere, linear ground/road material colours, raw-linear ground texture upload (`srgb = false`, web NoColorSpace parity); ridge/trees/blocks/horizon geometry; Wave 8 Phase 3a.1 facade v0.3.1 procedural OSM buildings: style policy, 17-slot extras (concrete `SLOT_PLINTH`), baked default tiles in `data/assets/facade_tiles/` + textured gable ends, per-style 1024²/512²/256×128/256²/512×256 tile uploads, groups + `draw_facade_groups`; `ground_gpu.blood` runtime + directional sun shadows via a 4096² depth pass over ±280 m, PCF Normal, bias/normal/slope bias) and **Wave 7 Phase 3 whole-scene HDR** (`sky_gpu.blood` DOME_FRAG MSL `CustomShader`, additive HDR star/Milky Way/planet/comet/Sun point clouds with web sizes/brightness, Moon 40×28 lit textured sphere at true angular size, constellation line ribbons, ACES calibration helpers; `sky_hdr.blood` `SkyGpu` runtime owning the `Rgba16f` 4× MSAA `depth_readable` target, shared ground draws, `PostChain` bloom+ACES → `Srgba8` on slot 3) on gpu3d v0.10.0
 - `packages/sky.views` — Wave 5a/5b modal view-card host: `ViewState`, 1098×828 GPU target presented through external texture slot 1, orbit/zoom/presets/tabs/labels/chrome, info panels
 - `packages/sky.app` — entry, runner loop, input, render pipeline, IP locate glue, view pump/QA hooks
 - `tests` — golden captures, fixtures, state/selftest tests
@@ -693,8 +693,8 @@ invented colours:
   (10 levels), bias + world normal offset + slope-scaled bias, sun term only,
   outside frustum lit; 32/32 tests (new slope-bias grazing-plane acne probe),
   release bench gate PASS, defaults leave v0.1–v0.5 output byte-identical.
-- **Ground-pass sun shadows**: web shadow camera (ortho ±450 m around the
-  observer, eye 1000 m toward the Sun, near 1, far 1600, 2048², bias −0.0004,
+- **Ground-pass sun shadows**: web shadow camera (ortho ±280 m around the
+  observer, eye 1000 m toward the Sun, near 1, far 1600, 4096², bias −0.0004,
   normal 0.06, `slope_bias 0.00035`); active only when DAYLIGHT is on and the
   rendered Sun altitude > 0.5° (dusk/night no pass, no bound map); casters =
   trees/blocks + OSM walls/roofs, receivers = ground/roads/buildings/trees/
@@ -1190,8 +1190,8 @@ execution record. `packages/sky.data/README.md` documents the data layer.
 
 The flat ground disc, illustrative ridge rings and DEM horizon curtain are
 retired. The ground pass now draws `plasma/terrain` v0.1.0's five polar ring
-chunks (0.5–2500 m, 41,696 tris, skirts) from pre-baked albedo/normal PNGs in
-`data/assets/terrain_tiles/` (10 PNGs, 9,175,040 B decoded; built by
+chunks (0.5–2500 m, 64,416 tris, skirts) from pre-baked albedo/normal PNGs in
+`data/assets/terrain_tiles/` (10 PNGs, 23,592,960 B decoded; built by
 `tools/terrain_bake`, byte-identical to runtime bake), with an app heightfield
 (`seed 23`, radial settlement pad 0.05 for r ≤ 320 m ramp to 620 m; height at
 origin 0, ±3 m across phase3 footprint samples, hills to ±170 m beyond
@@ -1202,8 +1202,8 @@ and buildings seat on `terrain.height_at`/`terrain_base_y` with slope (≤0.18)
 (normal maps linear `srgb=false`), `alpha_to_coverage` on tree cards,
 `GpuContext.set_env(EnvSky)` from the dome palette, material v2 roughness /
 specular / env_reflect on terrain (0.88/0.04/0.03 + normal map), facade
-masonry (0.75/0.06/0.05), glass (0.15/0.5/0.6), roads and foliage
-translucency 0.40 (default; `SKY_ENV=off` / `SKY_A2C=off` /
+masonry (0.75/0.06/0.05), glass (0.10/1.0/1.0, metallic 0.5), roads and foliage
+translucency 0.28 (default; `SKY_ENV=off` / `SKY_A2C=off` /
 `SKY_TRANSLUCENCY=off` are probe A/B switches; `SKY_TERRAIN_TILES=off` forces
 the runtime tile bake). Phase 15 fixtures/QA (`qa_terrain.script` 30/30) and
 `phase10`/`phase13` QA (41/41, 36/36) pin the terrain/road/tree counters;
