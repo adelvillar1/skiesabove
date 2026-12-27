@@ -74,6 +74,12 @@ pub struct GroundGpu {
     pub hdr_ctx_gen: u64
     /// True when the last rendered frame enabled sun shadows.
     pub shadow_enabled: bool
+    /// Wave 8 Phase 3a.2 storefront spill texture (raw-linear soft warm
+    /// gradient) + per-building spill footprints + probe switch
+    /// (`SKY_SPILL=off`).
+    pub spill_tex: Option<gpu3d.Texture>
+    pub spills: Vec<OsmSpill>
+    pub spills_off: bool
     /// QA/probe A/B switch (`SKY_SHADOWS=off`): forces the shadow pass off and
     /// draws the ground unshadowed (for shadow-delta pixel probes/tests).
     pub shadows_off: bool
@@ -161,6 +167,9 @@ pub fn ground_gpu_new() -> GroundGpu {
         failed: false,
         base_built: false,
         ground_tex: .None,
+        spill_tex: .None,
+        spills: Vec.new<OsmSpill>(),
+        spills_off: false,
         ground_mesh: .None,
         ridge_far_mesh: .None,
         ridge_near_mesh: .None,
@@ -278,10 +287,12 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     match g.ctx {
         .Some(c) => {
             release_tex(g.ground_tex, c)
+            release_tex(g.spill_tex, c)
             release_tex(g.ridge_far_tex, c)
             release_tex(g.ridge_near_tex, c)
             release_tex(g.horizon_tex, c)
             g.ground_tex = .None
+            g.spill_tex = .None
             g.ridge_far_tex = .None
             g.ridge_near_tex = .None
             g.horizon_tex = .None
@@ -350,6 +361,7 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     g.shadow_gpu_ms = 0.0
     g.facade_styles = Vec.new<FacadeStyleGpu>()
     g.facade_groups = Vec.new<FacadeGroupGpu>()
+    g.spills = Vec.new<OsmSpill>()
     g.building_count = 0u64
     g.wall_tris = 0u64
     g.roof_tris = 0u64
@@ -411,6 +423,13 @@ priv fn ensure_base(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> bool needs { gpu
         .Some(t) => g.ground_tex = .Some(t),
         .None => return false
     }
+    // Wave 8 Phase 3a.2 storefront spill soft-gradient texture (raw-linear).
+    let st = spill_texture()
+    let t2 = upload_tex(ctx, st, false, false)
+    match t2 {
+        .Some(t) => g.spill_tex = .Some(t),
+        .None => return false
+    }
     let gt_m = build_ground_disc()
     let far_pts = sky.scene.illustrative_ridge(RIDGE_AZ_GPU, sky.scene.ILLUSTRATIVE_SEED)
     let near_pts = sky.scene.illustrative_ridge_near(RIDGE_AZ_GPU, sky.scene.NEAR_SEED)
@@ -456,10 +475,12 @@ priv fn ensure_gradients(mut g: GroundGpu, ctx: gpu3d.GpuContext, render_sun_alt
     if g.grad_valid && g.grad_sun == render_sun_alt && g.grad_cov == coverage {
         return true
     }
-    let spec = sky.scene.ground_spec(render_sun_alt, coverage)
-    let far_t = gradient_texture(spec.ridge_low, spec.ridge_high)
-    let near_t = gradient_texture(spec.near_low, spec.near_high)
-    let hor_t = gradient_texture(spec.horizon_low, spec.horizon_high)
+    // Wave 8 Phase 3a.2: aerial-perspective ridge/horizon gradients blended
+    // toward the sky horizon (no dark navy stripe; see `aerial_gradients`).
+    let light = ground_lighting(render_sun_alt, coverage)
+    let far_t = gradient_texture(light.ridge_far_low, light.ridge_far_high)
+    let near_t = gradient_texture(light.ridge_near_low, light.ridge_near_high)
+    let hor_t = gradient_texture(light.horizon_low, light.horizon_high)
     release_tex(g.ridge_far_tex, ctx)
     release_tex(g.ridge_near_tex, ctx)
     release_tex(g.horizon_tex, ctx)
@@ -605,6 +626,7 @@ priv fn ensure_osm(
         release_mesh(.Some(grp.mesh), ctx)
     }
     g.facade_groups = Vec.new<FacadeGroupGpu>()
+    g.spills = Vec.new<OsmSpill>()
     match g.roads_mesh {
         .Some(m) => { release_mesh(.Some(m), ctx); g.roads_mesh = .None }
         .None => ()
@@ -625,6 +647,7 @@ priv fn ensure_osm(
             let t0 = std.perf.now_ns()
             let og = build_osm_ground(geom, kinds)
             g.building_count = og.building_count
+            g.spills = og.spills
             g.wall_tris = og.wall_tris
             g.pitched_tris = og.pitched_tris
             g.roof_tris = og.roof_tris + og.pitched_tris
@@ -831,6 +854,7 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.ctx = .None
     g.target = .None
     g.ground_tex = .None
+    g.spill_tex = .None
     g.ridge_far_tex = .None
     g.ridge_near_tex = .None
     g.horizon_tex = .None
@@ -844,6 +868,7 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.shadow_map = .None
     g.facade_styles = Vec.new<FacadeStyleGpu>()
     g.facade_groups = Vec.new<FacadeGroupGpu>()
+    g.spills = Vec.new<OsmSpill>()
     g.image_ready = false
     g.failed = false
     g.base_built = false
@@ -907,10 +932,16 @@ priv fn draw_facade_groups(
     sun_dir: geom.Vec3,
     emissive_upper: f32,
     emissive_front: f32,
-    ao: bool
+    ao: bool,
+    phase: u64
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     let tris = 0u64
     for grp in groups {
+        let is_extra = grp.kind == OSM_GROUP_EXTRA
+        // phase 0 = all groups (original order); 1 = extras/plinth only;
+        // 2 = every non-extras group (draw spill pools between the two).
+        let take = phase == 0u64 || (phase == 1u64 && is_extra) || (phase == 2u64 && !is_extra)
+        if take {
         if grp.kind == OSM_GROUP_EXTRA {
             // Tint-only extras slot: no style textures needed.
             let o = gpu3d.MeshOpts.default()
@@ -979,6 +1010,7 @@ priv fn draw_facade_groups(
                     tris += grp.tris
                 }
             }
+        }
         }
     }
     tris
@@ -1236,8 +1268,17 @@ pub fn ground_pump(
                 .None => ()
             }
             if g.facade_styles.len() > 0u64 {
-                let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false)?
-                tris += ft
+                let sp = SPILL_STRENGTH * light.lit.to_f32()
+                if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64)?
+                    tris += ft0
+                    let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64)?
+                    tris += ft
+                } else {
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64)?
+                    tris += ft
+                }
             }
         }
         // 5. DEM horizon curtain (elevation gradient + light haze).
@@ -1472,8 +1513,76 @@ pub const HDR_EMISSIVE_GAIN: f32 = 3.0
 /// bloom luma energy 0 → 1,050,756 / 930,896 (max delta 95.5 / 94.6), lit
 /// window cores max R ≤ 247/248, 0 px ≥ 250; halo ring around warm cores
 /// (+190% night, +80% dusk halo px).
-pub const HDR_FACADE_UPPER_MULT: f32 = 1.95
+pub const HDR_FACADE_UPPER_MULT: f32 = 2.90
 pub const HDR_FACADE_FRONT_MULT: f32 = 0.80
+
+/// Draws the storefront light-spill pools on the ground (Wave 8 Phase 3a.2):
+/// for each `OsmSpill` footprint a screen-space soft-gradient quad (warm
+/// linear RGB, radial alpha falloff) is projected from its four ground-plane
+/// corners and drawn with premultiplied Screen blending (`QuadOpts`). The
+/// caller gates `strength` by the dusk/night emissive factor (`light.lit`), so
+/// all day frames are skipped (byte-identical day path); the quads are drawn
+/// before the facade groups so any building drawn later still depth-covers
+/// them. Returns the number of quads drawn.
+priv fn draw_spills(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    view: sky.scene.View,
+    spills: [OsmSpill],
+    tex_opt: Option<gpu3d.Texture>,
+    strength: f32
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    if strength <= 0.0 || spills.len() == 0u64 {
+        return 0u64
+    }
+    let tex = match tex_opt {
+        .Some(t) => t,
+        .None => return 0u64
+    }
+    let w = view.width.to_f32()
+    let h = view.height.to_f32()
+    let aspect = w / h
+    let gy = GROUND_Y.to_f32() + 0.02
+    let n = 0u64
+    let qo = gpu3d.QuadOpts.default()
+    qo.alpha = strength
+    qo.blend = .Screen
+    for s in spills {
+        let x0 = (s.x - s.half_w).to_f32()
+        let x1 = (s.x + s.half_w).to_f32()
+        let z0 = s.z_front.to_f32()
+        let z1 = (s.z_front + s.depth).to_f32()
+        let mut_c: [f32; 8] = [0.0f32; 8]
+        let mut_ok = true
+        match cam.project(aspect, w, h, geom.Vec3.new(x0.to_f64(), gy.to_f64(), z0.to_f64())) {
+            .Some(p) => { mut_c[0] = p.0; mut_c[1] = p.1 }
+            .None => { mut_ok = false }
+        }
+        match cam.project(aspect, w, h, geom.Vec3.new(x1.to_f64(), gy.to_f64(), z0.to_f64())) {
+            .Some(p) => { mut_c[2] = p.0; mut_c[3] = p.1 }
+            .None => { mut_ok = false }
+        }
+        match cam.project(aspect, w, h, geom.Vec3.new(x0.to_f64(), gy.to_f64(), z1.to_f64())) {
+            .Some(p) => { mut_c[4] = p.0; mut_c[5] = p.1 }
+            .None => { mut_ok = false }
+        }
+        match cam.project(aspect, w, h, geom.Vec3.new(x1.to_f64(), gy.to_f64(), z1.to_f64())) {
+            .Some(p) => { mut_c[6] = p.0; mut_c[7] = p.1 }
+            .None => { mut_ok = false }
+        }
+        if mut_ok {
+            let minx = std.f32.min(std.f32.min(mut_c[0], mut_c[2]), std.f32.min(mut_c[4], mut_c[6]))
+            let maxx = std.f32.max(std.f32.max(mut_c[0], mut_c[2]), std.f32.max(mut_c[4], mut_c[6]))
+            let miny = std.f32.min(std.f32.min(mut_c[1], mut_c[3]), std.f32.min(mut_c[5], mut_c[7]))
+            let maxy = std.f32.max(std.f32.max(mut_c[1], mut_c[3]), std.f32.max(mut_c[5], mut_c[7]))
+            if maxx > 0.0 && minx < w && maxy > 0.0 && miny < h && maxx > minx && maxy > miny {
+                rt.draw_textured_quad_corners(tex, mut_c, qo)?
+                n += 1u64
+            }
+        }
+    }
+    n
+}
 
 /// Wave 7 Phase 3: draws the prepared ground pass into the already-open HDR
 /// frame `rt` (no `begin_frame`/`end_frame`): ground disc → ridge rings →
@@ -1612,8 +1721,17 @@ pub fn ground_draw_prepared(
                 .None => ()
             }
             if g.facade_styles.len() > 0u64 {
-                let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao)?
-                tris += ft
+                let sp = SPILL_STRENGTH * light.lit.to_f32()
+                if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 1u64)?
+                    tris += ft0
+                    let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 2u64)?
+                    tris += ft
+                } else {
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 0u64)?
+                    tris += ft
+                }
             }
         }
         if horizon_on {

@@ -664,3 +664,90 @@ the 6-tint palette with **Plasma `facade` v0.3.0** generated buildings. Trees
   gpu3d v0.10.0 recompiled its mesh shader: two captures with no OSM content
   (`phase11/hdr_eclipse.png`, `phase9/art_orion.png`) shifted by ≤4/255 and
   ≤1/255 on 224 and 2 pixels respectively; see the phase-9/11 NOTES.
+
+## Wave 8 Phase 3a.2 — lighting/atmosphere calibration (no library bump)
+
+App-side realism pass on the HDR ground/sky runtime (gpu3d v0.10.0, facade
+v0.3.1 unchanged), fixing the orchestrator vision review of Phase 3a.1.
+
+1. **Clear-afternoon day balance (KI-3a2-1 — deliberate deviation from the
+   literal web parity rig).** The literal three-light rig rendered an overcast
+   day (Sun a small share of ground luma, ambient+hemisphere dominating). At
+   `day_amt > 0.2` (dusk `day_amt` 0.2 and night 0 are untouched) the day
+   light is rebalanced: sun × `SUN_CLEAR_GAIN` 1.40, hemisphere ×
+   `HEMI_CLEAR_SCALE` 0.55, ambient × `AMBIENT_CLEAR_SCALE` 0.50
+   (`day_balance_weight`); warm sun `#fff4e0` preserved. Probes: ground
+   sunlit:shaded linear ratio 3.39× at 16:00 (2.98× 09:00, 4.09× 13:00; was
+   1.94×), pure 13:00 mean-texel display shadow/sunlit 0.50 (was 0.63),
+   city_day shadowed ground pixels 50.1 vs 114.1 luma (0.44), hdr_day ground
+   mean 130.6 luma (band 105–135; was 129.4), wall faces lit (65,71,76) vs
+   shade (38,46,55), warm tint R/G 0.968 (was 0.938).
+2. **Aerial-perspective ridge/horizon gradients.** `aerial_gradients` blends
+   the GPU ridge/horizon meshes toward the rendered sky horizon
+   (`sky_horizon_linear` = dome horizon formula + azimuth-averaged dusk glow
+   ×0.22): far ring top 0.86× sky desaturated 30 %, base fog-blended 70 %;
+   near ring 0.64×; DEM horizon 0.74–0.90×; night lifted ×1.14. Targets are
+   encoded to display bytes (`gradient_display` via `linear_to_srgb`) so
+   sRGB decode → ACES reproduces them. Probes (hdr_day_osm / hdr_dusk /
+   hdr_night, x640): far ridge minus horizon-sky luma +0.0 / −2.7 / +2.1;
+   near ridge −15 / −21 / −3 (was −155 / −110 / −13); the dark navy stripe is
+   gone.
+3. **Night ground floor + storefront light-spill pools.** `ground_floor`
+   adds `GROUND_FLOOR_NIGHT_BOOST` 0.80 at night only (dusk unchanged): night
+   ground strip mean luma 27.9 (24–32 band; was 13.6), texture 23..32.
+   `spill_texture()` 64×64 raw-linear RGBA warm gradient (`SPILL_COLOR_RGB`
+   (1.0,0.50,0.20)) drawn per `OsmSpill` (depth 4.2 m, half-width +1.0 m) with
+   premultiplied Screen blend, gated by `light.lit` (zero at day → no draw).
+   Draw order: extras/plinth → spill → other facade groups. `SKY_SPILL=off`
+   probe switch. A/B: dusk/night ≈4,000 changed px, mean lift +17 luma, peak
+   +50 at contact, 77 % warm-hued.
+4. **Constellation lines.** `LINE_HDR_DIM_GAIN` 0.54 scales the HDR line
+   emissive at dusk/night; `line_twilight_factor` adds a fade over Sun
+   altitude 0..−12° (`LINE_TWILIGHT_EXTRA` 0.40; 1.0 at ≥0° and ≤−12°). Day
+   path unchanged (`line_hdr_dim(alt≥0) == 1.0`, alpha 0.021). Probes:
+   city_night rows 100–480 energy 34,797 / 2,613 px (down 54.7 % from 76,825 /
+   4,765), hdr_dusk upper energy 12,150 vs 53,594 (down 77 %).
+5. **Milky Way widened/softened.** 8,000 web points × 4 sprites: core ×5.5,
+   halo ×12, broad halo ×170 (sampled every 8th point at 8× alpha, 1 px
+   alpha-0 placeholders on others to preserve the 4-sprite count while keeping
+   fill cost in the frame gate), grain 2.4–4.4 px; `MILKY_HDR_ALPHA_SCALE`
+   0.00076, contrast blend 0.80, `MILKY_HDR_HALO2_ALPHA` 0.052. Dust rifts:
+   separate normal-blend point cloud (`push_milky_dust`, 3 wavy lanes from
+   `milky_dust_weight`, new `MilkySpec.gal_l_deg`/`gal_b_deg`; alpha 0.20,
+   11 px). Probes (hdr_night rows 40–360, 21-col box): peak/base 1.72 (was
+   8.6; ≤1.5–1.8 target), FWHM 209 px (was 84–88), ±100 px shoulders >25 %
+   excess, band mean 11.5 luma, p99 24, >80 luma 0.09 %; hdr_night_osm 1.69.
+   Stars untouched in their own cloud.
+6. **Upper-window bloom.** `HDR_FACADE_UPPER_MULT` 1.95 → 2.90 (effective gain
+   8.7; storefront 0.80/2.4). Probes: city_night upper-floor halo ring
+   30,717 px / 782,806 energy (≤12 px Chebyshev; total 51,402 / 1,212,221;
+   old upper row-span metric ≈19.5k / 374k), max R 250, clipped (any channel
+   ≥250) 61 px = 0.005 % < 1.5 %, zero near-white cores; phase3 night_osm
+   max R 248, 0 clipped.
+
+**API (additive):** `MilkySpec` → `gal_l_deg`, `gal_b_deg`; `GroundLight` →
+ridge/horizon gradient fields; `OsmGround.spills`; `GroundGpu.spill_tex` /
+`spills` / `spills_off` (`SKY_SPILL=off`); new pure helpers/constants above;
+`push_milky_points` → 4 sprites/point; `milky_dust_points`, `milky_hash_unit`,
+`line_hdr_dim`, `line_twilight_factor`. `qa_hdr.script` sky_points dusk
+10,222→13,328, night 8,697→11,303 (grain sprite).
+
+**Bench** (release 1280×880, before → after): HDR first frame day 182.0→123 ms,
+dusk 184.2→115, night 173.0→160 (run variance); steady day 6.0 ms/166 fps →
+5.0/201, dusk 9.9/101 → 9.3/107, night 8.8/113 → 8.7/114; ground bench first
+98.4→99.0 ms, steady day 1.6→1.6 ms (461 fps), night 1.2→1.1 ms (623 fps).
+The halo2 1/8 sampling keeps dusk/night fill cost flat despite the ×170 halo.
+
+**Known issues / deviations**
+- **KI-3a2-1 (deviation):** the literal web physical rig was overcast; day-only
+  balance above implements the user realism bar. Revert with
+  `SUN_CLEAR_GAIN = HEMI_CLEAR_SCALE = AMBIENT_CLEAR_SCALE = 1`.
+- **KI-3a2-2:** spill pools are ground-hugging screen-space quads (no glass
+  reflection or AO from spill; foreshortened to ~8 px at 30 m / 1.6 m eye).
+- **KI-3a2-3:** Milky Way halo2 is 1/8-subsampled; the band is deliberately
+  low-contrast (subtle full-frame, reads broad/diffuse in crops); dust rifts
+  are subtle darker lanes.
+- **KI-3a2-4:** `city_night` shows occasional 1-LSB GPU variance between cold
+  and warm store runs (pinned hash is one run; documented since Phase 13).
+- **KI-3a2-5:** upper-window gain clips 61 pane-centre pixels (max R 250,
+  0.005 % < 1.5 % cap) on city_night; 0 clipped on phase3 night_osm.

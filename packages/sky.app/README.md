@@ -1169,3 +1169,19 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   `hdr_eclipse.png` (`05201ae0…`) and `art_orion.png` (`8a8c239b…`); phase-13
   `city_{day,dusk,night,closeup}.png`. Details in `tests/fixtures/phase10/`,
   `phase11/`, `phase13/NOTES.md` and root README.
+
+## Wave 8 Phase 3a.2 — lighting/atmosphere calibration (env + captures)
+
+- **New env hook:** `SKY_SPILL=off` sets `GroundGpu.spills_off` (skips the
+  dusk/night storefront light-spill pools for A/B probes; default on, gated
+  by `light.lit` so day frames never draw them).
+- All HDR captures regenerated: shared day sun/fill rebalance + aerial
+  horizon gradients change every day capture; night/dusk also carry the night
+  ground floor, spill pools, attenuated/twilight-faded constellation lines,
+  widened Milky Way (4 sprites/point incl. grain + dust lanes) and upper
+  window gain 2.90. Matrix `report.json` unchanged (`fa9081d8…`);
+  `qa_hdr.script` sky_points dusk 10,222→13,328, night 8,697→11,303.
+- Full probe numbers, deviation (KI-3a2-1: literal web rig read overcast; day
+  balance implements the realism bar), bench before/after and capture tables:
+  `packages/sky.gpu/README.md` §Wave 8 Phase 3a.2 and
+  `tests/fixtures/phase13/NOTES.md`, `phase11/NOTES.md`, `phase10/NOTES.md`.

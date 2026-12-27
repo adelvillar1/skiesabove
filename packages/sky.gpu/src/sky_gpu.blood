@@ -61,28 +61,40 @@ pub const CORONA_HDR: f64 = 1.4
 pub const SUN_GLOW_HDR_WIDE: f64 = 3.0
 pub const SUN_GLOW_WIDE_SCALE: f64 = 1.9
 pub const SUN_GLOW_WIDE_ALPHA: f64 = 0.16
-/// Milky Way HDR path look: 8,000 web points rendered with three additive
-/// sprite layers per point and a linear HDR gain (1.5 → colour channels
-/// 1.17/1.20/1.29 > 1) so the band reads as a broad diffuse cloud instead of
-/// a grainy dot column. Layers: core (`2·radius·5.5`, alpha `bright·0.011`),
-/// wide halo (`×12`, alpha `×0.5`) and — Wave 7 Phase 5 — a broadest
-/// low-alpha halo (`×48`, alpha `×0.20` → coefficient 0.0022 at bright=1)
-/// tuned empirically with probes/vision: the suggested ×22 / alpha 0.012–0.02
-/// third layer raised the night band mean 22.7 → 41 (test bound <35) and still
-/// read as a narrow smoke plume; ×48 at low alpha widens the low-frequency
-/// halo and flattens the band (mean 29.2, p50 11→17.8, p99 92→83, frac>80
-/// 2.99%→1.98%). Contrast compression: alpha and sprite radius are blended
-/// toward the visible-band mean (`b' = b + k*(mean - b)`, k = 0.75; radius
-/// k/2) to flatten clumpy point variance while keeping mean energy/fade.
-/// Legacy micro3d path unchanged (3,600 points, web 1.6+u*1.6 sizes).
+/// Milky Way HDR path look (Wave 8 Phase 3a.2): 8,000 web points rendered
+/// with four additive sprite layers per point. The Phase 7 Phase 5 band read
+/// as a narrow gray vertical column / light beam; the core peak is lowered
+/// (`MILKY_HDR_ALPHA_SCALE` 0.011 → 0.00076), the broadest halo layer is
+/// widened from ×48 to ×170 (1/8 of points sampled at 8× alpha to keep fill
+/// cost flat, `MILKY_HDR_HALO2_ALPHA` 0.052), contrast compression is 0.80,
+/// and a fine low-alpha grain sprite (2.4–4.4 px, deterministic jitter) adds
+/// star-density texture inside the band. Darker dust-rift lanes are drawn as
+/// a separate normal-blend cloud (`milky_dust_points`). Legacy micro3d path
+/// unchanged (3,600 points, web 1.6+u*1.6 sizes).
 pub const MILKY_HDR_SIZE_SCALE: f64 = 5.5
 pub const MILKY_HDR_GAIN: f64 = 1.5
-pub const MILKY_HDR_ALPHA_SCALE: f64 = 0.011
+pub const MILKY_HDR_ALPHA_SCALE: f64 = 0.00076
 pub const MILKY_HDR_HALO_SCALE: f64 = 12.0
-pub const MILKY_HDR_HALO_ALPHA: f64 = 0.5
-pub const MILKY_HDR_HALO2_SCALE: f64 = 48.0
-pub const MILKY_HDR_HALO2_ALPHA: f64 = 0.20
-pub const MILKY_HDR_CONTRAST_BLEND: f64 = 0.75
+pub const MILKY_HDR_HALO_ALPHA: f64 = 0.50
+pub const MILKY_HDR_HALO2_SCALE: f64 = 170.0
+pub const MILKY_HDR_HALO2_ALPHA: f64 = 0.052
+pub const MILKY_HDR_CONTRAST_BLEND: f64 = 0.80
+/// Milky Way grain layer: small sprites (diameter px range) with low alpha
+/// and deterministic per-index jitter (star-density grain inside the band).
+pub const MILKY_HDR_GRAIN_ALPHA: f64 = 0.022
+pub const MILKY_HDR_GRAIN_MIN_PX: f64 = 2.4
+pub const MILKY_HDR_GRAIN_MAX_PX: f64 = 4.4
+/// Dust-rift lanes (normal-blend dark points over the band): per-lane centre
+/// latitude (deg) as a wavy function of galactic longitude, Gaussian half
+/// width (deg) and peak darkening alpha.
+pub const MILKY_DUST_ALPHA: f64 = 0.20
+pub const MILKY_DUST_SIZE_PX: f64 = 11.0
+pub const MILKY_DUST_LANE0_B: f64 = -1.6
+pub const MILKY_DUST_LANE0_W: f64 = 1.05
+pub const MILKY_DUST_LANE1_B: f64 = 1.4
+pub const MILKY_DUST_LANE1_W: f64 = 0.85
+pub const MILKY_DUST_LANE2_B: f64 = -4.0
+pub const MILKY_DUST_LANE2_W: f64 = 1.35
 /// Wave 7 Phase 5: brightest-star HDR glint — only catalogue stars at or
 /// brighter than `STAR_HDR_GLINT_MAG` (mag ≤ 2.5: 95 of 2,851 catalog stars,
 /// 14 inside the committed 1280×880 north-facing night view) get their linear
@@ -142,6 +154,35 @@ pub fn line_colour_hdr_linear(alpha: f64) -> [f64; 3] {
     let cg = 1.0 + (LINE_HDR_COMP_G - 1.0) * k
     let cb = 1.0 + (LINE_HDR_COMP_B - 1.0) * k
     [base[0] * cr, base[1] * cg, base[2] * cb]
+}
+
+/// Wave 8 Phase 3a.2 constellation-line attenuation (dusk/night only): the
+/// Phase 3a.1 pre-compensation fixed the hue but vision still read the lines
+/// as a conspicuous overlay. `LINE_HDR_DIM_GAIN` scales the linear emissive
+/// for dusk/night (`line_hdr_dim`), and civil/nautical twilight (sun altitude
+/// 0..−12°) gets an extra fade (`LINE_TWILIGHT_EXTRA`) so lines do not cut
+/// across the bright sunset glow. Day (sun altitude ≥ 0, opacity floor path
+/// alpha 0.021) is exactly 1.0 → byte-identical day captures.
+pub const LINE_HDR_DIM_GAIN: f64 = 0.54
+pub const LINE_TWILIGHT_EXTRA: f64 = 0.40
+pub const LINE_TWILIGHT_SPAN_DEG: f64 = 12.0
+
+/// Additional twilight fade factor in `[1 − LINE_TWILIGHT_EXTRA, 1]`: 1.0 for
+/// sun altitude ≥ 0° and ≤ −12° (astronomical night), dipping to
+/// `1 − LINE_TWILIGHT_EXTRA` at the horizon.
+pub fn line_twilight_factor(render_sun_alt_deg: f64) -> f64 {
+    let alt = render_sun_alt_deg
+    if alt >= 0.0 || alt <= -LINE_TWILIGHT_SPAN_DEG { return 1.0 }
+    let u = -alt / LINE_TWILIGHT_SPAN_DEG
+    1.0 - LINE_TWILIGHT_EXTRA * (1.0 - u)
+}
+
+/// Linear emissive multiplier for the HDR line ribbons: 1.0 in daylight
+/// (unchanged day path), `LINE_HDR_DIM_GAIN × line_twilight_factor` once the
+/// rendered Sun is below the horizon.
+pub fn line_hdr_dim(render_sun_alt_deg: f64) -> f64 {
+    if render_sun_alt_deg >= 0.0 { return 1.0 }
+    LINE_HDR_DIM_GAIN * line_twilight_factor(render_sun_alt_deg)
 }
 
 // ---------------------------------------------------------------- dome MSL
@@ -499,13 +540,14 @@ pub fn star_points(stars: [sky.scene.StarSpec]) -> SkyCloud {
 /// Appends the Milky Way band points: radius `STAR_SPHERE_RADIUS *
 /// MILKY_RADIUS_FACTOR`, web colour `(0.78, 0.80, 0.86)` scaled by
 /// `MILKY_HDR_GAIN` (linear HDR so overlaps glow), alpha `MilkySpec.bright`
-/// (`br * 0.30 * day_fade * 0.9`). Each band point emits three additive
-/// sprites (Wave 7 Phase 5): core (`2 * radius_px * MILKY_HDR_SIZE_SCALE`),
-/// wide halo (`* MILKY_HDR_HALO_SCALE`, alpha × `MILKY_HDR_HALO_ALPHA`) and
-/// broadest halo (`* MILKY_HDR_HALO2_SCALE`, alpha × `MILKY_HDR_HALO2_ALPHA`),
-/// with alpha and radius contrast-compressed toward the visible-band means
-/// (`milky_hdr_bright` / `milky_hdr_radius`) so the 8,000 web points read as a
-/// broad diffuse band (legacy micro3d keeps the web 1.6+u*1.6 single sprites).
+/// (`br * 0.30 * day_fade * 0.9`). Each band point emits four additive
+/// sprites (Wave 8 Phase 3a.2): core (`2 * radius_px * MILKY_HDR_SIZE_SCALE`),
+/// wide halo (`* MILKY_HDR_HALO_SCALE`), broadest halo
+/// (`* MILKY_HDR_HALO2_SCALE`, alpha × `MILKY_HDR_HALO2_ALPHA`) and a fine
+/// grain sprite (`MILKY_HDR_GRAIN_MIN_PX..MAX_PX`, deterministic per-index
+/// jitter, low alpha) for star-density texture inside the band, with alpha
+/// and radius contrast-compressed toward the visible-band means. Legacy
+/// micro3d keeps the web 1.6+u*1.6 single sprites.
 pub fn push_milky_points(mut c: SkyCloud, milky: [sky.scene.MilkySpec]) {
     let r = sky.scene.STAR_SPHERE_RADIUS * sky.scene.MILKY_RADIUS_FACTOR
     let col = sky.scene.milky_rgb()
@@ -538,14 +580,78 @@ pub fn push_milky_points(mut c: SkyCloud, milky: [sky.scene.MilkySpec]) {
             b * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_HALO_ALPHA,
             rad * 2.0 * MILKY_HDR_HALO_SCALE
         )
-        // broadest low-alpha halo (×28)
+        // broadest low-alpha halo (×170): pushed for every 8th point at 8×
+        // alpha (the blobs are ~390 px wide and overlap ~12× at full density,
+        // so 1/8 sampling is visually equivalent while cutting fill cost to
+        // preserve the 16 ms frame gate; non-sampled points get a 1 px alpha-0
+        // placeholder so the 4-sprites-per-point count stays stable).
+        let sampled = m.index % 8u64 == 0u64
+        let h2_size = if sampled { rad * 2.0 * MILKY_HDR_HALO2_SCALE } else { 1.0 }
+        let h2_alpha = if sampled { b * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_HALO2_ALPHA * 8.0 } else { 0.0 }
         sky_cloud_push(
             mut c, pos,
             col.r * MILKY_HDR_GAIN, col.g * MILKY_HDR_GAIN, col.b * MILKY_HDR_GAIN,
-            b * MILKY_HDR_ALPHA_SCALE * MILKY_HDR_HALO2_ALPHA,
-            rad * 2.0 * MILKY_HDR_HALO2_SCALE
+            h2_alpha, h2_size
+        )
+        // fine star-density grain (deterministic per-index jitter)
+        let h1 = milky_hash_unit(m.index * 2u64 + 1u64)
+        let h2 = milky_hash_unit(m.index * 2u64 + 2u64)
+        let gsize = MILKY_HDR_GRAIN_MIN_PX + (MILKY_HDR_GRAIN_MAX_PX - MILKY_HDR_GRAIN_MIN_PX) * h1
+        sky_cloud_push(
+            mut c, pos,
+            col.r * MILKY_HDR_GAIN, col.g * MILKY_HDR_GAIN, col.b * MILKY_HDR_GAIN,
+            b * MILKY_HDR_GRAIN_ALPHA * (0.35 + 0.65 * h2),
+            gsize
         )
     }
+}
+
+/// Deterministic unit value in `[0, 1)` from a splitmix64-style hash.
+pub fn milky_hash_unit(x: u64) -> f64 {
+    let z = std.u64.wrapping_add(x, 0x9E3779B97F4A7C15u64)
+    let z = std.u64.wrapping_mul(z ^ (z >> 30u64), 0xBF58476D1CE4E5B9u64)
+    let z = std.u64.wrapping_mul(z ^ (z >> 27u64), 0x94D049BB133111EBu64)
+    let z = z ^ (z >> 31u64)
+    (z >> 11u64).to_f64() / 9007199254740992.0
+}
+
+/// Gaussian dust-lane weight for one band point at galactic `(l, b)`:
+/// three wavy rifts across the band (2–3 darker lanes) from `MILKY_DUST_*`.
+pub fn milky_dust_weight(gal_l_deg: f64, gal_b_deg: f64) -> f64 {
+    let l = gal_l_deg * sky.scene.DEG
+    let c0 = MILKY_DUST_LANE0_B + 0.55 * std.f64.sin(l * 2.0)
+    let c1 = MILKY_DUST_LANE1_B + 0.45 * std.f64.sin(l * 3.0 + 1.1)
+    let c2 = MILKY_DUST_LANE2_B + 0.75 * std.f64.sin(l * 1.5 + 2.1)
+    let w0 = std.f64.exp(-std.f64.pow((gal_b_deg - c0) / MILKY_DUST_LANE0_W, 2.0))
+    let w1 = std.f64.exp(-std.f64.pow((gal_b_deg - c1) / MILKY_DUST_LANE1_W, 2.0))
+    let w2 = std.f64.exp(-std.f64.pow((gal_b_deg - c2) / MILKY_DUST_LANE2_W, 2.0))
+    geom.clamp(w0 + w1 + w2, 0.0, 1.0)
+}
+
+/// Builds the dust-rift darkening cloud: a normal-blend point cloud (drawn
+/// after the additive sky cloud, before lines/Sun/Moon) whose black sprites
+/// darken the band along the three `milky_dust_weight` lanes. Uses the same
+/// `MilkySpec` positions; points with negligible lane weight are skipped.
+pub fn push_milky_dust(mut c: SkyCloud, milky: [sky.scene.MilkySpec]) {
+    let r = sky.scene.STAR_SPHERE_RADIUS * sky.scene.MILKY_RADIUS_FACTOR
+    for m in milky {
+        let w = milky_dust_weight(m.gal_l_deg.to_f64(), m.gal_b_deg.to_f64())
+        if w > 0.02 {
+            let pos = sky_pos(m.alt_deg, m.az_deg, r)
+            let h = milky_hash_unit(m.index + 7919u64)
+            let a = w * MILKY_DUST_ALPHA * (0.65 + 0.35 * h)
+            let size = MILKY_DUST_SIZE_PX * (0.8 + 0.4 * h)
+            // Near-black colour: normal blend (`additive = false`) darkens the
+            // destination by the sprite alpha (dust absorption).
+            sky_cloud_push(mut c, pos, 0.0001, 0.0001, 0.0001, a, size)
+        }
+    }
+}
+
+pub fn milky_dust_points(milky: [sky.scene.MilkySpec]) -> SkyCloud {
+    let c = sky_cloud_new()
+    push_milky_dust(mut c, milky)
+    c
 }
 
 pub fn milky_points(milky: [sky.scene.MilkySpec]) -> SkyCloud {

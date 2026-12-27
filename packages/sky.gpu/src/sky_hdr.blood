@@ -500,6 +500,9 @@ pub fn sky_hdr_pump(
     let sky_c = sky_cloud_new()
     push_star_points(mut sky_c, stars)
     push_milky_points(mut sky_c, milky)
+    // Wave 8 Phase 3a.2 Milky Way dust-rift lanes (normal-blend dark points).
+    let dust_c = milky_dust_points(milky)
+    let dust_n = dust_c.count
     let body_b = build_body_points(bodies, planets_on, comets_on)
     let star_n = stars.len()
     let milky_n = milky.len()
@@ -520,7 +523,13 @@ pub fn sky_hdr_pump(
     let moon_info = body_b.moon
     let sun_info = body_b.sun
     let line_col = line_colour_hdr_linear(line_alpha)
-    let line_opts_col: [f32; 3] = [line_col[0].to_f32(), line_col[1].to_f32(), line_col[2].to_f32()]
+    // Wave 8 Phase 3a.2: dusk/night attenuation + twilight fade (1.0 at day).
+    let line_dim = line_hdr_dim(render_sun_alt_deg)
+    let line_opts_col: [f32; 3] = [
+        (line_col[0] * line_dim).to_f32(),
+        (line_col[1] * line_dim).to_f32(),
+        (line_col[2] * line_dim).to_f32()
+    ]
 
     // ---- ground prepare BEFORE opening the HDR frame (uploads + shadow pass)
     if !ground_prepare(
@@ -589,12 +598,18 @@ pub fn sky_hdr_pump(
 
     // ---- uploads
     let mut_sky_cloud: Option<gpu3d.PointCloud> = .None
+    let mut_dust_cloud: Option<gpu3d.PointCloud> = .None
     let mut_sun_cloud: Option<gpu3d.PointCloud> = .None
     let mut_line_mesh: Option<gpu3d.Mesh> = .None
     let up_ok = try {
         if sky_c.count > 0u64 {
             mut_sky_cloud = .Some(ctx.point_cloud(
                 sky_c.positions.view_of(), sky_c.colors.view_of(), sky_c.sizes.view_of(), sky_c.alphas.view_of()
+            )?)
+        }
+        if dust_n > 0u64 {
+            mut_dust_cloud = .Some(ctx.point_cloud(
+                dust_c.positions.view_of(), dust_c.colors.view_of(), dust_c.sizes.view_of(), dust_c.alphas.view_of()
             )?)
         }
         if sun_b.cloud.count > 0u64 {
@@ -628,6 +643,15 @@ pub fn sky_hdr_pump(
         // 2. Additive sky points: stars, Milky Way, planets/comets
         match mut_sky_cloud {
             .Some(c) => hdr.draw_points(c, cam, gpu3d.PointOpts.default())?,
+            .None => ()
+        }
+        // 2b. Milky Way dust-rift lanes (normal-blend dark points over the band)
+        match mut_dust_cloud {
+            .Some(c) => {
+                let po = gpu3d.PointOpts.default()
+                po.additive = false
+                hdr.draw_points(c, cam, po)?
+            }
             .None => ()
         }
         // 3. Constellation line ribbons (unlit emissive, straight alpha)
@@ -716,6 +740,7 @@ pub fn sky_hdr_pump(
 
     // Release per-frame handles.
     release_opt_cloud(mut_sky_cloud, ctx)
+    release_opt_cloud(mut_dust_cloud, ctx)
     release_opt_cloud(mut_sun_cloud, ctx)
     release_opt_mesh(mut_line_mesh, ctx)
     if !frame_ok {

@@ -85,22 +85,34 @@ test "ground lighting: literal web physical rig (1/pi lights, hz hemisphere, lin
     let inv_pi = 1.0 / std.f64.PI
     assert gt_close(sky.gpu.LIGHT_INV_PI, inv_pi, 1.0e-12)
     // Three.js MeshStandardMaterial BRDF divides by pi: every irradiance
-    // uniform is the web colour * intensity / pi.
+    // uniform is the web colour * intensity / pi. Wave 8 Phase 3a.2 documents
+    // a deliberate day-only deviation from the literal web parity rig (which
+    // rendered an overcast day): at full day the Sun is raised by
+    // SUN_CLEAR_GAIN, the hemisphere fill scaled by HEMI_CLEAR_SCALE and the
+    // weak ambient by AMBIENT_CLEAR_SCALE. Dusk/night keep the literal rig.
     let warm = sky.gpu.hex_linear("#fff4e0")
-    let sun_exp = [warm[0] * 2.4 * inv_pi, warm[1] * 2.4 * inv_pi, warm[2] * 2.4 * inv_pi]
+    assert gt_close(sky.gpu.day_balance_weight(0.0), 0.0, 1.0e-12)
+    assert gt_close(sky.gpu.day_balance_weight(0.2), 0.0, 1.0e-12)
+    assert gt_close(sky.gpu.day_balance_weight(0.6), 0.5, 1.0e-12)
+    assert gt_close(sky.gpu.day_balance_weight(1.0), 1.0, 1.0e-12)
+    let sb_day = sky.gpu.SUN_CLEAR_GAIN
+    let hb_day = sky.gpu.HEMI_CLEAR_SCALE
+    let ab_day = sky.gpu.AMBIENT_CLEAR_SCALE
+    assert sb_day > 1.3 && sb_day < 1.5 && hb_day > 0.5 && hb_day < 0.6 && ab_day > 0.45 && ab_day < 0.55
+    let sun_exp = [warm[0] * 2.4 * inv_pi * sb_day, warm[1] * 2.4 * inv_pi * sb_day, warm[2] * 2.4 * inv_pi * sb_day]
     assert gt_close(day.sun_color[0].to_f64(), sun_exp[0], 1.0e-4)
     assert gt_close(day.sun_color[1].to_f64(), sun_exp[1], 1.0e-4)
     assert gt_close(day.sun_color[2].to_f64(), sun_exp[2], 1.0e-4)
-    // ambient = linear(#223044) * (0.10 + 0.38*(1-day_amt)) / pi
+    // ambient = linear(#223044) * (0.10 + 0.38*(1-day_amt)) / pi * day balance
     let amb_c = sky.gpu.hex_linear("#223044")
-    assert gt_close(day.ambient[0].to_f64(), amb_c[0] * 0.10 * inv_pi, 1.0e-6)
-    assert gt_close(day.ambient[1].to_f64(), amb_c[1] * 0.10 * inv_pi, 1.0e-6)
-    assert gt_close(day.ambient[2].to_f64(), amb_c[2] * 0.10 * inv_pi, 1.0e-6)
+    assert gt_close(day.ambient[0].to_f64(), amb_c[0] * 0.10 * inv_pi * ab_day, 1.0e-6)
+    assert gt_close(day.ambient[1].to_f64(), amb_c[1] * 0.10 * inv_pi * ab_day, 1.0e-6)
+    assert gt_close(day.ambient[2].to_f64(), amb_c[2] * 0.10 * inv_pi * ab_day, 1.0e-6)
     // hemisphere colours ARE the web hz values (linear HDR, no sRGB decode):
-    // sky = hz * 2.4*day_amt*dim / pi; ground = hz*(0.55,0.55,0.50)*... / pi.
+    // sky = hz * 2.4*day_amt*dim / pi * day balance; ground = hz*(0.55,0.55,0.50)*...
     let hz = sky.scene.ground_spec(71.49, 0.0).horizon_rgb
     assert gt_close(hz.r, 0.60, 1.0e-9) && gt_close(hz.g, 0.73, 1.0e-9) && gt_close(hz.b, 0.86, 1.0e-9)
-    let hk = 2.4 * inv_pi
+    let hk = 2.4 * inv_pi * hb_day
     assert gt_close(day.hemi_sky[0].to_f64(), hz.r * hk, 1.0e-4)
     assert gt_close(day.hemi_sky[1].to_f64(), hz.g * hk, 1.0e-4)
     assert gt_close(day.hemi_sky[2].to_f64(), hz.b * hk, 1.0e-4)
@@ -153,8 +165,8 @@ test "ground lighting: literal web physical rig (1/pi lights, hz hemisphere, lin
     // multiplied by (1-cov*0.94).
     let cov = sky.gpu.ground_lighting(71.49, 1.0)
     assert gt_close(cov.dim, 0.1, 1.0e-12)
-    assert gt_close(cov.sun_color[0].to_f64(), warm[0] * 2.4 * 0.06 * inv_pi, 1.0e-5)
-    assert gt_close(cov.hemi_sky[0].to_f64(), 0.60 * 0.1 * 2.4 * 0.1 * inv_pi, 1.0e-6)
+    assert gt_close(cov.sun_color[0].to_f64(), warm[0] * 2.4 * 0.06 * inv_pi * sb_day, 1.0e-5)
+    assert gt_close(cov.hemi_sky[0].to_f64(), 0.60 * 0.1 * 2.4 * 0.1 * inv_pi * hb_day, 1.0e-6)
     assert gt_close(cov.ground_tint[0].to_f64(), 0.86 * 0.19, 1.0e-6)
     // Palette accessors are the web hex colours; blocks reverted to #3d444d.
     let fol = sky.gpu.foliage_linear()
@@ -185,38 +197,41 @@ test "expected day ground display: mid olive from the raw-linear texture (indepe
     assert gt_close(mean[0], 0.171726, 2.0e-4)
     assert gt_close(mean[1], 0.177197, 2.0e-4)
     assert gt_close(mean[2], 0.149802, 2.0e-4)
-    // 13:00 default day (Sun alt 71.4889): mean texel lit = (116,123,105)
-    // display, shadowed (no sun term) = (74,85,78); independent Python calc.
+    // 13:00 default day (Sun alt 71.4889): Wave 8 Phase 3a.2 clear-afternoon
+    // rebalance (independent Python calc): mean texel lit = (120,123,101)
+    // display, shadowed (no sun term) = (54,63,58).
     let day = sky.gpu.ground_lighting(71.48889630191226, 0.0)
     let ndl = std.f64.sin(71.48889630191226 * sky.scene.DEG)
     let lit = sky.gpu.lit_display_rgb(day, day.ground_tint, mean, ndl, 1.0, 1.0)
     let shd = sky.gpu.lit_display_rgb(day, day.ground_tint, mean, ndl, 1.0, 0.0)
-    assert lit[0] == 116u8 && lit[1] == 123u8 && lit[2] == 105u8
-    assert shd[0] == 74u8 && shd[1] == 85u8 && shd[2] == 78u8
-    // 09:00 capture (Sun alt 37.3): lit (103,111,96), shadow (74,85,78);
-    // linear luminance ratio 0.562 / display luminance ratio 0.759.
+    assert lit[0] == 120u8 && lit[1] == 123u8 && lit[2] == 101u8
+    assert shd[0] == 54u8 && shd[1] == 63u8 && shd[2] == 58u8
+    let lit13_lum = 0.2126 * lit[0].to_f64() + 0.7152 * lit[1].to_f64() + 0.0722 * lit[2].to_f64()
+    assert lit13_lum >= 105.0 && lit13_lum <= 135.0
+    // 09:00 capture (Sun alt 37.3): lit (102,107,89), shadow (54,63,58).
     let m = sky.gpu.ground_lighting(37.3, 0.0)
     let ndl9 = std.f64.sin(37.3 * sky.scene.DEG)
     let lit9 = sky.gpu.lit_display_rgb(m, m.ground_tint, mean, ndl9, 1.0, 1.0)
     let shd9 = sky.gpu.lit_display_rgb(m, m.ground_tint, mean, ndl9, 1.0, 0.0)
-    assert lit9[0] == 103u8 && lit9[1] == 111u8 && lit9[2] == 96u8
-    assert shd9[0] == 74u8 && shd9[1] == 85u8 && shd9[2] == 78u8
+    assert lit9[0] == 102u8 && lit9[1] == 107u8 && lit9[2] == 89u8
+    assert shd9[0] == 54u8 && shd9[1] == 63u8 && shd9[2] == 58u8
     let lit_lum = 0.2126 * lit9[0].to_f64() + 0.7152 * lit9[1].to_f64() + 0.0722 * lit9[2].to_f64()
     let shd_lum = 0.2126 * shd9[0].to_f64() + 0.7152 * shd9[1].to_f64() + 0.0722 * shd9[2].to_f64()
-    assert shd_lum / lit_lum < 0.8
-    assert shd_lum / lit_lum > 0.7
-    // Road (+Y, albedo white): day 13:00 (99,102,105), 09:00 (88,92,97).
+    assert shd_lum / lit_lum < 0.70
+    assert shd_lum / lit_lum > 0.50
+    // Road (+Y, albedo white): day 13:00 (102,103,102), 09:00 (87,88,89).
     let road = sky.gpu.lit_display_rgb(day, day.road_tint, [1.0, 1.0, 1.0], ndl, 1.0, 1.0)
-    assert road[0] == 99u8 && road[1] == 102u8 && road[2] == 105u8
+    assert road[0] == 102u8 && road[1] == 103u8 && road[2] == 102u8
     let road9 = sky.gpu.lit_display_rgb(m, m.road_tint, [1.0, 1.0, 1.0], ndl9, 1.0, 1.0)
-    assert road9[0] == 88u8 && road9[1] == 92u8 && road9[2] == 97u8
-    // Facade wall fill #585f68 (tint white) vertical south face at 13:00:
-    // lit (68,77,86), shade (52,63,74).
+    assert road9[0] == 87u8 && road9[1] == 88u8 && road9[2] == 89u8
+    // Facade wall fill #585f68 (tint white) vertical south face at 13:00
+    // (ny 0 → w 0.5 hemisphere midpoint): lit (65,71,76), shade (40,47,55)
+    // — clearly separated faces.
     let wall = [sky.gpu.srgb_to_linear(88.0 / 255.0), sky.gpu.srgb_to_linear(95.0 / 255.0), sky.gpu.srgb_to_linear(104.0 / 255.0)]
     let wlit = sky.gpu.lit_display_rgb(day, [1.0, 1.0, 1.0], wall, std.f64.cos(71.48889630191226 * sky.scene.DEG), 0.0, 1.0)
     let wshd = sky.gpu.lit_display_rgb(day, [1.0, 1.0, 1.0], wall, std.f64.cos(71.48889630191226 * sky.scene.DEG), 0.0, 0.0)
-    assert wlit[0] == 68u8 && wlit[1] == 77u8 && wlit[2] == 86u8
-    assert wshd[0] == 52u8 && wshd[1] == 63u8 && wshd[2] == 74u8
+    assert wlit[0] == 65u8 && wlit[1] == 71u8 && wlit[2] == 76u8
+    assert wshd[0] == 38u8 && wshd[1] == 46u8 && wshd[2] == 55u8
     // Dusk / night follow automatically: dusk mean texel (3,4,4) at ndl 0
     // (dark but above black), night (0,0,0) in this LDR sRGB8 pass.
     let dusk = sky.gpu.ground_lighting(-4.0, 0.0)
@@ -841,15 +856,15 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
             "../tests/fixtures/phase10/qa_ground_night_plain.png"
         ]
         let shas: [str; 9] = [
-            "f6e66158f6c1711c2c519548d97108f1dde6f1c0c428dc18ac6f022a6fb3a85a",
-            "66ddf49311314c9de5d46025fe6fda797c0de53029b9b842f9dbf0ff7df42673",
-            "d689dba3a489245adeabf10ef5933195d41ed02e694adc060768c0d44bd677eb",
-            "54bda31ae4d6ffb492fa8d2855d4409b149fb38eb747825655102f4e6c4e27e1",
-            "7b40e3132017619c9ac62c64d73f84fdce77adab4cb64d071b1e1c15ee43a99e",
-            "c769101d9f01af0d40d81dfc5c9573b99a5036899d180dac5ce6f29acc0c95d9",
-            "dbbb6fd0ff6de1d9f46c05db6dd386bcf201f884db95013d28c7d5e3546184c8",
-            "8c7c4e8c0ded9e79a5b3bb62da575017f4bc6a39c8189fe123a4c4ee2c7b40fb",
-            "56da94da969be3ef29dd97dee752ed52d3a606a729efb042e85b4b62da66872e"
+            "affe129fc5e16eb5995eb80f21ffa84f92ea382885e0a97103e2c7830028eb7c",
+            "8055dc5b91650620b8222f3819ccd68a420616059aa119567bc8d88b35d38a45",
+            "543091547329cc9b66d6713eb1b357b44c23243033ccc341633cf2cb9d047dab",
+            "f4bd019572b27e60dc7bff37cb785a985206c76c60671669a6f9b04a6c5b7688",
+            "4a77e19b62441e3af44445c1a78149fd088f8de403975ab3ab8fa09f0c55524f",
+            "c65f121153e94f55555f504504b9f602ccd06650aa6b93a9b887776f4e378242",
+            "fe676370f3038683ecc3ab3af735e12efdef1f1e0cb6c19618caa9a265d962e8",
+            "90861ad0f5826b3759a5f61da648ae0713f5445e0df0c4927e7dc371c52b30f5",
+            "b302961b852f1e8629d64c1c8fc0ec22afe520d166b820deb252d91f1e90d57a"
         ]
         let i = 0u64
         while i < 9u64 {
@@ -909,11 +924,11 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
         let nb = gt_img_px(night, 640u64, 860u64)
         assert db.1 > db.0 && db.0 > db.2
         assert db.0 >= 100u8 && db.0 <= 130u8 && db.1 >= 105u8 && db.1 <= 140u8 && db.2 >= 88u8 && db.2 <= 120u8
-        // Wave 8 Phase 3a.1 ground twilight floor: night ground is no longer
-        // ACES-toe black — a dark green-grey with visible texture (measured
-        // (12,15,8), bottom-strip mean luma 13.6, target band 12..25).
+        // Wave 8 Phase 3a.2 ground floor: night ground is a dark green-grey
+        // (Phase 3a.2 measured (24,28,19), bottom-strip mean luma 27.9;
+        // target band 24..32, was (12,15,8) at 13.6), not ACES-toe black.
         assert nb.1 > nb.0 && nb.0 > nb.2
-        assert nb.0 >= 9u8 && nb.0 <= 22u8 && nb.1 >= 11u8 && nb.1 <= 24u8 && nb.2 >= 5u8 && nb.2 <= 16u8
+        assert nb.0 >= 18u8 && nb.0 <= 34u8 && nb.1 >= 21u8 && nb.1 <= 38u8 && nb.2 >= 12u8 && nb.2 <= 28u8
         assert db.1 > nb.1 + 60u8
         // Lit facade windows: warm cores at night and on the dusk glow; day
         // (emissive strength 0) has only the warm brick/terracotta albedo
@@ -1126,12 +1141,12 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
             "../tests/fixtures/phase13/city_closeup.png"
         ]
         let shas: [str; 4] = [
-            "751ad11e5a975be3d37db681183c0c7a7296d3e0ebac9aa0eab5674333ad67c6",
-            "f92261a186697f54bd38f2bbc7b7bd1724c3b8d84d6055bd941623e493a974de",
-            "2be196f750b7ece2a73a9d34815e254c22d088bbb6427040e5168c87685d4e62",
-            "b9978dacbf3203cf73dff3c38f3856ab179a33a253807cbd7ae2bc9c7d258f04"
+            "b6cdae1a5b3d08e15830a138066964c1c7789905fc8081de2241a4276541d22b",
+            "ebb5fb295ee5f4e3d735d675d892ad65c0c354cde98224a4818d751c0512c4bc",
+            "d7a084f1a961d3aa2c54ac1cd919f4065ed9f6f505aab26fa594f54aa1adf8a4",
+            "8b8f0ae73bdec002ba7b136c212c7a0b12f150ebc2bcccb2451a97b28c96d3b5"
         ]
-        let sizes: [u64; 4] = [828010, 661030, 421033, 1149745]
+        let sizes: [u64; 4] = [805872, 693485, 504382, 1094098]
         let fi = 0u64
         while fi < 4u64 {
             let bytes = std.sys.Fs.read(files[fi].clone())?
@@ -1158,7 +1173,10 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
         // night 9,784, dusk 21,527 → night ≥ 1.7× and dusk ≥ 3× day.
         assert gt_bright_warm_count(dusk) > bwd * 3u64
         assert gt_bright_warm_count(night) > bwd * 17u64 / 10u64
-        assert gt_sat_count(day) == 0u64 && gt_sat_count(dusk) == 0u64 && gt_sat_count(night) == 0u64 && gt_sat_count(close) == 0u64
+        // Phase 3a.2: the upper-window gain bump clips a sparse fraction of
+        // pane centres (61-62 px = 0.005 % < 1.5 %; max R 250); day/closeup 0.
+        assert gt_sat_count(day) == 0u64 && gt_sat_count(close) == 0u64
+        assert gt_sat_count(dusk) < 900u64 && gt_sat_count(night) < 900u64
         // QA script parses and pins the phase13 counters.
         let qtext = std.sys.Fs.read_text("../tests/fixtures/phase13/qa_city.script")?
         let qscript = sky.app.parse_script(qtext)

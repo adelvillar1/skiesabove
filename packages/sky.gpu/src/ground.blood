@@ -71,6 +71,47 @@ pub const ROAD_K_FLOOR: f64 = 0.12
 pub const HEMI_GROUND_RGB: [f64; 3] = [0.55, 0.55, 0.50]
 /// Web OSM aerial-fade haze target: `uHaze = (hzR, hzG, hzB) * 0.95` linear.
 pub const HAZE_GAIN: f64 = 0.95
+/// Wave 8 Phase 3a.2 clear-afternoon light rebalance (documented deviation
+/// from the literal web-parity rig, which rendered an overcast day: the sun
+/// was only a small share of the ground irradiance while ambient+hemisphere
+/// dominated). Gated by `day_w = clamp((day_amt - 0.2)/0.8, 0, 1)` so dusk
+/// (day_amt 0.2) and night (0) keep the literal web rig byte-for-byte; all
+/// day phases (day_amt 1) raise the sun term by `SUN_CLEAR_GAIN` and scale
+/// the hemisphere/ambient fill by `HEMI_CLEAR_SCALE`/`AMBIENT_CLEAR_SCALE`.
+/// Total day brightness stays close (ACES-compressed midtones) while the
+/// sun:fill ratio rises (ground sunlit:shadow linear ~2.5–3×, facade sun vs
+/// shade face contrast ~1.8×, warm sun tint preserved). Probed in
+/// `tests/phase3a2_tests.blood` + phase13 NOTES.
+pub const SUN_CLEAR_GAIN: f64 = 1.40
+pub const HEMI_CLEAR_SCALE: f64 = 0.55
+pub const AMBIENT_CLEAR_SCALE: f64 = 0.50
+/// `day_amt` below which the literal web rig is untouched (dusk day_amt 0.2).
+pub const DAY_BALANCE_START_AMT: f64 = 0.2
+/// Aerial perspective for the GPU ridges/horizon (Phase 3a.2): the literal web
+/// ridge palette (hz × 0.14..0.76) read as a dark navy stripe against the ACES
+/// horizon. Targets are ACES-input linear colours
+/// blended toward the rendered sky horizon (dome horizon formula + mean dusk
+/// glow), encoded to the gradient texture's display bytes via
+/// `linear_to_srgb` so the HDR pass reproduces them after sRGB decode → ACES.
+/// Far ring top = 0.86× sky (desaturated 30 %, slightly darker blue-grey),
+/// base blends 70 % toward the haze colour (no hard stripe); near ring a bit
+/// darker (0.64×, desat 32 %); DEM horizon curtain 0.74..0.90×; night lifts
+/// the targets ×1.14 so the night horizon is slightly lighter/soft, not black.
+pub const AERIAL_FAR_TOP_GAIN: f64 = 0.86
+pub const AERIAL_FAR_DESAT: f64 = 0.30
+pub const AERIAL_FAR_BASE_FOG_MIX: f64 = 0.70
+pub const AERIAL_NEAR_TOP_GAIN: f64 = 0.64
+pub const AERIAL_NEAR_DESAT: f64 = 0.32
+pub const AERIAL_NEAR_BASE_FOG_MIX: f64 = 0.62
+pub const AERIAL_HORIZON_LOW_GAIN: f64 = 0.74
+pub const AERIAL_HORIZON_HIGH_GAIN: f64 = 0.90
+pub const AERIAL_HORIZON_DESAT: f64 = 0.25
+/// Mean dusk-glow facing factor included in the ring-average horizon colour
+/// (the dome glow is azimuth-dependent; a ridge ring spans 360°).
+pub const AERIAL_DUSK_AVG_FACING: f64 = 0.22
+pub const AERIAL_NIGHT_LIFT: f64 = 1.14
+/// Haze colour multiplier for the ridge base blend (sky horizon × 0.95).
+pub const AERIAL_FOG_GAIN: f64 = 0.95
 /// Shadows are enabled only while the rendered Sun is above this altitude
 /// (degrees) with DAYLIGHT on; at/below it the sun contribution is grazing or
 /// zero and the ground pass renders exactly as before (dusk/night unchanged).
@@ -347,6 +388,92 @@ pub struct GroundLight {
     pub emissive_strength: f32
     pub lit: f64
     pub ground_rgb: sky.scene.GroundSpec
+    /// Aerial-perspective ridge/horizon gradient colours (display-encoded
+    /// gradient texture bytes; Wave 8 Phase 3a.2).
+    pub ridge_far_low: sky.scene.Rgb
+    pub ridge_far_high: sky.scene.Rgb
+    pub ridge_near_low: sky.scene.Rgb
+    pub ridge_near_high: sky.scene.Rgb
+    pub horizon_low: sky.scene.Rgb
+    pub horizon_high: sky.scene.Rgb
+}
+
+/// Day-balance weight: 0 at/below `DAY_BALANCE_START_AMT` (dusk 0.2, night
+/// 0), 1 at full day (`day_amt` 1).
+pub fn day_balance_weight(day_amt: f64) -> f64 {
+    clamp((day_amt - DAY_BALANCE_START_AMT) / (1.0 - DAY_BALANCE_START_AMT), 0.0, 1.0)
+}
+
+/// Rendered sky horizon colour in ACES-input linear RGB (the dome's horizon
+/// formula at h = 0: `mix(night_hor, day_hor, day)` with
+/// `day = smoothstep(-0.10, 0.20, sun_alt)`, plus the azimuth-averaged dusk
+/// glow `(0.62, 0.26, 0.07) * dusk * 1.9 * AERIAL_DUSK_AVG_FACING`, times the
+/// dome dim `1 - cov*0.95`). Mirrors `sky_gpu.DOME_MSL`, pure.
+pub fn sky_horizon_linear(render_sun_alt_deg: f64, coverage: f64) -> [f64; 3] {
+    let alt = render_sun_alt_deg * sky.scene.DEG
+    let day = std.f64.smoothstep(-0.10, 0.20, alt)
+    let cov = clamp(coverage, 0.0, 1.0)
+    let dim = 1.0 - cov * 0.95
+    let nh = sky.scene.night_hor()
+    let dh = sky.scene.day_hor()
+    let br = nh.r + (dh.r - nh.r) * day
+    let bg = nh.g + (dh.g - nh.g) * day
+    let bb = nh.b + (dh.b - nh.b) * day
+    let dusk = std.f64.exp(-std.f64.pow((alt + 0.04) / 0.13, 2.0))
+    let gk = dusk * 1.9 * AERIAL_DUSK_AVG_FACING
+    [(br + 0.62 * gk) * dim, (bg + 0.26 * gk) * dim, (bb + 0.07 * gk) * dim]
+}
+
+priv fn desat_linear(c: [f64; 3], k: f64) -> [f64; 3] {
+    let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    [c[0] + (l - c[0]) * k, c[1] + (l - c[1]) * k, c[2] + (l - c[2]) * k]
+}
+
+priv fn scale_linear(c: [f64; 3], k: f64) -> [f64; 3] {
+    [c[0] * k, c[1] * k, c[2] * k]
+}
+
+priv fn mix_linear(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
+    [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
+}
+
+/// Encodes one linear target to the gradient texture's display sRGB byte
+/// value (`Rgb` 0..1) so the sRGB sampler + ACES pipeline reproduces the
+/// target ACES-input radiance.
+pub fn gradient_display(c: [f64; 3]) -> sky.scene.Rgb {
+    sky.scene.Rgb.new(
+        linear_to_srgb(clamp(c[0], 0.0, 1.0)),
+        linear_to_srgb(clamp(c[1], 0.0, 1.0)),
+        linear_to_srgb(clamp(c[2], 0.0, 1.0))
+    )
+}
+
+/// Aerial-perspective ridge/horizon gradient palette (Wave 8 Phase 3a.2):
+/// returns `(far_low, far_high, near_low, near_high, horizon_low,
+/// horizon_high)` as display-encoded `Rgb` for `gradient_texture`. Distant
+/// rings blend toward the rendered sky horizon; the base of each ring mixes
+/// toward the haze colour (no hard dark stripe); the night targets lift
+/// slightly so the night horizon reads soft instead of black.
+pub fn aerial_gradients(
+    render_sun_alt_deg: f64,
+    coverage: f64,
+    day_amt: f64
+) -> (sky.scene.Rgb, sky.scene.Rgb, sky.scene.Rgb, sky.scene.Rgb, sky.scene.Rgb, sky.scene.Rgb) {
+    let sky = sky_horizon_linear(render_sun_alt_deg, coverage)
+    let lift_w = clamp((DAY_BALANCE_START_AMT - day_amt) / DAY_BALANCE_START_AMT, 0.0, 1.0)
+    let lift = 1.0 + (AERIAL_NIGHT_LIFT - 1.0) * lift_w
+    let haze = scale_linear(sky, AERIAL_FOG_GAIN * lift)
+    let far_top = scale_linear(desat_linear(sky, AERIAL_FAR_DESAT), AERIAL_FAR_TOP_GAIN * lift)
+    let far_base = mix_linear(far_top, haze, AERIAL_FAR_BASE_FOG_MIX)
+    let near_top = scale_linear(desat_linear(sky, AERIAL_NEAR_DESAT), AERIAL_NEAR_TOP_GAIN * lift)
+    let near_base = mix_linear(near_top, haze, AERIAL_NEAR_BASE_FOG_MIX)
+    let hor_low = scale_linear(desat_linear(sky, AERIAL_HORIZON_DESAT), AERIAL_HORIZON_LOW_GAIN * lift)
+    let hor_high = scale_linear(desat_linear(sky, AERIAL_HORIZON_DESAT), AERIAL_HORIZON_HIGH_GAIN * lift)
+    (
+        gradient_display(far_base), gradient_display(far_top),
+        gradient_display(near_base), gradient_display(near_top),
+        gradient_display(hor_low), gradient_display(hor_high)
+    )
 }
 
 pub fn ground_lighting(render_sun_alt_deg: f64, coverage: f64) -> GroundLight {
@@ -356,10 +483,16 @@ pub fn ground_lighting(render_sun_alt_deg: f64, coverage: f64) -> GroundLight {
     let hz = [spec.horizon_rgb.r, spec.horizon_rgb.g, spec.horizon_rgb.b]
     let sun_on = clamp(spec.day_amt * 1.6, 0.0, 1.0) * (1.0 - cov * 0.94)
     let warm = hex_linear("#fff4e0")
-    let sun_k = SUN_INTENSITY * sun_on * LIGHT_INV_PI
+    // Wave 8 Phase 3a.2: clear-afternoon day rebalance (gated to day_amt > 0.2
+    // so dusk/night keep the literal web physical rig).
+    let dw = day_balance_weight(spec.day_amt)
+    let sun_bal = 1.0 + (SUN_CLEAR_GAIN - 1.0) * dw
+    let hemi_bal = 1.0 + (HEMI_CLEAR_SCALE - 1.0) * dw
+    let amb_bal = 1.0 + (AMBIENT_CLEAR_SCALE - 1.0) * dw
+    let sun_k = SUN_INTENSITY * sun_on * LIGHT_INV_PI * sun_bal
     let amb_c = hex_linear("#223044")
-    let amb_k = (0.10 + 0.38 * (1.0 - spec.day_amt)) * LIGHT_INV_PI
-    let hemi_k = HEMI_INTENSITY * spec.day_amt * spec.dim * LIGHT_INV_PI
+    let amb_k = (0.10 + 0.38 * (1.0 - spec.day_amt)) * LIGHT_INV_PI * amb_bal
+    let hemi_k = HEMI_INTENSITY * spec.day_amt * spec.dim * LIGHT_INV_PI * hemi_bal
     let gk = GROUND_GK_FLOOR + GROUND_GK_DAY_GAIN * spec.day_amt * spec.dim
     let rk = ROAD_K_FLOOR + (1.0 - ROAD_K_FLOOR) * spec.day_amt * spec.dim
     let lit = clamp((1.0 - spec.day_amt) * 1.5, 0.0, 1.0)
@@ -374,6 +507,7 @@ pub fn ground_lighting(render_sun_alt_deg: f64, coverage: f64) -> GroundLight {
         ROAD_TINT_RGB[2] * rk
     ]
     let fl = ground_floor(spec.day_amt)
+    let (rfl, rfh, rnl, rnh, hlo, hhi) = aerial_gradients(render_sun_alt_deg, coverage, spec.day_amt)
     GroundLight {
         day_amt: spec.day_amt,
         dim: spec.dim,
@@ -392,7 +526,13 @@ pub fn ground_lighting(render_sun_alt_deg: f64, coverage: f64) -> GroundLight {
         road_tint: [rt[0].to_f32(), rt[1].to_f32(), rt[2].to_f32()],
         emissive_strength: (lit * 0.55).to_f32(),
         lit: lit,
-        ground_rgb: spec
+        ground_rgb: spec,
+        ridge_far_low: rfl,
+        ridge_far_high: rfh,
+        ridge_near_low: rnl,
+        ridge_near_high: rnh,
+        horizon_low: hlo,
+        horizon_high: hhi
     }
 }
 
@@ -756,12 +896,20 @@ pub struct OsmBuildingRec {
 pub const GROUND_FLOOR_RGB: [f64; 3] = [0.90, 0.95, 0.87]
 /// `day_amt` span over which the floor fades out (full below 0.2, zero at 1).
 pub const GROUND_FLOOR_FADE_DAY_AMT: f64 = 0.8
+/// Wave 8 Phase 3a.2 night-only extra floor multiplier: the Phase 3a.1 floor
+/// left the night ground at luma ~14 (still read as near-black). Adding
+/// `GROUND_FLOOR_NIGHT_BOOST × night_w` (night_w = 1 at day_amt 0, 0 at dusk
+/// 0.2) lifts the night ground to ~24–32 luma with the ground texture
+/// mottling preserved while keeping dusk (~40–48 luma) unchanged.
+pub const GROUND_FLOOR_NIGHT_BOOST: f64 = 0.80
 
 /// Ambient irradiance floor added to the ground disc and road ribbons at a
-/// given `day_amt` (0 at day, `GROUND_FLOOR_RGB` at dusk and night).
+/// given `day_amt` (0 at day, `GROUND_FLOOR_RGB` at dusk, boosted at night).
 pub fn ground_floor(day_amt: f64) -> [f64; 3] {
     let w = clamp((1.0 - day_amt) / GROUND_FLOOR_FADE_DAY_AMT, 0.0, 1.0)
-    [GROUND_FLOOR_RGB[0] * w, GROUND_FLOOR_RGB[1] * w, GROUND_FLOOR_RGB[2] * w]
+    let night_w = clamp((DAY_BALANCE_START_AMT - day_amt) / DAY_BALANCE_START_AMT, 0.0, 1.0)
+    let s = w * (1.0 + GROUND_FLOOR_NIGHT_BOOST * night_w)
+    [GROUND_FLOOR_RGB[0] * s, GROUND_FLOOR_RGB[1] * s, GROUND_FLOOR_RGB[2] * s]
 }
 
 /// Deterministic per-building seed from the OSM way id (stable hash pair).
@@ -943,13 +1091,70 @@ pub struct OsmStyleInfo {
     pub extra_tris: u64
 }
 
+/// One ground storefront light-spill pool footprint (Wave 8 Phase 3a.2): a
+/// ground quad in front of a building's south (+Z) shopfront face, `x` centre,
+/// `z_front` at the facade base, half width `half_w` and depth `depth` toward
+/// the observer/south.
+@derive(Copy)
+pub struct OsmSpill {
+    pub x: f64,
+    pub z_front: f64,
+    pub half_w: f64,
+    pub depth: f64
+}
+
+/// Storefront light-spill pool constants: depth 4.2 m from the facade (3–5 m
+/// target), width margin 1.0 m each side, warm linear colour matching the
+/// storefront lights (`0xffb877` → linear (1.0, 0.479, 0.184)) and peak
+/// linear strength (QuadOpts alpha × Screen blend, tuned for +8–25 luma over
+/// the ground near shopfront bases at dusk/night without clipping).
+pub const SPILL_DEPTH_M: f64 = 4.2
+pub const SPILL_HALF_W_MARGIN_M: f64 = 1.0
+pub const SPILL_COLOR_RGB: [f64; 3] = [1.0, 0.50, 0.20]
+pub const SPILL_STRENGTH: f32 = 0.085
+/// Spill soft-falloff texture size (px, RGBA8 uploaded raw-linear).
+pub const SPILL_TEX_SIZE: u64 = 64
+
+/// Soft warm-gradient spill texture (RGBA8, uploaded `srgb = false` so RGB is
+/// used directly as linear HDR colour): RGB = SPILL_COLOR_RGB, alpha = an
+/// elliptical falloff bright at the facade edge (v = 0 near the shopfront) and
+/// fading toward the outer edge (v = 1) and laterally (|u−0.5| → 1).
+pub fn spill_texture() -> TexRgba {
+    let n = SPILL_TEX_SIZE
+    let rgba = Vec.with_capacity<u8>(n * n * 4u64)
+    let r = byte_from_unit(SPILL_COLOR_RGB[0])
+    let g = byte_from_unit(SPILL_COLOR_RGB[1])
+    let b = byte_from_unit(SPILL_COLOR_RGB[2])
+    let y = 0u64
+    while y < n {
+        let v = (y.to_f64() + 0.5) / n.to_f64()
+        let x = 0u64
+        while x < n {
+            let u = (x.to_f64() + 0.5) / n.to_f64()
+            let dx = (u - 0.5) * 2.0
+            let au = std.f64.exp(-std.f64.pow(dx / 0.58, 2.0))
+            let av = std.f64.exp(-std.f64.pow(v / 0.85, 2.0))
+            let mut_a = au * av
+            if std.f64.abs(dx) > 0.96 || v > 0.97 { mut_a = 0.0 }
+            rgba.push(r)
+            rgba.push(g)
+            rgba.push(b)
+            rgba.push(byte_from_unit(clamp(mut_a, 0.0, 1.0)))
+            x += 1u64
+        }
+        y += 1u64
+    }
+    TexRgba { w: n, h: n, rgba: rgba }
+}
+
 /// Ground-pass OSM geometry: batched facade building groups (one added
 /// building = fitted walls + storefront band + roof/pitched roof + gable ends
-/// + style extras) plus one road ribbon mesh.
+/// + style extras) plus one road ribbon mesh and the storefront spill pools.
 pub struct OsmGround {
     pub groups: Vec<OsmFacadeGroup>
     pub styles: Vec<OsmStyleInfo>
     pub roads: MeshBuf
+    pub spills: Vec<OsmSpill>
     pub building_count: u64
     pub wall_tris: u64
     pub roof_tris: u64
@@ -1039,12 +1244,19 @@ pub fn build_osm_ground(g: osmgeo.Geometry, kinds: [OsmBuildingHint]) -> OsmGrou
         si += 1u64
     }
     let cm = facade.city_mesh_new()
+    let spills = Vec.with_capacity<OsmSpill>(recs.len())
     let ri = 0u64
     while ri < recs.len() {
         let r = recs[ri]
         let s = rec_styles[ri]
         let spec = facade.building_spec(r.x, r.z, r.w, r.d, r.h, s, variants[s], r.seed)
         let st = facade.add_building(mut cm, spec)
+        spills.push(OsmSpill {
+            x: r.x,
+            z_front: r.z + r.d * 0.5,
+            half_w: r.w * 0.5 + SPILL_HALF_W_MARGIN_M,
+            depth: SPILL_DEPTH_M
+        })
         style_wall[s] = style_wall[s] + st.wall_tris
         style_roof[s] = style_roof[s] + st.roof_tris
         style_pitched[s] = style_pitched[s] + st.pitched_tris
@@ -1153,6 +1365,7 @@ pub fn build_osm_ground(g: osmgeo.Geometry, kinds: [OsmBuildingHint]) -> OsmGrou
         groups: groups,
         styles: styles,
         roads: roads,
+        spills: spills,
         building_count: recs.len(),
         wall_tris: total_wall,
         roof_tris: total_roof,
