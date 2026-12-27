@@ -22,6 +22,7 @@ pub enum OsmLoad {
     Ready {
         geometry: osmgeo.Geometry,
         kinds: Vec<sky.gpu.OsmBuildingHint>,
+        road_paths: Vec<sky.gpu.OsmRoadPath>,
         buildings: u64,
         roads: u64,
         from_cache: bool
@@ -318,15 +319,20 @@ pub fn load_osm_data(mut app: AppState, cfg: DataConfig) -> () needs { std.sys.F
     let outcome = sky.data.load_osm(center, cache_root, opts, cfg.allow_network, { req => net.get(req) })
     app.osm_rev += 1u64
     match outcome {
-        .Ready { geometry, buildings, roads, from_cache, kinds } => {
+        .Ready { geometry, buildings, roads, from_cache, kinds, road_paths } => {
             app.status_osm = osm_ready_status(buildings, roads, opts.radius_m)
             let hints = Vec.with_capacity<sky.gpu.OsmBuildingHint>(kinds.len())
             for k in move kinds {
                 hints.push(sky.gpu.OsmBuildingHint { id: k.id, kind: k.kind })
             }
+            let rpaths = Vec.with_capacity<sky.gpu.OsmRoadPath>(road_paths.len())
+            for rp in move road_paths {
+                rpaths.push(sky.gpu.OsmRoadPath { class: rp.class, points_xz: rp.points_xz })
+            }
             app.osm = OsmLoad.Ready {
                 geometry: geometry,
                 kinds: hints,
+                road_paths: rpaths,
                 buildings: buildings,
                 roads: roads,
                 from_cache: from_cache
@@ -1508,6 +1514,14 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
         } else {
             Vec.new<sky.gpu.OsmBuildingHint>()
         }
+        let osm_roads: Vec<sky.gpu.OsmRoadPath> = if need_osm {
+            match app.osm {
+                .Ready { road_paths, .. } => road_paths.clone(),
+                _ => Vec.new<sky.gpu.OsmRoadPath>()
+            }
+        } else {
+            Vec.new<sky.gpu.OsmRoadPath>()
+        }
         let horizon_opt: Option<dem.Mesh> = if need_horizon {
             match app.horizon {
                 .Ready { mesh, .. } => .Some(mesh.clone()),
@@ -1530,6 +1544,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
             app.osm_rev,
             osm_opt,
             osm_kinds.view_of(),
+            osm_roads.view_of(),
             horizon_on,
             app.horizon_rev,
             horizon_opt,
@@ -1603,6 +1618,14 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
     } else {
         Vec.new<sky.gpu.OsmBuildingHint>()
     }
+    let osm_roads: Vec<sky.gpu.OsmRoadPath> = if need_osm {
+        match app.osm {
+            .Ready { road_paths, .. } => road_paths.clone(),
+            _ => Vec.new<sky.gpu.OsmRoadPath>()
+        }
+    } else {
+        Vec.new<sky.gpu.OsmRoadPath>()
+    }
     let horizon_opt: Option<dem.Mesh> = if need_horizon {
         match app.horizon {
             .Ready { mesh, .. } => .Some(mesh.clone()),
@@ -1646,6 +1669,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
         app.osm_rev,
         osm_opt,
         osm_kinds.view_of(),
+        osm_roads.view_of(),
         horizon_on,
         app.horizon_rev,
         horizon_opt,

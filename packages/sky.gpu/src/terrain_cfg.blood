@@ -1,0 +1,175 @@
+/// App terrain configuration (Wave 9 Phase 2b): the deterministic HeightParams
+/// + MaterialParams the app consumes from `plasma/terrain` v0.1.0, the radial
+/// settlement pad around the observer (gentle relief for OSM buildings/roads/
+/// trees; hills/valleys/mountains beyond ~400–500 m out to the 2.5 km far
+/// ring) and the world-height helpers used by the ground pass, road draping,
+/// building seating and flora placement. Pure: no services, no GPU.
+namespace sky.gpu
+
+/// Heightfield half extent: ±2500 m (terrain v0.1.0 default ring ladder ends at
+/// the 900–2500 m far ring). 1024² grid → 4.8876 m cell.
+pub const TERRAIN_HALF_EXTENT_M: f64 = 2500.0
+pub const TERRAIN_GRID_N: u64 = 1024u64
+/// Settlement pad: raw heightfield displacement is scaled by
+/// `TERRAIN_PAD_FLOOR` inside `r <= TERRAIN_PAD_R0_M` and ramps smoothly to
+/// full relief at `TERRAIN_PAD_R1_M` (smoothstep). Chosen so OSM/stand-in
+/// buildings inside the 350 m data radius sit within a few metres of the
+/// origin plane while 500 m+ hills keep real relief.
+pub const TERRAIN_PAD_FLOOR: f64 = 0.05
+pub const TERRAIN_PAD_R0_M: f64 = 320.0
+pub const TERRAIN_PAD_R1_M: f64 = 620.0
+/// Scalar roughness handed to gpu3d v0.12 (`MeshOpts.roughness`): v0.12 has
+/// scalar roughness only (no roughness texture), so one value per material is
+/// used; terrain chunk bakes measure 0.85–0.89 mean roughness.
+pub const TERRAIN_ROUGHNESS: f32 = 0.88
+pub const TERRAIN_NORMAL_STRENGTH: f32 = 1.0
+pub const TERRAIN_SPECULAR: f32 = 0.04
+pub const TERRAIN_ENV_REFLECT: f32 = 0.03
+/// Draped road ribbon options (terrain.drape_road): 1.2 m gravel shoulders,
+/// 2 m sampling, 3 cm crown, 0.20 m lift (clears the coarse terrain mesh at
+/// grazing and avoids the z-fight/black wedge seen at flush 0.05 m), outer
+/// shoulder sunk 0.10 m, 8 m UV tile (one texture repeat per 8 m of road).
+pub const TERRAIN_ROAD_SHOULDER_M: f64 = 1.2
+pub const TERRAIN_ROAD_STEP_M: f64 = 2.0
+pub const TERRAIN_ROAD_CROWN_M: f64 = 0.03
+pub const TERRAIN_ROAD_LIFT_M: f64 = 0.20
+pub const TERRAIN_ROAD_SHOULDER_DROP_M: f64 = 0.10
+pub const TERRAIN_ROAD_UV_TILE_M: f64 = 8.0
+/// Road material v2 scalars (asphalt).
+pub const ROAD_V2_ROUGHNESS: f32 = 0.92
+pub const ROAD_V2_SPECULAR: f32 = 0.06
+pub const ROAD_V2_ENV_REFLECT: f32 = 0.02
+/// Terrain haze: far ring (900–2500 m) fades to the dome horizon colour
+/// (post-light smoothstep fog) so 2.5 km terrain blends into the sky horizon.
+pub const TERRAIN_FOG_NEAR_M: f32 = 520.0
+pub const TERRAIN_FOG_FAR_M: f32 = 2400.0
+
+/// App height parameters (chosen for the Chicago-style settlement scene):
+/// gentle padded foreground, pronounced ridged hills/valleys out to 2.5 km.
+pub fn terrain_height_params() -> terrain.HeightParams {
+    terrain.HeightParams {
+        seed: 23u64,
+        base_freq: 0.00115,
+        octaves: 5u64,
+        amplitude_m: 140.0,
+        ridge_mix: 0.58,
+        terrace_steps: 12u64,
+        terrace_mix: 0.18,
+        erosion_passes: 3u64,
+        talus_slope: 0.56,
+        warp_m: 160.0,
+        detail_m: 8.0
+    }
+}
+
+/// App material parameters: muted grass/dry/soil/rock/gravel/snow splat bake
+/// with the snow line lowered to 96 m so the 500 m+ ridges show rock and high
+/// peaks carry snow along the horizon; terrain library defaults otherwise.
+pub fn terrain_material_params() -> terrain.MaterialParams {
+    terrain.MaterialParams {
+        seed: 11u64,
+        snow_enabled: true,
+        snow_alt_m: 96.0,
+        snow_soft_m: 6.0,
+        rock_slope: 0.17,
+        rock_soft: 0.022,
+        dry_bias: 0.0,
+        path_amount: 0.45,
+        normal_strength: 1.0,
+        wet_bias: 0.0,
+        detail_m: 1.0
+    }
+}
+
+/// Road ribbon options from the constants above.
+pub fn terrain_road_opts() -> terrain.RoadOpts {
+    terrain.RoadOpts {
+        shoulder_m: TERRAIN_ROAD_SHOULDER_M,
+        step_m: TERRAIN_ROAD_STEP_M,
+        crown_m: TERRAIN_ROAD_CROWN_M,
+        lift_m: TERRAIN_ROAD_LIFT_M,
+        shoulder_drop_m: TERRAIN_ROAD_SHOULDER_DROP_M,
+        uv_tile_m: TERRAIN_ROAD_UV_TILE_M,
+        smooth: true
+    }
+}
+
+/// Builds the app terrain heightfield: `terrain.heightfield_new(HeightParams,
+/// 0, 0, ±2500 m, 1024²)` (fBm/ridged/terrace + 3 thermal erosion passes),
+/// then applies the radial settlement pad and shifts the origin to y = 0
+/// (`height_at(0, 0) = 0`, so world y = `GROUND_Y + height_at`). Deterministic:
+/// same bytes every run. Grid: 1024² f32 (4 MiB), ~85–110 ms release.
+pub fn app_terrain_heightfield() -> terrain.Heightfield {
+    let params = terrain_height_params()
+    let n = TERRAIN_GRID_N
+    let half = TERRAIN_HALF_EXTENT_M
+    let raw = terrain.heightfield_new(params, 0.0, 0.0, half, n)
+    let h00 = terrain.height_at(raw, 0.0, 0.0)
+    let shifted = h00 * TERRAIN_PAD_FLOOR
+    let heights = Vec.with_capacity<f32>(n * n)
+    let iz = 0u64
+    while iz < n {
+        let z = -half + (iz.to_f64() / (n - 1u64).to_f64()) * 2.0 * half
+        let ix = 0u64
+        while ix < n {
+            let x = -half + (ix.to_f64() / (n - 1u64).to_f64()) * 2.0 * half
+            let r = std.f64.hypot(x, z)
+            let t = std.f64.smoothstep(TERRAIN_PAD_R0_M, TERRAIN_PAD_R1_M, r)
+            let s = TERRAIN_PAD_FLOOR + (1.0 - TERRAIN_PAD_FLOOR) * t
+            let h = raw.heights[iz * n + ix].to_f64() * s - shifted
+            heights.push(h.to_f32())
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    let out: Option<terrain.Heightfield> = terrain.heightfield_from_dem(heights, 0.0, 0.0, half, n)
+    match out {
+        .Some(hf) => hf,
+        .None => raw
+    }
+}
+
+/// Deep copy of a heightfield (4 MiB heights + params); lets the ground pass
+/// rebuild GPU chunk handles after a context/mode switch without recomputing
+/// the ~456 ms bake/2–3 s dev-test procedural heightfield.
+pub fn clone_heightfield(hf: terrain.Heightfield) -> terrain.Heightfield {
+    terrain.Heightfield {
+        params: hf.params,
+        origin_x: hf.origin_x,
+        origin_z: hf.origin_z,
+        half_extent_m: hf.half_extent_m,
+        grid_n: hf.grid_n,
+        cell_m: hf.cell_m,
+        heights: hf.heights.clone(),
+        min_h: hf.min_h,
+        max_h: hf.max_h
+    }
+}
+
+/// World-space y of the terrain surface at `(x, z)` (eye at y = 0, ground
+/// plane `GROUND_Y = -1.6` at the origin): `GROUND_Y + height_at(hf, x, z)`.
+pub fn terrain_world_y(hf: terrain.Heightfield, x: f64, z: f64) -> f64 {
+    GROUND_Y + terrain.height_at(hf, x, z)
+}
+
+/// Building seat height (terrain-local metres relative to the origin plane):
+/// minimum of `height_at` over the footprint's 4 corners + centre, so a
+/// building base never floats on a downhill edge (gentle pad relief keeps the
+/// uphill burial within a few cm–m; the facade plinth covers it). Returns 0
+/// when no heightfield is supplied.
+pub fn terrain_base_y(hf: terrain.Heightfield, x: f64, z: f64, w: f64, d: f64) -> f64 {
+    let hw = w * 0.5
+    let hd = d * 0.5
+    let h0 = terrain.height_at(hf, x - hw, z - hd)
+    let h1 = terrain.height_at(hf, x + hw, z - hd)
+    let h2 = terrain.height_at(hf, x - hw, z + hd)
+    let h3 = terrain.height_at(hf, x + hw, z + hd)
+    let hc = terrain.height_at(hf, x, z)
+    std.f64.min(std.f64.min(std.f64.min(h0, h1), std.f64.min(h2, h3)), hc)
+}
+
+/// File name for ring `ring_id` chunk texture `kind` ("albedo" or "normal")
+/// in `data/assets/terrain_tiles/`.
+pub fn terrain_tile_name(ring_id: u64, kind: str) -> str {
+    "ring${ring_id}_${kind}.png"
+}

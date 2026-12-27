@@ -1185,3 +1185,19 @@ Evidence/provenance: `tests/fixtures/phase4/NOTES.md`,
   balance implements the realism bar), bench before/after and capture tables:
   `packages/sky.gpu/README.md` §Wave 8 Phase 3a.2 and
   `tests/fixtures/phase13/NOTES.md`, `phase11/NOTES.md`, `phase10/NOTES.md`.
+
+## Wave 9 Phase 2b — terrain, draped roads, material v2
+
+`prepare_app` now also sets `app.ground_gpu.terrain_tiles_dir` to
+`<assets>/terrain_tiles` (or `SKY_TERRAIN_TILES`; `off` = runtime bake) and
+reads `SKY_ENV`/`SKY_A2C`/`SKY_TRANSLUCENCY` probe switches. `OsmLoad.Ready`
+carries `road_paths: Vec<sky.gpu.OsmRoadPath>` (from `sky.data.load_osm`
+outcome) passed to `ground_pump`/`sky_hdr_pump` → `ground_prepare` →
+`ground_osm`/draped road mesh. QA verbs added: `ground_terrain_tris`,
+`ground_terrain_chunks`, `ground_terrain_png`, `ground_terrain_bytes`.
+`qa_city.script` 36/36, `qa_ground.script` 41/41, `qa_hdr.script` 20/20,
+new `tests/fixtures/phase15/qa_terrain.script` 30/30. Every ground-showing
+capture was regenerated; hashes/sizes live in each phase `NOTES.md` (and
+`tests/fixtures/phase15/NOTES.md` for the four new terrain captures + QA).
+HDR bench day 4.1 ms wall / 1.4 GPU, dusk 13.8 / 5.6, night 11.5 / 4.2;
+first frame 367/338/347 ms incl. ~250–325 ms terrain build.

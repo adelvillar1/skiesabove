@@ -47,6 +47,18 @@ pub struct FacadeGroupGpu {
     pub mesh: gpu3d.Mesh
 }
 
+/// One uploaded terrain chunk (Wave 9 Phase 2b): ring id, world-space mesh
+/// (terrain lib polar ring shifted to GROUND_Y), mipmapped sRGB albedo and
+/// linear normal map (roughness packed in alpha; gpu3d v0.12 uses scalar
+/// roughness). Rings 0–3 cast shadows; all receive; AO pre-pass included.
+pub struct TerrainChunkGpu {
+    pub ring_id: u64,
+    pub tris: u64,
+    pub mesh: gpu3d.Mesh,
+    pub albedo: gpu3d.Texture,
+    pub normal: gpu3d.Texture,
+}
+
 /// One uploaded flora draw group (Wave 8 Phase 3b): kind 0 = textured bark
 /// mesh (`a` = bark kind), kind 1 = alpha-test leaf cards (`a` = leaf atlas,
 /// `slot` = shade band 0..3), kind 2 = far silhouette tint mesh (`slot` =
@@ -74,6 +86,14 @@ pub const FLORA_FLOOR_SCALE: f32 = 0.06
 pub const FLORA_CARD_HEMI_LIFT: f32 = 1.35
 pub const FLORA_FOG_NEAR_M: f32 = 150.0
 pub const FLORA_FOG_FAR_M: f32 = 520.0
+/// Wave 9 Phase 2b leaf-card material v2 translucency (wrap + back-lit
+/// transmission; tuned 0.40 so backlit foliage glows without white clipping;
+/// shade-band tints unchanged). Cards also use alpha_to_coverage on the HDR
+/// 4× MSAA target (shadow/AO depth keep the binary cutoff automatically).
+pub const FLORA_CARD_TRANSLUCENCY: f32 = 0.40
+/// Terrain tile playback defaults: tile PNG paths come from
+/// `GroundGpu.terrain_tiles_dir`; `SKY_TERRAIN_TILES=off` forces runtime bake.
+pub const TERRAIN_TILE_COUNT: u64 = 10u64
 
 /// Ground-pass GPU state: context/target/binding, base textures and meshes,
 /// palette gradient textures, OSM facade style textures + mesh groups,
@@ -89,6 +109,19 @@ pub struct GroundGpu {
     pub base_built: bool
     pub ground_tex: Option<gpu3d.Texture>
     pub ground_mesh: Option<gpu3d.Mesh>
+    /// Wave 9 Phase 2b: terrain heightfield + chunk assets/GPU handles.
+    pub terrain_tiles_dir: str
+    pub terrain_hf: Option<terrain.Heightfield>
+    pub terrain_chunks: Vec<TerrainChunkGpu>
+    pub terrain_built: bool
+    pub terrain_png: u64
+    pub terrain_tex_bytes: u64
+    pub terrain_tris: u64
+    pub terrain_build_ms: f64
+    pub terrain_hf_ms: f64
+    /// Road asphalt/markings texture (mipmapped Aniso8 sRGB repeat).
+    pub road_tex: Option<gpu3d.Texture>
+    pub road_tex_bytes: u64
     pub ridge_far_mesh: Option<gpu3d.Mesh>
     pub ridge_near_mesh: Option<gpu3d.Mesh>
     /// Wave 8 Phase 3b: flora trees (bark + card + far-silhouette meshes,
@@ -136,6 +169,12 @@ pub struct GroundGpu {
     /// QA/probe A/B switch (`SKY_SHADOWS=off`): forces the shadow pass off and
     /// draws the ground unshadowed (for shadow-delta pixel probes/tests).
     pub shadows_off: bool
+    /// Wave 9 Phase 2b probe A/B switches (`SKY_ENV=off`, `SKY_A2C=off`,
+    /// `SKY_TRANSLUCENCY=off`): isolate env reflections, alpha-to-coverage
+    /// and foliage translucency in captures/tests; all default true.
+    pub env_on: bool
+    pub a2c_on: bool
+    pub translucency_on: bool
     pub shadow_sun_alt: f64
     pub shadow_sun_az: f64
     pub shadow_terrain: bool
@@ -232,6 +271,17 @@ pub fn ground_gpu_new() -> GroundGpu {
         spills: Vec.new<OsmSpill>(),
         spills_off: false,
         ground_mesh: .None,
+        terrain_tiles_dir: "".clone(),
+        terrain_hf: .None,
+        terrain_chunks: Vec.new<TerrainChunkGpu>(),
+        terrain_built: false,
+        terrain_png: 0u64,
+        terrain_tex_bytes: 0u64,
+        terrain_tris: 0u64,
+        terrain_build_ms: 0.0,
+        terrain_hf_ms: 0.0,
+        road_tex: .None,
+        road_tex_bytes: 0u64,
         ridge_far_mesh: .None,
         ridge_near_mesh: .None,
         flora_groups: Vec.new<FloraMeshGpu>(),
@@ -263,6 +313,9 @@ pub fn ground_gpu_new() -> GroundGpu {
         hdr_ctx_gen: 0u64,
         shadow_enabled: false,
         shadows_off: false,
+        env_on: true,
+        a2c_on: true,
+        translucency_on: true,
         shadow_sun_alt: 0.0,
         shadow_sun_az: 0.0,
         shadow_terrain: false,
@@ -356,6 +409,22 @@ priv fn upload_tex(ctx: gpu3d.GpuContext, t: TexRgba, srgb: bool, wrap: bool) ->
     upload_rgba_wrap(ctx, t.rgba.view_of(), t.w, t.h, srgb, wrap)
 }
 
+/// Uploads an RGBA8 texture with a full mip chain + 8× anisotropic filtering
+/// (gpu3d v0.11 `TextureOpts.mip = .Aniso8`; all Wave 9 asset textures).
+priv fn upload_rgba_mip(ctx: gpu3d.GpuContext, rgba: [u8], w: u64, h: u64, srgb: bool, wrap: bool) -> Option<gpu3d.Texture> needs { gpu3d.GpuMetal } {
+    let opts = gpu3d.TextureOpts { w: w, h: h, srgb: srgb, wrap: wrap, mip: gpu3d.MipMode.Aniso8 }
+    let res: Option<gpu3d.Texture> = try {
+        .Some(ctx.texture_opts(rgba, opts)?)
+    } catch {
+        _ => .None
+    }
+    res
+}
+
+priv fn upload_tex_mip(ctx: gpu3d.GpuContext, t: TexRgba, srgb: bool, wrap: bool) -> Option<gpu3d.Texture> needs { gpu3d.GpuMetal } {
+    upload_rgba_mip(ctx, t.rgba.view_of(), t.w, t.h, srgb, wrap)
+}
+
 /// Releases the ground pass's GPU resources (unbind slot, free textures,
 /// meshes, target, context, clear counts). Returns true when anything was live.
 pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { gpu3d.GpuMetal, ui.WindowHost } {
@@ -371,11 +440,19 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
             release_tex(g.ridge_far_tex, c)
             release_tex(g.ridge_near_tex, c)
             release_tex(g.horizon_tex, c)
+            release_tex(g.road_tex, c)
             g.ground_tex = .None
             g.spill_tex = .None
             g.ridge_far_tex = .None
             g.ridge_near_tex = .None
             g.horizon_tex = .None
+            g.road_tex = .None
+            for ch in g.terrain_chunks.view_of() {
+                release_tex(.Some(ch.albedo), c)
+                release_tex(.Some(ch.normal), c)
+                release_mesh(.Some(ch.mesh), c)
+            }
+            g.terrain_chunks = Vec.new<TerrainChunkGpu>()
             for st in g.facade_styles.view_of() {
                 release_tex(st.wall, c)
                 release_tex(st.wall_lights, c)
@@ -518,24 +595,14 @@ priv fn release_mesh(m_opt: Option<gpu3d.Mesh>, ctx: gpu3d.GpuContext) -> () nee
     }
 }
 
-/// Ensures the one-time textures and static geometry are uploaded.
+/// Ensures the one-time base textures are uploaded (Wave 9 Phase 2b: the old
+/// ground disc/ridge-ring/DEM-horizon meshes are retired — terrain chunks
+/// replace them; only the storefront spill gradient remains here).
 priv fn ensure_base(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> bool needs { gpu3d.GpuMetal } {
     if g.base_built {
         return true
     }
     let tt0 = std.perf.now_ns()
-    let gt = ground_texture()
-    // Web parity: `groundTexture()` is a CanvasTexture with NO colorSpace
-    // (three r160 NoColorSpace) — its bytes 32..62 are sampled RAW, i.e.
-    // byte/255 used directly as linear albedo (a mid albedo ~0.125..0.243).
-    // Upload it `srgb = false` (RGBA8Unorm) so gpu3d samples it raw too; the
-    // facade tiles (uploaded lazily per used style in `ensure_osm`) and our
-    // ridge/horizon gradient textures stay `srgb = true`.
-    let t1 = upload_tex(ctx, gt, false, true)
-    match t1 {
-        .Some(t) => g.ground_tex = .Some(t),
-        .None => return false
-    }
     // Wave 8 Phase 3a.2 storefront spill soft-gradient texture (raw-linear).
     let st = spill_texture()
     let t2 = upload_tex(ctx, st, false, false)
@@ -543,28 +610,93 @@ priv fn ensure_base(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> bool needs { gpu
         .Some(t) => g.spill_tex = .Some(t),
         .None => return false
     }
-    let gt_m = build_ground_disc()
-    let far_pts = sky.scene.illustrative_ridge(RIDGE_AZ_GPU, sky.scene.ILLUSTRATIVE_SEED)
-    let near_pts = sky.scene.illustrative_ridge_near(RIDGE_AZ_GPU, sky.scene.NEAR_SEED)
-    let far_m = build_ridge_ring(far_pts.view_of(), sky.scene.ILLUSTRATIVE_RADIUS_M, GROUND_Y)
-    let near_m = build_ridge_ring(near_pts.view_of(), sky.scene.NEAR_RADIUS_M, GROUND_Y)
-    g.ground_tris = gt_m.tris()
-    g.ridge_tris = far_m.tris() + near_m.tris()
-    match upload_mesh(ctx, gt_m) {
-        .Some(m) => g.ground_mesh = .Some(m),
-        .None => return false
-    }
-    match upload_mesh(ctx, far_m) {
-        .Some(m) => g.ridge_far_mesh = .Some(m),
-        .None => return false
-    }
-    match upload_mesh(ctx, near_m) {
-        .Some(m) => g.ridge_near_mesh = .Some(m),
-        .None => return false
-    }
     let tt1 = std.perf.now_ns()
     g.tex_ms = (tt1 - tt0).to_f64() / 1_000_000.0
     g.base_built = true
+    true
+}
+
+/// Builds/uploads the terrain (Wave 9 Phase 2b): app heightfield
+/// (`app_terrain_heightfield`, ~85–110 ms), five default polar ring chunk
+/// meshes (`terrain.chunk_meshes`, 41,696 tris), mipmapped Aniso8 chunk
+/// albedo (sRGB) + normal (linear, roughness in alpha) textures from the
+/// committed `terrain_tiles_dir` PNGs (`imaging` decode, 10 PNGs) or the
+/// runtime `terrain.bake_chunk_material` fallback when the asset dir is
+/// empty/missing, plus the road texture (mipmapped sRGB repeat 256²).
+priv fn ensure_terrain(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    tiles_dir: str
+) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
+    if g.terrain_built {
+        return true
+    }
+    let t0 = std.perf.now_ns()
+    let hf = match g.terrain_hf {
+        .Some(existing) => clone_heightfield(existing),
+        .None => app_terrain_heightfield()
+    }
+    let th1 = std.perf.now_ns()
+    g.terrain_hf_ms = (th1 - t0).to_f64() / 1_000_000.0
+    let chunks = terrain.chunk_meshes(hf, 0.0, 0.0)
+    let specs = terrain.ring_specs_default()
+    let mp = terrain_material_params()
+    let n = chunks.len()
+    let i = 0u64
+    let mut_png = 0u64
+    let mut_tex_bytes = 0u64
+    let mut_tris = 0u64
+    while i < n {
+        let ch = chunks[i]
+        let spec = specs[i]
+        let w = spec.tex_w
+        let h = spec.tex_h
+        let ring_id = spec.ring_id
+        let mb = terrain_chunk_to_mesh(ch)
+        let mut_alb = Vec.new<u8>()
+        let mut_nrm = Vec.new<u8>()
+        let mut_loaded = false
+        if tiles_dir.len() > 0u64 {
+            let a_opt = load_rgba_png(std.path.join(tiles_dir.clone(), terrain_tile_name(ring_id, "albedo".clone())), w, h)
+            let n_opt = load_rgba_png(std.path.join(tiles_dir.clone(), terrain_tile_name(ring_id, "normal".clone())), w, h)
+            if a_opt is .Some(a) && n_opt is .Some(nm) {
+                let a_v = match a_opt { .Some(v) => v, .None => Vec.new<u8>() }
+                let n_v = match n_opt { .Some(v) => v, .None => Vec.new<u8>() }
+                mut_alb = a_v
+                mut_nrm = n_v
+                mut_loaded = true
+                mut_png += 2u64
+            }
+        }
+        if !mut_loaded {
+            let tex = terrain.bake_chunk_material(hf, ch, mp)
+            mut_alb = tex.albedo_rgba
+            mut_nrm = tex.normal_rgba
+        }
+        let Some(alb_tex) = upload_rgba_mip(ctx, mut_alb.view_of(), w, h, true, false) else { return false }
+        let Some(nrm_tex) = upload_rgba_mip(ctx, mut_nrm.view_of(), w, h, false, false) else { return false }
+        let Some(mesh) = upload_mesh(ctx, mb) else { return false }
+        mut_tex_bytes += w * h * 4u64 * 2u64
+        mut_tris += ch.tris
+        g.terrain_chunks.push(TerrainChunkGpu {
+            ring_id: ring_id,
+            tris: ch.tris,
+            mesh: mesh,
+            albedo: alb_tex,
+            normal: nrm_tex
+        })
+        i += 1u64
+    }
+    let rt = build_road_texture()
+    let Some(road_t) = upload_tex_mip(ctx, rt, true, true) else { return false }
+    g.road_tex = .Some(road_t)
+    g.road_tex_bytes = rt.w * rt.h * 4u64
+    g.terrain_hf = .Some(hf)
+    g.terrain_png = mut_png
+    g.terrain_tex_bytes = mut_tex_bytes
+    g.terrain_tris = mut_tris
+    g.terrain_build_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    g.terrain_built = true
     true
 }
 
@@ -727,7 +859,7 @@ priv fn ensure_flora_atlas(
             a.rgba
         }
     }
-    let t_opt = upload_rgba_wrap(ctx, rgba.view_of(), w, h, true, false)
+    let t_opt = upload_rgba_mip(ctx, rgba.view_of(), w, h, true, false)
     match t_opt {
         .Some(t) => {
             g.flora_atlases[kind] = .Some(t)
@@ -770,7 +902,7 @@ priv fn ensure_flora_bark(
             bt.rgba
         }
     }
-    let t_opt = upload_rgba_wrap(ctx, rgba.view_of(), flora.BARK_W, flora.BARK_H, true, true)
+    let t_opt = upload_rgba_mip(ctx, rgba.view_of(), flora.BARK_W, flora.BARK_H, true, true)
     match t_opt {
         .Some(t) => {
             g.flora_barks[kind] = .Some(t)
@@ -882,13 +1014,17 @@ priv fn ensure_facade_styles(
 priv fn ensure_standin(
     mut g: GroundGpu,
     ctx: gpu3d.GpuContext,
-    tiles_dir: str
+    tiles_dir: str,
+    hf_opt: Option<terrain.Heightfield>
 ) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
     if g.standin_built {
         return true
     }
     let t0 = std.perf.now_ns()
-    let og = build_standin_ground()
+    let og = match hf_opt {
+        .Some(hf) => build_standin_ground_terrain(hf),
+        .None => build_standin_ground()
+    }
     let groups = og.groups
     g.standin_styles = og.styles
     g.small_building_count = og.building_count
@@ -915,7 +1051,8 @@ priv fn ensure_trees(
     mut g: GroundGpu,
     ctx: gpu3d.GpuContext,
     tree_key: u64,
-    avoid_geom: Option<osmgeo.Geometry>
+    avoid_geom: Option<osmgeo.Geometry>,
+    hf_opt: Option<terrain.Heightfield>
 ) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
     if g.trees_built && g.trees_key == tree_key {
         return true
@@ -934,12 +1071,22 @@ priv fn ensure_trees(
     g.trees_mid = 0u64
     g.trees_far = 0u64
     g.trees_shrubs = 0u64
-    let layout = match avoid_geom {
-        .Some(geo) => build_flora_layout(geo.verts.view_of(), geo.tris.view_of()),
-        .None => {
-            let ev = Vec.new<geom.Vec3>()
-            let et = Vec.new<osmgeo.Tri>()
-            build_flora_layout(ev.view_of(), et.view_of())
+    let layout = match hf_opt {
+        .Some(hf) => match avoid_geom {
+            .Some(geo) => build_flora_layout_terrain(geo.verts.view_of(), geo.tris.view_of(), hf),
+            .None => {
+                let ev = Vec.new<geom.Vec3>()
+                let et = Vec.new<osmgeo.Tri>()
+                build_flora_layout_terrain(ev.view_of(), et.view_of(), hf)
+            }
+        },
+        .None => match avoid_geom {
+            .Some(geo) => build_flora_layout(geo.verts.view_of(), geo.tris.view_of()),
+            .None => {
+                let ev = Vec.new<geom.Vec3>()
+                let et = Vec.new<osmgeo.Tri>()
+                build_flora_layout(ev.view_of(), et.view_of())
+            }
         }
     }
     g.trees_near = layout.near
@@ -1034,13 +1181,13 @@ priv fn upload_facade_style(
         let .Some(rf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_roof.png".clone()), 256u64, 256u64) else { return .None }
         let .Some(rp_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_roof_pitched.png".clone()), 256u64, 256u64) else { return .None }
         let .Some(gb_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_gable.png".clone()), 512u64, 256u64) else { return .None }
-        let .Some(wall) = upload_rgba_wrap(ctx, wall_rgba.view_of(), 1024u64, 1024u64, true, true) else { return .None }
-        let .Some(wall_lights) = upload_rgba_wrap(ctx, wl_rgba.view_of(), 512u64, 512u64, true, true) else { return .None }
-        let .Some(storefront) = upload_rgba_wrap(ctx, sf_rgba.view_of(), 256u64, 128u64, true, true) else { return .None }
-        let .Some(storefront_lights) = upload_rgba_wrap(ctx, sl_rgba.view_of(), 256u64, 128u64, true, true) else { return .None }
-        let .Some(roof) = upload_rgba_wrap(ctx, rf_rgba.view_of(), 256u64, 256u64, true, true) else { return .None }
-        let .Some(roof_pitched) = upload_rgba_wrap(ctx, rp_rgba.view_of(), 256u64, 256u64, true, true) else { return .None }
-        let .Some(gable) = upload_rgba_wrap(ctx, gb_rgba.view_of(), 512u64, 256u64, true, true) else { return .None }
+        let .Some(wall) = upload_rgba_mip(ctx, wall_rgba.view_of(), 1024u64, 1024u64, true, true) else { return .None }
+        let .Some(wall_lights) = upload_rgba_mip(ctx, wl_rgba.view_of(), 512u64, 512u64, true, true) else { return .None }
+        let .Some(storefront) = upload_rgba_mip(ctx, sf_rgba.view_of(), 256u64, 128u64, true, true) else { return .None }
+        let .Some(storefront_lights) = upload_rgba_mip(ctx, sl_rgba.view_of(), 256u64, 128u64, true, true) else { return .None }
+        let .Some(roof) = upload_rgba_mip(ctx, rf_rgba.view_of(), 256u64, 256u64, true, true) else { return .None }
+        let .Some(roof_pitched) = upload_rgba_mip(ctx, rp_rgba.view_of(), 256u64, 256u64, true, true) else { return .None }
+        let .Some(gable) = upload_rgba_mip(ctx, gb_rgba.view_of(), 512u64, 256u64, true, true) else { return .None }
         png_tiles += 7u64
         return .Some(FacadeStyleGpu {
             style: info.style,
@@ -1057,13 +1204,13 @@ priv fn upload_facade_style(
         })
     }
     let ts = facade.facade_texture_set_wear(info.style, info.variant, info.wear)
-    let .Some(wall) = upload_rgba_wrap(ctx, ts.wall.rgba.view_of(), ts.wall.w, ts.wall.h, true, true) else { return .None }
-    let .Some(wall_lights) = upload_rgba_wrap(ctx, ts.wall_lights.rgba.view_of(), ts.wall_lights.w, ts.wall_lights.h, true, true) else { return .None }
-    let .Some(storefront) = upload_rgba_wrap(ctx, ts.storefront.rgba.view_of(), ts.storefront.w, ts.storefront.h, true, true) else { return .None }
-    let .Some(storefront_lights) = upload_rgba_wrap(ctx, ts.storefront_lights.rgba.view_of(), ts.storefront_lights.w, ts.storefront_lights.h, true, true) else { return .None }
-    let .Some(roof) = upload_rgba_wrap(ctx, ts.roof.rgba.view_of(), ts.roof.w, ts.roof.h, true, true) else { return .None }
-    let .Some(roof_pitched) = upload_rgba_wrap(ctx, ts.roof_pitched.rgba.view_of(), ts.roof_pitched.w, ts.roof_pitched.h, true, true) else { return .None }
-    let .Some(gable) = upload_rgba_wrap(ctx, ts.gable.rgba.view_of(), ts.gable.w, ts.gable.h, true, true) else { return .None }
+    let .Some(wall) = upload_rgba_mip(ctx, ts.wall.rgba.view_of(), ts.wall.w, ts.wall.h, true, true) else { return .None }
+    let .Some(wall_lights) = upload_rgba_mip(ctx, ts.wall_lights.rgba.view_of(), ts.wall_lights.w, ts.wall_lights.h, true, true) else { return .None }
+    let .Some(storefront) = upload_rgba_mip(ctx, ts.storefront.rgba.view_of(), ts.storefront.w, ts.storefront.h, true, true) else { return .None }
+    let .Some(storefront_lights) = upload_rgba_mip(ctx, ts.storefront_lights.rgba.view_of(), ts.storefront_lights.w, ts.storefront_lights.h, true, true) else { return .None }
+    let .Some(roof) = upload_rgba_mip(ctx, ts.roof.rgba.view_of(), ts.roof.w, ts.roof.h, true, true) else { return .None }
+    let .Some(roof_pitched) = upload_rgba_mip(ctx, ts.roof_pitched.rgba.view_of(), ts.roof_pitched.w, ts.roof_pitched.h, true, true) else { return .None }
+    let .Some(gable) = upload_rgba_mip(ctx, ts.gable.rgba.view_of(), ts.gable.w, ts.gable.h, true, true) else { return .None }
     .Some(FacadeStyleGpu {
         style: info.style,
         variant: info.variant,
@@ -1088,7 +1235,9 @@ priv fn ensure_osm(
     ctx: gpu3d.GpuContext,
     osm_rev: u64,
     osm: Option<osmgeo.Geometry>,
-    kinds: [OsmBuildingHint]
+    kinds: [OsmBuildingHint],
+    road_paths: [OsmRoadPath],
+    hf_opt: Option<terrain.Heightfield>
 ) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
     if g.osm_built && g.osm_built_rev == osm_rev {
         return true
@@ -1114,7 +1263,10 @@ priv fn ensure_osm(
     match osm {
         .Some(geom) => {
             let t0 = std.perf.now_ns()
-            let og = build_osm_ground(geom, kinds)
+            let og = match hf_opt {
+                .Some(hf) => build_osm_ground_terrain(geom, kinds, road_paths, hf),
+                .None => build_osm_ground(geom, kinds)
+            }
             g.building_count = og.building_count
             g.spills = og.spills
             g.wall_tris = og.wall_tris
@@ -1252,6 +1404,17 @@ priv fn ensure_shadow(
     let ok = try {
         sm.begin(ctx)?
         if terrain {
+            // Wave 9 Phase 2b: terrain micro/detail/near/mid rings cast sun
+            // shadows (the far 900–2500 m ring does not); flora trees and the
+            // 6 small stand-in facade buildings follow.
+            for ch in g.terrain_chunks.view_of() {
+                if ch.ring_id < 4u64 {
+                    let o = gpu3d.MeshOpts.default()
+                    o.cast_shadow = true
+                    o.cull_back = false
+                    sm.draw_mesh(ctx, ch.mesh, o)?
+                }
+            }
             // Wave 8 Phase 3b: flora trees cast cutout shadows (bark/slots
             // opaque, cards alpha-tested + double-sided) and the 6 small
             // stand-in facade buildings cast like OSM buildings.
@@ -1329,6 +1492,14 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.ridge_far_tex = .None
     g.ridge_near_tex = .None
     g.horizon_tex = .None
+    g.road_tex = .None
+    g.road_tex_bytes = 0u64
+    g.terrain_chunks = Vec.new<TerrainChunkGpu>()
+    g.terrain_built = false
+    g.terrain_png = 0u64
+    g.terrain_tex_bytes = 0u64
+    g.terrain_tris = 0u64
+    g.terrain_build_ms = 0.0
     g.ground_mesh = .None
     g.ridge_far_mesh = .None
     g.ridge_near_mesh = .None
@@ -1495,6 +1666,20 @@ priv fn draw_facade_groups(
                     o.fog = .Some(fog)
                     o.cull_back = false
                     o.ao = ao
+                    // Wave 9 Phase 2b material v2: masonry roughness 0.75 /
+                    // specular 0.06 / env 0.05; glass style groups get smooth
+                    // sky reflections (roughness 0.15, specular 0.5, env 0.6).
+                    if grp.kind == OSM_GROUP_UPPER || grp.kind == OSM_GROUP_FRONT {
+                        if grp.style == facade.STYLE_GLASS {
+                            o.roughness = 0.15f32
+                            o.specular = 0.5f32
+                            o.env_reflect = 0.6f32
+                        } else {
+                            o.roughness = 0.75f32
+                            o.specular = 0.06f32
+                            o.env_reflect = 0.05f32
+                        }
+                    }
                     rt.draw_mesh(grp.mesh, cam, o)?
                     tris += grp.tris
                 }
@@ -1586,7 +1771,9 @@ priv fn draw_flora_cards(
     hemi: gpu3d.Hemi,
     fog: gpu3d.Fog,
     sun_dir: geom.Vec3,
-    ao: bool
+    ao: bool,
+    a2c_on: bool,
+    trans_on: bool
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     let tris = 0u64
     let hemi_c = gpu3d.Hemi.new(
@@ -1602,6 +1789,11 @@ priv fn draw_flora_cards(
                     o.alpha_test = true
                     o.alpha_cutoff = 0.5f32
                     o.double_sided = true
+                    // Wave 9 Phase 2b: hardware alpha-to-coverage on the 4×
+                    // MSAA HDR target (1× legacy target degrades to cutoff)
+                    // + material v2 foliage translucency.
+                    o.alpha_to_coverage = a2c_on
+                    o.translucency = if trans_on { FLORA_CARD_TRANSLUCENCY } else { 0.0f32 }
                     o.tint = card_shade_tint_lifted(grp.slot)
                     o.sun_dir = sun_dir
                     o.sun_color = light.sun_color
@@ -1621,6 +1813,109 @@ priv fn draw_flora_cards(
     tris
 }
 
+/// Wave 9 Phase 2b: draws the five terrain chunk rings with material v2
+/// (mipmapped sRGB albedo + linear tangent normal map, scalar roughness
+/// 0.88, specular 0.04, env_reflect 0.03), the three-light rig + twilight
+/// floor (`tint = gk` neutral so the natural splat palette is preserved while
+/// day/night darkening matches the web `gk`), sun shadows, SSAO (`ao`) and
+/// post-light terrain haze toward the sky horizon colour.
+priv fn draw_terrain(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    chunks: [TerrainChunkGpu],
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog_t: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    shadows_on: bool,
+    ao: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let tris = 0u64
+    let gk = (0.10 + 0.90 * light.day_amt * light.dim).to_f32()
+    for ch in chunks {
+        let o = gpu3d.MeshOpts.default()
+        o.albedo = .Some(ch.albedo)
+        o.normal_texture = .Some(ch.normal)
+        o.normal_strength = TERRAIN_NORMAL_STRENGTH
+        o.roughness = TERRAIN_ROUGHNESS
+        o.specular = TERRAIN_SPECULAR
+        o.env_reflect = TERRAIN_ENV_REFLECT
+        o.tint = [gk, gk, gk]
+        o.sun_dir = sun_dir
+        o.sun_color = light.sun_color
+        o.ambient = add_rgb(light.ambient, light.floor)
+        o.hemi = .Some(hemi)
+        o.fog = .Some(fog_t)
+        o.receive_shadow = shadows_on
+        o.cull_back = false
+        o.depth_test = true
+        o.ao = ao
+        rt.draw_mesh(ch.mesh, cam, o)?
+        tris += ch.tris
+    }
+    tris
+}
+
+/// Wave 9 Phase 2b: draws the draped road ribbons with the asphalt/markings
+/// albedo texture (mipmapped Aniso8 sRGB repeat, UVs from terrain.drape_road),
+/// scalar roughness 0.92 / specular 0.06 / env_reflect 0.02, `rk` scalar tint
+/// (the web road day/night factor `0.12 + 0.88*day_amt*dim`), the shared
+/// three-light rig + floor, pre-light OSM fog, sun shadows and AO.
+priv fn draw_roads(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    mesh_opt: Option<gpu3d.Mesh>,
+    road_tex_opt: Option<gpu3d.Texture>,
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    shadows_on: bool,
+    ao: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    match mesh_opt {
+        .Some(m) => match road_tex_opt {
+            .Some(tex) => {
+                let rk = (0.12 + 0.88 * light.day_amt * light.dim).to_f32()
+                let o = gpu3d.MeshOpts.default()
+                o.albedo = .Some(tex)
+                o.tint = [rk, rk, rk]
+                o.roughness = ROAD_V2_ROUGHNESS
+                o.specular = ROAD_V2_SPECULAR
+                o.env_reflect = ROAD_V2_ENV_REFLECT
+                o.sun_dir = sun_dir
+                o.sun_color = light.sun_color
+                o.ambient = add_rgb(light.ambient, light.floor)
+                o.hemi = .Some(hemi)
+                o.fog = .Some(fog)
+                o.receive_shadow = shadows_on
+                o.cull_back = false
+                o.ao = ao
+                rt.draw_mesh(m, cam, o)?
+                1u64
+            }
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+}
+
+/// Sets the context-wide analytic sky environment (`gpu3d` v0.12
+/// `GpuContext.set_env`) from the app dome palette for material v2
+/// reflections. Fails silently (keeps previous env) if the context rejects it.
+priv fn apply_env(
+    ctx: gpu3d.GpuContext,
+    render_sun_alt_deg: f64,
+    coverage: f64,
+    sun_dir: geom.Vec3
+) -> () needs { gpu3d.GpuMetal } {
+    let env = env_sky_for(render_sun_alt_deg, coverage, sun_dir)
+    let _ = try {
+        ctx.set_env(env.zenith, env.horizon, env.ground, env.sun_dir)?
+        true
+    } catch { _ => false }
+}
+
 pub fn ground_pump(
     mut g: GroundGpu,
     mut window: ui.Window,
@@ -1635,12 +1930,16 @@ pub fn ground_pump(
     osm_rev: u64,
     osm: Option<osmgeo.Geometry>,
     osm_kinds: [OsmBuildingHint],
+    osm_roads: [OsmRoadPath],
     horizon_on: bool,
     horizon_rev: u64,
     horizon: Option<dem.Mesh>,
     tree_key: u64,
     osm_avoid: Option<osmgeo.Geometry>
 ) -> bool needs { gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO } {
+    let _ = horizon_on
+    let _ = horizon_rev
+    let _ = horizon
     let tw = view.width.to_u64()
     let th = view.height.to_u64()
     if tw == 0u64 || th == 0u64 {
@@ -1711,31 +2010,28 @@ pub fn ground_pump(
         g.image_ready = false
         return false
     }
+    let terrain_dir = g.terrain_tiles_dir.clone()
+    if !ensure_terrain(mut g, ctx, terrain_dir) {
+        g.failed = true
+        g.image_ready = false
+        return false
+    }
+    g.ground_tris = g.terrain_tris
+    g.ridge_tris = 0u64
+    g.horizon_tris = 0u64
     let tiles_dir = g.facade_tiles_dir.clone()
-    if !ensure_standin(mut g, ctx, tiles_dir) {
+    if !ensure_standin(mut g, ctx, tiles_dir, g.terrain_hf) {
         g.failed = true
         g.image_ready = false
         return false
     }
-    if !ensure_trees(mut g, ctx, tree_key, osm_avoid) {
-        g.failed = true
-        g.image_ready = false
-        return false
-    }
-    if !ensure_gradients(mut g, ctx, render_sun_alt_deg, coverage) {
+    if !ensure_trees(mut g, ctx, tree_key, osm_avoid, g.terrain_hf) {
         g.failed = true
         g.image_ready = false
         return false
     }
     if need_osm_build {
-        if !ensure_osm(mut g, ctx, osm_rev, osm, osm_kinds) {
-            g.failed = true
-            g.image_ready = false
-            return false
-        }
-    }
-    if need_horizon_build {
-        if !ensure_horizon(mut g, ctx, horizon_rev, horizon) {
+        if !ensure_osm(mut g, ctx, osm_rev, osm, osm_kinds, osm_roads, g.terrain_hf) {
             g.failed = true
             g.image_ready = false
             return false
@@ -1747,16 +2043,22 @@ pub fn ground_pump(
     let light = ground_lighting(render_sun_alt_deg, coverage)
     let cam = camera_for_view(view)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
-    // Web parity: aerial fade (35..520 m, uHaze = hz*0.95 linear) only on OSM
-    // buildings and roads (`applyAerialFade`, pre-light order in v0.5.0); the
-    // ground disc, ridges and illustrative trees/blocks carry no fog.
+    if g.env_on {
+        apply_env(ctx, render_sun_alt_deg, coverage, sun_dir)
+    } else {
+        let _ = try { ctx.clear_env()?; true } catch { _ => false }
+    }
+    // Web parity: aerial fade (20..420 m, uHaze = hz*0.95 linear) only on OSM
+    // buildings/roads (`applyAerialFade`, pre-light order); terrain chunks use
+    // post-light distance haze toward the dome horizon colour so the far ring
+    // (2.5 km) blends into the sky horizon.
     let fog = gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
-    let hfog = gpu3d.Fog.new(light.fog_colour, HORIZON_FOG_NEAR_M, HORIZON_FOG_FAR_M)
+    let terrain_fog_col = flora_fog_colour(render_sun_alt_deg, coverage)
+    let terrain_fog = gpu3d.Fog.new(terrain_fog_col, TERRAIN_FOG_NEAR_M, TERRAIN_FOG_FAR_M)
     let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
     // Wave 8 Phase 3c: post-light distance haze for flora trees toward the
-    // horizon sky colour (same haze colour as OSM, 90..330 m).
-    let flora_fog = gpu3d.Fog.new(flora_fog_colour(render_sun_alt_deg, coverage), FLORA_FOG_NEAR_M, FLORA_FOG_FAR_M)
-    // Unlit surfaces (ridges/horizon gradient textures) draw at ambient 1.
+    // horizon sky colour (same haze colour as OSM, 150..520 m).
+    let flora_fog = gpu3d.Fog.new(terrain_fog_col, FLORA_FOG_NEAR_M, FLORA_FOG_FAR_M)
     let ground_amb: [f32; 3] = [1.0, 1.0, 1.0]
     let zero: [f32; 3] = [0.0, 0.0, 0.0]
 
@@ -1777,99 +2079,31 @@ pub fn ground_pump(
 
     let w0 = std.perf.now_ns()
     let tris = 0u64
+    let ground_amb = ground_amb
+    let zero = zero
     let ok = try {
         rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
-        // 1. Ground disc: raw web ground texture (raw-linear RGBA8Unorm — the
-        // web CanvasTexture has NoColorSpace, so bytes/255 ARE the linear
-        // albedo; repeat-wrapped) × the web linear material colour
-        // (0.86, 0.92, 0.78)*gk, lit at every phase by the physical three-light
-        // rig (sun + ambient + hemisphere, all /π-scaled on the CPU) and
-        // receiving the shadow map while it is on.
-        match g.ground_mesh {
-            .Some(m) => match g.ground_tex {
-                .Some(tex) => {
-                    let o = gpu3d.MeshOpts.default()
-                    o.albedo = .Some(tex)
-                    o.tint = light.ground_tint
-                    o.sun_dir = sun_dir
-                    o.sun_color = light.sun_color
-                    o.ambient = add_rgb(light.ambient, light.floor)
-                    o.hemi = .Some(hemi)
-                    o.receive_shadow = shadows_on
-                    o.cull_back = false
-                    o.depth_test = true
-                    rt.draw_mesh(m, cam, o)?
-                    tris += g.ground_tris
-                }
-                .None => ()
-            }
-            .None => ()
-        }
-        // 2. Illustrative ridges: unlit gradient textures (palette mixed by v).
+        // 1. Wave 9 Phase 2b: terrain chunks (five polar rings, material v2).
         if terrain {
-            match g.ridge_far_mesh {
-                .Some(m) => match g.ridge_far_tex {
-                    .Some(tex) => {
-                        let o = gpu3d.MeshOpts.default()
-                        o.albedo = .Some(tex)
-                        o.sun_color = zero
-                        o.ambient = ground_amb
-                        o.cull_back = false
-                        rt.draw_mesh(m, cam, o)?
-                        tris += g.ridge_tris / 2u64
-                    }
-                    .None => ()
-                }
-                .None => ()
-            }
-            match g.ridge_near_mesh {
-                .Some(m) => match g.ridge_near_tex {
-                    .Some(tex) => {
-                        let o = gpu3d.MeshOpts.default()
-                        o.albedo = .Some(tex)
-                        o.sun_color = zero
-                        o.ambient = ground_amb
-                        o.cull_back = false
-                        rt.draw_mesh(m, cam, o)?
-                        tris += g.ridge_tris - g.ridge_tris / 2u64
-                    }
-                    .None => ()
-                }
-                .None => ()
-            }
-            // 3. Wave 8 Phase 3b: opaque flora bark + far silhouettes, then
-            //    the 6 small stand-in facade buildings (same positions as the
-            //    old block boxes), lit by the three-light rig; no aerial fade
-            //    on flora, stand-ins use the OSM-style fog.
+            let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), light, hemi, terrain_fog, sun_dir, shadows_on, false)?
+            tris += t_tris
+            // opaque flora bark + far silhouettes, then the 6 stand-in buildings
             let ft_fl = draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, flora_fog, sun_dir, false)?
             tris += ft_fl
             let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64)?
             tris += ft_st
         }
-        // 4. OSM roads + buildings (facade albedo, window-lights emissive,
+        // 2. OSM roads (draped) + buildings (facade albedo, window emissive,
         // pre-light aerial fade per web `applyAerialFade`).
         if osm_on {
-            match g.roads_mesh {
-                .Some(m) => {
-                    let o = gpu3d.MeshOpts.default()
-                    o.tint = light.road_tint
-                    o.sun_dir = sun_dir
-                    o.sun_color = light.sun_color
-                    o.ambient = add_rgb(light.ambient, light.floor)
-                    o.hemi = .Some(hemi)
-                    o.fog = .Some(fog)
-                    o.cull_back = false
-                    rt.draw_mesh(m, cam, o)?
-                    tris += g.road_tris
-                }
-                .None => ()
-            }
+            let _ = draw_roads(rt, cam, g.roads_mesh, g.road_tex, light, hemi, fog, sun_dir, shadows_on, false)?
+            tris += g.road_tris
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
                     let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64)?
                     tris += ft0
-                    let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp)?
+                    let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
                     let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64)?
                     tris += ft
                 } else {
@@ -1878,30 +2112,10 @@ pub fn ground_pump(
                 }
             }
         }
-        // 4b. Wave 8 Phase 3b: alpha-test leaf cards drawn after the opaque
-        //     scenery + spill pools (opaque-with-cutout; depth handles order).
+        // 3. alpha-test leaf cards drawn after the opaque scenery + spill.
         if terrain {
-            let ft_cards = draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false)?
+            let ft_cards = draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.translucency_on)?
             tris += ft_cards
-        }
-        // 5. DEM horizon curtain (elevation gradient + light haze).
-        if horizon_on {
-            match g.horizon_mesh {
-                .Some(m) => match g.horizon_tex {
-                    .Some(tex) => {
-                        let o = gpu3d.MeshOpts.default()
-                        o.albedo = .Some(tex)
-                        o.sun_color = zero
-                        o.ambient = ground_amb
-                        o.fog = .Some(hfog)
-                        o.cull_back = false
-                        rt.draw_mesh(m, cam, o)?
-                        tris += g.horizon_tris
-                    }
-                    .None => ()
-                }
-                .None => ()
-            }
         }
         rt.end_frame()?
         true
@@ -1969,6 +2183,7 @@ pub fn ground_prepare(
     osm_rev: u64,
     osm: Option<osmgeo.Geometry>,
     osm_kinds: [OsmBuildingHint],
+    osm_roads: [OsmRoadPath],
     horizon_on: bool,
     horizon_rev: u64,
     horizon: Option<dem.Mesh>,
@@ -1976,43 +2191,42 @@ pub fn ground_prepare(
     osm_avoid: Option<osmgeo.Geometry>
 ) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
     let _ = view
+    let _ = horizon_on
+    let _ = horizon_rev
+    let _ = horizon
     if g.hdr_ctx_gen != ctx_gen {
         ground_forget(mut g)
         g.hdr_ctx_gen = ctx_gen
     }
     let need_osm_build = osm_on && (!g.osm_built || g.osm_built_rev != osm_rev)
-    let need_horizon_build = horizon_on && (!g.horizon_built || g.horizon_built_rev != horizon_rev)
     let b0 = std.perf.now_ns()
     if !ensure_base(mut g, ctx) {
         g.failed = true
         g.image_ready = false
         return false
     }
+    let terrain_dir = g.terrain_tiles_dir.clone()
+    if !ensure_terrain(mut g, ctx, terrain_dir) {
+        g.failed = true
+        g.image_ready = false
+        return false
+    }
+    g.ground_tris = g.terrain_tris
+    g.ridge_tris = 0u64
+    g.horizon_tris = 0u64
     let tiles_dir = g.facade_tiles_dir.clone()
-    if !ensure_standin(mut g, ctx, tiles_dir) {
+    if !ensure_standin(mut g, ctx, tiles_dir, g.terrain_hf) {
         g.failed = true
         g.image_ready = false
         return false
     }
-    if !ensure_trees(mut g, ctx, tree_key, osm_avoid) {
-        g.failed = true
-        g.image_ready = false
-        return false
-    }
-    if !ensure_gradients(mut g, ctx, render_sun_alt_deg, coverage) {
+    if !ensure_trees(mut g, ctx, tree_key, osm_avoid, g.terrain_hf) {
         g.failed = true
         g.image_ready = false
         return false
     }
     if need_osm_build {
-        if !ensure_osm(mut g, ctx, osm_rev, osm, osm_kinds) {
-            g.failed = true
-            g.image_ready = false
-            return false
-        }
-    }
-    if need_horizon_build {
-        if !ensure_horizon(mut g, ctx, horizon_rev, horizon) {
+        if !ensure_osm(mut g, ctx, osm_rev, osm, osm_kinds, osm_roads, g.terrain_hf) {
             g.failed = true
             g.image_ready = false
             return false
@@ -2020,6 +2234,11 @@ pub fn ground_prepare(
     }
     let b1 = std.perf.now_ns()
     g.build_ms = (b1 - b0).to_f64() / 1_000_000.0
+    if g.env_on {
+        apply_env(ctx, render_sun_alt_deg, coverage, sun_dir_world(sun_alt_deg, sun_az_deg))
+    } else {
+        let _ = try { ctx.clear_env()?; true } catch { _ => false }
+    }
     let shadows_on = shadow_active(sun_alt_deg, daylight) && !g.shadows_off
     g.shadow_enabled = shadows_on
     if shadows_on {
@@ -2055,19 +2274,10 @@ pub fn ground_prepass(
     o.depth_test = true
     let ok = try {
         rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
-        match g.ground_mesh {
-            .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
-            .None => ()
+        for ch in g.terrain_chunks.view_of() {
+            rt.draw_mesh_depth(ch.mesh, cam, o)?
         }
         if terrain {
-            match g.ridge_far_mesh {
-                .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
-                .None => ()
-            }
-            match g.ridge_near_mesh {
-                .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
-                .None => ()
-            }
             // Wave 8 Phase 3b: flora bark/slot depth + cutout cards matching
             // the forward pass, and the stand-in facade groups.
             for fg in g.flora_groups.view_of() {
@@ -2102,12 +2312,7 @@ pub fn ground_prepass(
                 rt.draw_mesh_depth(grp.mesh, cam, o)?
             }
         }
-        if horizon_on {
-            match g.horizon_mesh {
-                .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
-                .None => ()
-            }
-        }
+        let _ = horizon_on
         rt.end_frame()?
         true
     } catch { _ => false }
@@ -2156,13 +2361,23 @@ pub const HDR_FACADE_FRONT_MULT: f32 = 0.80
 /// all day frames are skipped (byte-identical day path); the quads are drawn
 /// before the facade groups so any building drawn later still depth-covers
 /// them. Returns the number of quads drawn.
+/// Terrain-following spill quad corner y: `GROUND_Y + height_at(hf) + 0.03`
+/// when a heightfield is present, else the legacy `GROUND_Y + 0.03` plane.
+priv fn spill_y(hf_opt: Option<terrain.Heightfield>, x: f64, z: f64) -> f64 {
+    match hf_opt {
+        .Some(hf) => GROUND_Y + terrain.height_at(hf, x, z) + 0.03,
+        .None => GROUND_Y + 0.03
+    }
+}
+
 priv fn draw_spills(
     rt: gpu3d.RenderTarget,
     cam: gpu3d.Camera,
     view: sky.scene.View,
     spills: [OsmSpill],
     tex_opt: Option<gpu3d.Texture>,
-    strength: f32
+    strength: f32,
+    hf_opt: Option<terrain.Heightfield>
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     if strength <= 0.0 || spills.len() == 0u64 {
         return 0u64
@@ -2174,7 +2389,6 @@ priv fn draw_spills(
     let w = view.width.to_f32()
     let h = view.height.to_f32()
     let aspect = w / h
-    let gy = GROUND_Y.to_f32() + 0.02
     let n = 0u64
     let qo = gpu3d.QuadOpts.default()
     qo.alpha = strength
@@ -2184,21 +2398,25 @@ priv fn draw_spills(
         let x1 = (s.x + s.half_w).to_f32()
         let z0 = s.z_front.to_f32()
         let z1 = (s.z_front + s.depth).to_f32()
+        let gy00 = spill_y(hf_opt, x0.to_f64(), z0.to_f64())
+        let gy10 = spill_y(hf_opt, x1.to_f64(), z0.to_f64())
+        let gy01 = spill_y(hf_opt, x0.to_f64(), z1.to_f64())
+        let gy11 = spill_y(hf_opt, x1.to_f64(), z1.to_f64())
         let mut_c: [f32; 8] = [0.0f32; 8]
         let mut_ok = true
-        match cam.project(aspect, w, h, geom.Vec3.new(x0.to_f64(), gy.to_f64(), z0.to_f64())) {
+        match cam.project(aspect, w, h, geom.Vec3.new(x0.to_f64(), gy00, z0.to_f64())) {
             .Some(p) => { mut_c[0] = p.0; mut_c[1] = p.1 }
             .None => { mut_ok = false }
         }
-        match cam.project(aspect, w, h, geom.Vec3.new(x1.to_f64(), gy.to_f64(), z0.to_f64())) {
+        match cam.project(aspect, w, h, geom.Vec3.new(x1.to_f64(), gy10, z0.to_f64())) {
             .Some(p) => { mut_c[2] = p.0; mut_c[3] = p.1 }
             .None => { mut_ok = false }
         }
-        match cam.project(aspect, w, h, geom.Vec3.new(x0.to_f64(), gy.to_f64(), z1.to_f64())) {
+        match cam.project(aspect, w, h, geom.Vec3.new(x0.to_f64(), gy01, z1.to_f64())) {
             .Some(p) => { mut_c[4] = p.0; mut_c[5] = p.1 }
             .None => { mut_ok = false }
         }
-        match cam.project(aspect, w, h, geom.Vec3.new(x1.to_f64(), gy.to_f64(), z1.to_f64())) {
+        match cam.project(aspect, w, h, geom.Vec3.new(x1.to_f64(), gy11, z1.to_f64())) {
             .Some(p) => { mut_c[6] = p.0; mut_c[7] = p.1 }
             .None => { mut_ok = false }
         }
@@ -2240,100 +2458,36 @@ pub fn ground_draw_prepared(
     let cam = camera_for_view(view)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     let fog = gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
-    let hfog = gpu3d.Fog.new(light.fog_colour, HORIZON_FOG_NEAR_M, HORIZON_FOG_FAR_M)
+    let terrain_fog_col = flora_fog_colour(render_sun_alt_deg, coverage)
+    let terrain_fog = gpu3d.Fog.new(terrain_fog_col, TERRAIN_FOG_NEAR_M, TERRAIN_FOG_FAR_M)
     let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
     // Wave 8 Phase 3c: post-light distance haze for flora trees.
-    let flora_fog = gpu3d.Fog.new(flora_fog_colour(render_sun_alt_deg, coverage), FLORA_FOG_NEAR_M, FLORA_FOG_FAR_M)
-    let ground_amb: [f32; 3] = [1.0, 1.0, 1.0]
-    let zero: [f32; 3] = [0.0, 0.0, 0.0]
+    let flora_fog = gpu3d.Fog.new(terrain_fog_col, FLORA_FOG_NEAR_M, FLORA_FOG_FAR_M)
     let shadows_on = shadow_active(sun_alt_deg, daylight) && !g.shadows_off
     g.shadow_enabled = shadows_on
     let _ = ctx
+    let _ = horizon_on
     let w0 = std.perf.now_ns()
     let tris = 0u64
     let draw_res: Option<u64> = try {
-        match g.ground_mesh {
-            .Some(m) => match g.ground_tex {
-                .Some(tex) => {
-                    let o = gpu3d.MeshOpts.default()
-                    o.albedo = .Some(tex)
-                    o.tint = light.ground_tint
-                    o.sun_dir = sun_dir
-                    o.sun_color = light.sun_color
-                    o.ambient = add_rgb(light.ambient, light.floor)
-                    o.hemi = .Some(hemi)
-                    o.receive_shadow = shadows_on
-                    o.cull_back = false
-                    o.depth_test = true
-                    o.ao = ao
-                    rt.draw_mesh(m, cam, o)?
-                    tris += g.ground_tris
-                }
-                .None => ()
-            }
-            .None => ()
-        }
         if terrain {
-            match g.ridge_far_mesh {
-                .Some(m) => match g.ridge_far_tex {
-                    .Some(tex) => {
-                        let o = gpu3d.MeshOpts.default()
-                        o.albedo = .Some(tex)
-                        o.sun_color = zero
-                        o.ambient = ground_amb
-                        o.cull_back = false
-                        rt.draw_mesh(m, cam, o)?
-                        tris += g.ridge_tris / 2u64
-                    }
-                    .None => ()
-                }
-                .None => ()
-            }
-            match g.ridge_near_mesh {
-                .Some(m) => match g.ridge_near_tex {
-                    .Some(tex) => {
-                        let o = gpu3d.MeshOpts.default()
-                        o.albedo = .Some(tex)
-                        o.sun_color = zero
-                        o.ambient = ground_amb
-                        o.cull_back = false
-                        rt.draw_mesh(m, cam, o)?
-                        tris += g.ridge_tris - g.ridge_tris / 2u64
-                    }
-                    .None => ()
-                }
-                .None => ()
-            }
-            // Wave 8 Phase 3b: opaque flora bark + far silhouettes, then the
-            // 6 small stand-in facade buildings.
+            let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), light, hemi, terrain_fog, sun_dir, shadows_on, ao)?
+            tris += t_tris
+            // opaque flora bark + far silhouettes, then the 6 stand-in buildings.
             let ft_fl = draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, flora_fog, sun_dir, ao)?
             tris += ft_fl
             let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN, HDR_EMISSIVE_GAIN, ao, 0u64)?
             tris += ft_st
         }
         if osm_on {
-            match g.roads_mesh {
-                .Some(m) => {
-                    let o = gpu3d.MeshOpts.default()
-                    o.tint = light.road_tint
-                    o.sun_dir = sun_dir
-                    o.sun_color = light.sun_color
-                    o.ambient = add_rgb(light.ambient, light.floor)
-                    o.hemi = .Some(hemi)
-                    o.fog = .Some(fog)
-                    o.cull_back = false
-                    o.ao = ao
-                    rt.draw_mesh(m, cam, o)?
-                    tris += g.road_tris
-                }
-                .None => ()
-            }
+            let _ = draw_roads(rt, cam, g.roads_mesh, g.road_tex, light, hemi, fog, sun_dir, shadows_on, ao)?
+            tris += g.road_tris
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
                     let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 1u64)?
                     tris += ft0
-                    let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp)?
+                    let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
                     let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 2u64)?
                     tris += ft
                 } else {
@@ -2344,26 +2498,8 @@ pub fn ground_draw_prepared(
         }
         // Wave 8 Phase 3b: alpha-test leaf cards after opaque scenery + spill.
         if terrain {
-            let ft_cards = draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao)?
+            let ft_cards = draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on, g.translucency_on)?
             tris += ft_cards
-        }
-        if horizon_on {
-            match g.horizon_mesh {
-                .Some(m) => match g.horizon_tex {
-                    .Some(tex) => {
-                        let o = gpu3d.MeshOpts.default()
-                        o.albedo = .Some(tex)
-                        o.sun_color = zero
-                        o.ambient = ground_amb
-                        o.fog = .Some(hfog)
-                        o.cull_back = false
-                        rt.draw_mesh(m, cam, o)?
-                        tris += g.horizon_tris
-                    }
-                    .None => ()
-                }
-                .None => ()
-            }
         }
         .Some(tris)
     } catch { _ => .None }

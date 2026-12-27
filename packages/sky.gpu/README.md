@@ -794,3 +794,27 @@ App-only look pass (no library changes).
   foliage slots toward hazy green-grey; `card_shade_tint_lifted(band)` lifts
   the leaf-card shade bands (band 0 ×1.49 … band 3 ×1.05) with
   `FLORA_CARD_HEMI_LIFT 1.35`; bark unchanged.
+
+## Wave 9 Phase 2b — terrain chunks + gpu3d v0.12 material v2
+
+Dependency pins: `gpu3d` v0.12.0 (roughness/specular/metallic/env_reflect/
+translucency/normal_texture/normal_strength/alpha_to_coverage, `TextureOpts`/
+`MipMode.Aniso8`, `EnvSky` + `GpuContext.set_env`, `InstanceBatch`), new
+`terrain` v0.1.0 submodule (HeightParams/heightfield, 5-ring `chunk_meshes`,
+`bake_chunk_material` + PNG encoders, `drape_road`, placement/density).
+New `src/terrain_cfg.blood` (app params, settlement pad, road opts, base y);
+`src/ground.blood` adds `build_road_texture`, `build_road_mesh`,
+`terrain_chunk_to_mesh`, `env_sky_for`, `terrain_surface_y`, terrain-aware
+`build_osm_ground_terrain`/`build_standin_ground_terrain`/
+`build_flora_layout_terrain` (`TreeSite.y`). `ground_gpu.blood` uploads all
+asset textures with `upload_rgba_mip` (Aniso8; terrain normals `srgb=false`),
+draws the 5 chunks with material v2, sets `EnvSky` per frame, draws draped
+roads with the road texture, draws tree cards with `alpha_to_coverage` +
+`translucency = FLORA_CARD_TRANSLUCENCY (0.40)`, casts shadows from rings
+0–3, includes terrain in the AO prepass, and keeps `GroundGpu` probe toggles
+(`env_on`/`a2c_on`/`translucency_on`, read by `sky.app` `SKY_ENV`/`SKY_A2C`/
+`SKY_TRANSLUCENCY`). Retired: ground disc, ridge rings, DEM horizon curtain
+(`horizon_tris` stays 0; `horizon_built` stays false). Terrain build ~250 ms
+first frame (10 PNG decode + 85 ms heightfield; `terrain_hf_ms`/
+`terrain_build_ms` counters). Full evidence: `tests/fixtures/phase15/NOTES.md`
+and each phase `NOTES.md` Wave 9 Phase 2b sections.

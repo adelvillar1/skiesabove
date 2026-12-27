@@ -734,6 +734,22 @@ pub const FLORA_CAMERA_CLEAR_M: f64 = 9.0
 pub const FLORA_TREE_SPACING_M: f64 = 3.2
 pub const FLORA_SHRUB_SPACING_M: f64 = 1.8
 pub const FLORA_SEED: u64 = 0x5B1E5A7E20261226u64
+/// Wave 9 Phase 2b terrain scatter gates: steep slopes excluded via
+/// `terrain.PlacementRules.max_slope` (0.18), and the deterministic
+/// `terrain.tree_density` grove/density mask must be at least this value.
+pub const FLORA_MAX_SLOPE: f64 = 0.18
+pub const FLORA_TERRAIN_DENSITY_MIN: f32 = 0.30
+pub const FLORA_DENSITY_GROVE_THRESHOLD: f64 = 0.34
+pub const FLORA_DENSITY_GROVE_SOFT: f64 = 0.18
+
+/// Terrain-aware scatter context: heightfield + placement rules (slope, road
+/// buffer, building pads) + tree density params (slope, grove noise, road/pad
+/// buffers) built once per layout.
+pub struct TerrainScatterCtx {
+    pub hf: terrain.Heightfield
+    pub rules: terrain.PlacementRules
+    pub density: terrain.DensityParams
+}
 
 /// Wave 8 Phase 3c far-LOD silhouette tint: foliage far slots (2..=7) are
 /// mixed toward a hazy green-grey (`#8a9784`, display sRGB) so distant
@@ -769,12 +785,14 @@ pub fn card_shade_tint_lifted(band: u64) -> [f32; 3] {
 }
 
 /// One scattered tree/shrub instance: ground `(x, z)` in metres (east/south),
-/// `flora` species id (0 broadleaf, 1 conifer, 2 shrub, 3 columnar, 4 maple,
-/// 5 pine, 6 bare), per-instance seed, uniform scale and LOD (0 near,
+/// terrain-local `y` (0 on the legacy flat plane, `height_at(hf, x, z)` on
+/// terrain), `flora` species id (0 broadleaf, 1 conifer, 2 shrub, 3 columnar,
+/// 4 maple, 5 pine, 6 bare), per-instance seed, uniform scale and LOD (0 near,
 /// 1 mid, 2 far silhouette).
 pub struct TreeSite {
     pub x: f64
     pub z: f64
+    pub y: f64
     pub species: u64
     pub seed: u64
     pub scale: f64
@@ -850,7 +868,14 @@ priv fn build_avoid(verts: [geom.Vec3], tris: [osmgeo.Tri]) -> AvoidSet {
     AvoidSet { edges: edges, rects: rects }
 }
 
-priv fn site_clear(avoid: AvoidSet, sites: [TreeSite], x: f64, z: f64, spacing: f64) -> bool {
+priv fn site_clear(
+    avoid: AvoidSet,
+    sites: [TreeSite],
+    x: f64,
+    z: f64,
+    spacing: f64,
+    ctx: Option<TerrainScatterCtx>
+) -> bool {
     let r = std.f64.hypot(x, z)
     if r > FLORA_SCATTER_RADIUS_M || r < FLORA_CAMERA_CLEAR_M {
         return false
@@ -865,6 +890,17 @@ priv fn site_clear(avoid: AvoidSet, sites: [TreeSite], x: f64, z: f64, spacing: 
             && z > rc.z0 - FLORA_BUILDING_CLEAR_M && z < rc.z1 + FLORA_BUILDING_CLEAR_M {
             return false
         }
+    }
+    match ctx {
+        .Some(c) => {
+            if !terrain.placement_ok(c.hf, x, z, c.rules) {
+                return false
+            }
+            if terrain.tree_density(c.hf, c.density, x, z) < FLORA_TERRAIN_DENSITY_MIN {
+                return false
+            }
+        }
+        .None => ()
     }
     for s in sites {
         if std.f64.hypot(x - s.x, z - s.z) < spacing {
@@ -889,13 +925,18 @@ priv fn place_site(
     species: u64,
     seed: u64,
     scale: f64,
-    spacing: f64
+    spacing: f64,
+    ctx: Option<TerrainScatterCtx>
 ) -> bool {
-    if !site_clear(avoid, sites.view_of(), x, z, spacing) {
+    if !site_clear(avoid, sites.view_of(), x, z, spacing, ctx) {
         return false
     }
     let lod = flora_lod_for(std.f64.hypot(x, z))
-    sites.push(TreeSite { x: x, z: z, species: species, seed: seed, scale: scale, lod: lod })
+    let y = match ctx {
+        .Some(c) => terrain.height_at(c.hf, x, z),
+        .None => 0.0
+    }
+    sites.push(TreeSite { x: x, z: z, y: y, species: species, seed: seed, scale: scale, lod: lod })
     true
 }
 
@@ -935,11 +976,94 @@ priv fn pick_tree_species(u: f64) -> u64 {
 /// Builds the deterministic flora scatter layout for one obstacle set.
 /// `verts`/`tris` are the OSM geometry (roads avoided + building footprints);
 /// pass empty slices when no OSM data is loaded. Same inputs -> identical
-/// `TreeSite` list.
+/// `TreeSite` list. Terrain-free legacy wrapper (`y = 0`).
 pub fn build_flora_layout(verts: [geom.Vec3], tris: [osmgeo.Tri]) -> FloraLayout {
+    build_flora_layout_impl(verts, tris, .None)
+}
+
+/// Terrain-aware scatter (Wave 9 Phase 2b): adds slope (`max_slope 0.18`),
+/// road/pad placement rules and the `tree_density` grove mask via terrain,
+/// and seats each site at `height_at(hf, x, z)`. Existing grove/row logic and
+/// RNG stream are unchanged (deterministic).
+pub fn build_flora_layout_terrain(
+    verts: [geom.Vec3],
+    tris: [osmgeo.Tri],
+    hf: terrain.Heightfield
+) -> FloraLayout {
+    let hf_copy = terrain.Heightfield {
+        params: hf.params,
+        origin_x: hf.origin_x,
+        origin_z: hf.origin_z,
+        half_extent_m: hf.half_extent_m,
+        grid_n: hf.grid_n,
+        cell_m: hf.cell_m,
+        heights: hf.heights.clone(),
+        min_h: hf.min_h,
+        max_h: hf.max_h
+    }
+    build_flora_layout_impl(verts, tris, .Some(hf_copy))
+}
+
+priv fn build_flora_layout_impl(
+    verts: [geom.Vec3],
+    tris: [osmgeo.Tri],
+    hf_opt: Option<terrain.Heightfield>
+) -> FloraLayout {
     let avoid = build_avoid(verts, tris)
     let sites = Vec.with_capacity<TreeSite>(256u64)
     let rng = flora.rng_new(FLORA_SEED)
+    let ctx_opt: Option<TerrainScatterCtx> = match hf_opt {
+        .Some(hf) => {
+            let hf_copy = terrain.Heightfield {
+                params: hf.params,
+                origin_x: hf.origin_x,
+                origin_z: hf.origin_z,
+                half_extent_m: hf.half_extent_m,
+                grid_n: hf.grid_n,
+                cell_m: hf.cell_m,
+                heights: hf.heights.clone(),
+                min_h: hf.min_h,
+                max_h: hf.max_h
+            }
+            let rules = terrain.PlacementRules.default()
+            rules.max_slope = FLORA_MAX_SLOPE
+            rules.road_buffer_m = FLORA_ROAD_CLEAR_M
+            rules.building_buffer_m = FLORA_BUILDING_CLEAR_M
+            rules.seed = FLORA_SEED
+            let density = terrain.DensityParams.default()
+            density.max_slope = FLORA_MAX_SLOPE
+            density.grove_threshold = FLORA_DENSITY_GROVE_THRESHOLD
+            density.grove_soft = FLORA_DENSITY_GROVE_SOFT
+            density.road_buffer_m = FLORA_ROAD_CLEAR_M
+            density.road_soft_m = 10.0
+            density.pad_buffer_m = FLORA_BUILDING_CLEAR_M
+            density.pad_soft_m = 8.0
+            density.seed = FLORA_SEED
+            for e in avoid.edges.view_of() {
+                let pl = Vec.with_capacity<f64>(4u64)
+                pl.push(e.ax)
+                pl.push(e.az)
+                pl.push(e.bx)
+                pl.push(e.bz)
+                terrain.rules_add_polyline(mut rules, pl.view_of())
+                terrain.density_add_polyline(mut density, pl.view_of())
+            }
+            for rc in avoid.rects.view_of() {
+                let pad = terrain.BuildingPad {
+                    x: (rc.x0 + rc.x1) * 0.5,
+                    z: (rc.z0 + rc.z1) * 0.5,
+                    half_w: (rc.x1 - rc.x0) * 0.5,
+                    half_d: (rc.z1 - rc.z0) * 0.5,
+                    rotation_rad: 0.0
+                }
+                terrain.rules_add_pad(mut rules, pad)
+                terrain.density_add_pad(mut density, pad)
+            }
+            .Some(TerrainScatterCtx { hf: hf_copy, rules: rules, density: density })
+        }
+        .None => .None
+    }
+    let ctx = ctx_opt
 
     // 1. Roadside rows: one tree each side of every road triangle, offset
     //    9 m from the triangle centroid perpendicular to its longest edge
@@ -976,7 +1100,7 @@ pub fn build_flora_layout(verts: [geom.Vec3], tris: [osmgeo.Tri]) -> FloraLayout
                     let pz = cz + nz * 9.0 * sign
                     let _ = place_site(
                         mut sites, avoid, px, pz, street_sp,
-                        20000u64 + ridx * 29u64 + side * 7u64, sc, FLORA_TREE_SPACING_M
+                        20000u64 + ridx * 29u64 + side * 7u64, sc, FLORA_TREE_SPACING_M, ctx
                     )
                     side += 1u64
                 }
@@ -1002,7 +1126,7 @@ pub fn build_flora_layout(verts: [geom.Vec3], tris: [osmgeo.Tri]) -> FloraLayout
             let z = gz + std.f64.sin(oa) * orr
             let sp = pick_tree_species(flora.rng_unit(mut rng))
             let sc = 0.85 + flora.rng_unit(mut rng) * 0.30
-            let _ = place_site(mut sites, avoid, x, z, sp, 31000u64 + c * 97u64 + k * 13u64, sc, FLORA_TREE_SPACING_M)
+            let _ = place_site(mut sites, avoid, x, z, sp, 31000u64 + c * 97u64 + k * 13u64, sc, FLORA_TREE_SPACING_M, ctx)
             k += 1u64
         }
         c += 1u64
@@ -1024,7 +1148,7 @@ pub fn build_flora_layout(verts: [geom.Vec3], tris: [osmgeo.Tri]) -> FloraLayout
             let z = gz + std.f64.sin(oa) * orr
             let sp = pick_tree_species(flora.rng_unit(mut rng))
             let sc = 0.85 + flora.rng_unit(mut rng) * 0.30
-            let _ = place_site(mut sites, avoid, x, z, sp, 41000u64 + mc * 89u64 + k * 11u64, sc, FLORA_TREE_SPACING_M)
+            let _ = place_site(mut sites, avoid, x, z, sp, 41000u64 + mc * 89u64 + k * 11u64, sc, FLORA_TREE_SPACING_M, ctx)
             k += 1u64
         }
         mc += 1u64
@@ -1046,7 +1170,7 @@ pub fn build_flora_layout(verts: [geom.Vec3], tris: [osmgeo.Tri]) -> FloraLayout
             let z = gz + std.f64.sin(oa) * orr
             let sp = pick_tree_species(flora.rng_unit(mut rng))
             let sc = 0.85 + flora.rng_unit(mut rng) * 0.30
-            let _ = place_site(mut sites, avoid, x, z, sp, 51000u64 + g * 101u64 + k * 19u64, sc, FLORA_TREE_SPACING_M)
+            let _ = place_site(mut sites, avoid, x, z, sp, 51000u64 + g * 101u64 + k * 19u64, sc, FLORA_TREE_SPACING_M, ctx)
             k += 1u64
         }
         g += 1u64
@@ -1061,7 +1185,7 @@ pub fn build_flora_layout(verts: [geom.Vec3], tris: [osmgeo.Tri]) -> FloraLayout
         let z = -std.f64.cos(ang) * rr
         let sp = pick_tree_species(flora.rng_unit(mut rng))
         let sc = 0.85 + flora.rng_unit(mut rng) * 0.30
-        let _ = place_site(mut sites, avoid, x, z, sp, 71000u64 + s * 31u64, sc, FLORA_TREE_SPACING_M)
+        let _ = place_site(mut sites, avoid, x, z, sp, 71000u64 + s * 31u64, sc, FLORA_TREE_SPACING_M, ctx)
         s += 1u64
     }
 
@@ -1073,7 +1197,7 @@ pub fn build_flora_layout(verts: [geom.Vec3], tris: [osmgeo.Tri]) -> FloraLayout
         let x = std.f64.sin(ang) * rr
         let z = -std.f64.cos(ang) * rr
         let sc = 0.80 + flora.rng_unit(mut rng) * 0.45
-        let _ = place_site(mut sites, avoid, x, z, flora.SPECIES_SHRUB, 91000u64 + h * 37u64, sc, FLORA_SHRUB_SPACING_M)
+        let _ = place_site(mut sites, avoid, x, z, flora.SPECIES_SHRUB, 91000u64 + h * 37u64, sc, FLORA_SHRUB_SPACING_M, ctx)
         h += 1u64
     }
 
@@ -1095,12 +1219,46 @@ pub fn build_flora_layout(verts: [geom.Vec3], tris: [osmgeo.Tri]) -> FloraLayout
     FloraLayout { sites: sites, near: near, mid: mid, far: far, shrubs: shrubs }
 }
 
-/// Builds the `flora.FoliageBatch` for a layout (bark per kind, cards per
-/// atlas x shade band, far silhouettes per tint slot). Pure; deterministic.
+/// Builds the flora batch for a layout, seating each tree at its site `y`
+/// (terrain height; 0 on the legacy flat plane) with the same per-site yaw,
+/// LOD grouping and counters as `flora.foliage_batch_add`. Pure; deterministic.
 pub fn build_flora_batch(layout: FloraLayout) -> flora.FoliageBatch {
     let b = flora.foliage_batch_new()
-    for s in layout.sites.view_of() {
-        flora.foliage_batch_add(mut b, s.species, s.seed, s.lod, s.x, s.z, s.scale)
+    for st in layout.sites.view_of() {
+        let sp = if st.species < flora.SPECIES_COUNT { st.species } else { flora.SPECIES_BROADLEAF }
+        let tp = flora.build_tree(sp, st.seed, st.lod)
+        let yaw = flora.hash_unit(st.seed, 0x59A7u64, 1u64) * TAU
+        let c = std.f64.cos(yaw)
+        let s = std.f64.sin(yaw)
+        let tris = flora.tree_parts_tris(tp)
+        if st.lod == flora.LOD_FAR {
+            let i = 0u64
+            while i < flora.SLOT_COUNT {
+                b.slots[i].append_xf(tp.slots[i], c, s, st.x, st.y, st.z, st.scale)
+                i += 1u64
+            }
+            b.far_tris += tris
+            b.far_count += 1u64
+        } else {
+            let spec = flora.textures_for(sp)
+            b.bark[spec.bark].append_xf(tp.bark, c, s, st.x, st.y, st.z, st.scale)
+            let band = 0u64
+            while band < flora.CARD_SHADE_COUNT {
+                let gi = spec.leaf_atlas * flora.CARD_SHADE_COUNT + band
+                if gi < b.cards.len() {
+                    b.cards[gi].append_xf_band(tp.cards, band, c, s, st.x, st.y, st.z, st.scale)
+                }
+                band += 1u64
+            }
+            if st.lod == flora.LOD_MID {
+                b.mid_tris += tris
+                b.mid_count += 1u64
+            } else {
+                b.near_tris += tris
+                b.near_count += 1u64
+            }
+        }
+        b.count += 1u64
     }
     b
 }
@@ -1134,6 +1292,14 @@ pub fn standin_buildings() -> Vec<StandinBuilding> {
 }
 
 // ---------------------------------------------------------------- OSM / facade
+
+/// One OSM road centreline for draped terrain roads (Wave 9 Phase 2b, from
+/// `sky.data.OsmRoadPath`): `points_xz` flat `[x0, z0, x1, z1, ...]` world
+/// metres (x east, z south), `class` the `highway` tag for carriageway width.
+pub struct OsmRoadPath {
+    pub class: str
+    pub points_xz: Vec<f64>
+}
 
 /// Building-tag hint from the OSM load: way id plus its `building` tag value.
 pub struct OsmBuildingHint {
@@ -1772,5 +1938,514 @@ priv fn horizon_v(y: f64, min_y: f64, span: f64) -> f32 {
         clamp((y - min_y) / span, 0.0, 1.0).to_f32()
     } else {
         0.0
+    }
+}
+
+/// World-space y of a terrain heightfield value at `(x, z)` relative to the
+/// eye frame (`GROUND_Y + local height`) — convenience for tests/meshes.
+pub fn terrain_surface_y(hf: terrain.Heightfield, x: f64, z: f64) -> f64 {
+    GROUND_Y + terrain.height_at(hf, x, z)
+}
+
+/// Converts one `terrain.ChunkMesh` into the ground-pass `MeshBuf`: world
+/// positions with `GROUND_Y` added, lib smooth normals/UVs/indices preserved.
+pub fn terrain_chunk_to_mesh(ch: terrain.ChunkMesh) -> MeshBuf {
+    let out = MeshBuf.new()
+    let nv = ch.positions.len() / 3u64
+    let i = 0u64
+    while i < nv {
+        out.positions.push(ch.positions[i * 3u64])
+        out.positions.push(ch.positions[i * 3u64 + 1u64] + GROUND_Y.to_f32())
+        out.positions.push(ch.positions[i * 3u64 + 2u64])
+        i += 1u64
+    }
+    let ni = 0u64
+    while ni < ch.normals.len() {
+        out.normals.push(ch.normals[ni])
+        ni += 1u64
+    }
+    let ui = 0u64
+    while ui < ch.uvs.len() {
+        out.uvs.push(ch.uvs[ui])
+        ui += 1u64
+    }
+    let ii = 0u64
+    while ii < ch.indices.len() {
+        out.indices.push(ch.indices[ii])
+        ii += 1u64
+    }
+    out
+}
+
+/// Analytic sky environment for gpu3d v0.12 material reflections
+/// (`GpuContext.set_env`): same dome zenith/horizon palette as `DOME_MSL`
+/// (`day = smoothstep(-0.10, 0.20, render_alt)`, zenith/horizon mixed
+/// night→day, `dim = 1 - cov*0.95`), a dark warm ground bounce
+/// (`horizon * (0.30, 0.29, 0.25)`), and the normalized sun direction.
+pub fn env_sky_for(render_sun_alt_deg: f64, coverage: f64, sun_dir: geom.Vec3) -> gpu3d.EnvSky {
+    let alt = render_sun_alt_deg * sky.scene.DEG
+    let day = std.f64.smoothstep(-0.10, 0.20, alt)
+    let dim = 1.0 - clamp(coverage, 0.0, 1.0) * 0.95
+    let nz = sky.scene.night_zen()
+    let nh = sky.scene.night_hor()
+    let dz = sky.scene.day_zen()
+    let dh = sky.scene.day_hor()
+    let zr = (nz.r + (dz.r - nz.r) * day) * dim
+    let zg = (nz.g + (dz.g - nz.g) * day) * dim
+    let zb = (nz.b + (dz.b - nz.b) * day) * dim
+    let hr = (nh.r + (dh.r - nh.r) * day) * dim
+    let hg = (nh.g + (dh.g - nh.g) * day) * dim
+    let hb = (nh.b + (dh.b - nh.b) * day) * dim
+    gpu3d.EnvSky {
+        zenith: [zr.to_f32(), zg.to_f32(), zb.to_f32()],
+        horizon: [hr.to_f32(), hg.to_f32(), hb.to_f32()],
+        ground: [(hr * 0.30).to_f32(), (hg * 0.29).to_f32(), (hb * 0.25).to_f32()],
+        sun_dir: [sun_dir.x.to_f32(), sun_dir.y.to_f32(), sun_dir.z.to_f32()],
+        enabled: true
+    }
+}
+
+// ---------------------------------------------------------------- Wave 9 Phase 2b terrain support
+
+/// Procedural asphalt road texture (256×256 RGBA8 sRGB): gravel shoulders on
+/// the outer 14 % of `u`, dark noisy asphalt carriageway, worn white edge
+/// lines just inside the carriageway edges, and a dashed centre line (3 m
+/// dash / 5 m gap over the 8 m `v` tile) — the markings come from the
+/// `terrain.drape_road` UVs (`u` across the full ribbon, `v = d / 8 m`).
+pub fn build_road_texture() -> TexRgba {
+    let n = 256u64
+    let rgba = Vec.with_capacity<u8>(n * n * 4u64)
+    let y = 0u64
+    while y < n {
+        let v = (y.to_f64() + 0.5) / n.to_f64()
+        let x = 0u64
+        while x < n {
+            let u = (x.to_f64() + 0.5) / n.to_f64()
+            let grain = vnoise2(x.to_f64() * 0.09, y.to_f64() * 0.09) * 0.65
+                + hash2(x.to_f64() * 0.37, y.to_f64() * 0.37) * 0.35
+            let shoulder = u < 0.14 || u > 0.86
+            let mut_r = 0.0
+            let mut_g = 0.0
+            let mut_b = 0.0
+            if shoulder {
+                let s = 0.34 + grain * 0.16
+                mut_r = s + 0.04
+                mut_g = s + 0.015
+                mut_b = s - 0.035
+            } else {
+                let a = 0.165 + grain * 0.075
+                mut_r = a
+                mut_g = a + 0.004
+                mut_b = a + 0.012
+                // Edge lines (solid) just inside the carriageway edges.
+                let edge_l = u >= 0.155 && u <= 0.175
+                let edge_r = u >= 0.825 && u <= 0.845
+                let center = u >= 0.486 && u <= 0.514 && v < 0.375
+                if edge_l || edge_r || center {
+                    let w = 0.74 + grain * 0.14
+                    mut_r = w
+                    mut_g = w - 0.01
+                    mut_b = w - 0.03
+                }
+            }
+            rgba.push(byte_from_unit(clamp(mut_r, 0.0, 1.0)))
+            rgba.push(byte_from_unit(clamp(mut_g, 0.0, 1.0)))
+            rgba.push(byte_from_unit(clamp(mut_b, 0.0, 1.0)))
+            rgba.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    TexRgba { w: n, h: n, rgba: rgba }
+}
+
+/// Drapes every OSM road centreline on the app heightfield with
+/// `terrain.drape_road` (width from `osmgeo.RoadPolicy.width_for(class)`,
+/// `terrain_road_opts()` lift/crown/shoulders) and merges them into one
+/// ground-pass `MeshBuf` with `GROUND_Y` applied and the lib's ribbon UVs
+/// (u across, v = distance / 8 m) preserved for the road texture/markings.
+pub fn build_road_mesh(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> MeshBuf {
+    let out = MeshBuf.new()
+    if paths.len() == 0u64 {
+        return out
+    }
+    let policy = osmgeo.RoadPolicy.default()
+    let pi = 0u64
+    for p in paths {
+        if p.points_xz.len() < 4u64 {
+            continue
+        }
+        let opts = terrain_road_opts()
+        // Slight per-road lift step avoids coplanar z-fighting where two
+        // ribbons cross at an OSM junction (0.004 m per road index).
+        opts.lift_m = TERRAIN_ROAD_LIFT_M + pi.to_f64() * 0.004
+        let width = policy.width_for(p.class)
+        let rm = terrain.drape_road(hf, p.points_xz.view_of(), width, opts)
+        if rm.tris == 0u64 {
+            continue
+        }
+        let base = (out.positions.len() / 3u64).to_u32()
+        let nv = rm.positions.len() / 3u64
+        let i = 0u64
+        while i < nv {
+            out.positions.push(rm.positions[i * 3u64])
+            out.positions.push(rm.positions[i * 3u64 + 1u64] + GROUND_Y.to_f32())
+            out.positions.push(rm.positions[i * 3u64 + 2u64])
+            i += 1u64
+        }
+        let ni = 0u64
+        while ni < rm.normals.len() {
+            out.normals.push(rm.normals[ni])
+            ni += 1u64
+        }
+        let ui = 0u64
+        while ui < rm.uvs.len() {
+            out.uvs.push(rm.uvs[ui])
+            ui += 1u64
+        }
+        let ii = 0u64
+        while ii < rm.indices.len() {
+            out.indices.push(rm.indices[ii] + base)
+            ii += 1u64
+        }
+        pi += 1u64
+    }
+    out
+}
+
+/// Appends a facade `MeshBuf` into a ground-pass `MeshBuf`, translating every
+/// vertex y by `dy` and rebasing indices.
+priv fn append_facade_mesh(mut dst: MeshBuf, src: facade.MeshBuf, dy: f32) -> () {
+    let base = (dst.positions.len() / 3u64).to_u32()
+    let n = src.positions.len()
+    let i = 0u64
+    while i + 2u64 < n {
+        dst.positions.push(src.positions[i])
+        dst.positions.push(src.positions[i + 1u64] + dy)
+        dst.positions.push(src.positions[i + 2u64])
+        i += 3u64
+    }
+    let ni = 0u64
+    while ni < src.normals.len() {
+        dst.normals.push(src.normals[ni])
+        ni += 1u64
+    }
+    let ui = 0u64
+    while ui < src.uvs.len() {
+        dst.uvs.push(src.uvs[ui])
+        ui += 1u64
+    }
+    let ii = 0u64
+    while ii < src.indices.len() {
+        dst.indices.push(src.indices[ii] + base)
+        ii += 1u64
+    }
+}
+
+/// Appends one ground-pass `MeshBuf` into another with y shifted by `dy`.
+priv fn append_ground_mesh(mut dst: MeshBuf, src: MeshBuf, dy: f32) -> () {
+    let base = (dst.positions.len() / 3u64).to_u32()
+    let n = src.positions.len()
+    let i = 0u64
+    while i + 2u64 < n {
+        dst.positions.push(src.positions[i])
+        dst.positions.push(src.positions[i + 1u64] + dy)
+        dst.positions.push(src.positions[i + 2u64])
+        i += 3u64
+    }
+    let ni = 0u64
+    while ni < src.normals.len() {
+        dst.normals.push(src.normals[ni])
+        ni += 1u64
+    }
+    let ui = 0u64
+    while ui < src.uvs.len() {
+        dst.uvs.push(src.uvs[ui])
+        ui += 1u64
+    }
+    let ii = 0u64
+    while ii < src.indices.len() {
+        dst.indices.push(src.indices[ii] + base)
+        ii += 1u64
+    }
+}
+
+/// Appends one already-shifted ground group into the style/slot-grouped list
+/// (creates a new group when the `(kind, style, slot)` key is new, else merges
+/// its mesh buffers and triangle count).
+priv fn append_osm_group(mut groups: Vec<OsmFacadeGroup>, src: OsmFacadeGroup) -> () {
+    let found = -1i64
+    let i = 0u64
+    while i < groups.len() {
+        if groups[i].kind == src.kind && groups[i].style == src.style && groups[i].slot == src.slot {
+            found = i.to_i64()
+        }
+        i += 1u64
+    }
+    if found < 0i64 {
+        let mesh = MeshBuf.new()
+        append_ground_mesh(mut mesh, src.mesh, 0.0f32)
+        groups.push(OsmFacadeGroup { kind: src.kind, style: src.style, slot: src.slot, tris: src.tris, mesh: mesh })
+    } else {
+        let k = found.to_u64()
+        append_ground_mesh(mut groups[k].mesh, src.mesh, 0.0f32)
+        groups[k].tris = groups[k].tris + src.tris
+    }
+}
+
+/// `city_mesh_groups` variant translating every vertex by the absolute world
+/// offset `y_off` (GROUND_Y + terrain base) instead of a fixed GROUND_Y.
+priv fn city_mesh_groups_shifted(mut cm: facade.CityMesh, y_off: f32) -> Vec<OsmFacadeGroup> {
+    let groups = Vec.with_capacity<OsmFacadeGroup>(40u64)
+    let upper_vec = std.mem.replace(mut cm.upper, Vec.new<facade.MeshBuf>())
+    let sg = 0u64
+    for fm in upper_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            let mb = MeshBuf.new()
+            append_facade_mesh(mut mb, fm, y_off)
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_UPPER, style: sg, slot: 0u64, tris: nt, mesh: mb })
+        }
+        sg += 1u64
+    }
+    let front_vec = std.mem.replace(mut cm.front, Vec.new<facade.MeshBuf>())
+    let sf = 0u64
+    for fm in front_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            let mb = MeshBuf.new()
+            append_facade_mesh(mut mb, fm, y_off)
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_FRONT, style: sf, slot: 0u64, tris: nt, mesh: mb })
+        }
+        sf += 1u64
+    }
+    let roofs_vec = std.mem.replace(mut cm.roofs, Vec.new<facade.MeshBuf>())
+    let sr = 0u64
+    for fm in roofs_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            let mb = MeshBuf.new()
+            append_facade_mesh(mut mb, fm, y_off)
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_ROOF, style: sr, slot: 0u64, tris: nt, mesh: mb })
+        }
+        sr += 1u64
+    }
+    let pitched_vec = std.mem.replace(mut cm.pitched, Vec.new<facade.MeshBuf>())
+    let sp = 0u64
+    for fm in pitched_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            let mb = MeshBuf.new()
+            append_facade_mesh(mut mb, fm, y_off)
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_PITCHED, style: sp, slot: 0u64, tris: nt, mesh: mb })
+        }
+        sp += 1u64
+    }
+    let gables_vec = std.mem.replace(mut cm.gables, Vec.new<facade.MeshBuf>())
+    let sga = 0u64
+    for fm in gables_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            let mb = MeshBuf.new()
+            append_facade_mesh(mut mb, fm, y_off)
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_GABLE, style: sga, slot: 0u64, tris: nt, mesh: mb })
+        }
+        sga += 1u64
+    }
+    let extras_vec = std.mem.replace(mut cm.extras, Vec.new<facade.MeshBuf>())
+    let ex = 0u64
+    for fm in extras_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            let mb = MeshBuf.new()
+            append_facade_mesh(mut mb, fm, y_off)
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_EXTRA, style: 0u64, slot: ex, tris: nt, mesh: mb })
+        }
+        ex += 1u64
+    }
+    groups
+}
+
+/// Terrain-seated OSM ground builder (Wave 9 Phase 2b): same style policy,
+/// per-style counts, spills and facade groups as `build_osm_ground`, but each
+/// building is seated at `GROUND_Y + terrain_base_y(hf, x, z, w, d)` (minimum
+/// footprint height so no floating downhill edge; the facade plinth covers
+/// uphill burial) and OSM roads are draped on the heightfield via
+/// `terrain.drape_road` with lift/shoulder/crown and road-texture UVs.
+pub fn build_osm_ground_terrain(
+    g: osmgeo.Geometry,
+    kinds: [OsmBuildingHint],
+    road_paths: [OsmRoadPath],
+    hf: terrain.Heightfield
+) -> OsmGround {
+    let recs = osm_building_records(g.verts.view_of(), g.tris.view_of())
+    let style_counts = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_wall = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_roof = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_pitched = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_gable = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_extra = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let variants = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let wears = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let rec_styles = Vec.with_capacity<u64>(recs.len())
+    for r in recs.view_of() {
+        let kind = osm_kind_for(kinds, r.id)
+        let s = osm_building_style(kind, r.h, r.w * r.d, r.seed)
+        let su = if s < facade.STYLE_COUNT { s } else { facade.STYLE_BRICK }
+        style_counts[su] = style_counts[su] + 1u64
+        rec_styles.push(su)
+    }
+    let si = 0u64
+    while si < facade.STYLE_COUNT {
+        if style_counts[si] > 0u64 {
+            let (v, w) = facade.default_variant_wear(si)
+            variants[si] = v
+            wears[si] = w
+        }
+        si += 1u64
+    }
+    let groups = Vec.with_capacity<OsmFacadeGroup>(48u64)
+    let spills = Vec.with_capacity<OsmSpill>(recs.len())
+    let mut_total_wall = 0u64
+    let mut_total_roof = 0u64
+    let mut_total_pitched = 0u64
+    let mut_total_gable = 0u64
+    let mut_total_extra = 0u64
+    let ri = 0u64
+    while ri < recs.len() {
+        let r = recs[ri]
+        let s = rec_styles[ri]
+        let spec = facade.building_spec(r.x, r.z, r.w, r.d, r.h, s, variants[s], r.seed)
+        let cm = facade.city_mesh_new()
+        let st = facade.add_building(mut cm, spec)
+        let base = terrain_base_y(hf, r.x, r.z, r.w, r.d)
+        let bgs = city_mesh_groups_shifted(mut cm, (GROUND_Y + base).to_f32())
+        for bg in bgs {
+            append_osm_group(mut groups, bg)
+        }
+        spills.push(OsmSpill {
+            x: r.x,
+            z_front: r.z + r.d * 0.5,
+            half_w: r.w * 0.5 + SPILL_HALF_W_MARGIN_M,
+            depth: SPILL_DEPTH_M
+        })
+        style_wall[s] = style_wall[s] + st.wall_tris
+        style_roof[s] = style_roof[s] + st.roof_tris
+        style_pitched[s] = style_pitched[s] + st.pitched_tris
+        style_gable[s] = style_gable[s] + st.gable_tris
+        style_extra[s] = style_extra[s] + st.extra_tris
+        mut_total_wall += st.wall_tris
+        mut_total_roof += st.roof_tris
+        mut_total_pitched += st.pitched_tris
+        mut_total_gable += st.gable_tris
+        mut_total_extra += st.extra_tris
+        ri += 1u64
+    }
+    let styles = Vec.with_capacity<OsmStyleInfo>(facade.STYLE_COUNT)
+    let sj = 0u64
+    while sj < facade.STYLE_COUNT {
+        if style_counts[sj] > 0u64 {
+            styles.push(OsmStyleInfo {
+                style: sj,
+                variant: variants[sj],
+                wear: wears[sj],
+                buildings: style_counts[sj],
+                wall_tris: style_wall[sj],
+                roof_tris: style_roof[sj],
+                pitched_tris: style_pitched[sj],
+                gable_tris: style_gable[sj],
+                extra_tris: style_extra[sj]
+            })
+        }
+        sj += 1u64
+    }
+    let roads = build_road_mesh(hf, road_paths)
+    let road_tris = roads.indices.len() / 3u64
+    OsmGround {
+        groups: groups,
+        styles: styles,
+        roads: roads,
+        spills: spills,
+        building_count: recs.len(),
+        wall_tris: mut_total_wall,
+        roof_tris: mut_total_roof,
+        pitched_tris: mut_total_pitched,
+        gable_tris: mut_total_gable,
+        extra_tris: mut_total_extra,
+        road_tris: road_tris
+    }
+}
+
+/// Terrain-seated stand-in facade buildings (Wave 9 Phase 2b): the same 6
+/// former block positions, each seated at its footprint terrain height (same
+/// min-corner rule as OSM buildings); style info and counts identical to
+/// `build_standin_ground`.
+pub fn build_standin_ground_terrain(hf: terrain.Heightfield) -> OsmGround {
+    let list = standin_buildings()
+    let style_counts = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_wall = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_roof = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_pitched = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_gable = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let style_extra = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let groups = Vec.with_capacity<OsmFacadeGroup>(32u64)
+    let total_wall = 0u64
+    let total_roof = 0u64
+    let total_pitched = 0u64
+    let total_gable = 0u64
+    let total_extra = 0u64
+    for b in list.view_of() {
+        let (v, _w) = facade.default_variant_wear(b.style)
+        let spec = facade.building_spec(b.x, b.z, b.w, b.d, b.h, b.style, v, b.seed)
+        let cm = facade.city_mesh_new()
+        let st = facade.add_building(mut cm, spec)
+        let base = terrain_base_y(hf, b.x, b.z, b.w, b.d)
+        let bgs = city_mesh_groups_shifted(mut cm, (GROUND_Y + base).to_f32())
+        for bg in bgs {
+            append_osm_group(mut groups, bg)
+        }
+        style_counts[b.style] = style_counts[b.style] + 1u64
+        style_wall[b.style] = style_wall[b.style] + st.wall_tris
+        style_roof[b.style] = style_roof[b.style] + st.roof_tris
+        style_pitched[b.style] = style_pitched[b.style] + st.pitched_tris
+        style_gable[b.style] = style_gable[b.style] + st.gable_tris
+        style_extra[b.style] = style_extra[b.style] + st.extra_tris
+        total_wall += st.wall_tris
+        total_roof += st.roof_tris
+        total_pitched += st.pitched_tris
+        total_gable += st.gable_tris
+        total_extra += st.extra_tris
+    }
+    let styles = Vec.with_capacity<OsmStyleInfo>(facade.STYLE_COUNT)
+    let sj = 0u64
+    while sj < facade.STYLE_COUNT {
+        if style_counts[sj] > 0u64 {
+            let (v, w) = facade.default_variant_wear(sj)
+            styles.push(OsmStyleInfo {
+                style: sj,
+                variant: v,
+                wear: w,
+                buildings: style_counts[sj],
+                wall_tris: style_wall[sj],
+                roof_tris: style_roof[sj],
+                pitched_tris: style_pitched[sj],
+                gable_tris: style_gable[sj],
+                extra_tris: style_extra[sj]
+            })
+        }
+        sj += 1u64
+    }
+    OsmGround {
+        groups: groups,
+        styles: styles,
+        roads: MeshBuf.new(),
+        spills: Vec.new<OsmSpill>(),
+        building_count: list.len(),
+        wall_tris: total_wall,
+        roof_tris: total_roof,
+        pitched_tris: total_pitched,
+        gable_tris: total_gable,
+        extra_tris: total_extra,
+        road_tris: 0u64
     }
 }

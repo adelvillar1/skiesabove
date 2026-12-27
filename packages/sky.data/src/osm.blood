@@ -84,6 +84,16 @@ pub struct OsmBuildingKind {
     pub kind: str
 }
 
+/// One parsed OSM road centreline in world metres for terrain road draping
+/// (Wave 9 Phase 2b): `points_xz` is flat `[x0, z0, x1, z1, ...]` with x east
+/// and z south (same frame as `osmgeo.Geometry`); `class` is the `highway`
+/// tag used for `osmgeo.RoadPolicy.width_for` carriageway width.
+pub struct OsmRoadPath {
+    pub id: i64
+    pub class: str
+    pub points_xz: Vec<f64>
+}
+
 /// Outcome of one OSM load: ready geometry (never `.Unavailable` + geometry).
 pub enum OsmOutcome {
     Ready {
@@ -91,7 +101,8 @@ pub enum OsmOutcome {
         buildings: u64,
         roads: u64,
         from_cache: bool,
-        kinds: Vec<OsmBuildingKind>
+        kinds: Vec<OsmBuildingKind>,
+        road_paths: Vec<OsmRoadPath>
     }
     Unavailable { failure: OsmFailure }
 }
@@ -264,7 +275,16 @@ priv fn parse_outcome(raw: Vec<u8>, origin: geodesy.LatLon, from_cache: bool) ->
     }
     let buildings = structures.buildings.len()
     let roads = structures.roads.len()
+    let road_paths = Vec.with_capacity<OsmRoadPath>(roads)
+    for r in structures.roads.view_of() {
+        let pts = Vec.with_capacity<f64>(r.points.len() * 2u64)
+        for p in r.points.view_of() {
+            pts.push(p.x)
+            pts.push(-p.y)
+        }
+        road_paths.push(OsmRoadPath { id: r.id, class: r.class.clone(), points_xz: pts })
+    }
     let geometry = osmgeo.build_geometry(structures, osmgeo.RoadPolicy.default())
     let kinds: Vec<OsmBuildingKind> = try { parse_building_kinds(text)? } catch { _ => Vec.new<OsmBuildingKind>() }
-    .Ready { geometry: geometry, buildings: buildings, roads: roads, from_cache: from_cache, kinds: kinds }
+    .Ready { geometry: geometry, buildings: buildings, roads: roads, from_cache: from_cache, kinds: kinds, road_paths: road_paths }
 }

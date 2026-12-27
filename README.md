@@ -1158,6 +1158,10 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 | `SKY_SKY=legacy` | Wave 7 A/B switch: restore the Wave 6b micro3d-sky + RGBA8 ground path (no HDR/post); default HDR. `SKY_GROUND=legacy` only applies in legacy mode |
 | `SKY_AO=off` | Wave 7 Phase 4 AO escape hatch: skip `ground_prepass`/`AoPass.compute`/AO binding; byte-identical to Phase 3 (before AO) for day/day_osm renders |
 | `SKY_GROUND=legacy` | A/B switch (legacy sky path only): draw the old micro3d ground/ridge/horizon/OSM triangles instead of the gpu3d ground pass |
+| `SKY_TERRAIN_TILES=off` | Wave 9 Phase 2b: skip committed `data/assets/terrain_tiles` PNGs and use the runtime `terrain.bake_chunk_material` fallback (byte-identical output) |
+| `SKY_ENV=off` | Wave 9 Phase 2b probe: do not `set_env` the analytic dome sky (material v2 env reflections off; glass/terrain A/B) |
+| `SKY_A2C=off` | Wave 9 Phase 2b probe: tree cards use binary alpha cutoff instead of hardware alpha-to-coverage |
+| `SKY_TRANSLUCENCY=off` | Wave 9 Phase 2b probe: tree card `MeshOpts.translucency = 0` (foliage back-lit transmission A/B) |
 | `SKY_ART_BENCH=1` | Wave 5c ART bench: first-frame lazy decode/upload, 30 cached frames, same-key no-op and 8-azimuth sweep (`BENCH-VIEWS.md`) |
 | `SKY_VIEW_BENCH=1` | Wave 5a/5b per-view bench (galaxy m31/m51/ngc1300, Milky Way 4 presets, Solar overview/Earth/comets + bake breakdown): build, median wall/GPU ms and fps at 1098×828 (`BENCH-VIEWS.md`) |
 | `SKY_GPU_DIR=<dir>` | root of `data/gpu` (default `data/gpu` or `../data/gpu`) |
@@ -1181,3 +1185,30 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 See `packages/sky.app/README.md` for the full QA section and
 `~/.hermes/plans/2026-12-25_142512-wave4-skiesabove-app.md` for the plan and
 execution record. `packages/sky.data/README.md` documents the data layer.
+
+## Wave 9 Phase 2b — terrain chunks, draped roads, material v2 (gpu3d v0.12, terrain v0.1)
+
+The flat ground disc, illustrative ridge rings and DEM horizon curtain are
+retired. The ground pass now draws `plasma/terrain` v0.1.0's five polar ring
+chunks (0.5–2500 m, 41,696 tris, skirts) from pre-baked albedo/normal PNGs in
+`data/assets/terrain_tiles/` (10 PNGs, 9,175,040 B decoded; built by
+`tools/terrain_bake`, byte-identical to runtime bake), with an app heightfield
+(`seed 23`, radial settlement pad 0.05 for r ≤ 320 m ramp to 620 m; height at
+origin 0, ±3 m across phase3 footprint samples, hills to ±170 m beyond
+500 m). OSM roads are draped via `terrain.drape_road` (lift 0.20 m, 1.2 m
+shoulders, 8 m UV tile) with a procedural asphalt/lane-marking texture; trees
+and buildings seat on `terrain.height_at`/`terrain_base_y` with slope (≤0.18)
+/ road / footprint rules. gpu3d v0.12 adoption: mipmapped `Aniso8` textures
+(normal maps linear `srgb=false`), `alpha_to_coverage` on tree cards,
+`GpuContext.set_env(EnvSky)` from the dome palette, material v2 roughness /
+specular / env_reflect on terrain (0.88/0.04/0.03 + normal map), facade
+masonry (0.75/0.06/0.05), glass (0.15/0.5/0.6), roads and foliage
+translucency 0.40 (default; `SKY_ENV=off` / `SKY_A2C=off` /
+`SKY_TRANSLUCENCY=off` are probe A/B switches; `SKY_TERRAIN_TILES=off` forces
+the runtime tile bake). Phase 15 fixtures/QA (`qa_terrain.script` 30/30) and
+`phase10`/`phase13` QA (41/41, 36/36) pin the terrain/road/tree counters;
+all ground-showing captures were regenerated (new sha/size tables in each
+phase `NOTES.md`). Bench: HDR steady day 4.1 ms wall / 1.4 GPU, dusk 13.8 /
+5.6, night 11.5 / 4.2; first frame 367/338/347 ms (three.js quality targets
+preserved < 16 ms). `SKY_TERRAIN=off` was not kept (use the terrain
+layer toggle/QA); `SKY_SKY=legacy` still renders the terrain layer.

@@ -389,6 +389,18 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => v == "off",
         .None => false
     }
+    app.ground_gpu.env_on = match std.sys.Env.var_non_empty("SKY_ENV") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.ground_gpu.a2c_on = match std.sys.Env.var_non_empty("SKY_A2C") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.ground_gpu.translucency_on = match std.sys.Env.var_non_empty("SKY_TRANSLUCENCY") {
+        .Some(v) => v != "off",
+        .None => true
+    }
     app.sky_gpu.bloom_enabled = match std.sys.Env.var_non_empty("SKY_BLOOM") {
         .Some(v) => v != "off",
         .None => true
@@ -406,6 +418,13 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     app.ground_gpu.flora_tiles_dir = match std.sys.Env.var_non_empty("SKY_FLORA_TILES") {
         .Some(v) => if v == "off" { "".clone() } else { v },
         .None => std.path.join(app.assets_dir.clone(), "flora_tiles".clone())
+    }
+    // Wave 9 Phase 2b: pre-baked terrain chunk PNGs (terrain_bake.main
+    // --tiles-dir) under <assets>/terrain_tiles; `SKY_TERRAIN_TILES=off`
+    // forces the runtime splat bake fallback.
+    app.ground_gpu.terrain_tiles_dir = match std.sys.Env.var_non_empty("SKY_TERRAIN_TILES") {
+        .Some(v) => if v == "off" { "".clone() } else { v },
+        .None => std.path.join(app.assets_dir.clone(), "terrain_tiles".clone())
     }
     app.ip_loc_fixture = std.sys.Env.var_non_empty("SKY_IPLOC_FIXTURE")
     if std.sys.Env.var_non_empty("SKY_HUD_PICKER") is .Some(_) {
@@ -671,6 +690,7 @@ priv fn ground_bench_case(
     }
     let n = 30u64
     let no_kinds: Vec<sky.gpu.OsmBuildingHint> = Vec.new<sky.gpu.OsmBuildingHint>()
+    let no_roads: Vec<sky.gpu.OsmRoadPath> = Vec.new<sky.gpu.OsmRoadPath>()
     let tree_key = if osm_ready { app.osm_rev } else { 0u64 }
     let walls = Vec.with_capacity<u64>(n)
     let gpus = Vec.with_capacity<u64>(n)
@@ -693,6 +713,7 @@ priv fn ground_bench_case(
             app.osm_rev,
             .None,
             no_kinds.view_of(),
+            no_roads.view_of(),
             horizon_on,
             app.horizon_rev,
             .None,
