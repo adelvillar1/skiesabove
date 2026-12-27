@@ -107,3 +107,19 @@ Documented deviation: the web's `N = 8000` Milky Way GL points are generated as
 `ui3d` sprite fan (minimum 3 segments) and 8,000 points would push the dusk /
 night frames past `TRI_BUDGET`; the band is statistically equivalent and
 byte-deterministic, not point-identical to the web `Math.random()` field.
+
+## Wave 9 Phase 4b.1 bench (1280×880 release, phase3 OSM+horizon fixtures)
+
+HDR bench (`SKY_HDR_BENCH=1`, offline):
+- day steady **5.4 ms** wall / 2.3 GPU (scene 1.7, post 0.5, ao 0.3, prepass 0.5)
+  — was 7.1 / 2.5; fps 184.3 (was 140.3).
+- dusk steady **13.0 ms** wall / 6.6 GPU (scene 6.0, post 0.5, ao 0, prepass 0)
+  — was 16.7 / 6.7; fps 77.1 (was 59.8).
+- night steady **11.1 ms** wall / 5.1 GPU — was 14.1 / 5.8; fps 90.3 (70.7).
+- first frame: day 840.6 ms (ground build 747.2), dusk 534.1 (485.9), night
+  541.6 (500.0) (was 847 / 582 / 577); shadow pass day 4.0 ms.
+Ground bench (`SKY_GROUND_BENCH=1`): day steady 2.0 ms wall / 1.3 GPU (fps 386.7),
+night 1.8 / 1.2 (430.0); first frame 536.9 ms (build 508.5, flora 103.5,
+cover 0.9, cover tris 1,210 = 11 rocks), tris 471,206.
+`SKY_GROUND_COVER=tufts` probe: 250 cap reached at 250 (phase3) / 228 (phase13)
+tufts, cover tris +1,500, ground steady 6.3 ms wall (day) — not shipped.

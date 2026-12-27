@@ -89,6 +89,9 @@ pub struct FloraInstGpu {
     pub band: u64,
     pub tex: u64,
     pub batch: u64,
+    /// Wave 9 Phase 4b.1: index into `GroundGpu.flora_shadow_batches` for the
+    /// distance-limited shadow caster batch (mid LOD only; -1 = none).
+    pub shadow_batch: i64,
     pub tris: u64,
     pub mesh: gpu3d.Mesh
 }
@@ -185,12 +188,19 @@ pub struct GroundGpu {
     pub flora_inst: Vec<FloraInstGpu>,
     pub flora_batches: Vec<gpu3d.InstanceBatch>,
     pub flora_batch_counts: Vec<u64>,
+    /// Wave 9 Phase 4b.1: shadow-caster-only instance batches for mid-LOD
+    /// trees within `FLORA_SHADOW_TREE_RADIUS_M` (shadow pass only; not drawn).
+    pub flora_shadow_batches: Vec<gpu3d.InstanceBatch>,
+    pub flora_shadow_counts: Vec<u64>,
     pub flora_bark_normals: Vec<Option<gpu3d.Texture>>,
     pub flora_legacy4: bool,
     pub foliage_receive_shadow: bool,
     /// Ground cover (Wave 9 Phase 4b): instanced grass-tuft + boulder records
-    /// (`SKY_GROUND_COVER=off` disables), built with the tree scatter key.
+    /// (`SKY_GROUND_COVER=off` disables; Wave 9 Phase 4b.1: tufts default OFF
+    /// (`cover_tufts_on = false`), boulders stay on; `SKY_GROUND_COVER=tufts`
+    /// enables the improved near-patch tuft probe).
     pub cover_on: bool,
+    pub cover_tufts_on: bool,
     pub cover_built: bool,
     pub cover_key: u64,
     pub cover_build_ms: f64,
@@ -373,10 +383,13 @@ pub fn ground_gpu_new() -> GroundGpu {
         flora_inst: Vec.new<FloraInstGpu>(),
         flora_batches: Vec.new<gpu3d.InstanceBatch>(),
         flora_batch_counts: Vec.new<u64>(),
+        flora_shadow_batches: Vec.new<gpu3d.InstanceBatch>(),
+        flora_shadow_counts: Vec.new<u64>(),
         flora_bark_normals: none_textures(FLORA_BARK_SLOTS),
         flora_legacy4: false,
         foliage_receive_shadow: true,
         cover_on: true,
+        cover_tufts_on: false,
         cover_built: false,
         cover_key: 0u64,
         cover_build_ms: 0.0,
@@ -569,6 +582,11 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
                 let _ = try { fb2.release(c)?; true } catch { _ => false }
             }
             g.flora_batches = Vec.new<gpu3d.InstanceBatch>()
+            for fb2 in g.flora_shadow_batches.view_of() {
+                let _ = try { fb2.release(c)?; true } catch { _ => false }
+            }
+            g.flora_shadow_batches = Vec.new<gpu3d.InstanceBatch>()
+            g.flora_shadow_counts = Vec.new<u64>()
             for fg2 in g.flora_inst.view_of() {
                 release_mesh(.Some(fg2.mesh), c)
             }
@@ -666,6 +684,9 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     g.flora_barks = none_textures(FLORA_BARK_SLOTS)
     g.flora_bark_normals = none_textures(FLORA_BARK_SLOTS)
     g.flora_batches = Vec.new<gpu3d.InstanceBatch>()
+    g.flora_batch_counts = Vec.new<u64>()
+    g.flora_shadow_batches = Vec.new<gpu3d.InstanceBatch>()
+    g.flora_shadow_counts = Vec.new<u64>()
     g.flora_inst = Vec.new<FloraInstGpu>()
     g.grass_mesh = .None
     g.rock_mesh = .None
@@ -789,9 +810,9 @@ priv fn ensure_terrain(
     }
     let th1 = std.perf.now_ns()
     g.terrain_hf_ms = (th1 - t0).to_f64() / 1_000_000.0
-    let chunks = terrain.chunk_meshes(hf, 0.0, 0.0)
-    let specs = terrain.ring_specs_default()
-    let mp = terrain_material_params()
+    // Wave 9 Phase 4b.1: app-side ring ladder (higher-res mid/far ring).
+    let chunks = app_terrain_chunks(hf)
+    let specs = app_terrain_ring_specs()
     let n = chunks.len()
     let i = 0u64
     let mut_png = 0u64
@@ -820,7 +841,7 @@ priv fn ensure_terrain(
             }
         }
         if !mut_loaded {
-            let tex = terrain.bake_chunk_material(hf, ch, mp)
+            let tex = app_terrain_bake(hf, ch)
             mut_alb = tex.albedo_rgba
             mut_nrm = tex.normal_rgba
         }
@@ -1309,6 +1330,11 @@ priv fn release_flora(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu
     }
     g.flora_batches = Vec.new<gpu3d.InstanceBatch>()
     g.flora_batch_counts = Vec.new<u64>()
+    for sb in g.flora_shadow_batches.view_of() {
+        let _ = try { sb.release(ctx)?; true } catch { _ => false }
+    }
+    g.flora_shadow_batches = Vec.new<gpu3d.InstanceBatch>()
+    g.flora_shadow_counts = Vec.new<u64>()
     g.flora_bark_tris = 0u64
     g.flora_card_tris = 0u64
     g.flora_slot_tris = 0u64
@@ -1358,11 +1384,11 @@ priv fn ensure_cover(
     release_cover(mut g, ctx)
     let t0 = std.perf.now_ns()
     let cover = match avoid_geom {
-        .Some(geo) => build_ground_cover(geo.verts.view_of(), geo.tris.view_of(), layout.sites.view_of(), hf_opt),
+        .Some(geo) => build_ground_cover_opts(geo.verts.view_of(), geo.tris.view_of(), layout.sites.view_of(), hf_opt, g.cover_tufts_on),
         .None => {
             let ev = Vec.new<geom.Vec3>()
             let et = Vec.new<osmgeo.Tri>()
-            build_ground_cover(ev.view_of(), et.view_of(), layout.sites.view_of(), hf_opt)
+            build_ground_cover_opts(ev.view_of(), et.view_of(), layout.sites.view_of(), hf_opt, g.cover_tufts_on)
         }
     }
     g.cover_tufts = cover.tuft_count
@@ -1535,6 +1561,24 @@ priv fn ensure_trees(
                     g.flora_batches.push(batch)
                     g.flora_batch_counts.push(cnt)
                     let bix = g.flora_batches.len() - 1u64
+                    // Wave 9 Phase 4b.1: mid-LOD shadow casters only within
+                    // FLORA_SHADOW_TREE_RADIUS_M (dawn/dusk shadow pass trim).
+                    let mut_sh_batch: i64 = -1i64
+                    if lod == flora.LOD_MID {
+                        let srecs = flora_instance_records_within(layout, ti, sp, lod, FLORA_SHADOW_TREE_RADIUS_M)
+                        let scur = srecs.len() / 20u64
+                        if scur > 0u64 {
+                            let made_s: Option<gpu3d.InstanceBatch> = try { .Some(ctx.instance_batch(srecs.view_of())?) } catch { _ => .None }
+                            match made_s {
+                                .Some(sb) => {
+                                    g.flora_shadow_batches.push(sb)
+                                    g.flora_shadow_counts.push(scur)
+                                    mut_sh_batch = (g.flora_shadow_batches.len() - 1u64).to_i64()
+                                }
+                                .None => return false
+                            }
+                        }
+                    }
                     let nb = ct.bark.indices.len() / 3u64
                     if nb > 0u64 {
                         if !ensure_flora_bark(mut g, ctx, spec.bark) { return false }
@@ -1542,7 +1586,7 @@ priv fn ensure_trees(
                         let mb = flora_mesh_raw(ct.bark)
                         match upload_mesh(ctx, mb) {
                             .Some(m) => {
-                                g.flora_inst.push(FloraInstGpu { kind: FLORA_KIND_BARK, species: sp, lod: lod, band: 0u64, tex: spec.bark, batch: bix, tris: nb, mesh: m })
+                                g.flora_inst.push(FloraInstGpu { kind: FLORA_KIND_BARK, species: sp, lod: lod, band: 0u64, tex: spec.bark, batch: bix, shadow_batch: mut_sh_batch, tris: nb, mesh: m })
                                 g.flora_bark_tris += nb * cnt
                             }
                             .None => return false
@@ -1558,7 +1602,7 @@ priv fn ensure_trees(
                                 let mb2 = flora_mesh_raw(cb)
                                 match upload_mesh(ctx, mb2) {
                                     .Some(m) => {
-                                        g.flora_inst.push(FloraInstGpu { kind: FLORA_KIND_CARD, species: sp, lod: lod, band: band, tex: spec.leaf_atlas, batch: bix, tris: ntc, mesh: m })
+                                        g.flora_inst.push(FloraInstGpu { kind: FLORA_KIND_CARD, species: sp, lod: lod, band: band, tex: spec.leaf_atlas, batch: bix, shadow_batch: mut_sh_batch, tris: ntc, mesh: m })
                                         g.flora_card_tris += ntc * cnt
                                     }
                                     .None => return false
@@ -1890,13 +1934,25 @@ priv fn ensure_shadow(
                     sm.draw_mesh(ctx, fg.mesh, o)?
                 }
             }
-            // Wave 9 Phase 4b: instanced v5.1 trees (canonical bark + cutout
-            // card bands) and ground cover cast shadows through
-            // `ShadowMap.draw_mesh_instanced` (cutout/double-sided rules as
-            // above; per-instance matrices incl. uv_flip).
+            // Wave 9 Phase 4b.1: shadow casters limited to the near LOD and
+            // mid-LOD trees within `FLORA_SHADOW_TREE_RADIUS_M` (150 m), using
+            // the filtered `flora_shadow_batches`; far silhouettes never cast.
             for fg in g.flora_inst.view_of() {
-                if fg.batch < g.flora_batches.len() {
-                    let batch = g.flora_batches[fg.batch]
+                if fg.batch < g.flora_batches.len() && fg.lod <= flora.LOD_MID {
+                    let mut_use_shadow: Option<gpu3d.InstanceBatch> = .Some(g.flora_batches[fg.batch])
+                    let mut_draw_it = true
+                    if fg.lod == flora.LOD_MID {
+                        if fg.shadow_batch >= 0i64 && fg.shadow_batch.to_u64() < g.flora_shadow_batches.len() && g.flora_shadow_counts[fg.shadow_batch.to_u64()] > 0u64 {
+                            mut_use_shadow = .Some(g.flora_shadow_batches[fg.shadow_batch.to_u64()])
+                        } else {
+                            mut_draw_it = false
+                        }
+                    }
+                    let batch = match mut_use_shadow {
+                        .Some(b) => b,
+                        .None => g.flora_batches[fg.batch]
+                    }
+                    if mut_draw_it {
                     let o = gpu3d.MeshOpts.default()
                     o.cast_shadow = true
                     o.cull_back = false
@@ -1913,6 +1969,7 @@ priv fn ensure_shadow(
                         }
                     } else {
                         sm.draw_mesh_instanced(ctx, fg.mesh, batch, o)?
+                    }
                     }
                 }
             }
@@ -2035,6 +2092,9 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.flora_barks = none_textures(FLORA_BARK_SLOTS)
     g.flora_bark_normals = none_textures(FLORA_BARK_SLOTS)
     g.flora_batches = Vec.new<gpu3d.InstanceBatch>()
+    g.flora_batch_counts = Vec.new<u64>()
+    g.flora_shadow_batches = Vec.new<gpu3d.InstanceBatch>()
+    g.flora_shadow_counts = Vec.new<u64>()
     g.flora_inst = Vec.new<FloraInstGpu>()
     g.grass_mesh = .None
     g.rock_mesh = .None
@@ -2224,6 +2284,7 @@ priv fn draw_facade_groups(
     normal_on: bool
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     let tris = 0u64
+    let fill = facade_fill_for(light.day_amt)
     for grp in groups {
         let is_extra = grp.kind == OSM_GROUP_EXTRA
         // phase 0 = all groups (original order); 1 = extras/plinth only;
@@ -2240,7 +2301,7 @@ priv fn draw_facade_groups(
             o.env_reflect = EXTRA_ENV
             o.sun_dir = sun_dir
             o.sun_color = light.sun_color
-            o.ambient = light.ambient
+            o.ambient = add_rgb(light.ambient, fill)
             o.hemi = .Some(hemi)
             o.fog = .Some(fog)
             o.cull_back = false
@@ -2263,7 +2324,11 @@ priv fn draw_facade_groups(
                     match st.wall_lights {
                         .Some(t) => {
                             o.emissive_map = .Some(t)
-                            o.emissive_strength = light.emissive_strength * emissive_upper
+                            // Wave 9 Phase 4b.1: dim the glass tower's upper
+                            // windows at dusk/night (per-style gain ×0.70) so
+                            // the glass slab no longer outshines the subject.
+                            let mut_up = if st.style == facade.STYLE_GLASS { emissive_upper * 0.70f32 } else { emissive_upper }
+                            o.emissive_strength = light.emissive_strength * mut_up
                         }
                         .None => ()
                     }
@@ -2277,7 +2342,13 @@ priv fn draw_facade_groups(
                         }
                         .None => ()
                     }
-                    o.tint = [1.0f32, 1.0f32, 1.0f32]
+                    // Wave 9 Phase 4b.1: dusk/night storefront glass albedo
+                    // mixes toward a dark blue-grey night glass tint (1 −
+                    // day_amt) so the daylight reflection tile never reads as
+                    // cream; the emissive map (storefront_lights panes +
+                    // glyph sign lightboxes) is what lights the windows.
+                    let nw = (1.0f64 - light.day_amt).to_f32()
+                    o.tint = [1.0f32 - 0.70f32 * nw, 1.0f32 - 0.62f32 * nw, 1.0f32 - 0.46f32 * nw]
                 } else if grp.kind == OSM_GROUP_ROOF {
                     match st.roof { .Some(t) => o.albedo = .Some(t), .None => drawable = false }
                     o.tint = facade.style_spec(st.style).roof_tone
@@ -2293,7 +2364,7 @@ priv fn draw_facade_groups(
                 if drawable {
                     o.sun_dir = sun_dir
                     o.sun_color = light.sun_color
-                    o.ambient = light.ambient
+                    o.ambient = add_rgb(light.ambient, fill)
                     o.hemi = .Some(hemi)
                     o.fog = .Some(fog)
                     o.cull_back = false
@@ -2329,12 +2400,22 @@ priv fn scale_rgb(a: [f32; 3], k: f32) -> [f32; 3] {
     [a[0] * k, a[1] * k, a[2] * k]
 }
 
-/// Wave 8 Phase 3c terrain distance-haze colour: the rendered dome horizon
-/// sky (non-glow ring average, ACES-input linear) so far terrain rings blend
-/// into the sky horizon (Wave 9 Phase 2b.1 keeps this for terrain only).
+/// Wave 9 Phase 4b.1 terrain distance-haze colour: a desaturated blue-grey
+/// ridge tone derived from the rendered sky horizon luminance (0.50–0.68×
+/// the sky horizon luminance at day, cooler blue bias) instead of the pale
+/// sky colour itself — far peaks blend into a blue-grey ridge instead of
+/// washing out to white cutouts. At dusk/night the ratio rises toward the
+/// horizon (0.88–1.00×) so the far ridge blends into the twilight sky instead
+/// of reading darker (Phase 3c `dfar >= 0.55 dsky`).
 pub fn terrain_haze_colour(render_sun_alt_deg: f64, coverage: f64) -> [f32; 3] {
     let sh = sky_horizon_linear(render_sun_alt_deg, coverage)
-    [sh[0].to_f32(), sh[1].to_f32(), sh[2].to_f32()]
+    let lum = 0.2126 * sh[0] + 0.7152 * sh[1] + 0.0722 * sh[2]
+    let da = clamp((render_sun_alt_deg + 8.0) / 20.0, 0.0, 1.0)
+    let tw = 1.0 - da
+    let r = 0.50 + (0.88 - 0.50) * tw
+    let g = 0.56 + (0.92 - 0.56) * tw
+    let b = 0.68 + (1.00 - 0.68) * tw
+    [(lum * r).to_f32(), (lum * g).to_f32(), (lum * b).to_f32()]
 }
 
 /// Terrain post-light distance haze: near the ground the 480..1900 m haze
@@ -2465,7 +2546,7 @@ priv fn draw_flora_cards(
                     o.hemi = .Some(hemi_c)
                     o.fog = .Some(fog)
                     o.receive_shadow = true
-                    o.ao = ao
+                    o.ao = false
                     o.depth_test = true
                     rt.draw_mesh(grp.mesh, cam, o)?
                     tris += grp.tris
@@ -2527,7 +2608,9 @@ priv fn draw_flora_bark_inst(
             o.hemi = .Some(hemi)
             o.fog = .Some(fog)
             o.receive_shadow = true
-            o.ao = ao
+            // Wave 9 Phase 4b.1 perf: skip SSAO sampling on tree meshes (biggest
+            // tri budget); ground AO still darkens the ground under/beside them.
+            o.ao = false
             o.depth_test = true
             rt.draw_mesh_instanced(grp.mesh, cam, batches[grp.batch], o)?
             tris += grp.tris * counts[grp.batch]
@@ -2587,7 +2670,8 @@ priv fn draw_flora_cards_inst(
                     o.hemi = .Some(hemi_c)
                     o.fog = .Some(fog)
                     o.receive_shadow = shadow_on
-                    o.ao = ao
+                    // Wave 9 Phase 4b.1 perf: no SSAO sampling on leaf cards.
+                    o.ao = false
                     o.depth_test = true
                     rt.draw_mesh_instanced(grp.mesh, cam, batches[grp.batch], o)?
                     tris += grp.tris * counts[grp.batch]
@@ -2662,7 +2746,10 @@ priv fn draw_ground_cover(
                         scale_rgb(hemi.ground, GRASS_HEMI_LIFT)
                     ))
                     o.fog = .Some(fog)
-                    o.receive_shadow = false
+                    // Wave 9 Phase 4b.1: improved probe tufts receive the sun
+                    // shadow map so clumps inside tree/building shadows no
+                    // longer stay bright (the 4b default-off reason).
+                    o.receive_shadow = true
                     o.ao = ao
                     o.depth_test = true
                     rt.draw_mesh_instanced(gm, cam, gb, o)?
@@ -2772,6 +2859,25 @@ priv fn draw_terrain(
     let tris = 0u64
     let gk = (0.10 + 0.90 * light.day_amt * light.dim).to_f32()
     for ch in chunks {
+        let mut_tr = gk
+        let mut_tg = gk
+        let mut_tb = gk
+        // Wave 9 Phase 4b.1: mid/far rings tinted darker desaturated blue-grey
+        // rock so the ridge/peaks read as a hazy blue-grey backdrop, never
+        // pale cutouts (ring 3 main ridge, ring 4 far peaks).
+        if ch.ring_id == 2u64 {
+            mut_tr = gk * 0.95f32
+            mut_tg = gk * 0.98f32
+            mut_tb = gk * 1.06f32
+        } else if ch.ring_id == 3u64 {
+            mut_tr = gk * 0.90f32
+            mut_tg = gk * 0.95f32
+            mut_tb = gk * 1.08f32
+        } else if ch.ring_id >= 4u64 {
+            mut_tr = gk * 0.78f32
+            mut_tg = gk * 0.86f32
+            mut_tb = gk * 1.06f32
+        }
         let o = gpu3d.MeshOpts.default()
         o.albedo = .Some(ch.albedo)
         o.normal_texture = .Some(ch.normal)
@@ -2779,7 +2885,7 @@ priv fn draw_terrain(
         o.roughness = TERRAIN_ROUGHNESS
         o.specular = TERRAIN_SPECULAR
         o.env_reflect = TERRAIN_ENV_REFLECT
-        o.tint = [gk, gk, gk]
+        o.tint = [mut_tr, mut_tg, mut_tb]
         o.sun_dir = sun_dir
         o.sun_color = light.sun_color
         o.ambient = add_rgb(light.ambient, light.floor)
@@ -2788,7 +2894,9 @@ priv fn draw_terrain(
         o.receive_shadow = shadows_on
         o.cull_back = false
         o.depth_test = true
-        o.ao = ao
+        // Wave 9 Phase 4b.1 perf: SSAO only on the near rings (0–2, ≤400 m);
+        // far rings 3–4 cover tiny screen areas and skip AO sampling.
+        o.ao = ao && ch.ring_id <= 2u64
         rt.draw_mesh(ch.mesh, cam, o)?
         tris += ch.tris
     }
@@ -3236,8 +3344,12 @@ pub fn ground_prepass(
     o.depth_test = true
     let ok = try {
         rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
+        // Wave 9 Phase 4b.1 perf: the AO depth pre-pass covers the near terrain
+        // rings only (0–2, ≤400 m; far-ring AO is invisible).
         for ch in g.terrain_chunks.view_of() {
-            rt.draw_mesh_depth(ch.mesh, cam, o)?
+            if ch.ring_id <= 2u64 {
+                rt.draw_mesh_depth(ch.mesh, cam, o)?
+            }
         }
         if terrain {
             // Wave 8 Phase 3b: flora bark/slot depth + cutout cards matching
@@ -3262,8 +3374,11 @@ pub fn ground_prepass(
                 }
             }
             // Wave 9 Phase 4b: instanced v5.1 bark/card depth + ground cover.
+            // Wave 9 Phase 4b.1 perf: AO depth pre-pass draws near-LOD trees
+            // only (12 instanced groups; mid/far trunks don't contribute
+            // readable ground contact at the AO radius of 4.2 m).
             for fg in g.flora_inst.view_of() {
-                if fg.batch < g.flora_batches.len() {
+                if fg.batch < g.flora_batches.len() && fg.lod == flora.LOD_NEAR {
                     let batch = g.flora_batches[fg.batch]
                     if fg.kind == FLORA_KIND_CARD {
                         match g.flora_atlases[fg.tex] {

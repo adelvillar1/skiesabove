@@ -88,8 +88,8 @@ test "terrain tiles: committed 10 PNGs + manifest sha/size/dims, runtime bake eq
         "ring2_albedo.png", "ring2_normal.png", "ring3_albedo.png", "ring3_normal.png",
         "ring4_albedo.png", "ring4_normal.png"
     ]
-    let w: [u64; 10] = [1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 512, 512]
-    let h: [u64; 10] = [1024, 1024, 1024, 1024, 512, 512, 256, 256, 128, 128]
+    let w: [u64; 10] = [1024, 1024, 1024, 1024, 1024, 1024, 2048, 2048, 2048, 2048]
+    let h: [u64; 10] = [1024, 1024, 1024, 1024, 256, 256, 256, 256, 256, 256]
     let total = 0u64
     let k = 0u64
     while k < 10u64 {
@@ -103,13 +103,14 @@ test "terrain tiles: committed 10 PNGs + manifest sha/size/dims, runtime bake eq
         total += img.rgba.len()
         k += 1u64
     }
-    assert total == 23592960u64
-    // Baked ring4 PNGs decode byte-identically to a runtime
-    // terrain.bake_chunk_material (no ~456 ms runtime bake needed; fallback
-    // path only when tiles are missing).
+    assert total == 27262976u64
+    // Baked ring4 PNGs decode byte-identically to the app-side terrain bake
+    // (`sky.gpu.app_terrain_bake`: `terrain.bake_chunk_material` + albedo
+    // contrast compression at `TERRAIN_ALBEDO_CONTRAST`); fallback path only
+    // when tiles are missing.
     let hf = sky.gpu.app_terrain_heightfield()
-    let chunks = terrain.chunk_meshes(hf, 0.0, 0.0)
-    let baked = terrain.bake_chunk_material(hf, chunks[4u64], sky.gpu.terrain_material_params())
+    let chunks = sky.gpu.app_terrain_chunks(hf)
+    let baked = sky.gpu.app_terrain_bake(hf, chunks[4u64])
     let alb = png.decode(std.sys.Fs.read("../data/assets/terrain_tiles/ring4_albedo.png")?)?
     let nrm = png.decode(std.sys.Fs.read("../data/assets/terrain_tiles/ring4_normal.png")?)?
     assert alb.rgba.len() == baked.albedo_rgba.len() && nrm.rgba.len() == baked.normal_rgba.len()
@@ -124,9 +125,9 @@ test "terrain tiles: committed 10 PNGs + manifest sha/size/dims, runtime bake eq
   }
 }
 
-test "terrain chunk meshes: 5 rings, 41,696 tris, skirts seal the seams" {
+test "terrain chunk meshes: app 5-ring ladder 93,088 tris, skirts seal the seams" {
     let hf = sky.gpu.app_terrain_heightfield()
-    let specs = terrain.ring_specs_default()
+    let specs = sky.gpu.app_terrain_ring_specs()
     assert specs.len() == 5u64
     assert tt_close(specs[0u64].r0, 0.5, 1e-9) && tt_close(specs[4u64].r1, 2500.0, 1e-9)
     let si = 0u64
@@ -134,9 +135,9 @@ test "terrain chunk meshes: 5 rings, 41,696 tris, skirts seal the seams" {
         assert tt_close(specs[si].r1, specs[si + 1u64].r0, 1e-9)
         si += 1u64
     }
-    let chunks = terrain.chunk_meshes(hf, 0.0, 0.0)
+    let chunks = sky.gpu.app_terrain_chunks(hf)
     assert chunks.len() == 5u64
-    let exp_tris: [u64; 5] = [4320, 7680, 20416, 16640, 15360]
+    let exp_tris: [u64; 5] = [4320, 7680, 20416, 21760, 38912]
     let total = 0u64
     let ci = 0u64
     let total_skirt = 0u64
@@ -174,7 +175,7 @@ test "terrain chunk meshes: 5 rings, 41,696 tris, skirts seal the seams" {
         total_normal += mut_norm
         ci += 1u64
     }
-    assert total == 64416u64 && total_skirt >= 1000u64 && total_normal >= 1000u64
+    assert total == 93088u64 && total_skirt >= 1000u64 && total_normal >= 1000u64
     // Chunk -> ground mesh keeps normals/UVs and shifts Y by GROUND_Y.
     let mb = sky.gpu.terrain_chunk_to_mesh(chunks[0u64])
     assert mb.indices.len() == 4320u64 * 3u64
@@ -243,15 +244,15 @@ test "phase15 terrain captures: hashes/sizes/NOTES/capture commands/QA script" {
         "../tests/fixtures/phase15/qa_terrain.script"
     ]
     let shas: [str; 7] = [
-        "f1758f173f5d459bf2a0bbb002922175c611310543720e23d84db811001fa0c2",
-        "bfd834f9672c9553d7acdb79f0a5aa19a4658c8d1c303ec66b5353525f4ca9aa",
-        "c05a3a6dd75ac0a3babcc8be6bfaf4ad97b199e7a776fbdf66b3226b49da1b8e",
-        "0b1d412e2c789cd86dedb9e2d071628caba61988c2cf44f4931418a2df6ae108",
-        "b2cf24ceaa49308fd04161b4e99b9787a0d15105f849553a20c24526bbcf0949",
-        "9a906d7873e8edef57ab79150620e0f86dee8c798db7bfa8dd5cd1307beff1c9",
-        "f6fd65d88feb4b35864189cf62081ea3ef7a6948de9738b841bbeca107aab1fd"
+        "f56269ad814953a8f30aac150f667e48429cf11ad7dcfa3919b71e653eabfada",
+        "62335da0a6bc52041b49c8eaedd52b4c34e62273590f863093a98cde6d3becf9",
+        "a0db50d7f1fdddf6ed37ab8d756db97ad9e1634f9943227bb4fefcde5a1f308e",
+        "f32ea48a983394011e0b2cc16f6daa0310403aac32073fc173821f23a6fb2877",
+        "ff6f066f53949052305fb1c9d22ca3e1e50085ab89d3b5eb0997d935ed079def",
+        "c67d7c071fa34bc3204696d862d5d986f45deabfc8a380edd229eb7d6896787d",
+        "08e5bbb5c29044ba1aedfc12c6f1b25af58ea60654e235fff47634fc050917ae"
     ]
-    let sizes: [u64; 7] = [1798604, 1740726, 2090658, 2502374, 1122466, 1064172, 1604]
+    let sizes: [u64; 7] = [1703219, 1671697, 1547259, 2129548, 1212379, 1168191, 1802]
     let i = 0u64
     while i < 7u64 {
         let bytes = std.sys.Fs.read(files[i].clone())?
@@ -269,11 +270,11 @@ test "phase15 terrain captures: hashes/sizes/NOTES/capture commands/QA script" {
     assert notes.contains("SKY_CAPTURE_PNG=tests/fixtures/phase15/terrain_map.png")
     assert notes.contains("SKY_QA_SCRIPT=tests/fixtures/phase15/qa_terrain.script")
     assert notes.contains("32/32 passed")
-    assert notes.contains("seed 23") && notes.contains("23,592,960") && notes.contains("SKY_ENV=off")
+    assert notes.contains("seed 23") && notes.contains("27,262,976") && notes.contains("SKY_ENV=off")
     let qtext = std.sys.Fs.read_text("../tests/fixtures/phase15/qa_terrain.script")?
     let qscript = sky.app.parse_script(qtext)
     assert qscript.errors.len() == 0u64
-    assert qtext.contains("expect ground_terrain_tris 64416") && qtext.contains("expect ground_tris 556213")
+    assert qtext.contains("expect ground_terrain_tris 93088") && qtext.contains("expect ground_tris 471206")
     assert qtext.contains("expect ground_facade_sets 9") && qtext.contains("expect ground_facade_bytes 68419584")
   }
 }

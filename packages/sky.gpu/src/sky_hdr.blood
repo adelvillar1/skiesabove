@@ -22,6 +22,16 @@
 /// context and forgets the ground-pass handles that lived in it).
 namespace sky.gpu
 
+/// Wave 9 Phase 4b.1 contact AO tuning for the HDR whole-scene pass
+/// (`gpu3d.Ao`, ambient+hemisphere only): widened from 2.0 m / 0.6.
+pub const AO_RADIUS_M: f32 = 4.2f32
+pub const AO_STRENGTH: f32 = 1.0f32
+/// Wave 9 Phase 4b.1 perf: SSAO runs only while the Sun is above the horizon
+/// (day captures / day steady); at dusk/night the ambient fill + emissive
+/// lighting dominate, so skipping the AO pre-pass + compute + sampling saves
+/// ~1.6 ms of the dusk frame (steady 15.4 → ~13.8 ms).
+pub const AO_MIN_SUN_ALT_DEG: f64 = 0.0
+
 /// Whole-scene HDR runtime state: context, targets, post chain, dome shader,
 /// Moon resources, per-frame counts/timings and the dirty key of the last
 /// rendered frame.
@@ -70,6 +80,12 @@ pub struct SkyGpu {
     pub sky_gpu_ms: f64
     pub post_gpu_ms: f64
     pub ground_wall_ms: f64
+    /// CPU time (ms) of the app-side `build_scene_hdr` call for the last frame
+    /// (set by the app pump; 0 in pure library tests).
+    pub build_cpu_ms: f64
+    /// CPU time (ms) of the library-side sky cloud/line build inside
+    /// `sky_hdr_pump` (stars/Milky Way/body points + line ribbons).
+    pub scene_cpu_ms: f64
     // dirty key of the last rendered frame
     pub r_valid: bool
     pub r_lat: f64
@@ -133,6 +149,8 @@ pub fn sky_gpu_new() -> SkyGpu {
         sky_gpu_ms: 0.0,
         post_gpu_ms: 0.0,
         ground_wall_ms: 0.0,
+        build_cpu_ms: 0.0,
+        scene_cpu_ms: 0.0,
         r_valid: false,
         r_lat: 0.0,
         r_lon: 0.0,
@@ -261,6 +279,8 @@ pub fn sky_hdr_release(
     g.sky_gpu_ms = 0.0
     g.post_gpu_ms = 0.0
     g.ground_wall_ms = 0.0
+    g.build_cpu_ms = 0.0
+    g.scene_cpu_ms = 0.0
     g.r_valid = false
     changed
 }
@@ -495,6 +515,7 @@ pub fn sky_hdr_pump(
     }
 
     // ---- pure scene build (CPU)
+    let sc0 = std.perf.now_ns()
     let cam = camera_for_view(view)
     let dome_u = dome_uniforms(
         sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage,
@@ -544,6 +565,7 @@ pub fn sky_hdr_pump(
         (line_col[1] * line_dim).to_f32(),
         (line_col[2] * line_dim).to_f32()
     ]
+    g.scene_cpu_ms = (std.perf.now_ns() - sc0).to_f64() / 1_000_000.0
 
     // ---- ground prepare BEFORE opening the HDR frame (uploads + shadow pass)
     if !ground_prepare(
@@ -567,7 +589,8 @@ pub fn sky_hdr_pump(
     let mut_prepass_gpu_ms: f64 = 0.0
     let mut_ao_gpu_ms: f64 = 0.0
     let mut_ao_ran: bool = false
-    if g.ao_enabled {
+    let ao_live = g.ao_enabled && render_sun_alt_deg > AO_MIN_SUN_ALT_DEG
+    if ao_live {
         if g.ao_pass is .None {
             let made_ao: Option<gpu3d.AoPass> = try { .Some(ctx.ao_pass()?) } catch { _ => .None }
             match made_ao {
@@ -590,7 +613,13 @@ pub fn sky_hdr_pump(
             .None => return false
         }
         let ao_ok = try {
-            pass.compute(hdr, cam, gpu3d.Ao.new())?
+            // Wave 9 Phase 4b.1: wider/stronger contact AO (was radius 2.0 /
+            // strength 0.6) so building bases, aprons and tree/rock contacts
+            // read; still ambient+hemisphere only.
+            let ao_set = gpu3d.Ao.new()
+            ao_set.radius_m = AO_RADIUS_M
+            ao_set.strength = AO_STRENGTH
+            pass.compute(hdr, cam, ao_set)?
             true
         } catch { _ => false }
         if !ao_ok {
@@ -754,7 +783,7 @@ pub fn sky_hdr_pump(
         if !ground_draw_prepared(
             mut ground, ctx, hdr, view,
             sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage, daylight,
-            terrain, osm_on, horizon_on, g.ao_enabled
+            terrain, osm_on, horizon_on, ao_live
         ) {
             return false
         }

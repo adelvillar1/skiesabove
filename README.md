@@ -1356,3 +1356,52 @@ crown-cutout silhouette aliasing; A2C halftone on dense crowns; mid-LOD tree
 tris 3.8× v0.4 for real crown volume; no wind/sway; far LOD has no silhouette
 hysteresis; corbels/plaque glyphs in facade v0.4.1; low-sun shadow blankets
 too uniform.
+
+## Wave 9 Phase 4b.1 — orchestrator vision fixes (2026-12-27)
+
+Fixes for the 4b vision audit (tufts confetti, unreadable shadows, crushed dusk
+walls, far-terrain white/dark cutouts, fused tree crowns, dusk frame over 16 ms):
+
+- **Grass tufts default OFF** (`SKY_GROUND_COVER=tufts` opt-in probe): boulders,
+  shrubs and 1.30 m building aprons stay. The probe builds 228 small (0.22–0.34 m)
+  olive clumps in near patches (≤13 m, `COVER_TUFT_ACCEPT 0.15` so the cap does
+  not fill the back-left quadrant before the view), `receive_shadow = true`.
+  Vision still calls the clumps pasted leaflets → default stays off.
+- **Dusk/night facade fill + night glass:** `facade_fill_for(day_amt)` adds linear
+  `(0.026,0.030,0.042)`×w (+dusk warm) to facade ambient (zero at day → day bytes
+  unaffected by the fill), lifting twilight brick/wall luma from near-black to
+  legible. Storefront albedo mixes toward dark blue-grey night glass by `1−day_amt`
+  (night tint 0.30/0.38/0.54); emissive comes only from `storefront_lights`; the
+  glass style's upper emissive is ×0.70. Warm cores day/dusk/night/signs =
+  10,088 / 6,627 / 5,636 / 17,878; 0 px ≥250 any channel.
+- **city_day at 10:30 CDT** (JD 2461213.145833333): long shadows from the brick
+  house and frame-right hero tree cross the foreground lawn — `SKY_SHADOWS=off`
+  A/B 103,907 px changed, mean Δ58.2, rows 119–748. Ground albedo contrast
+  compressed ×0.58 (`TERRAIN_ALBEDO_CONTRAST`) so the lawn is calm and shadow
+  boundaries read. AO widened to 4.2 m / strength 1.0 (ambient+hemi only).
+- **Far terrain:** app ring ladder (`app_terrain_ring_specs`) 2048×256 maps for
+  rings 3–4 / 32 & 36 rows / 512 far segments → 93,088 tris, 27,262,976 B tiles;
+  calm albedo + `TERRAIN_NORMAL_STRENGTH 0.65` / `detail_m 0.40`; ring2–4 cool
+  blue-grey tints; haze colour `lum*(0.50,0.56,0.68)` at day rising to
+  `(0.88,0.92,1.00)` at dusk/night; fog 90..1200 m (was 260..950 sky-white).
+  Vision: no white cutout, no dark muddy silhouette; mild lower-slope smear and a
+  moderately blue-grey ridge remain.
+- **Trees:** `FLORA_CROWN_SPACING_K 1.02` × combined crown radii (max of per-seed
+  and canonical×width_k crown, ×1.10 envelope margin) + crown-vs-building
+  clearance + north-corridor exclusion on the near belt (cos > 0.90 shifted).
+  112 trees (12/72/28) in phase3, 103 (12/72/19) in phase13; no fused double
+  crowns, no giant central tree.
+- **Perf:** tufts off (−~1.2 ms), AO only while sun is above horizon + AO prepass
+  on near rings/near-LOD trees, shadow casters = near LOD + mid trees within
+  `FLORA_SHADOW_TREE_RADIUS_M 150 m` (separate shadow-only instance batches).
+  HDR steady 1280×880 day **5.4 ms** / dusk **13.0 ms** / night **11.1 ms**
+  (was 7.1 / 16.7 / 14.1); ground pass steady day 2.0 ms / night 1.8 ms;
+  first frame day ~840 ms (was 847), dusk 534 ms (was 582), night 542 ms (was 577).
+- **Minor:** apron width 0.95 → 1.30 m, wider/stronger paver joints (0.065 / 0.66);
+  `qa_terrain` 32/32, `qa_city` 43/43, `qa_ground` 48/48, `qa_hdr` 20/20; tests
+  219/219; matrix 6/6; all committed captures regenerated (hashes in each phase
+  NOTES.md).
+- **Remaining limits:** storefront panes remain flatter than ideal because the
+  facade v0.4.1 `storefront_lights` tiles fill panes with a uniform warm gradient
+  (per-pane interior variation needs facade v0.5); the probe tufts still read as
+  pasted cutouts under vision; far lower slopes still show mild texture stretch.

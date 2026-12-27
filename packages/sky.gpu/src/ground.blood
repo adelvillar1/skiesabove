@@ -402,6 +402,22 @@ pub struct GroundLight {
     pub horizon_high: sky.scene.Rgb
 }
 
+/// Twilight/night facade ambient fill (Wave 9 Phase 4b.1): linear RGB added
+/// to the facade groups' `ambient` at dusk/night so upper walls stay legible
+/// (wall luma ≈ 25–45 % of day instead of crushed near-black). Zero at day
+/// (`day_amt 1`) so all day captures are unchanged; warm slightly at dusk.
+pub const FACADE_FILL_RGB: [f64; 3] = [0.026, 0.030, 0.042]
+pub const FACADE_FILL_DUSK_ADD: [f64; 3] = [0.006, 0.003, 0.001]
+pub fn facade_fill_for(day_amt: f64) -> [f32; 3] {
+    let w = clamp((1.0 - day_amt) / 0.8, 0.0, 1.0)
+    let d = clamp(day_amt / 0.2, 0.0, 1.0)
+    [
+        ((FACADE_FILL_RGB[0] + FACADE_FILL_DUSK_ADD[0] * d) * w).to_f32(),
+        ((FACADE_FILL_RGB[1] + FACADE_FILL_DUSK_ADD[1] * d) * w).to_f32(),
+        ((FACADE_FILL_RGB[2] + FACADE_FILL_DUSK_ADD[2] * d) * w).to_f32()
+    ]
+}
+
 /// Day-balance weight: 0 at/below `DAY_BALANCE_START_AMT` (dusk 0.2, night
 /// 0), 1 at full day (`day_amt` 1).
 pub fn day_balance_weight(day_amt: f64) -> f64 {
@@ -753,6 +769,30 @@ pub const FLORA_MAX_SLOPE: f64 = 0.18
 pub const FLORA_TERRAIN_DENSITY_MIN: f32 = 0.30
 pub const FLORA_DENSITY_GROVE_THRESHOLD: f64 = 0.34
 pub const FLORA_DENSITY_GROVE_SOFT: f64 = 0.18
+/// Wave 9 Phase 4b.1 near-tree crown spacing: two trees' centres stay at
+/// least `FLORA_CROWN_SPACING_K × (crown_r_a + crown_r_b)` apart (crown radii
+/// from `flora.tree_params(species, seed).crown_r × scale`), so overlapping
+/// crowns never fuse into a double-trunk hero clump, plus the fixed
+/// `FLORA_TREE_SPACING_M` floor and a crown-radius building clearance.
+pub const FLORA_CROWN_SPACING_K: f64 = 1.02
+/// Wave 9 Phase 4b.1 shadow-caster limit: mid-LOD trees farther than this
+/// radius from the observer are skipped in the shadow depth pass (near-LOD
+/// trees ≤38 m and near-mid trees ≤150 m cast; far silhouettes never cast).
+pub const FLORA_SHADOW_TREE_RADIUS_M: f64 = 150.0
+
+/// Crown radius (m) of one scattered tree in scene units: the larger of the
+/// per-seed `flora.tree_params(sp, seed).crown_r` and the canonical instanced
+/// tree's crown (`canonical crown_r × tree_instance_width_k`), × 1.10 envelope
+/// margin × instance scale (Wave 9 Phase 4b.1; `site_clear` uses it for the
+/// 1.02× combined-radius spacing and crown-vs-building clearance).
+pub fn tree_crown_radius(species: u64, seed: u64, scale: f64) -> f64 {
+    let sp = if species < flora.SPECIES_COUNT { species } else { flora.SPECIES_BROADLEAF }
+    let p = flora.tree_params(sp, seed)
+    let c = flora.tree_params(sp, flora.canonical_seed(sp))
+    let wk = flora.tree_instance_width_k(sp, seed)
+    let cr = std.f64.max(p.crown_r * 1.10, c.crown_r * wk * 1.10)
+    cr * scale
+}
 
 /// Terrain-aware scatter context: heightfield + placement rules (slope, road
 /// buffer, building pads) + tree density params (slope, grove noise, road/pad
@@ -894,6 +934,9 @@ priv fn site_clear(
     sites: [TreeSite],
     x: f64,
     z: f64,
+    species: u64,
+    seed: u64,
+    scale: f64,
     spacing: f64,
     ctx: Option<TerrainScatterCtx>,
     street: bool
@@ -902,6 +945,7 @@ priv fn site_clear(
     if r > FLORA_SCATTER_RADIUS_M || r < FLORA_CAMERA_CLEAR_M {
         return false
     }
+    let cr = tree_crown_radius(species, seed, scale)
     for e in avoid.edges.view_of() {
         if seg_dist(x, z, e) < FLORA_ROAD_CLEAR_M {
             return false
@@ -910,6 +954,12 @@ priv fn site_clear(
     for rc in avoid.rects.view_of() {
         if x > rc.x0 - FLORA_BUILDING_CLEAR_M && x < rc.x1 + FLORA_BUILDING_CLEAR_M
             && z > rc.z0 - FLORA_BUILDING_CLEAR_M && z < rc.z1 + FLORA_BUILDING_CLEAR_M {
+            return false
+        }
+        // Wave 9 Phase 4b.1: no tree crown intersecting a building footprint.
+        let dx = if x < rc.x0 { rc.x0 - x } else if x > rc.x1 { x - rc.x1 } else { 0.0 }
+        let dz = if z < rc.z0 { rc.z0 - z } else if z > rc.z1 { z - rc.z1 } else { 0.0 }
+        if species != flora.SPECIES_SHRUB && std.f64.hypot(dx, dz) < cr * 0.95 {
             return false
         }
     }
@@ -938,8 +988,17 @@ priv fn site_clear(
         }
     }
     for s in sites {
-        if std.f64.hypot(x - s.x, z - s.z) < spacing {
+        let d = std.f64.hypot(x - s.x, z - s.z)
+        if d < spacing {
             return false
+        }
+        // Wave 9 Phase 4b.1: near-tree min spacing ≥ 0.8× combined crown
+        // diameter from the species spec so crowns never fuse into one blob.
+        if species != flora.SPECIES_SHRUB && s.species != flora.SPECIES_SHRUB {
+            let cr_s = tree_crown_radius(s.species, s.seed, s.scale)
+            if d < FLORA_CROWN_SPACING_K * (cr + cr_s) {
+                return false
+            }
         }
     }
     true
@@ -964,7 +1023,7 @@ priv fn place_site(
     ctx: Option<TerrainScatterCtx>,
     street: bool
 ) -> bool {
-    if !site_clear(avoid, sites.view_of(), x, z, spacing, ctx, street) {
+    if !site_clear(avoid, sites.view_of(), x, z, species, seed, scale, spacing, ctx, street) {
         return false
     }
     let lod = flora_lod_for(std.f64.hypot(x, z))
@@ -1217,7 +1276,10 @@ priv fn build_flora_layout_impl(
     //    default view.
     let c = 0u64
     while c < 6u64 {
-        let ang = flora.rng_unit(mut rng) * TAU
+        let ang0 = flora.rng_unit(mut rng) * TAU
+        // Wave 9 Phase 4b.1: keep the near belt off the straight-ahead north
+        // view corridor (±~25°) so a huge hero tree never blocks the vista.
+        let ang = if std.f64.cos(ang0) > 0.90 { ang0 + 0.65 } else { ang0 }
         let rr = 14.0 + c.to_f64() * 3.2 + flora.rng_unit(mut rng) * 3.0
         let gx = std.f64.sin(ang) * rr
         let gz = -std.f64.cos(ang) * rr
@@ -1381,22 +1443,38 @@ pub fn flora_instance_records(
     species: u64,
     lod: u64
 ) -> Vec<f32> {
+    flora_instance_records_within(layout, ti, species, lod, -1.0)
+}
+
+/// Same as `flora_instance_records` but keeps only instances within
+/// `max_dist` metres of the observer when `max_dist > 0` (Wave 9 Phase 4b.1
+/// distance-limited shadow-caster batches).
+pub fn flora_instance_records_within(
+    layout: FloraLayout,
+    ti: flora.TreeInstances,
+    species: u64,
+    lod: u64,
+    max_dist: f64
+) -> Vec<f32> {
     let src = flora.export_instance_records(ti, species, lod)
     let out = Vec.with_capacity<f32>(src.len())
     let rec = 0u64
     for st in layout.sites.view_of() {
         let sp = if st.species < flora.SPECIES_COUNT { st.species } else { flora.SPECIES_BROADLEAF }
         if sp == species && st.lod == lod && (rec * 20u64 + 20u64) <= src.len() {
-            let base = rec * 20u64
-            let i = 0u64
-            while i < 20u64 {
-                let v = src[base + i]
-                if i == 13u64 {
-                    out.push(v + (GROUND_Y + st.y).to_f32())
-                } else {
-                    out.push(v)
+            let keep = max_dist <= 0.0 || std.f64.hypot(st.x, st.z) <= max_dist
+            if keep {
+                let base = rec * 20u64
+                let i = 0u64
+                while i < 20u64 {
+                    let v = src[base + i]
+                    if i == 13u64 {
+                        out.push(v + (GROUND_Y + st.y).to_f32())
+                    } else {
+                        out.push(v)
+                    }
+                    i += 1u64
                 }
-                i += 1u64
             }
             rec += 1u64
         }

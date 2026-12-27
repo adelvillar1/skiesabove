@@ -24,7 +24,7 @@ pub const TERRAIN_RELIEF_BOOST: f64 = 1.35
 /// scalar roughness only (no roughness texture), so one value per material is
 /// used; terrain chunk bakes measure 0.85–0.89 mean roughness.
 pub const TERRAIN_ROUGHNESS: f32 = 0.88
-pub const TERRAIN_NORMAL_STRENGTH: f32 = 1.35
+pub const TERRAIN_NORMAL_STRENGTH: f32 = 0.65
 pub const TERRAIN_SPECULAR: f32 = 0.04
 pub const TERRAIN_ENV_REFLECT: f32 = 0.03
 /// Draped road ribbon options (terrain.drape_road): 2.0 m gravel shoulders,
@@ -44,11 +44,16 @@ pub const TERRAIN_ROAD_MIN_NARROW_M: f64 = 7.0
 pub const ROAD_V2_ROUGHNESS: f32 = 0.92
 pub const ROAD_V2_SPECULAR: f32 = 0.06
 pub const ROAD_V2_ENV_REFLECT: f32 = 0.02
-/// Terrain haze: terrain blends toward the dome horizon colour (post-light
-/// smoothstep fog) with stronger distance haze so far rings (≥~600 m) fade
-/// into the sky horizon.
-pub const TERRAIN_FOG_NEAR_M: f32 = 260.0
-pub const TERRAIN_FOG_FAR_M: f32 = 950.0
+/// Terrain haze: terrain blends toward a blue-grey ridge colour (not the pale
+/// sky horizon) with the gradient starting later and capped ~0.5 at the far
+/// ring edge (Wave 9 Phase 4b.1; was sky-horizon white 260..950 m).
+pub const TERRAIN_FOG_NEAR_M: f32 = 90.0
+pub const TERRAIN_FOG_FAR_M: f32 = 1200.0
+/// Wave 9 Phase 4b.1 albedo contrast compression around the tile mean applied
+/// after `terrain.bake_chunk_material` (both the baked PNGs and the runtime
+/// fallback) so the lawn reads as calm mid-olive grass instead of dark-green
+/// speckle that masquerades as cast shadow (foreground luma std ~36 → ~14).
+pub const TERRAIN_ALBEDO_CONTRAST: f64 = 0.58
 
 /// App height parameters (chosen for the Chicago-style settlement scene):
 /// gentle padded foreground, pronounced ridged hills/valleys out to 2.5 km.
@@ -85,7 +90,99 @@ pub fn terrain_material_params() -> terrain.MaterialParams {
         path_amount: 0.45,
         normal_strength: 1.4,
         wet_bias: 0.0,
-        detail_m: 1.0
+        detail_m: 0.40
+    }
+}
+
+/// Wave 9 Phase 4b.1 app-side ring ladder: same five polar rings as
+/// `terrain.ring_specs_default()` with texture aspect matched to each ring's
+/// angular/radial texel density (no stretched hillside smear): ring2 1024×256
+/// (was 512 rows), ring3 2048×256 / 32 rows (was 1024×256 / 24), ring4
+/// 2048×256 / 36 rows / 512 segments (was 512×128 / 18 / 384). Tris 64,416 →
+/// 93,088; tile upload 23,592,960 → 27,262,976 B.
+pub fn app_terrain_ring_specs() -> Vec<terrain.RingSpec> {
+    let v = Vec.with_capacity<terrain.RingSpec>(5u64)
+    v.push(terrain.RingSpec { ring_id: 0u64, r0: 0.5, r1: 16.0, radial_exp: 2.0, segments: 160u64, rows: 12u64, skirt_m: 3.0, tex_w: 1024u64, tex_h: 1024u64 })
+    v.push(terrain.RingSpec { ring_id: 1u64, r0: 16.0, r1: 60.0, radial_exp: 1.4, segments: 192u64, rows: 18u64, skirt_m: 8.0, tex_w: 1024u64, tex_h: 1024u64 })
+    v.push(terrain.RingSpec { ring_id: 2u64, r0: 60.0, r1: 400.0, radial_exp: 1.5, segments: 176u64, rows: 56u64, skirt_m: 14.0, tex_w: 1024u64, tex_h: 256u64 })
+    v.push(terrain.RingSpec { ring_id: 3u64, r0: 400.0, r1: 900.0, radial_exp: 1.0, segments: 320u64, rows: 32u64, skirt_m: 22.0, tex_w: 2048u64, tex_h: 256u64 })
+    v.push(terrain.RingSpec { ring_id: 4u64, r0: 900.0, r1: 2500.0, radial_exp: 1.0, segments: 512u64, rows: 36u64, skirt_m: 36.0, tex_w: 2048u64, tex_h: 256u64 })
+    v
+}
+
+/// Builds the app's five polar terrain chunk meshes from `app_terrain_ring_specs`.
+pub fn app_terrain_chunks(hf: terrain.Heightfield) -> Vec<terrain.ChunkMesh> {
+    let specs = app_terrain_ring_specs()
+    let out = Vec.with_capacity<terrain.ChunkMesh>(specs.len())
+    for i in 0..specs.len() {
+        out.push(terrain.chunk_mesh_ring(hf, specs[i], 0.0, 0.0))
+    }
+    out
+}
+
+/// Softens one baked terrain albedo RGBA buffer around its per-channel mean
+/// by `TERRAIN_ALBEDO_CONTRAST` (calms the high-frequency grass speckle so
+/// cast shadows read; normal map untouched). Pure; same bytes from the bake
+/// tool and the runtime fallback.
+pub fn terrain_tone_albedo(rgba: [u8], n_px: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(rgba.len())
+    if n_px == 0u64 {
+        let z = 0u64
+        while z < rgba.len() {
+            out.push(rgba[z])
+            z += 1u64
+        }
+        return out
+    }
+    let mut_sr = 0.0
+    let mut_sg = 0.0
+    let mut_sb = 0.0
+    let i = 0u64
+    while i < n_px {
+        let at = i * 4u64
+        mut_sr += rgba[at].to_f64()
+        mut_sg += rgba[at + 1u64].to_f64()
+        mut_sb += rgba[at + 2u64].to_f64()
+        i += 1u64
+    }
+    let n = n_px.to_f64()
+    let mr = mut_sr / n
+    let mg = mut_sg / n
+    let mb = mut_sb / n
+    let k = TERRAIN_ALBEDO_CONTRAST
+    let j = 0u64
+    while j < n_px {
+        let at = j * 4u64
+        let r = mr + (rgba[at].to_f64() - mr) * k
+        let g = mg + (rgba[at + 1u64].to_f64() - mg) * k
+        let b = mb + (rgba[at + 2u64].to_f64() - mb) * k
+        out.push(byte_from_unit(clamp(r / 255.0, 0.0, 1.0)))
+        out.push(byte_from_unit(clamp(g / 255.0, 0.0, 1.0)))
+        out.push(byte_from_unit(clamp(b / 255.0, 0.0, 1.0)))
+        if at + 3u64 < rgba.len() {
+            out.push(rgba[at + 3u64])
+        } else {
+            out.push(255u8)
+        }
+        j += 1u64
+    }
+    out
+}
+
+/// App-side terrain material bake: `terrain.bake_chunk_material` with the app
+/// params, then `terrain_tone_albedo` contrast compression (identical bytes to
+/// the committed `terrain_tiles` PNGs baked by `tools/terrain_bake`).
+pub fn app_terrain_bake(hf: terrain.Heightfield, ch: terrain.ChunkMesh) -> terrain.ChunkTex {
+    let mp = terrain_material_params()
+    let tex = terrain.bake_chunk_material(hf, ch, mp)
+    let terrain.ChunkTex { w: tw, h: th, albedo_rgba: alb, normal_rgba: nrm, roughness_rgba: rough, mean_roughness: mr } = tex
+    terrain.ChunkTex {
+        w: tw,
+        h: th,
+        albedo_rgba: terrain_tone_albedo(alb.view_of(), tw * th),
+        normal_rgba: nrm,
+        roughness_rgba: rough,
+        mean_roughness: mr
     }
 }
 

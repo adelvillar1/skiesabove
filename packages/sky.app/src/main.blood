@@ -397,7 +397,8 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     // `build_tree_v4` merged card groups instead of the shipped v5.1 instanced
     // growth-model trees. `SKY_FOLIAGE_SHADOW=off` drops shadow reception on
     // leaf cards (KI-16 translucency A/B); `SKY_GROUND_COVER=off` disables the
-    // instanced grass-tuft + boulder cover.
+    // instanced ground cover (boulders + aprons), `SKY_GROUND_COVER=tufts`
+    // enables the improved near-patch grass-tuft probe (tufts default OFF).
     app.ground_gpu.flora_legacy4 = match std.sys.Env.var_non_empty("SKY_FLORA") {
         .Some(v) => v == "legacy4",
         .None => false
@@ -406,9 +407,14 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => v != "off",
         .None => true
     }
-    app.ground_gpu.cover_on = match std.sys.Env.var_non_empty("SKY_GROUND_COVER") {
-        .Some(v) => v != "off",
-        .None => true
+    app.ground_gpu.cover_on = true
+    app.ground_gpu.cover_tufts_on = false
+    match std.sys.Env.var_non_empty("SKY_GROUND_COVER") {
+        .Some(v) => {
+            app.ground_gpu.cover_on = v != "off"
+            app.ground_gpu.cover_tufts_on = v == "tufts"
+        }
+        .None => ()
     }
     // Wave 9 Phase 4b: v5.1 card meshes default to the binary alpha cutoff
     // (mip/Aniso8-dilated atlases keep cutout edges clean). A2C on the 4× MSAA
@@ -852,7 +858,7 @@ priv fn run_hdr_bench(assets: sky.data.Assets, cfg: DataConfig) -> u8 needs {
         let ao_ms = median_f64_ms(aos)
         let ground_ms = median_f64_ms(grounds)
         let fps = if wall_ms > 0.0 { 1000.0 / wall_ms } else { 0.0 }
-        print_out("hdr bench ${label} steady: frames=${walls.len()} median_wall_ms=${sky.gpu.fixed1(wall_ms)} median_gpu_ms=${sky.gpu.fixed1(gpu_ms)} scene_gpu_ms=${sky.gpu.fixed1(scene_ms)} post_gpu_ms=${sky.gpu.fixed1(post_ms)} ao_gpu_ms=${sky.gpu.fixed1(ao_ms)} ground_wall_ms=${sky.gpu.fixed1(ground_ms)} fps=${sky.gpu.fixed1(fps)} points=${app.sky_gpu.last_points} lines=${app.sky_gpu.last_lines} tris=${app.ground_gpu.tris_last} ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}\n")
+        print_out("hdr bench ${label} steady: frames=${walls.len()} median_wall_ms=${sky.gpu.fixed1(wall_ms)} median_gpu_ms=${sky.gpu.fixed1(gpu_ms)} scene_gpu_ms=${sky.gpu.fixed1(scene_ms)} post_gpu_ms=${sky.gpu.fixed1(post_ms)} ao_gpu_ms=${sky.gpu.fixed1(ao_ms)} prepass_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_prepass_gpu_ms)} ground_wall_ms=${sky.gpu.fixed1(ground_ms)} build_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.build_cpu_ms)} scene_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.scene_cpu_ms)} fps=${sky.gpu.fixed1(fps)} points=${app.sky_gpu.last_points} lines=${app.sky_gpu.last_lines} tris=${app.ground_gpu.tris_last} ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}\n")
         ci += 1u64
     }
     0u8

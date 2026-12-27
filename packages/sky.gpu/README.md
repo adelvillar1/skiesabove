@@ -1001,3 +1001,25 @@ far-haze region), `phase3b_facade_tests` (normal strength 0.72, signs size),
 `phase3a1/3a2` (front mult 0.42, sun 1.95), `ph7_sky_tests` (AO probe scan,
 tris 442,798), `phase11/gen_reference.py` (sun 1.95 → `reference.json`
 25d5617b…, 28,733 B). QA scripts: 48/48, 43/43, 32/32, 20/20.
+
+## Wave 9 Phase 4b.1 — cover/tree/AO/perf/terrain tuning (2026-12-27)
+
+- `GroundGpu.cover_tufts_on` (default false; `SKY_GROUND_COVER=tufts` probe):
+  `build_ground_cover_opts(..., tufts_on)` builds ≤250 near-patch clumps
+  (`COVER_TUFT_RADIUS_M 13`, cell 0.30 m, patch gate 0.56..0.72, accept 0.15,
+  scale 0.50..0.78, olive tint 0.40–0.52), `receive_shadow = true`. Tufts off
+  skips the ground atlas (19 vs 20 flora PNGs) and saves ~1.2 ms wall.
+- `FLORA_CROWN_SPACING_K 1.02`, `tree_crown_radius` (max of per-seed and
+  canonical×width_k ×1.10), `FLORA_SHADOW_TREE_RADIUS_M 150`; `site_clear`
+  rejects overlapping crowns and crown/building overlaps; near belt skips the
+  north corridor; shadow-only mid batches (`flora_shadow_batches`) limit casters.
+- `facade_fill_for` dusk/night ambient lift; storefront albedo night-glass tint
+  driven by `1−day_amt`; glass upper emissive ×0.70; AO radius 4.2 m / strength
+  1.0, gated by `AO_MIN_SUN_ALT_DEG 0`, prepass near rings + near-LOD trees;
+  tree cards/bark skip SSAO sampling.
+- `app_terrain_ring_specs` / `app_terrain_chunks` / `app_terrain_tone_albedo` /
+  `app_terrain_bake`: ring2 1024×256, ring3 2048×256 (32 rows), ring4 2048×256
+  (36 rows, 512 segs) → 93,088 tris, 27,262,976 B; albedo contrast ×0.58;
+  `TERRAIN_NORMAL_STRENGTH 0.65`, `detail_m 0.40`; ring2–4 tints; haze
+  `lum*(0.50,0.56,0.68)` day → `(0.88,0.92,1.00)` dusk/night; fog 90..1200 m.
+- Aprons 1.30 m, paver joints 0.065 / ×0.66.
