@@ -244,20 +244,22 @@ test "p3a1 facade tiles: 42 committed PNGs match the facade v0.3.1 generators by
 test "p3a1 city_day shadow probe: ground shadow band measurably darker than sunlit foreground" {
     provide { std.sys.Host } {
         let img = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_day.png")?)?;
-        // 16:00 CDT WSW sun, pitch 16° / FOV 62°: the cast-shadow band falls on
-        // the near ground at rows 845..857 (x 400..900); rows 862..878 x
-        // 400..900 are open sunlit foreground at the same depth band.
-        let shadow = p31_mean_luma(img, 400u64, 900u64, 845u64, 857u64)
-        let fg = p31_mean_luma(img, 400u64, 900u64, 862u64, 878u64)
-        assert fg >= 110.0 && fg <= 125.0
-        assert shadow >= 85.0 && shadow <= 105.0
+        // Wave 8 Phase 3b: SKY_CAPTURE_PITCH alone is now honoured (it used
+        // to require SKY_CAPTURE_YAW), so this pitch-16°/FOV-62° vista shows
+        // the true near/mid ground: building/tree cast shadows fall across the
+        // open ground at rows 700..735 (x 400..900); rows 755..790 x 400..900
+        // are sunlit foreground at the same depth band.
+        let shadow = p31_mean_luma(img, 400u64, 900u64, 700u64, 736u64)
+        let fg = p31_mean_luma(img, 400u64, 900u64, 755u64, 791u64)
+        assert fg >= 106.0 && fg <= 120.0
+        assert shadow >= 72.0 && shadow <= 102.0
         assert shadow < fg * 0.88
-        assert shadow > fg * 0.70
+        assert shadow > fg * 0.68
         // The band is not a uniform fill: texture variance across the band.
         let mut_min = 255.0
         let mut_max = 0.0
-        let y = 845u64
-        while y < 857u64 {
+        let y = 700u64
+        while y < 736u64 {
             let x = 400u64
             while x < 900u64 {
                 let p = p31_px(img, x, y)
@@ -358,15 +360,33 @@ test "p3a1 constellation lines: web-matching HDR compensation, night energy drop
         // brighter / cyanish — the old debug-overlay look.
         let raw = sky.gpu.aces_display_bytes([base[0] * 0.42, base[1] * 0.42, base[2] * 0.42], 1.0)
         assert raw[2].to_f64() > 100.0 && app[2].to_f64() < 80.0
-        // Committed night capture (Wave 8 Phase 3a.2): sky line energy (rows
-        // 100..480) down > 45% vs the Phase 3a.1 76,825 / 4,765 px baseline
-        // (and 81% vs the Phase 3a 184,158 baseline).
+        // Committed night capture (Wave 8 Phase 3b): lines are dimmed another
+        // 39% (LINE_HDR_DIM_GAIN 0.54 -> 0.33), thinned to the 42 prominent
+        // constellations and altitude-faded by band, so the old blue-excess
+        // probe threshold (b >= 45) now catches only a handful of pixels. The
+        // relaxed right-sky metric (x 640..1280, rows 80..460, b >= 35 and
+        // b >= max(r,g)+10) measures 1,304 px / 14,590 energy vs 2,864 px /
+        // 37,001 on the Phase 3a.2 capture (-61% energy).
         let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_night.png")?)?;
-        let (lpx, le) = p31_line_energy(night, 100u64, 480u64)
-        assert lpx >= 2000u64 && lpx <= 3200u64
-        assert le >= 25000.0 && le <= 45000.0
-        assert le < 76825.0 * 0.55
-        assert le < 184158.0 * 0.5
+        let mut_lpx = 0u64
+        let mut_le = 0.0
+        let ly = 80u64
+        while ly < 460u64 {
+            let lx = 640u64
+            while lx < 1280u64 {
+                let p = p31_px(night, lx, ly)
+                let mg = if p.0 > p.1 { p.0.to_i64() } else { p.1.to_i64() }
+                if p.2 >= 35u8 && p.2.to_i64() >= mg + 10i64 {
+                    mut_lpx += 1u64
+                    mut_le += (p.2.to_i64() - mg).to_f64()
+                }
+                lx += 1u64
+            }
+            ly += 1u64
+        }
+        assert mut_lpx >= 800u64 && mut_lpx <= 2000u64
+        assert mut_le >= 8000.0 && mut_le <= 22000.0
+        assert mut_le < 37001.0 * 0.6
         // Wave 8 Phase 3a.2 twilight fade: line_hdr_dim is 1.0 in daylight and
         // at astronomical night, and dips during civil/nautical twilight
         // (Sun altitude 0..-12 deg) so lines do not cut the sunset glow.

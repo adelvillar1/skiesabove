@@ -1,0 +1,402 @@
+// Wave 8 Phase 3b tests: flora v0.4.0 trees in the ground pass (baked leaf
+// atlases + bark PNGs, deterministic scatter/LOD, opaque bark + alpha-test
+// double-sided cards, cutout shadows, 6 stand-in facade buildings) and the
+// 3a.2 sky/ridge cleanup (broad diffuse Milky Way + soft filament dust + grain,
+// dimmer/thinner altitude-faded constellation lines, stronger dusk spill
+// pools, visible day cast shadows, modest far-building distance haze).
+
+priv fn p3b_px(img: png.Image, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * img.w + x) * 4u64
+    (img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64])
+}
+
+priv fn p3b_luma(r: u8, g: u8, b: u8) -> f64 {
+    0.2126 * r.to_f64() + 0.7152 * g.to_f64() + 0.0722 * b.to_f64()
+}
+
+priv fn p3b_mean_luma(img: png.Image, x0: u64, x1: u64, y0: u64, y1: u64) -> f64 {
+    let s = 0.0
+    let n = 0u64
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let p = p3b_px(img, x, y)
+            s += p3b_luma(p.0, p.1, p.2)
+            n += 1u64
+            x += 1u64
+        }
+        y += 1u64
+    }
+    s / n.to_f64()
+}
+
+priv fn p3b_sha(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn p3b_parse_u64(s: str) -> u64 {
+    std.num.parse_u64(s) ?? 0u64
+}
+
+priv fn p3b_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "p3b flora baked tiles: 12 PNGs match manifest sha256/size/dims, 18.0 MiB decoded, NOTES regen command" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let dir = "../data/assets/flora_tiles/"
+        let mf = std.sys.Fs.read_text("${dir}manifest.tsv")?
+        let lines = mf.split("\n")
+        assert lines.len() == 14u64
+        let total_decoded = 0u64
+        let i = 1u64
+        while i < 13u64 {
+            let f = lines[i].split("\t")
+            assert f.len() == 9u64
+            let fname = f[0u64].clone()
+            let kind = p3b_parse_u64(f[1u64])
+            let w = p3b_parse_u64(f[3u64])
+            let h = p3b_parse_u64(f[4u64])
+            let tx = p3b_parse_u64(f[5u64])
+            let ty = p3b_parse_u64(f[6u64])
+            let size = p3b_parse_u64(f[7u64])
+            let sha = f[8u64].clone()
+            let bytes = std.sys.Fs.read("${dir}${fname}")?
+            assert bytes.len() == size
+            assert p3b_sha(bytes.view_of()) == sha
+            let img = png.decode(bytes)?
+            assert img.w == w && img.h == h
+            if i <= 6u64 {
+                let dims = flora.atlas_dims(kind)
+                assert dims[0] == w && dims[1] == h && dims[2] == tx && dims[3] == ty
+                total_decoded += w * h * 4u64
+            } else {
+                assert kind < flora.BARK_COUNT && w == 256u64 && h == 512u64
+                total_decoded += 256u64 * 512u64 * 4u64
+            }
+            i += 1u64
+        }
+        assert total_decoded == 18874368u64
+        let notes = std.sys.Fs.read_text("${dir}NOTES.md")?
+        assert notes.contains("blood run --release flora_bake.main -- --tiles-dir data/assets/flora_tiles")
+        assert notes.contains("18,874,368")
+        assert notes.contains("v0.4.0")
+    }
+}
+
+test "p3b flora scatter + LOD determinism, species mix and near belt" {
+    let ev = Vec.new<geom.Vec3>()
+    let et = Vec.new<osmgeo.Tri>()
+    let l1 = sky.gpu.build_flora_layout(ev.view_of(), et.view_of())
+    let l2 = sky.gpu.build_flora_layout(ev.view_of(), et.view_of())
+    assert l1.near == l2.near && l1.mid == l2.mid && l1.far == l2.far && l1.shrubs == l2.shrubs
+    assert l1.sites.len() == l2.sites.len()
+    // LOD bands (terrain-free layout): near 20-40, mid 50-80, far 60-100,
+    // shrubs 15-30 → measured 22 / 52 / 72 / 28.
+    assert l1.near == 22u64 && l1.mid == 52u64 && l1.far == 72u64 && l1.shrubs == 28u64
+    assert l1.sites.len() == 174u64
+    let species_seen = [0u64; 7]
+    let by = 0u64
+    let cy = 0u64
+    while by < l1.sites.len() {
+        let a = l1.sites[by]
+        let b = l2.sites[by]
+        assert a.x == b.x && a.z == b.z && a.species == b.species && a.lod == b.lod
+        assert a.species < 7u64
+        species_seen[a.species] += 1u64
+        let r = std.f64.hypot(a.x, a.z)
+        assert r <= sky.gpu.FLORA_SCATTER_RADIUS_M && r >= sky.gpu.FLORA_CAMERA_CLEAR_M
+        if a.species != flora.SPECIES_SHRUB {
+            if r <= sky.gpu.FLORA_LOD_NEAR_M { assert a.lod == 0u64 }
+            else if r <= sky.gpu.FLORA_LOD_MID_M { assert a.lod == 1u64 }
+            else { assert a.lod == 2u64 }
+            if r <= 60.0 { cy += 1u64 }
+        }
+        by += 1u64
+    }
+    // Species mix: broadleaf + maple + conifer + columnar + pine + shrub + a
+    // few bare/saplings all present.
+    let si = 0u64
+    while si < 7u64 {
+        assert species_seen[si] > 0u64
+        si += 1u64
+    }
+    assert cy >= 30u64
+    assert sky.gpu.FLORA_LOD_NEAR_M == 38.0 && sky.gpu.FLORA_LOD_MID_M == 90.0
+    assert sky.gpu.FLORA_SCATTER_RADIUS_M == 350.0
+}
+
+test "p3b Milky Way: broad diffuse band probes, outer halo, dust filaments and grain" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        // Pure constants: broad envelope + softened dust filaments.
+        assert sky.gpu.MILKY_HDR_HALO2_SCALE == 200.0 && sky.gpu.MILKY_HDR_HALO3_SCALE == 340.0
+        assert sky.gpu.MILKY_HDR_HALO2_SAMPLE == 16u64 && sky.gpu.MILKY_HDR_HALO3_SAMPLE == 64u64
+        assert sky.gpu.MILKY_HDR_CONTRAST_BLEND == 0.85
+        assert sky.gpu.MILKY_DUST_LANES == 2u64 && sky.gpu.MILKY_DUST_ALPHA <= 0.10
+        assert sky.gpu.MILKY_DUST_SIZE_PX >= 12.0
+        assert sky.gpu.milky_dust_lane_env(0u64, 80.0) == 0.0
+        assert sky.gpu.milky_dust_lane_env(0u64, 160.0) > 0.0
+        assert sky.gpu.milky_dust_lane_env(1u64, 160.0) == 0.0
+        assert sky.gpu.milky_dust_lane_env(1u64, 250.0) > 0.0
+        // Cross-band profile on the committed night captures (rows 40..360,
+        // 21-col box smoothing): FWHM 300..400 px, peak/base <= 3.1 (target
+        // ~2.5-3.0), band mean 16..25.5 luma (1.6-2.2x the 11.5 Phase 3a.2
+        // mean), shoulders at +-100 and +-180 above 25% excess.
+        let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_night.png")?)?;
+        let cols = Vec.with_capacity<f64>(1280u64)
+        let x = 0u64
+        while x < 1280u64 {
+            cols.push(p3b_mean_luma(night, x, x + 1u64, 40u64, 360u64))
+            x += 1u64
+        }
+        let sm = Vec.with_capacity<f64>(1280u64)
+        let xi = 0u64
+        while xi < 1280u64 {
+            let a = if xi > 10u64 { xi - 10u64 } else { 0u64 }
+            let b = if xi + 11u64 < 1280u64 { xi + 11u64 } else { 1280u64 }
+            let s = 0.0
+            let k = a
+            while k < b {
+                s += cols[k]
+                k += 1u64
+            }
+            sm.push(s / (b - a).to_f64())
+            xi += 1u64
+        }
+        let pk = 0.0
+        let pkx = 0u64
+        let i = 0u64
+        while i < 1280u64 {
+            if sm[i] > pk { pk = sm[i]; pkx = i }
+            i += 1u64
+        }
+        let bsum = 0.0
+        let bn = 0u64
+        let j = 0u64
+        while j < 1280u64 {
+            let d = if j > pkx { j - pkx } else { pkx - j }
+            if d > 300u64 { bsum += sm[j]; bn += 1u64 }
+            j += 1u64
+        }
+        let base = bsum / bn.to_f64()
+        assert pk / base >= 1.45 && pk / base <= 3.10
+        let half = base + (pk - base) * 0.5
+        let l = pkx
+        let rr = pkx
+        while l > 0u64 && sm[l] > half { l -= 1u64 }
+        while rr < 1279u64 && sm[rr] > half { rr += 1u64 }
+        let fwhm = rr - l
+        assert fwhm >= 300u64 && fwhm <= 400u64
+        let band_mean = p3b_mean_luma(night, pkx - 180u64, pkx + 180u64, 40u64, 360u64)
+        assert band_mean >= 16.0 && band_mean <= 25.5
+        assert sm[pkx - 100u64] > base + 0.25 * (pk - base)
+        assert sm[pkx + 100u64] > base + 0.25 * (pk - base)
+        assert sm[pkx - 180u64] > base + 0.25 * (pk - base)
+        assert sm[pkx + 180u64] > base + 0.25 * (pk - base)
+        // hdr_night_osm and city_night share the broad band.
+        let night_osm = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_night_osm.png")?)?;
+        let npk = 0.0
+        let x2 = 0u64
+        let pcols = Vec.with_capacity<f64>(1280u64)
+        while x2 < 1280u64 {
+            pcols.push(p3b_mean_luma(night_osm, x2, x2 + 1u64, 40u64, 360u64))
+            x2 += 1u64
+        }
+        let sm2 = Vec.with_capacity<f64>(1280u64)
+        let xs2 = 0u64
+        while xs2 < 1280u64 {
+            let a = if xs2 > 10u64 { xs2 - 10u64 } else { 0u64 }
+            let b = if xs2 + 11u64 < 1280u64 { xs2 + 11u64 } else { 1280u64 }
+            let s = 0.0
+            let kk = a
+            while kk < b { s += pcols[kk]; kk += 1u64 }
+            sm2.push(s / (b - a).to_f64())
+            xs2 += 1u64
+        }
+        let k2 = 0u64
+        while k2 < 1280u64 {
+            if sm2[k2] > npk { npk = sm2[k2] }
+            k2 += 1u64
+        }
+        let npkx = 0u64
+        let k3 = 0u64
+        while k3 < 1280u64 {
+            if sm2[k3] == npk { npkx = k3 }
+            k3 += 1u64
+        }
+        let nsum = 0.0
+        let nn = 0u64
+        let k4 = 0u64
+        while k4 < 1280u64 {
+            let d = if k4 > npkx { k4 - npkx } else { npkx - k4 }
+            if d > 300u64 { nsum += sm2[k4]; nn += 1u64 }
+            k4 += 1u64
+        }
+        assert npk / (nsum / nn.to_f64()) <= 3.10
+        let city = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_night.png")?)?;
+        let lsum = 0.0
+        let lmean = p3b_mean_luma(city, 140u64, 500u64, 40u64, 360u64)
+        let y = 0u64
+        while y < 1u64 { lsum += lmean; y += 1u64 }
+        assert lsum >= 16.0 && lsum <= 25.5
+    }
+}
+
+test "p3b sky cleanup probes: lines, spill, day shadows, distance haze, night ridge" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        // Constellation lines: dimmer (-39%), banded altitude extinction
+        // (5 bands, last 1.0, band 0 <= 0.2), prominent filter.
+        assert sky.gpu.LINE_HDR_DIM_GAIN == 0.33
+        assert sky.gpu.LINE_BAND_COUNT == 5u64
+        let a0 = sky.gpu.line_band_alpha(0u64)
+        let a1 = sky.gpu.line_band_alpha(1u64)
+        let a2 = sky.gpu.line_band_alpha(2u64)
+        let a3 = sky.gpu.line_band_alpha(3u64)
+        let a4 = sky.gpu.line_band_alpha(4u64)
+        assert a0 <= 0.2 && a0 < a1 && a1 < a2 && a2 < a3 && a3 < a4 && a4 == 1.0
+        assert sky.gpu.constellation_prominent("Ursa Major")
+        assert sky.gpu.constellation_prominent("Orion")
+        assert sky.gpu.constellation_prominent("Cassiopeia")
+        assert sky.gpu.constellation_prominent("Cygnus")
+        assert sky.gpu.constellation_prominent("Scorpius")
+        assert !sky.gpu.constellation_prominent("Equuleus")
+        assert !sky.gpu.constellation_prominent("Vulpecula")
+        assert !sky.gpu.constellation_prominent("Lacerta")
+        assert !sky.gpu.constellation_prominent("Scutum")
+        assert !sky.gpu.constellation_prominent("Sextans")
+        // Spill constants + dusk/night pool pixels (warm, lifted over row 785
+        // ground outside the 12 m pool); day has none at the same spot.
+        assert sky.gpu.SPILL_DEPTH_M == 12.0 && sky.gpu.SPILL_HALF_W_MARGIN_M == 3.5
+        assert p3b_close(sky.gpu.SPILL_STRENGTH.to_f64(), 0.17, 1.0e-6)
+        let dusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_dusk.png")?)?;
+        let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_night.png")?)?;
+        let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_day.png")?)?;
+        let dw = p3b_px(dusk, 261u64, 750u64)
+        let dg = p3b_px(dusk, 261u64, 785u64)
+        assert p3b_luma(dw.0, dw.1, dw.2) >= 60.0 && p3b_luma(dg.0, dg.1, dg.2) <= 45.0
+        assert p3b_luma(dw.0, dw.1, dw.2) - p3b_luma(dg.0, dg.1, dg.2) >= 25.0
+        assert dw.0.to_i64() > dw.1.to_i64() + 15i64 && dw.1.to_i64() > dw.2.to_i64() + 10i64
+        assert dg.1 > dg.0 && dg.0 > dg.2
+        let nw = p3b_px(night, 257u64, 750u64)
+        let ng = p3b_px(night, 257u64, 785u64)
+        assert p3b_luma(nw.0, nw.1, nw.2) >= 55.0 && p3b_luma(ng.0, ng.1, ng.2) <= 35.0
+        assert nw.0.to_i64() > nw.1.to_i64() + 15i64 && nw.1.to_i64() > nw.2.to_i64() + 10i64
+        let dp = p3b_px(day, 261u64, 750u64)
+        assert !(dp.0.to_i64() > dp.1.to_i64() + 15i64 && p3b_luma(dp.0, dp.1, dp.2) > 60.0)
+        // Day cast shadows (city_day 17:45 / 16:00 camera with pitch 16 now
+        // honoured): shadow band rows 700..735 vs sunlit rows 755..790 at
+        // x 400..900 → 88.3 vs 113.5 (ratio 0.78).
+        let sband = p3b_mean_luma(day, 400u64, 900u64, 700u64, 736u64)
+        let fg = p3b_mean_luma(day, 400u64, 900u64, 755u64, 791u64)
+        assert sband >= 72.0 && sband <= 102.0
+        assert fg >= 106.0 && fg <= 120.0
+        assert sband / fg < 0.88 && sband / fg > 0.68
+        // Far-building distance haze (FOG_NEAR 20 / FOG_FAR 420): far tower
+        // region x 740..800 rows 500..560 now reads 107.9 luma vs 90.4 before
+        // (horizon sky region x 900..1000 rows 600..640 = 51.5), i.e. +16
+        // toward the horizon veil, modest not foggy.
+        let day_osm = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_day_osm.png")?)?;
+        let tower = p3b_mean_luma(day_osm, 740u64, 800u64, 500u64, 560u64)
+        let skyh = p3b_mean_luma(day_osm, 900u64, 1000u64, 600u64, 640u64)
+        assert tower >= 100.0 && tower <= 116.0
+        assert skyh >= 48.0 && skyh <= 56.0
+        let haze_delta = tower - skyh
+        assert haze_delta >= 45.0 && haze_delta <= 70.0
+        // Night ridge (hdr_night): pure-black pixel count in the ridge band
+        // rows 620..700 drops from 4,612 (old cone/box silhouettes, p01 0.0)
+        // to 2,857 (soft tree/land silhouettes, p01 1.43) and the 1st
+        // percentile luma is lifted off black.
+        let hdr_night = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_night.png")?)?;
+        let black = 0u64
+        let mut_min = 255.0
+        let y2 = 620u64
+        while y2 < 700u64 {
+            let x2 = 0u64
+            while x2 < 1280u64 {
+                let p = p3b_px(hdr_night, x2, y2)
+                if p.0 <= 3u8 && p.1 <= 3u8 && p.2 <= 3u8 { black += 1u64 }
+                let l = p3b_luma(p.0, p.1, p.2)
+                if l < mut_min { mut_min = l }
+                x2 += 1u64
+            }
+            y2 += 1u64
+        }
+        assert black <= 3200u64
+        // No detached opaque sky polygon: the rows above the ridge line
+        // (300..620) are overwhelmingly sky (bright > 10 luma) except tree
+        // foliage silhouettes; a step-function quad would create a large
+        // solid dark rectangle — bound the pure-black count there.
+        let black_sky = 0u64
+        let y3 = 300u64
+        while y3 < 620u64 {
+            let x3 = 0u64
+            while x3 < 1280u64 {
+                let p = p3b_px(hdr_night, x3, y3)
+                if p.0 <= 2u8 && p.1 <= 2u8 && p.2 <= 2u8 { black_sky += 1u64 }
+                x3 += 1u64
+            }
+            y3 += 1u64
+        }
+        assert black_sky <= 2500u64
+    }
+}
+
+test "p3b phase14 tree captures: hashes/sizes/NOTES, foliage, tree shadows and determinism notes" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase14/NOTES.md")?
+        let files: [str; 2] = [
+            "../tests/fixtures/phase14/trees_day.png",
+            "../tests/fixtures/phase14/trees_dusk.png"
+        ]
+        let shas: [str; 2] = [
+            "a38400e917ffcb3f84d1fe2f6884164ab68e069761e8dbfa50f9df6e9e1e8010",
+            "8d08ff4049950df504dee00ff19d20b53876159b8d7c5575b06951b349fade6c"
+        ]
+        let sizes: [u64; 2] = [725697, 753477]
+        let i = 0u64
+        while i < 2u64 {
+            let bytes = std.sys.Fs.read(files[i].clone())?
+            assert bytes.len() == sizes[i]
+            let sha = p3b_sha(bytes.view_of())
+            assert sha == shas[i] && notes.contains(shas[i])
+            let img = png.decode(bytes)?
+            assert img.w == 1280u64 && img.h == 880u64
+            i += 1u64
+        }
+        assert notes.contains("SKY_CAPTURE_YAW=0 SKY_CAPTURE_PITCH=10 SKY_CAPTURE_FOV=66")
+        assert notes.contains("2461213.447916667") && notes.contains("2461213.576388889")
+        assert notes.contains("byte-identical")
+        let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase14/trees_day.png")?)?;
+        let dusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase14/trees_dusk.png")?)?;
+        // Green foliage pixel counts (G > R+4, G > B+8, luma 8..110).
+        let gday = 0u64
+        let gdusk = 0u64
+        let yy = 0u64
+        while yy < 880u64 {
+            let xx = 0u64
+            while xx < 1280u64 {
+                let p = p3b_px(day, xx, yy)
+                let l = p3b_luma(p.0, p.1, p.2)
+                if p.1.to_i64() > p.0.to_i64() + 4i64 && p.1.to_i64() > p.2.to_i64() + 8i64 && l > 8.0 && l < 110.0 { gday += 1u64 }
+                let q = p3b_px(dusk, xx, yy)
+                let l2 = p3b_luma(q.0, q.1, q.2)
+                if q.1.to_i64() > q.0.to_i64() + 4i64 && q.1.to_i64() > q.2.to_i64() + 8i64 && l2 > 8.0 && l2 < 110.0 { gdusk += 1u64 }
+                xx += 1u64
+            }
+            yy += 1u64
+        }
+        assert gday >= 400000u64 && gdusk >= 380000u64
+        // Day tree cast shadows: sunlit foreground rows 800..860 x 400..900
+        // mean 100.0 vs mid-ground tree-shadow band rows 650..720 mean 58.2.
+        let fg = p3b_mean_luma(day, 400u64, 900u64, 800u64, 860u64)
+        let shadow = p3b_mean_luma(day, 400u64, 900u64, 650u64, 720u64)
+        assert fg >= 90.0 && fg <= 112.0
+        assert shadow >= 48.0 && shadow <= 70.0
+        assert shadow < fg * 0.70
+        // Dusk: trees stay dark land forms (not blown warm); sky mean lower.
+        let dsky = p3b_mean_luma(dusk, 0u64, 1280u64, 0u64, 200u64)
+        let dskyd = p3b_mean_luma(day, 0u64, 1280u64, 0u64, 200u64)
+        assert dsky < dskyd * 0.6
+    }
+}

@@ -306,7 +306,9 @@ pub fn sky_hdr_pump(
     osm_kinds: [OsmBuildingHint],
     horizon_on: bool,
     horizon_rev: u64,
-    horizon: Option<dem.Mesh>
+    horizon: Option<dem.Mesh>,
+    tree_key: u64,
+    osm_avoid: Option<osmgeo.Geometry>
 ) -> bool needs {
     gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO
 } {
@@ -497,11 +499,12 @@ pub fn sky_hdr_pump(
         sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage,
         view.yaw_deg, view.pitch_deg, view.fov_y_deg, tw, th
     )
+    let obs = geodesy.LatLon.new(lat_deg, lon_deg)
     let sky_c = sky_cloud_new()
     push_star_points(mut sky_c, stars)
-    push_milky_points(mut sky_c, milky)
-    // Wave 8 Phase 3a.2 Milky Way dust-rift lanes (normal-blend dark points).
-    let dust_c = milky_dust_points(milky)
+    push_milky_points(mut sky_c, milky, obs, jd)
+    // Wave 8 Phase 3b Milky Way dust: long thin soft filaments along the band.
+    let dust_c = milky_dust_points(obs, jd)
     let dust_n = dust_c.count
     let body_b = build_body_points(bodies, planets_on, comets_on)
     let star_n = stars.len()
@@ -511,13 +514,22 @@ pub fn sky_hdr_pump(
     let sun_n = sun_b.cloud.count
     merge_sky_cloud(mut sky_c, body_b.points)
     let points_n = sky_c.count
-    let obs = geodesy.LatLon.new(lat_deg, lon_deg)
-    let line_mb = if lines_on {
-        build_line_ribbons(constellations, obs, jd, view)
+    let line_bands = if lines_on {
+        build_line_ribbons_bands(constellations, obs, jd, view)
     } else {
-        MeshBuf.new()
+        let none_bands = Vec.with_capacity<MeshBuf>(LINE_BAND_COUNT)
+        let nb = 0u64
+        while nb < LINE_BAND_COUNT {
+            none_bands.push(MeshBuf.new())
+            nb += 1u64
+        }
+        none_bands
     }
-    let line_tris = line_mb.indices.len() / 3u64
+    let mut_line_tris = 0u64
+    for lm in line_bands.view_of() {
+        mut_line_tris += lm.indices.len() / 3u64
+    }
+    let line_tris = mut_line_tris
     let line_segs = line_tris / 2u64
     let moon_visible = body_b.moon.visible
     let moon_info = body_b.moon
@@ -535,7 +547,8 @@ pub fn sky_hdr_pump(
     if !ground_prepare(
         mut ground, ctx, hdr, g.ctx_gen, view,
         sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage, daylight, terrain,
-        osm_on, osm_rev, osm, osm_kinds, horizon_on, horizon_rev, horizon
+        osm_on, osm_rev, osm, osm_kinds, horizon_on, horizon_rev, horizon,
+        tree_key, osm_avoid
     ) {
         g.failed = true
         g.image_ready = false
@@ -600,7 +613,7 @@ pub fn sky_hdr_pump(
     let mut_sky_cloud: Option<gpu3d.PointCloud> = .None
     let mut_dust_cloud: Option<gpu3d.PointCloud> = .None
     let mut_sun_cloud: Option<gpu3d.PointCloud> = .None
-    let mut_line_mesh: Option<gpu3d.Mesh> = .None
+    let mut_line_meshes = Vec.with_capacity<Option<gpu3d.Mesh>>(LINE_BAND_COUNT)
     let up_ok = try {
         if sky_c.count > 0u64 {
             mut_sky_cloud = .Some(ctx.point_cloud(
@@ -617,10 +630,14 @@ pub fn sky_hdr_pump(
                 sun_b.cloud.positions.view_of(), sun_b.cloud.colors.view_of(), sun_b.cloud.sizes.view_of(), sun_b.cloud.alphas.view_of()
             )?)
         }
-        if line_tris > 0u64 {
-            mut_line_mesh = .Some(ctx.mesh(
-                line_mb.positions.view_of(), line_mb.normals.view_of(), line_mb.uvs.view_of(), line_mb.indices.view_of()
-            )?)
+        for lm in line_bands.view_of() {
+            if lm.indices.len() > 0u64 {
+                mut_line_meshes.push(.Some(ctx.mesh(
+                    lm.positions.view_of(), lm.normals.view_of(), lm.uvs.view_of(), lm.indices.view_of()
+                )?))
+            } else {
+                mut_line_meshes.push(.None)
+            }
         }
         true
     } catch { _ => false }
@@ -654,22 +671,27 @@ pub fn sky_hdr_pump(
             }
             .None => ()
         }
-        // 3. Constellation line ribbons (unlit emissive, straight alpha)
-        match mut_line_mesh {
-            .Some(m) => {
-                let o = gpu3d.MeshOpts.default()
-                o.emissive = line_opts_col
-                o.ambient = [0.0, 0.0, 0.0]
-                o.sun_color = [0.0, 0.0, 0.0]
-                o.alpha = alpha_f
-                o.blend_alpha = true
-                o.depth_test = true
-                o.cull_back = false
-                o.receive_shadow = false
-                o.ao = false
-                hdr.draw_mesh(m, cam, o)?
+        // 3. Constellation line ribbons per altitude band (unlit emissive,
+        //    straight alpha, altitude extinction fade by band).
+        let li = 0u64
+        while li < mut_line_meshes.len() {
+            match mut_line_meshes[li] {
+                .Some(m) => {
+                    let o = gpu3d.MeshOpts.default()
+                    o.emissive = line_opts_col
+                    o.ambient = [0.0, 0.0, 0.0]
+                    o.sun_color = [0.0, 0.0, 0.0]
+                    o.alpha = alpha_f * line_band_alpha(li).to_f32()
+                    o.blend_alpha = true
+                    o.depth_test = true
+                    o.cull_back = false
+                    o.receive_shadow = false
+                    o.ao = false
+                    hdr.draw_mesh(m, cam, o)?
+                }
+                .None => ()
             }
-            .None => ()
+            li += 1u64
         }
         // 4. Sun additive glow + disc (+ corona when total)
         match mut_sun_cloud {
@@ -742,7 +764,9 @@ pub fn sky_hdr_pump(
     release_opt_cloud(mut_sky_cloud, ctx)
     release_opt_cloud(mut_dust_cloud, ctx)
     release_opt_cloud(mut_sun_cloud, ctx)
-    release_opt_mesh(mut_line_mesh, ctx)
+    for lm in mut_line_meshes.view_of() {
+        release_opt_mesh(lm, ctx)
+    }
     if !frame_ok {
         g.failed = true
         g.image_ready = false

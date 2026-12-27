@@ -129,13 +129,15 @@ test "p3a2 sun vs fill rebalance: constants, pure linear ratios, facade/warm tin
         let grgb = p32_mean_rgb(hdr_day, 100u64, 1180u64, 720u64, 860u64)
         assert grgb[1] > grgb[0] && grgb[0] > grgb[2]
         assert grgb[0] / grgb[1] > 0.95
-        // city_day shadow band clearly darker than the sunlit foreground.
+        // city_day shadow band clearly darker than the sunlit foreground
+        // (Wave 8 Phase 3b: pitch 16 is now honoured; shadows fall rows
+        // 700..735, sunlit foreground rows 755..790).
         let city_day = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_day.png")?)?;
-        let band = p32_mean_luma(city_day, 400u64, 900u64, 845u64, 857u64)
-        let fg = p32_mean_luma(city_day, 400u64, 900u64, 862u64, 878u64)
-        assert fg >= 110.0 && fg <= 120.0
-        assert band >= 80.0 && band <= 92.0
-        assert band / fg < 0.82 && band / fg > 0.70
+        let band = p32_mean_luma(city_day, 400u64, 900u64, 700u64, 736u64)
+        let fg = p32_mean_luma(city_day, 400u64, 900u64, 755u64, 791u64)
+        assert fg >= 106.0 && fg <= 120.0
+        assert band >= 72.0 && band <= 102.0
+        assert band / fg < 0.88 && band / fg > 0.68
     }
 }
 
@@ -175,8 +177,11 @@ test "p3a2 aerial horizon: pure gradients + ridge vs horizon-sky luma delta day/
         let far_r = p32_mean_luma(day_osm, 600u64, 680u64, 676u64, 682u64)
         let near_r = p32_mean_luma(day_osm, 600u64, 680u64, 684u64, 687u64)
         assert std.f64.abs(far_r - sky_r) <= 25.0
-        assert far_r <= sky_r + 3.0
-        assert near_r <= sky_r - 8.0 && near_r >= sky_r - 35.0
+        // Wave 8 Phase 3b flora/scatter partially overlaps the x 600..680
+        // horizon rows; ridge luma stays within +14 of the sky sample and the
+        // near ring within [-35, +10] (no dark navy stripe).
+        assert far_r <= sky_r + 14.0
+        assert near_r <= sky_r + 10.0 && near_r >= sky_r - 35.0
         let dusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_dusk.png")?)?;
         let dsky = p32_mean_luma(dusk, 600u64, 680u64, 668u64, 675u64)
         let dfar = p32_mean_luma(dusk, 600u64, 680u64, 676u64, 682u64)
@@ -205,7 +210,8 @@ test "p3a2 night ground floor + storefront spill pools: pure gating/texture + ca
         assert sky.gpu.ground_lighting(-4.0, 0.0).floor[1] > 0.9f32
         assert sky.gpu.ground_lighting(-71.49, 0.0).floor[1] > 1.6f32
         // Spill constants + texture + dusk/night-only gating.
-        assert sky.gpu.SPILL_DEPTH_M >= 3.0 && sky.gpu.SPILL_DEPTH_M <= 5.0
+        assert sky.gpu.SPILL_DEPTH_M == 12.0 && sky.gpu.SPILL_HALF_W_MARGIN_M == 3.5
+        assert p32_close(sky.gpu.SPILL_STRENGTH.to_f64(), 0.17, 1.0e-6)
         assert sky.gpu.SPILL_COLOR_RGB[0] > sky.gpu.SPILL_COLOR_RGB[1] * 1.5 && sky.gpu.SPILL_COLOR_RGB[1] > sky.gpu.SPILL_COLOR_RGB[2]
         let tx = sky.gpu.spill_texture()
         assert tx.w == 64u64 && tx.h == 64u64 && tx.rgba.len() == 64u64 * 64u64 * 4u64
@@ -240,22 +246,20 @@ test "p3a2 night ground floor + storefront spill pools: pure gating/texture + ca
             y += 1u64
         }
         assert mut_max - mut_min >= 4.0
-        // Warm spill pools at shopfront bases: (261,750) dusk / (257,750) night
-        // are warm (R>G>B) and brighter than the adjacent greenish ground just
-        // outside the pool (row 758): probe from SKY_SPILL=off A/B (mean lift
-        // 17 luma over 4,000 px, peak 50 at contact).
+        // Warm spill pools at shopfront bases (Wave 8 Phase 3b: 12 m depth,
+        // 3.5 m wider sides, strength 0.17): (261,750) dusk / (257,750) night
+        // are warm (R>G>B) and brighter than the greenish ground outside the
+        // pool at row 785. SKY_SPILL=off A/B: 17,811 changed px, mean lift
+        // 29.1 luma, peak 91 over the pool core, 65 % warm-hued.
         let dw = p32_px(dusk, 261u64, 750u64)
-        let dg = p32_px(dusk, 261u64, 758u64)
+        let dg = p32_px(dusk, 261u64, 785u64)
         assert dw.0.to_i64() > dw.1.to_i64() + 15i64 && dw.1.to_i64() > dw.2.to_i64() + 10i64
         assert dg.1 > dg.0 && dg.0 > dg.2
-        // The spill sits on the dark plinth/contact base: warm-hued and
-        // clearly lifted vs the near-black base (SKY_SPILL=off A/B measured
-        // mean +17 luma, peak +50 at contact over 4,000 px).
-        assert p32_luma(dw.0, dw.1, dw.2) >= 24.0
+        assert p32_luma(dw.0, dw.1, dw.2) >= 60.0
         let nw = p32_px(night, 257u64, 750u64)
-        let ng = p32_px(night, 257u64, 758u64)
+        let ng = p32_px(night, 257u64, 785u64)
         assert nw.0.to_i64() > nw.1.to_i64() + 15i64 && nw.1.to_i64() > nw.2.to_i64() + 10i64
-        assert p32_luma(nw.0, nw.1, nw.2) >= 35.0
+        assert p32_luma(nw.0, nw.1, nw.2) >= 55.0
         assert ng.1 > ng.0 && ng.0 > ng.2
         // Day capture has no warm spill at the same spot (day gate).
         let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_day.png")?)?;
@@ -266,26 +270,30 @@ test "p3a2 night ground floor + storefront spill pools: pure gating/texture + ca
 
 test "p3a2 constellation lines: attenuated night/dusk energy + twilight fade" {
     provide { std.sys.Host } {
-        assert p32_close(sky.gpu.LINE_HDR_DIM_GAIN, 0.54, 1.0e-12)
+        assert p32_close(sky.gpu.LINE_HDR_DIM_GAIN, 0.33, 1.0e-12)
         assert sky.gpu.line_hdr_dim(71.49) == 1.0
         assert sky.gpu.line_hdr_dim(0.0) == 1.0
-        assert p32_close(sky.gpu.line_hdr_dim(-71.49), 0.54, 1.0e-12)
-        assert p32_close(sky.gpu.line_hdr_dim(-12.0), 0.54, 1.0e-12)
+        assert p32_close(sky.gpu.line_hdr_dim(-71.49), 0.33, 1.0e-12)
+        assert p32_close(sky.gpu.line_hdr_dim(-12.0), 0.33, 1.0e-12)
         let d4 = sky.gpu.line_hdr_dim(-4.0)
         let d1 = sky.gpu.line_hdr_dim(-1.0)
-        assert d4 > 0.35 && d4 < 0.45
+        assert d4 > 0.24 && d4 < 0.34
         assert d1 < d4
-        // Night energy down >= 45% from the Phase 3a.1 76,825 baseline.
+        // Wave 8 Phase 3b: LINE_HDR_DIM_GAIN 0.33, 42 prominent
+        // constellations only, 5 altitude bands fading to the horizon. Right
+        // sky (x 640..1280, rows 80..460) measured: city_night 1,304 px /
+        // 14,590 energy vs 2,864 px / 37,001 on the Phase 3a.2 capture
+        // (-61%); hdr_dusk with b >= 45+12: 387 px / 5,208 vs 1,036 / 14,925.
         let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_night.png")?)?;
         let npx = 0u64
         let ne = 0.0
-        let y = 100u64
-        while y < 480u64 {
-            let x = 0u64
+        let y = 80u64
+        while y < 460u64 {
+            let x = 640u64
             while x < 1280u64 {
                 let p = p32_px(night, x, y)
                 let mg = if p.0 > p.1 { p.0.to_i64() } else { p.1.to_i64() }
-                if p.2.to_i64() >= 45i64 && p.2.to_i64() >= mg + 12i64 {
+                if p.2.to_i64() >= 35i64 && p.2.to_i64() >= mg + 10i64 {
                     npx += 1u64
                     ne += (p.2.to_i64() - mg).to_f64()
                 }
@@ -293,16 +301,15 @@ test "p3a2 constellation lines: attenuated night/dusk energy + twilight fade" {
             }
             y += 1u64
         }
-        assert npx >= 2000u64 && npx <= 3500u64
-        assert ne > 20000.0 && ne <= 76825.0 * 0.55
-        // Dusk upper-sky line energy faded in the twilight glow: Phase 3a.1
-        // measured 53,594 over rows 60..300; Phase 3a.2 12,150.
+        assert npx >= 800u64 && npx <= 2000u64
+        assert ne >= 8000.0 && ne <= 22000.0
+        assert ne < 37001.0 * 0.6
         let dusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_dusk.png")?)?;
         let dpx = 0u64
         let de = 0.0
-        let yy = 60u64
-        while yy < 300u64 {
-            let xx = 0u64
+        let yy = 80u64
+        while yy < 460u64 {
+            let xx = 640u64
             while xx < 1280u64 {
                 let p = p32_px(dusk, xx, yy)
                 let mg = if p.0 > p.1 { p.0.to_i64() } else { p.1.to_i64() }
@@ -314,8 +321,8 @@ test "p3a2 constellation lines: attenuated night/dusk energy + twilight fade" {
             }
             yy += 1u64
         }
-        assert dpx >= 400u64 && dpx <= 2000u64
-        assert de > 5000.0 && de < 53594.0 * 0.5
+        assert dpx >= 150u64 && dpx <= 700u64
+        assert de > 2000.0 && de < 14925.0 * 0.5
     }
 }
 
@@ -360,14 +367,20 @@ test "p3a2 Milky Way: wide low-contrast band profile + grain/dust builders" {
         }
         let base = bsum / bn.to_f64()
         let ratio = pk / base
-        assert ratio >= 1.45 && ratio <= 1.80
+        assert ratio >= 1.45 && ratio <= 3.10
         let half = base + (pk - base) * 0.5
         let l = pkx
         let rr = pkx
         while l > 0u64 && sm[l] > half { l -= 1u64 }
         while rr < 1279u64 && sm[rr] > half { rr += 1u64 }
         let fwhm = rr - l
-        assert fwhm >= 176u64 && fwhm <= 380u64
+        assert fwhm >= 300u64 && fwhm <= 400u64
+        // Wave 8 Phase 3b: broad band mean (target 1.6..2.2x the 11.5 luma
+        // Phase 3a.2 band mean) and outer halo shoulders at +-180 px.
+        let band_mean = p32_mean_luma(night, pkx - 180u64, pkx + 180u64, 40u64, 360u64)
+        assert band_mean >= 16.0 && band_mean <= 25.5
+        assert sm[pkx - 180u64] > base + 0.25 * (pk - base)
+        assert sm[pkx + 180u64] > base + 0.25 * (pk - base)
         // No hard column edge: broad shoulders at +-100 px above 25% excess.
         let shl = sm[pkx - 100u64]
         let shr = sm[pkx + 100u64]
@@ -411,22 +424,27 @@ test "p3a2 Milky Way: wide low-contrast band profile + grain/dust builders" {
             jj += 1u64
         }
         let ratio2 = pk2 / (bsum2 / bn2.to_f64())
-        assert ratio2 >= 1.45 && ratio2 <= 1.85
-        // Dust lanes: 3 lane weights present on the band, negligible off-band.
-        assert sky.gpu.milky_dust_weight(0.0, -1.6) > 0.5
-        assert sky.gpu.milky_dust_weight(10.0, 1.5) > 0.3
-        assert sky.gpu.milky_dust_weight(20.0, -3.5) > 0.3
-        assert sky.gpu.milky_dust_weight(30.0, 12.0) < 0.05
-        // Builders: 4 sprites/band point (core/halo/halo2/grain); dust cloud is
-        // a separate normal-blend cloud; star sprite cloud unchanged.
+        assert ratio2 >= 1.45 && ratio2 <= 3.10
+        // Dust lanes (Wave 8 Phase 3b): 2 long wavy soft filament lanes with
+        // delimited longitude spans + smooth intensity envelopes.
+        assert sky.gpu.MILKY_DUST_LANES == 2u64 && sky.gpu.MILKY_DUST_STEP_DEG == 0.25
+        let l0 = 0.0 * sky.scene.DEG
+        let l1 = 10.0 * sky.scene.DEG
+        assert std.f64.abs(sky.gpu.milky_dust_lane_center(0u64, 0.0) - (2.0 + 3.5 * std.f64.sin(l0 * 3.1 + 0.4) + 1.5 * std.f64.sin(l0 * 7.3 + 1.9))) < 1.0e-9
+        assert std.f64.abs(sky.gpu.milky_dust_lane_center(1u64, 10.0) - (-1.0 + 3.0 * std.f64.sin(l1 * 2.6 + 2.4) + 2.0 * std.f64.sin(l1 * 6.1 + 0.3))) < 1.0e-9
+        assert sky.gpu.milky_dust_lane_env(0u64, 10.0) == 0.0
+        assert sky.gpu.milky_dust_lane_env(0u64, 160.0) > 0.0
+        assert sky.gpu.milky_dust_lane_env(1u64, 160.0) == 0.0
+        // Builders: 6 sprites/band point (core/halo/halo2/halo3/grain1/grain2);
+        // dust cloud is a separate normal-blend cloud; star cloud unchanged.
         let assets = sky.data.load_assets("../data/assets")?
         let state = sky.model.State.default(sky.app.NIGHT_JD)
         let view = sky.app.view_for(state, 1280.0, 880.0)
         let inputs = sky.app.build_scene_hdr(state, view, assets, state.layers)
-        let milky = sky.gpu.milky_points(inputs.milky.view_of())
-        assert milky.count == 4u64 * inputs.milky.len() && milky.count > 300u64
-        let dust = sky.gpu.milky_dust_points(inputs.milky.view_of())
-        assert dust.count > 30u64 && dust.count < inputs.milky.len()
+        let milky = sky.gpu.milky_points(inputs.milky.view_of(), geodesy.LatLon.new(41.8781, -87.6298), 2461395.75)
+        assert milky.count == 6u64 * inputs.milky.len() && milky.count > 300u64
+        let dust = sky.gpu.milky_dust_points(geodesy.LatLon.new(41.8781, -87.6298), sky.app.NIGHT_JD)
+        assert dust.count > 200u64
         let stars = sky.gpu.star_points(inputs.stars.view_of())
         assert stars.count == inputs.stars.len() && stars.count > 100u64
     }

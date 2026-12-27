@@ -400,6 +400,13 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => if v == "off" { "".clone() } else { v },
         .None => std.path.join(app.assets_dir.clone(), "facade_tiles".clone())
     }
+    // Wave 8 Phase 3b: pre-baked flora atlas/bark PNGs
+    // (flora_bake.main --tiles-dir) under <assets>/flora_tiles;
+    // `SKY_FLORA_TILES=off` forces the pure runtime generators.
+    app.ground_gpu.flora_tiles_dir = match std.sys.Env.var_non_empty("SKY_FLORA_TILES") {
+        .Some(v) => if v == "off" { "".clone() } else { v },
+        .None => std.path.join(app.assets_dir.clone(), "flora_tiles".clone())
+    }
     app.ip_loc_fixture = std.sys.Env.var_non_empty("SKY_IPLOC_FIXTURE")
     if std.sys.Env.var_non_empty("SKY_HUD_PICKER") is .Some(_) {
         app.picker_ready = true
@@ -660,10 +667,11 @@ priv fn ground_bench_case(
             print_out("ground bench ${label}: first pump failed\n")
             return 1u8
         }
-        print_out("ground bench ${label} first: total_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} tex_ms=${sky.gpu.fixed1(app.ground_gpu.tex_ms)} build_ms=${sky.gpu.fixed1(app.ground_gpu.build_ms)} osm_build_ms=${sky.gpu.fixed1(app.ground_gpu.osm_build_ms)} draw_wall_ms=${sky.gpu.fixed1(app.ground_gpu.wall_ms)} gpu_ms=${sky.gpu.fixed1(app.ground_gpu.gpu_ms)} shadow_pass_ms=${sky.gpu.fixed1(app.ground_gpu.shadow_gpu_ms)} shadow=${if app.ground_gpu.shadow_enabled { "on" } else { "off" }} tris=${app.ground_gpu.tris_last} buildings=${app.ground_gpu.building_count} roads=${app.ground_gpu.road_tris} walls=${app.ground_gpu.wall_tris} roofs=${app.ground_gpu.roof_tris} pitched=${app.ground_gpu.pitched_tris} extras=${app.ground_gpu.extra_tris} styles=${app.ground_gpu.styles_used} facade_bytes=${app.ground_gpu.facade_tex_bytes} horizon_tris=${app.ground_gpu.horizon_tris} trees=${app.ground_gpu.tree_count} blocks=${app.ground_gpu.block_count}\n")
+        print_out("ground bench ${label} first: total_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} tex_ms=${sky.gpu.fixed1(app.ground_gpu.tex_ms)} build_ms=${sky.gpu.fixed1(app.ground_gpu.build_ms)} osm_build_ms=${sky.gpu.fixed1(app.ground_gpu.osm_build_ms)} flora_build_ms=${sky.gpu.fixed1(app.ground_gpu.flora_build_ms)} draw_wall_ms=${sky.gpu.fixed1(app.ground_gpu.wall_ms)} gpu_ms=${sky.gpu.fixed1(app.ground_gpu.gpu_ms)} shadow_pass_ms=${sky.gpu.fixed1(app.ground_gpu.shadow_gpu_ms)} shadow=${if app.ground_gpu.shadow_enabled { "on" } else { "off" }} tris=${app.ground_gpu.tris_last} buildings=${app.ground_gpu.building_count} roads=${app.ground_gpu.road_tris} walls=${app.ground_gpu.wall_tris} roofs=${app.ground_gpu.roof_tris} pitched=${app.ground_gpu.pitched_tris} extras=${app.ground_gpu.extra_tris} styles=${app.ground_gpu.styles_used} facade_bytes=${app.ground_gpu.facade_tex_bytes} horizon_tris=${app.ground_gpu.horizon_tris} trees_near=${app.ground_gpu.trees_near} trees_mid=${app.ground_gpu.trees_mid} trees_far=${app.ground_gpu.trees_far} shrubs=${app.ground_gpu.trees_shrubs} tree_tris=${app.ground_gpu.tree_tris} flora_draw_groups=${app.ground_gpu.flora_draw_groups} flora_bytes=${app.ground_gpu.flora_tex_bytes} flora_png=${app.ground_gpu.flora_tiles_png} small_buildings=${app.ground_gpu.small_building_count} small_tris=${app.ground_gpu.small_tris}\n")
     }
     let n = 30u64
     let no_kinds: Vec<sky.gpu.OsmBuildingHint> = Vec.new<sky.gpu.OsmBuildingHint>()
+    let tree_key = if osm_ready { app.osm_rev } else { 0u64 }
     let walls = Vec.with_capacity<u64>(n)
     let gpus = Vec.with_capacity<u64>(n)
     let totals = Vec.with_capacity<u64>(n)
@@ -687,6 +695,8 @@ priv fn ground_bench_case(
             no_kinds.view_of(),
             horizon_on,
             app.horizon_rev,
+            .None,
+            tree_key,
             .None
         )
         let g1 = std.perf.now_ns()
@@ -1405,18 +1415,25 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let hud_on = std.sys.Env.var_non_empty("SKY_HUD") is .Some(_)
         let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
             let mut_app = prepare_app(jd, move assets, w, h, cfg, hud_on)
-            // Optional capture look override (Wave 7 eclipse/glare captures):
-            // `SKY_CAPTURE_YAW=<deg>` + `SKY_CAPTURE_PITCH=<deg>`.
-            match std.sys.Env.var_non_empty("SKY_CAPTURE_YAW") {
-                .Some(ys) => match std.sys.Env.var_non_empty("SKY_CAPTURE_PITCH") {
-                    .Some(ps) => {
-                        let yv = parse_f64_or(ys, 0.0)
-                        let pv = parse_f64_or(ps, 0.0)
-                        mut_app.state = sky.model.reduce(mut_app.state, sky.model.Action.LookAt(yv, pv))
-                    }
-                    .None => ()
-                },
-                .None => ()
+            // Optional capture look override (Wave 7 eclipse/glare captures,
+            // Wave 8 Phase 3b tree/day capture framing): `SKY_CAPTURE_YAW=<deg>`
+            // and `SKY_CAPTURE_PITCH=<deg>` are independent; an omitted one keeps
+            // the current look value (yaw-only override keeps the default pitch,
+            // pitch-only keeps the default yaw). Before Wave 8 Phase 3b a pitch
+            // was only honoured when a yaw was also set, so `SKY_CAPTURE_PITCH`
+            // alone silently did nothing.
+            let cy = std.sys.Env.var_non_empty("SKY_CAPTURE_YAW")
+            let cp = std.sys.Env.var_non_empty("SKY_CAPTURE_PITCH")
+            if cy.is_some() || cp.is_some() {
+                let yv = match cy {
+                    .Some(ys) => parse_f64_or(ys, mut_app.state.look.yaw_deg),
+                    .None => mut_app.state.look.yaw_deg
+                }
+                let pv = match cp {
+                    .Some(ps) => parse_f64_or(ps, mut_app.state.look.pitch_deg),
+                    .None => mut_app.state.look.pitch_deg
+                }
+                mut_app.state = sky.model.reduce(mut_app.state, sky.model.Action.LookAt(yv, pv))
             }
             // Wave 7 Phase 5: `SKY_CAPTURE_FOV=<deg>` overrides View.fov_y_deg
             // directly (bypasses the 20..110° model clamp; used for hdr_eclipse).

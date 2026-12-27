@@ -312,44 +312,82 @@ test "shadow helpers: active gating, web shadow camera and light-NDC mapping (Wa
     assert out.x > 1.5
 }
 
-test "structures layout: 26 cone trees + 6 box blocks match web buildStructures LCG" {
-    let layout = sky.gpu.structures_layout()
-    assert layout.trees.len() == 26u64 && layout.blocks.len() == 6u64
-    let t0 = layout.trees[0u64]
-    assert gt_close(t0.x, 345.4222, 1.0e-3) && gt_close(t0.z, 211.33, 1.0e-2)
-    assert gt_close(t0.h, 20.3673, 1.0e-3) && gt_close(t0.rot, 6.1566, 1.0e-3)
-    assert gt_close(t0.w, t0.h * 0.30, 1.0e-9) && gt_close(t0.d, t0.h * 0.30, 1.0e-9)
-    let b0 = layout.blocks[0u64]
-    assert gt_close(b0.x, 667.9436, 1.0e-2) && gt_close(b0.z, 442.7338, 1.0e-2)
-    assert gt_close(b0.h, 26.0712, 1.0e-3) && gt_close(b0.w, 22.7595, 1.0e-3)
-    assert gt_close(b0.d, 17.833, 1.0e-2) && gt_close(b0.rot, 2.3202, 1.0e-3)
-    for t in layout.trees {
-        let r = std.f64.hypot(t.x, t.z)
-        assert r > 170.0 && r < 470.0
-        assert t.h > 13.0 && t.h <= 30.0
+test "flora scatter layout + stand-in facade buildings (Wave 8 Phase 3b)" {
+    let empty_v: Vec<geom.Vec3> = Vec.new<geom.Vec3>()
+    let empty_t: Vec<osmgeo.Tri> = Vec.new<osmgeo.Tri>()
+    let layout = sky.gpu.build_flora_layout(empty_v.view_of(), empty_t.view_of())
+    let layout2 = sky.gpu.build_flora_layout(empty_v.view_of(), empty_t.view_of())
+    assert layout.sites.len() == layout2.sites.len()
+    assert layout.near == layout2.near && layout.mid == layout2.mid
+    assert layout.far == layout2.far && layout.shrubs == layout2.shrubs
+    // Deterministic layout: identical site table on repeat runs.
+    let qi = 0u64
+    while qi < layout.sites.len() {
+        assert layout.sites[qi].x == layout2.sites[qi].x && layout.sites[qi].z == layout2.sites[qi].z
+        assert layout.sites[qi].species == layout2.sites[qi].species
+        assert layout.sites[qi].lod == layout2.sites[qi].lod
+        qi += 1u64
     }
-    for b in layout.blocks {
-        let r = std.f64.hypot(b.x, b.z)
-        assert r > 520.0 && r <= 950.0
-        assert b.h > 26.0 && b.h <= 60.0
-        assert b.w > 12.0 && b.w <= 28.0
+    // LOD distribution targets (near 20-40, mid 50-80, far 60-100, shrubs 15-30).
+    assert layout.near >= 14u64 && layout.near <= 45u64
+    assert layout.mid >= 35u64 && layout.mid <= 100u64
+    assert layout.far >= 30u64 && layout.far <= 130u64
+    assert layout.shrubs >= 10u64 && layout.shrubs <= 45u64
+    assert layout.sites.len() == layout.near + layout.mid + layout.far + layout.shrubs
+    for st in layout.sites.view_of() {
+        let r = std.f64.hypot(st.x, st.z)
+        assert r <= sky.gpu.FLORA_SCATTER_RADIUS_M && r >= sky.gpu.FLORA_CAMERA_CLEAR_M
+        assert st.species < 7u64
+        if r <= sky.gpu.FLORA_LOD_NEAR_M {
+            assert st.lod == 0u64
+        } else if r <= sky.gpu.FLORA_LOD_MID_M {
+            assert st.lod == 1u64
+        } else {
+            assert st.lod == 2u64
+        }
     }
-    let trees = sky.gpu.build_tree_mesh()
-    let blocks = sky.gpu.build_block_mesh()
-    assert trees.tris() == 26u64 * 14u64
-    assert blocks.tris() == 6u64 * 12u64
-    assert trees.positions.len() == trees.tris() * 9u64
-    // All structure vertices stand on/above the ground plane.
-    let min_y = 1.0e9
-    let i = 0u64
-    while i < trees.positions.len() {
-        let y = trees.positions[i + 1u64].to_f64()
-        if y < min_y { min_y = y }
-        i += 3u64
+    // Batch: bark + cards + far silhouettes all populated; 32+ draw groups.
+    let batch = sky.gpu.build_flora_batch(layout)
+    assert batch.count == layout.sites.len()
+    assert batch.near_count >= layout.near && batch.mid_count >= layout.mid
+    assert batch.far_count >= layout.far
+    assert batch.near_count + batch.mid_count + batch.far_count == layout.sites.len()
+    assert sky.gpu.build_flora_batch(layout).near_tris == batch.near_tris
+    let g = 0u64
+    let bark = 0u64
+    while g < batch.bark.len() {
+        if batch.bark[g].indices.len() > 0u64 { bark += 1u64 }
+        g += 1u64
     }
-    assert gt_close(min_y, sky.gpu.GROUND_Y, 1.0e-4)
+    assert bark >= 4u64
+    let cards = 0u64
+    let ci = 0u64
+    while ci < batch.cards.len() {
+        if batch.cards[ci].indices.len() > 0u64 { cards += 1u64 }
+        ci += 1u64
+    }
+    assert cards >= 8u64
+    // Stand-in facade buildings at the 6 former block positions.
+    let sb = sky.gpu.standin_buildings()
+    assert sb.len() == 6u64
+    assert gt_close(sb[0u64].x, 667.943598, 1.0e-4) && gt_close(sb[0u64].z, 442.733839, 1.0e-4)
+    assert gt_close(sb[3u64].x, -332.113289, 1.0e-4) && gt_close(sb[3u64].z, -515.860323, 1.0e-4)
+    let wh = 0u64
+    let br = 0u64
+    let rn = 0u64
+    for b in sb.view_of() {
+        assert b.h >= 6.0 && b.h <= 12.0
+        if b.style == facade.STYLE_WAREHOUSE { wh += 1u64 }
+        else if b.style == facade.STYLE_BRICK { br += 1u64 }
+        else if b.style == facade.STYLE_RENDER { rn += 1u64 }
+    }
+    assert wh == 3u64 && br == 2u64 && rn == 1u64
+    let sg = sky.gpu.build_standin_ground()
+    assert sg.building_count == 6u64 && sg.styles.len() == 3u64
+    assert sg.spills.len() == 0u64 && sg.road_tris == 0u64
+    assert sg.wall_tris > 0u64 && sg.roof_tris + sg.pitched_tris > 0u64
+    assert sg.groups.len() > 0u64
 }
-
 test "ground disc, ridge rings and horizon mesh geometry" {
     let disc = sky.gpu.build_ground_disc()
     assert disc.tris() == 96u64
@@ -647,15 +685,16 @@ test "ground GPU: layered render, depth-ordered buildings, roads, night window l
         let no_kinds: Vec<sky.gpu.OsmBuildingHint> = Vec.new<sky.gpu.OsmBuildingHint>()
         let kinds = gt_fixture_kinds()
         // --- Day, no OSM/horizon: ground + ridges + structures only.
-        let c1 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 71.49, 200.0, 71.49, 0.0, true, true, false, 0u64, .None, no_kinds.view_of(), false, 0u64, .None)
+        let c1 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 71.49, 200.0, 71.49, 0.0, true, true, false, 0u64, .None, no_kinds.view_of(), false, 0u64, .None, 0u64, .None)
         assert c1 && mut_g.image_ready && !mut_g.failed && mut_g.bound
         assert mut_g.ground_tris == 96u64 && mut_g.ridge_tris == 960u64
-        assert mut_g.tree_tris == 364u64 && mut_g.block_tris == 72u64
-        assert mut_g.tree_count == 26u64 && mut_g.block_count == 6u64
-        assert mut_g.tris_last == 96u64 + 960u64 + 364u64 + 72u64
+        assert mut_g.trees_near + mut_g.trees_mid + mut_g.trees_far > 50u64
+        assert mut_g.tree_tris > 0u64 && mut_g.small_building_count == 6u64
+        assert mut_g.trees_shrubs > 0u64 && mut_g.flora_groups.len() == mut_g.flora_draw_groups
+        assert mut_g.tris_last == 96u64 + 960u64 + mut_g.tree_tris + mut_g.small_tris
         assert mut_g.tex_ms > 0.0 && mut_g.wall_ms > 0.0 && mut_g.gpu_ms >= 0.0
         // Same key → cheap no-op (false, no render).
-        let c1b = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 71.49, 200.0, 71.49, 0.0, true, true, false, 0u64, .None, no_kinds.view_of(), false, 0u64, .None)
+        let c1b = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 71.49, 200.0, 71.49, 0.0, true, true, false, 0u64, .None, no_kinds.view_of(), false, 0u64, .None, 0u64, .None)
         assert !c1b
         let img1 = match mut_g.target {
             .Some(rt) => rt.readback_rgba8()?,
@@ -675,20 +714,22 @@ test "ground GPU: layered render, depth-ordered buildings, roads, night window l
         }
         assert opaque > 5000u64 && opaque < 65000u64
         // --- Night (no OSM): ground much darker, still opaque, same layout.
-        let c2 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, -71.4, 0.0, -71.4, 0.0, true, true, false, 0u64, .None, no_kinds.view_of(), false, 0u64, .None)
-        assert c2 && mut_g.tris_last == 96u64 + 960u64 + 364u64 + 72u64
+        let c2 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, -71.4, 0.0, -71.4, 0.0, true, true, false, 0u64, .None, no_kinds.view_of(), false, 0u64, .None, 0u64, .None)
+        assert c2 && mut_g.tris_last == 96u64 + 960u64 + mut_g.tree_tris + mut_g.small_tris
         let img2 = match mut_g.target {
             .Some(rt) => rt.readback_rgba8()?,
             .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
         }
         let bn = gt_img_px(img2, 160u64, 214u64)
         assert bn.3 == 255u8 && bn.0 < bot.0 / 2u8 && bn.1 < bot.1 / 2u8
-        assert gt_warm_count(img2) == 0u64
+        // Phase 3b: the 6 stand-in facade buildings are placed at the former
+        // block positions and light their windows at night → warm pixels > 0.
+        assert gt_warm_count(img2) > 0u64
         // --- OSM + horizon fixtures, day: buildings/roads/horizon drawn,
         // window lights off (no warm pixels), horizon adds curtain triangles.
         let geo = gt_fixture_geometry(cache_root.clone())
         let hm = gt_fixture_horizon(cache_root.clone())
-        let c3 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 71.49, 200.0, 71.49, 0.0, true, true, true, 1u64, .Some(geo.clone()), kinds.view_of(), true, 1u64, .Some(hm.clone()))
+        let c3 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 71.49, 200.0, 71.49, 0.0, true, true, true, 1u64, .Some(geo.clone()), kinds.view_of(), true, 1u64, .Some(hm.clone()), 0u64, .None)
         assert c3 && mut_g.osm_built && mut_g.horizon_built
         // Facade Phase 3a (facade v0.3.1): 7 phase-3 buildings cover all six
         // facade styles; walls 112 (7 × 4 faces × (upper 2 + storefront 2)),
@@ -701,7 +742,7 @@ test "ground GPU: layered render, depth-ordered buildings, roads, night window l
         assert mut_g.facade_tex_bytes == 39321600u64
         assert mut_g.facade_groups.len() > 20u64
         assert mut_g.road_tris == 8u64 && mut_g.horizon_tris == 1440u64
-        assert mut_g.tris_last == 96u64 + 960u64 + 364u64 + 72u64 + 8u64 + 112u64 + 18u64 + 4u64 + 26071u64 + 1440u64
+        assert mut_g.tris_last == 96u64 + 960u64 + mut_g.tree_tris + mut_g.small_tris + 8u64 + 112u64 + 18u64 + 4u64 + 26071u64 + 1440u64
         assert mut_g.osm_build_ms > 0.0
         let img3 = match mut_g.target {
             .Some(rt) => rt.readback_rgba8()?,
@@ -714,7 +755,7 @@ test "ground GPU: layered render, depth-ordered buildings, roads, night window l
         // the night render below adds far more bright warm window pixels.
         let day_bw = gt_bright_warm_count(img3)
         // --- Night with OSM: window lights glow warm; ground stays dark.
-        let c4 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, -71.4, 0.0, -71.4, 0.0, true, true, true, 1u64, .None, no_kinds.view_of(), true, 1u64, .None)
+        let c4 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, -71.4, 0.0, -71.4, 0.0, true, true, true, 1u64, .None, no_kinds.view_of(), true, 1u64, .None, 0u64, .None)
         assert c4 && mut_g.osm_built
         assert mut_g.building_count == 7u64
         let img4 = match mut_g.target {
@@ -726,7 +767,7 @@ test "ground GPU: layered render, depth-ordered buildings, roads, night window l
         let _ = day_bw
         // --- DP check: none needed; reuse cached OSM when data rev unchanged.
         // Toggle daylight off → sun off, dusk lighting path; still renders.
-        let c5 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 40.0, 180.0, -18.0, 0.0, false, true, true, 1u64, .None, no_kinds.view_of(), true, 1u64, .None)
+        let c5 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 40.0, 180.0, -18.0, 0.0, false, true, true, 1u64, .None, no_kinds.view_of(), true, 1u64, .None, 0u64, .None)
         assert c5 && mut_g.image_ready
         // --- Depth ordering with two synthetic boxes (near 10x10 at 50 m,
         // far 40x40 at 100 m): the overlapping pixel is the near box in both
@@ -734,14 +775,14 @@ test "ground GPU: layered render, depth-ordered buildings, roads, night window l
         let near_box = gt_box_geom(-5.0, 5.0, 45.0, 55.0, 20.0, 111i64)
         let far_box = gt_box_geom(-20.0, 20.0, 80.0, 120.0, 40.0, 222i64)
         let both = gt_merge_geoms(near_box.clone(), far_box)
-        let cd1 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 71.49, 200.0, 71.49, 0.0, true, false, true, 2u64, .Some(both), no_kinds.view_of(), false, 2u64, .None)
+        let cd1 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 71.49, 200.0, 71.49, 0.0, true, false, true, 2u64, .Some(both), no_kinds.view_of(), false, 2u64, .None, 0u64, .None)
         assert cd1 && mut_g.building_count == 2u64
         assert mut_g.tris_last == 96u64 + mut_g.wall_tris + mut_g.roof_tris + mut_g.extra_tris
         let img_both = match mut_g.target {
             .Some(rt) => rt.readback_rgba8()?,
             .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
         }
-        let cd2 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 71.49, 200.0, 71.49, 0.0, true, false, true, 3u64, .Some(near_box), no_kinds.view_of(), false, 3u64, .None)
+        let cd2 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 71.49, 200.0, 71.49, 0.0, true, false, true, 3u64, .Some(near_box), no_kinds.view_of(), false, 3u64, .None, 0u64, .None)
         assert cd2 && mut_g.building_count == 1u64
         let img_front = match mut_g.target {
             .Some(rt) => rt.readback_rgba8()?,
@@ -756,7 +797,7 @@ test "ground GPU: layered render, depth-ordered buildings, roads, night window l
         // --- Roads probe: fixture road view (west, pitched down) shows the
         // dark-grey ribbon ribbon pixels.
         let road_view = sky.scene.View.new(-46.0, -3.0, 78.0, 320.0, 220.0)
-        let cr = sky.gpu.ground_pump(mut mut_g, mut mut_sh, road_view, 71.49, 200.0, 71.49, 0.0, true, false, true, 4u64, .Some(geo), kinds.view_of(), false, 4u64, .None)
+        let cr = sky.gpu.ground_pump(mut mut_g, mut mut_sh, road_view, 71.49, 200.0, 71.49, 0.0, true, false, true, 4u64, .Some(geo), kinds.view_of(), false, 4u64, .None, 0u64, .None)
         assert cr && mut_g.road_tris == 8u64
         let img_road = match mut_g.target {
             .Some(rt) => rt.readback_rgba8()?,
@@ -820,8 +861,9 @@ test "phase10 app path: pump_ground builds fixture OSM ground; legacy flag relea
         assert app.ground_gpu.road_tris == 8u64
         assert app.ground_gpu.styles_used == 6u64 && app.ground_gpu.facade_tex_bytes == 39321600u64
         assert app.ground_gpu.horizon_tris == 1440u64
-        assert app.ground_gpu.tree_count == 26u64 && app.ground_gpu.block_count == 6u64
-        assert app.ground_gpu.tris_last == 29145u64
+        assert app.ground_gpu.trees_near + app.ground_gpu.trees_mid + app.ground_gpu.trees_far > 50u64
+        assert app.ground_gpu.small_building_count == 6u64
+        assert app.ground_gpu.tris_last == 96u64 + 960u64 + app.ground_gpu.tree_tris + app.ground_gpu.small_tris + 8u64 + 112u64 + 18u64 + 4u64 + 26071u64 + 1440u64
         // Same revision + same camera -> cheap no-op.
         assert !sky.app.pump_ground(mut app, mut mut_sh)
         // Wave 7: default HDR ignores SKY_GROUND=legacy (the ground pass always
@@ -856,15 +898,15 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
             "../tests/fixtures/phase10/qa_ground_night_plain.png"
         ]
         let shas: [str; 9] = [
-            "affe129fc5e16eb5995eb80f21ffa84f92ea382885e0a97103e2c7830028eb7c",
-            "8055dc5b91650620b8222f3819ccd68a420616059aa119567bc8d88b35d38a45",
-            "543091547329cc9b66d6713eb1b357b44c23243033ccc341633cf2cb9d047dab",
-            "f4bd019572b27e60dc7bff37cb785a985206c76c60671669a6f9b04a6c5b7688",
-            "4a77e19b62441e3af44445c1a78149fd088f8de403975ab3ab8fa09f0c55524f",
-            "c65f121153e94f55555f504504b9f602ccd06650aa6b93a9b887776f4e378242",
-            "fe676370f3038683ecc3ab3af735e12efdef1f1e0cb6c19618caa9a265d962e8",
-            "90861ad0f5826b3759a5f61da648ae0713f5445e0df0c4927e7dc371c52b30f5",
-            "b302961b852f1e8629d64c1c8fc0ec22afe520d166b820deb252d91f1e90d57a"
+            "d64ccf63fd498df1e0558c02f9faa4aa000fb6f5633de212f164f2f0212f3537",
+            "568b9897a2d8d828efe9a4cf0e0d8b6cd9d45a83460cb684f198271505b533a2",
+            "b84d1cbf8456bf32c679c45ea48bbdcf1c3053addcc15a5532c3805a50aee84a",
+            "d02ce62de6c9ec20545f00cbc18895f0c15d4320b2849919ee8d9a0b1fdfdcea",
+            "addcb9745283eacad3ae5f074672e2680dcf057a9e91df6c758351b74b998191",
+            "3807ae024b096f0c582049e2ae54f528163292b090dbca0027dc35db107a6a14",
+            "3fdf66a679c3abdca09bcc492182c3ba804e1155d0ac9d7e37dd847b89f481c4",
+            "d17751fffffb6f398011e1a70f3d34a064e9dc096b998c7ae1b000093fd8b6e1",
+            "3b4fe6076125f0296ac192fd7369160a0ed0e08f70d092931aa598eb219ae595"
         ]
         let i = 0u64
         while i < 9u64 {
@@ -877,7 +919,7 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
             i += 1u64
         }
         assert notes.contains("SKY_QA_SCRIPT=tests/fixtures/phase10/qa_ground.script")
-        assert notes.contains("qa script: 30/30 passed")
+        assert notes.contains("qa script: 37/37 passed")
         assert notes.contains("SKY_GROUND=legacy")
         let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase10/enhanced_day.png")?)?
         let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase10/enhanced_night.png")?)?
@@ -947,7 +989,7 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
         let text = std.sys.Fs.read_text("../tests/fixtures/phase10/qa_ground.script")?
         let script = sky.app.parse_script(text)
         assert script.errors.len() == 0u64 && script.steps.len() >= 25u64
-        assert text.contains("expect ground_ready on") && text.contains("expect ground_tris 29145")
+        assert text.contains("expect ground_ready on") && text.contains("expect ground_tris 116038")
         assert text.contains("expect ground_buildings 7") && text.contains("expect ground_tris 96")
         assert text.contains("expect ground_pitched_tris 8") && text.contains("expect ground_extra_tris 26071")
         assert text.contains("expect ground_gable_tris 4") && text.contains("expect ground_tiles_png 42")
@@ -999,7 +1041,7 @@ test "ground GPU shadows: OSM building casts a shadow opposite the sun (Wave 6b.
         let geo = gt_box_geom(-4.0, 4.0, 28.0, 36.0, 12.0, 9001i64)
         // Sun alt 45°, az 90° (east): the 12 m box throws a 12 m shadow to the
         // west of its footprint (x -16..-4, z -36..-28).
-        let c = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 45.0, 90.0, 45.0, 0.0, true, false, true, 1u64, .Some(geo), no_kinds.view_of(), false, 0u64, .None)
+        let c = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 45.0, 90.0, 45.0, 0.0, true, false, true, 1u64, .Some(geo), no_kinds.view_of(), false, 0u64, .None, 0u64, .None)
         assert c && mut_g.image_ready && !mut_g.failed
         assert mut_g.shadow_enabled && mut_g.shadow_valid && mut_g.shadow_map is .Some
         assert mut_g.shadow_sun_alt == 45.0 && mut_g.shadow_sun_az == 90.0
@@ -1030,14 +1072,14 @@ test "ground GPU shadows: OSM building casts a shadow opposite the sun (Wave 6b.
         let lit_br = lit_e[2].to_f64() / std.f64.max(lit_e[0].to_f64(), 1.0)
         assert shadow[2].to_i64() >= shadow[0].to_i64() && sh_br > lit_br
         // Sun below the horizon (night): no shadow pass, no bound map.
-        let c2 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, -20.0, 90.0, -20.0, 0.0, true, false, true, 1u64, .None, no_kinds.view_of(), false, 0u64, .None)
+        let c2 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, -20.0, 90.0, -20.0, 0.0, true, false, true, 1u64, .None, no_kinds.view_of(), false, 0u64, .None, 0u64, .None)
         assert c2 && mut_g.image_ready && !mut_g.shadow_enabled
         assert mut_g.shadow_map is .Some  // cached for later
         // Daylight off with the Sun still up: also no shadows (sun term off).
-        let c3 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 45.0, 90.0, -18.0, 0.0, false, false, true, 1u64, .None, no_kinds.view_of(), false, 0u64, .None)
+        let c3 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 45.0, 90.0, -18.0, 0.0, false, false, true, 1u64, .None, no_kinds.view_of(), false, 0u64, .None, 0u64, .None)
         assert c3 && !mut_g.shadow_enabled
         // Shadow map reused (not re-created) when the sun returns unchanged.
-        let c4 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 45.0, 90.0, 45.0, 0.0, true, false, true, 1u64, .None, no_kinds.view_of(), false, 0u64, .None)
+        let c4 = sky.gpu.ground_pump(mut mut_g, mut mut_sh, view, 45.0, 90.0, 45.0, 0.0, true, false, true, 1u64, .None, no_kinds.view_of(), false, 0u64, .None, 0u64, .None)
         assert c4 && mut_g.shadow_enabled && mut_g.shadow_valid && mut_g.shadow_map is .Some
         let _ = sky.gpu.ground_release(mut mut_g, mut mut_sh)
     }
@@ -1141,12 +1183,12 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
             "../tests/fixtures/phase13/city_closeup.png"
         ]
         let shas: [str; 4] = [
-            "b6cdae1a5b3d08e15830a138066964c1c7789905fc8081de2241a4276541d22b",
-            "ebb5fb295ee5f4e3d735d675d892ad65c0c354cde98224a4818d751c0512c4bc",
-            "d7a084f1a961d3aa2c54ac1cd919f4065ed9f6f505aab26fa594f54aa1adf8a4",
-            "8b8f0ae73bdec002ba7b136c212c7a0b12f150ebc2bcccb2451a97b28c96d3b5"
+            "f33d031835b5adffb93302c405553383e1437d5cb76fc57949fe6875f2781620",
+            "1a7b9ef6d6060f35907d956d1069ed3ca3ca438718940eec8dd265fd19f4b5bc",
+            "0f2b73b4e6cee5d5076762bc0b78463c0b2f416418cf9c264bb20f432fff86de",
+            "959e336a54753ee7f1da8128cbd960f9dbc2ab787b2db3a8697411aff3983535"
         ]
-        let sizes: [u64; 4] = [805872, 693485, 504382, 1094098]
+        let sizes: [u64; 4] = [1021112, 783590, 665548, 1267056]
         let fi = 0u64
         while fi < 4u64 {
             let bytes = std.sys.Fs.read(files[fi].clone())?
@@ -1158,8 +1200,8 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
             fi += 1u64
         }
         assert notes.contains("tests/fixtures/phase13/gen_city.py")
-        assert notes.contains("qa script: 25/25 passed")
-        assert notes.contains("61,146") && notes.contains("59,148")
+        assert notes.contains("qa script: 32/32 passed")
+        assert notes.contains("157,618") && notes.contains("59,148")
         let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_day.png")?)?;
         let dusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_dusk.png")?)?;
         let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_night.png")?)?;
@@ -1181,7 +1223,7 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
         let qtext = std.sys.Fs.read_text("../tests/fixtures/phase13/qa_city.script")?
         let qscript = sky.app.parse_script(qtext)
         assert qscript.errors.len() == 0u64
-        assert qtext.contains("expect ground_buildings 25") && qtext.contains("expect ground_tris 61146")
+        assert qtext.contains("expect ground_buildings 25") && qtext.contains("expect ground_tris 157618")
         assert qtext.contains("expect ground_extra_tris 59148") && qtext.contains("expect ground_styles 6")
         assert qtext.contains("expect ground_gable_tris 20") && qtext.contains("expect ground_tiles_png 42")
         assert qtext.contains("expect ground_facade_bytes 39321600") && qtext.contains("expect ground_pitched_tris 40")

@@ -63,3 +63,16 @@ not match the expected 2,851 stars / 11,404 int16 values / 89 constellations / 1
 The generator was run twice and all emitted files (`stars.i16`, `constellations.json`,
 `comets.json`, `NOTES.md`) were byte-identical across runs (same sha256). The script
 contains no timestamps, randomness, or network access.
+
+## Wave 8 Phase 3b: `data/assets/flora_tiles/` (not from gen_assets.py)
+
+`flora_tiles/` holds 12 PNGs baked at build time by the app-side workspace
+tool `tools/flora_bake` from the canonical `plasma/flora` v0.4.0 generators
+(`leaf_atlas_png` / `bark_png`): six leaf-cluster atlases (broadleaf/maple/
+conifer 1024² 4×4; ovate/pine/shrub 512² 2×2; straight sRGB RGB + linear
+alpha) and six 256×512 tileable bark textures (broadleaf/maple/conifer/pine/
+columnar/bare). Total decoded texture memory = 18,874,368 B (18.0 MiB).
+`manifest.tsv` pins kind, dimensions, byte size and sha256; `NOTES.md` holds
+the regenerate command `blood run --release flora_bake.main -- --tiles-dir
+data/assets/flora_tiles`. The runtime decodes these PNGs lazily per species
+atlas/bark used (`ground_gpu.flora_tiles_png = 12`).
