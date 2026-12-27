@@ -1,0 +1,324 @@
+// Wave 9 Phase 3b tests: facade v0.4.1 adoption — per-building variant policy
+// (deterministic 2-variant-per-style upload cap), StyleMaterial material v2
+// per group kind, linear wall normal map (512²), signage (unique tenants,
+// glyph-shaped lit lightboxes, lettered 3D hanging blade), and committed
+// capture probes (brick normal relief, lit signs, sky-speck removal = Moon
+// sub-resolution daytime gate).
+
+priv fn p3bf_hex(b: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(b)) }
+
+priv fn p3bf_px(img: png.Image, x: u64, y: u64) -> (u8, u8, u8) {
+    let at = (y * img.w + x) * 4u64
+    (img.rgba[at], img.rgba[at + 1u64], img.rgba[at + 2u64])
+}
+
+priv fn p3bf_luma(r: u8, g: u8, b: u8) -> f64 {
+    0.2126 * r.to_f64() + 0.7152 * g.to_f64() + 0.0722 * b.to_f64()
+}
+
+priv fn p3bf_warm_bright(img: png.Image, y0: u64, y1: u64) -> u64 {
+    let n = 0u64
+    let y = y0
+    while y < y1 {
+        let x = 0u64
+        while x < img.w {
+            let p = p3bf_px(img, x, y)
+            let r = p.0.to_i64()
+            let g = p.1.to_i64()
+            let b = p.2.to_i64()
+            if r > 180i64 && r > g + 5i64 && g > b + 10i64 { n += 1u64 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    n
+}
+
+test "p3b variant policy: 2-variant pairs, per-building determinism, 12-set cap" {
+    provide { std.sys.Host } {
+        // Deterministic uploaded pair per style = shipped default variant +
+        // next variant (brick 0/1, render 1/2, glass 0/1, grid 1/2,
+        // warehouse 3/0, civic 3/0).
+        let expect_pairs: [u64; 6] = [0, 1, 0, 1, 3, 3]
+        let s = 0u64
+        while s < facade.STYLE_COUNT {
+            let (a, b) = sky.gpu.facade_variant_pair(s)
+            let dw = facade.default_variant_wear(s)
+            assert a == dw.0 && b == (dw.0 + 1u64) % facade.VARIANTS
+            assert a == expect_pairs[s] && a != b
+            assert sky.gpu.facade_style_wear(s) == dw.1
+            assert a < facade.VARIANTS && b < facade.VARIANTS
+            // Every building variant maps onto the pair (never a third variant).
+            let na = 0u64
+            let nb = 0u64
+            let idx = 0u64
+            while idx < 8u64 {
+                let seed = 4242u64 + s * 13u64
+                let v = sky.gpu.facade_building_variant(s, seed, idx)
+                assert v == a || v == b
+                assert v == sky.gpu.facade_building_variant(s, seed, idx)
+                let pv = facade.pick_variant_for_building(s, seed, idx)
+                assert v == if pv % 2u64 == 0u64 { a } else { b }
+                if v == a { na += 1u64 } else { nb += 1u64 }
+                idx += 1u64
+            }
+            assert na > 0u64 && nb > 0u64
+            s += 1u64
+        }
+        // Adjacent buildings of one style with the same seed alternate variants.
+        assert sky.gpu.facade_building_variant(facade.STYLE_BRICK, 77u64, 0u64)
+            != sky.gpu.facade_building_variant(facade.STYLE_BRICK, 77u64, 1u64)
+        // Upload cap: 6 styles × 2 variants = 12 sets max (vs 24 = 174.5 MiB).
+        assert sky.gpu.FACADE_VARIANTS_PER_STYLE == 2u64
+        assert facade.STYLE_COUNT * sky.gpu.FACADE_VARIANTS_PER_STYLE == 12u64
+        assert facade.texture_bytes_all_variants() == 24u64 * facade.texture_bytes_per_style()
+        assert 12u64 * facade.texture_bytes_per_style() == 91226112u64
+    }
+}
+
+test "p3b facade material v2 mapping per group kind (facade StyleMaterial)" {
+    provide { std.sys.Host } {
+        assert sky.gpu.FACADE_NORMAL_STRENGTH == 1.0f32
+        assert sky.gpu.EXTRA_ROUGHNESS == 0.75f32
+        assert sky.gpu.EXTRA_SPECULAR == 0.05f32
+        assert sky.gpu.EXTRA_ENV == 0.03f32
+        let s = 0u64
+        while s < facade.STYLE_COUNT {
+            let sm = facade.style_material(s)
+            let upper = sky.gpu.facade_group_material(s, sky.gpu.OSM_GROUP_UPPER)
+            if s == facade.STYLE_GLASS {
+                assert upper.roughness == sm.glass_roughness.to_f32()
+                assert upper.specular == sm.glass_specular.to_f32()
+                assert upper.env_reflect == sm.glass_env.to_f32()
+                assert upper.metallic == sm.glass_metallic.to_f32()
+                assert !upper.normal
+                assert upper.env_reflect >= 0.85f32 && upper.metallic >= 0.5f32
+            } else {
+                assert upper.roughness == sm.masonry_roughness.to_f32()
+                assert upper.specular == sm.masonry_specular.to_f32()
+                assert upper.env_reflect == sm.masonry_env.to_f32()
+                assert upper.metallic == 0.0f32
+                assert upper.normal && upper.normal_strength == sky.gpu.FACADE_NORMAL_STRENGTH
+                // masonry band 0.62–0.88 for brick/render/grid/civic; the
+                // warehouse is corrugated metal (0.48 / 0.30 / 0.14).
+                assert upper.roughness >= 0.4f32 && upper.roughness <= 0.9f32
+                assert upper.specular <= 0.35f32 && upper.env_reflect <= 0.15f32
+            }
+            let front = sky.gpu.facade_group_material(s, sky.gpu.OSM_GROUP_FRONT)
+            assert front.roughness == sm.storefront_roughness.to_f32()
+            assert front.specular == sm.glass_specular.to_f32()
+            assert front.env_reflect == sm.storefront_env.to_f32()
+            assert !front.normal
+            if s == facade.STYLE_GLASS {
+                assert front.metallic == sm.glass_metallic.to_f32()
+            } else {
+                assert front.metallic == 0.0f32
+            }
+            assert front.roughness <= 0.2f32 && front.env_reflect >= 0.7f32
+            let roof = sky.gpu.facade_group_material(s, sky.gpu.OSM_GROUP_ROOF)
+            assert roof.roughness == sm.roof_roughness.to_f32()
+            assert roof.specular == 0.0f32 && roof.env_reflect == 0.0f32 && roof.metallic == 0.0f32
+            assert !roof.normal
+            let pitched = sky.gpu.facade_group_material(s, sky.gpu.OSM_GROUP_PITCHED)
+            assert pitched.roughness == sm.roof_roughness.to_f32() && !pitched.normal
+            let gable = sky.gpu.facade_group_material(s, sky.gpu.OSM_GROUP_GABLE)
+            assert gable.roughness == sm.masonry_roughness.to_f32()
+            assert gable.specular == sm.masonry_specular.to_f32()
+            assert gable.env_reflect == sm.masonry_env.to_f32()
+            // Gables are the plain wall-base crop in metre UVs: no wall-normal
+            // map (it would warp window/mullion relief onto the gable).
+            assert !gable.normal
+            let extra = sky.gpu.facade_group_material(s, sky.gpu.OSM_GROUP_EXTRA)
+            assert extra.roughness == sky.gpu.EXTRA_ROUGHNESS
+            assert extra.specular == sky.gpu.EXTRA_SPECULAR
+            assert extra.env_reflect == sky.gpu.EXTRA_ENV
+            assert !extra.normal
+            s += 1u64
+        }
+    }
+}
+
+test "p3b wall normal map: 512² linear texture, per-variant, baked PNG parity" {
+    provide { std.sys.Host } {
+        let s = 0u64
+        while s < facade.STYLE_COUNT {
+            let (a, b) = sky.gpu.facade_variant_pair(s)
+            let na = facade.wall_normal_texture(s, a)
+            let nb = facade.wall_normal_texture(s, b)
+            assert na.w == 512u64 && na.h == 512u64 && na.rgba.len() == 512u64 * 512u64 * 4u64
+            assert nb.w == 512u64 && nb.h == 512u64
+            let n = na.w * na.h
+            let sr = 0.0
+            let sg = 0.0
+            let sb = 0.0
+            let i = 0u64
+            while i < n {
+                let r = na.rgba[i * 4u64]
+                let g = na.rgba[i * 4u64 + 1u64]
+                let bl = na.rgba[i * 4u64 + 2u64]
+                assert na.rgba[i * 4u64 + 3u64] == 255u8
+                sr += r.to_f64()
+                sg += g.to_f64()
+                sb += bl.to_f64()
+                i += 1u64
+            }
+            // Linear encoding 0.5*n + 0.5: X/Y tangent components average near
+            // 128 (sRGB-encoded mid-grey would be 188), +Z near 230.
+            let mr = sr / n.to_f64()
+            let mg = sg / n.to_f64()
+            let mb = sb / n.to_f64()
+            assert mr > 112.0 && mr < 144.0 && mg > 112.0 && mg < 144.0
+            assert mb > 200.0 && mb < 256.0
+            assert p3bf_hex(na.rgba.view_of()) != p3bf_hex(nb.rgba.view_of())
+            let png_bytes = std.sys.Fs.read("../data/assets/facade_tiles/${facade.style_name(s)}_v${a}_wall_normal.png")?
+            assert p3bf_hex(png_bytes.view_of()) == p3bf_hex(facade.wall_normal_png(s, a).view_of())
+            // The baked wall albedo for the primary variant matches at the
+            // style's uploaded wear (wall_png() alone uses WEAR_WEATHERED).
+            let wall_png = std.sys.Fs.read("../data/assets/facade_tiles/${facade.style_name(s)}_v${a}_wall.png")?
+            assert p3bf_hex(wall_png.view_of()) == p3bf_hex(facade.wall_png_wear(s, a, sky.gpu.facade_style_wear(s)).view_of())
+            s += 1u64
+        }
+        // Normal strength is in the documented 0.8–1.0 band.
+        assert sky.gpu.FACADE_NORMAL_STRENGTH >= 0.8f32 && sky.gpu.FACADE_NORMAL_STRENGTH <= 1.0f32
+    }
+}
+
+test "p3b signage: unique tenants, glyph-shaped lightboxes, lettered hanging signs" {
+    provide { std.sys.Host } {
+        let s = 0u64
+        while s < facade.STYLE_COUNT {
+            let (a, b) = sky.gpu.facade_variant_pair(s)
+            let pair: [u64; 2] = [a, b]
+            let seed = 1000u64 + s * 37u64
+            // Four unique tenants per strip.
+            assert facade.sign_tenant_unique(s, seed, 4u64)
+            let k = 0u64
+            while k < 2u64 {
+                let v = pair[k]
+                let bay = 0u64
+                while bay < 4u64 {
+                    let sp = facade.sign_bay_probe(s, seed, bay, v)
+                    assert sp.ok
+                    // Emissive lightbox mask is glyph-shaped (albedo lettering
+                    // mask == bright emissive mask), not a blank pale square.
+                    let lp = facade.sign_light_mask_probe(s, v, bay)
+                    assert lp.ok && lp.glyph_px >= 8u64 && lp.bg_px > lp.glyph_px
+                    assert lp.precision >= 0.99 && lp.recall >= 0.99
+                    assert lp.contrast > 20.0 && lp.max_channel <= 236u64
+                    bay += 1u64
+                }
+                k += 1u64
+            }
+            // Hanging blade sign: 3-glyph code + 64×40 texture, seed-dependent.
+            let code = facade.hanging_sign_code(s, seed)
+            assert code.len() == 3u64
+            let hs0 = facade.hanging_sign(s, seed)
+            let hs1 = facade.hanging_sign(s, seed + 1u64)
+            assert hs0.w == 64u64 && hs0.h == 40u64 && hs1.w == 64u64 && hs1.h == 40u64
+            assert p3bf_hex(hs0.rgba.view_of()) != p3bf_hex(hs1.rgba.view_of())
+            assert p3bf_hex(facade.hanging_sign_png(s, seed).view_of()) == p3bf_hex(facade.to_png(hs0).view_of())
+            // 3D blade board (SLOT_SIGN_WARM) + lettering bars/frames/hanger
+            // (SLOT_METAL) are present in the extras meshes.
+            let cm = facade.city_mesh_new()
+            let st = facade.add_building(mut cm, facade.building_spec(0.0, 0.0, 12.0, 9.0, 10.0, s, pair[0], seed))
+            assert st.extra_tris > 0u64
+            assert cm.extras[facade.SLOT_SIGN_WARM].indices.len() > 0u64
+            assert cm.extras[facade.SLOT_METAL].indices.len() > 0u64
+            s += 1u64
+        }
+    }
+}
+
+test "p3b committed capture probes: normal relief, glass/env, lit signs, moon speck gone" {
+    provide { std.sys.Host } {
+        // --- city_closeup: brick front wall 170..520 × 300..620 shows
+        // normal-mapped brick relief (measured luma mean 54.0, std 41.1,
+        // range 1.0..213.9). A/B normal on/off probe (runtime): 30,435 px of
+        // 112,000 (27.2 %) change by > 2 luma, mean 3.70, max 103.5; whole
+        // frame 188,199 px (16.7 %), mean 2.46, max 124.1.
+        let close = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_closeup.png")?)?;
+        let n = 0u64
+        let s = 0.0
+        let s2 = 0.0
+        let mn = 255.0
+        let mx = 0.0
+        let y = 300u64
+        while y < 620u64 {
+            let x = 170u64
+            while x < 520u64 {
+                let p = p3bf_px(close, x, y)
+                let l = p3bf_luma(p.0, p.1, p.2)
+                n += 1u64
+                s += l
+                s2 += l * l
+                if l < mn { mn = l }
+                if l > mx { mx = l }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        let mean = s / n.to_f64()
+        let stdv = std.f64.sqrt(if s2 / n.to_f64() - mean * mean > 0.0 { s2 / n.to_f64() - mean * mean } else { 0.0 })
+        assert stdv > 25.0 && mx - mn > 80.0
+        // --- city_day: glass tower region x 400..640, y 320..600 reads as
+        // reflective glass (env A/B: 15,392 px = 22.9 % change, mean 8.64,
+        // max 95.8). Committed capture: blue-dominant glass pixels present.
+        let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_day.png")?)?;
+        let gp = 0u64
+        let gy = 320u64
+        while gy < 600u64 {
+            let gx = 400u64
+            while gx < 640u64 {
+                let p = p3bf_px(day, gx, gy)
+                let l = p3bf_luma(p.0, p.1, p.2)
+                if p.2.to_i64() > p.0.to_i64() + 8i64 && l > 70.0 { gp += 1u64 }
+                gx += 1u64
+            }
+            gy += 1u64
+        }
+        assert gp > 3000u64
+        // --- Lit shop signs at dusk/night (glyph-shaped storefront lightboxes
+        // from facade v0.4.1): warm-bright pixels in the storefront rows
+        // 500..700 (measured dusk 9,102 / night 8,999) plus warm cores.
+        let dusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_dusk.png")?)?;
+        let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_night.png")?)?;
+        assert p3bf_warm_bright(dusk, 500u64, 700u64) > 5000u64
+        assert p3bf_warm_bright(night, 500u64, 700u64) > 5000u64
+        // --- New street-level dusk sign capture city_signs.png: 1,321,277 B,
+        // sha256 df8fffae…, lit signboards (16,439 warm-bright px rows 300..700).
+        let signs_bytes = std.sys.Fs.read("../tests/fixtures/phase13/city_signs.png")?
+        assert signs_bytes.len() == 1321277u64
+        assert p3bf_hex(signs_bytes.view_of()) == "df8fffae8cbb7f8c3c108ccde316ba6d022797bad3e073333eba8228ba897144"
+        let signs = png.decode(signs_bytes)?
+        assert signs.w == 1280u64 && signs.h == 880u64
+        assert p3bf_warm_bright(signs, 300u64, 700u64) > 8000u64
+        let pn = std.sys.Fs.read_text("../tests/fixtures/phase13/NOTES.md")?
+        assert pn.contains("df8fffae8cbb7f8c3c108ccde316ba6d022797bad3e073333eba8228ba897144")
+        assert pn.contains("city_signs.png") && pn.contains("Wave 9 Phase 3b")
+        // --- terrain_horizon: no stray dark speck (former Moon disc at
+        // 483..489 × 156..162; now pure sky 164..165, 188, 210).
+        let th = png.decode(std.sys.Fs.read("../tests/fixtures/phase15/terrain_horizon.png")?)?;
+        let sy = 156u64
+        while sy < 163u64 {
+            let sx = 483u64
+            while sx < 490u64 {
+                let p = p3bf_px(th, sx, sy)
+                assert p.0 >= 158u8 && p.0 <= 172u8
+                assert p.1 >= 182u8 && p.1 <= 194u8
+                assert p.2 >= 204u8 && p.2 <= 216u8
+                sx += 1u64
+            }
+            sy += 1u64
+        }
+        // --- Moon render gate: the 0.5° disc at 78° FOV is only ~2.7 px radius
+        // and rendered as a 6-px charcoal night-side dot in daylight → skipped;
+        // zoomed views (≥ 6 px radius), eclipse (coverage > 0) and dusk/night
+        // still draw the Moon.
+        assert !sky.gpu.moon_render_visible(true, 2.75, 47.0, 0.0)
+        assert sky.gpu.moon_render_visible(true, 13.4, 47.0, 0.0)
+        assert sky.gpu.moon_render_visible(true, 2.75, -4.0, 0.0)
+        assert sky.gpu.moon_render_visible(true, 2.75, 47.0, 0.5843)
+        assert !sky.gpu.moon_render_visible(false, 20.0, 47.0, 0.0)
+        assert sky.gpu.MOON_DAY_MIN_RADIUS_PX == 6.0
+    }
+}

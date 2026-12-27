@@ -1201,3 +1201,44 @@ capture was regenerated; hashes/sizes live in each phase `NOTES.md` (and
 `tests/fixtures/phase15/NOTES.md` for the four new terrain captures + QA).
 HDR bench day 4.1 ms wall / 1.4 GPU, dusk 13.8 / 5.6, night 11.5 / 4.2;
 first frame 367/338/347 ms incl. ~250–325 ms terrain build.
+
+
+## Wave 9 Phase 3b — facade v0.4.1 adoption (variants, material v2, 96 baked tiles, signs, Moon gate)
+
+- `prepare_app` sets `app.ground_gpu.facade_tiles_dir = <assets>/facade_tiles`
+  (`SKY_FACADE_TILES=off` forces runtime generation) and reads `SKY_NORMAL=off`
+  into `app.ground_gpu.normal_on` (new probe switch).
+- `data/assets/facade_tiles/` re-baked by `tools/facade_bake` for facade
+  v0.4.1: 96 PNGs (12 uploaded (style, variant) sets × 8 components incl.
+  linear `wall_normal`) + manifest.tsv + NOTES.md, 16,687,836 B PNG / 91,226,112
+  B raw RGBA8 (87.0 MiB). Old 42-file `<style>_<comp>.png` names are gone.
+- Per-building variant selection (`sky.gpu.facade_building_variant`) with a
+  2-variant-per-style upload cap: phase3 9 sets (72 PNGs, 68,419,584 B),
+  phase13 test city 12 sets (96 PNGs, 91,226,112 B), stand-ins 4 sets. New QA
+  verb `ground_facade_sets` (`qa.blood`); `ground_tiles_png` now counts real
+  PNG decodes (72 / 96).
+- Material v2 per facade group (`sky.gpu.facade_group_material`): masonry
+  upper walls get the linear wall-normal map (mip/Aniso8, strength 1.0) +
+  StyleMaterial masonry params; glass-style upper walls `glass_*` (env
+  reflection via per-frame `set_env`); storefront strips `storefront_*`;
+  roofs `roof_roughness`; gables masonry scalars; extras 0.75/0.05/0.03.
+- HDR facade gains: `HDR_FACADE_UPPER_MULT` 2.90 → 2.40 (effective 7.2);
+  stand-in buildings now use the same per-group multipliers; phase3 dusk/night
+  have 77/70 px at R 250 (0.007 %), phase13 city captures 0 px ≥ 250.
+- Signage: glyph-shaped storefront lightboxes + unique tenants visible at
+  dusk/night; lettered hanging blade signs in extras. New capture
+  `tests/fixtures/phase13/city_signs.png` (dusk, yaw -30.6, pitch 1.5, FOV 30,
+  1,321,277 B, sha256 `df8fffae…`) — readable BAKERY / GARAGE / FLORIST shop
+  signs + lit lightboxes. All OSM-showing captures regenerated; QA counts:
+  `qa_ground.script` 42/42 (`ground_facade_sets 9`), `qa_city.script` 37/37
+  (+`ground_facade_sets 12`), `qa_terrain.script` 32/32 (+`ground_facade_sets
+  9`, `ground_facade_bytes 68419584`), `qa_hdr.script` 20/20 (`ground_tris
+  177159`). Phase3 counters: `ground_extra_tris 42379`, `ground_tris 239830`;
+  phase13: `ground_extra_tris 97316`, `ground_tris 299745`.
+- Sky-speck fix: `sky.gpu.moon_render_visible` skips sub-resolution daytime Moon
+  discs (< `MOON_DAY_MIN_RADIUS_PX = 6.0` px radius, no eclipse) — removes the
+  7×7 charcoal Moon dot in `phase15/terrain_horizon.png`; zoomed/eclipse/
+  dusk/night Moons still draw.
+- Tests: new `tests/phase3b_facade_tests.blood` (5 tests); updated ground/
+  phase3a1/phase3a2/terrain/ph7 tests + QA scripts. Bench/memory:
+  `packages/sky.gpu/README.md` §Wave 9 Phase 3b.

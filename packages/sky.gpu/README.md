@@ -5,7 +5,10 @@ and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
 Way and Solar System view cards, the Wave 5c on-sky constellation ART
 overlay, or the Wave 6b enhanced ground pass.
 
-Status: **v0.10.0** (Wave 8 Phase 3a facade integration; v0.9.0 Views Stage B
+Status: **v0.10.0** (Wave 8 Phase 3a facade integration; Wave 9 Phase 3b adopts
+`facade` v0.4.1 — per-building variants within a 2-variant-per-style upload
+cap, material v2 per group with linear wall normal maps + glass env, 96 baked
+tiles, `ground_facade_sets`, Moon sub-resolution daytime gate; v0.9.0 Views Stage B
 animation + showcase migration; v0.8.0
 Wave 7 Phase 5 HDR look polish + Phase 4 SSAO wiring + Phase 3.1 look
 alignment: window emissive gain 3.0, 8,000-point 3-sprite Milky Way with
@@ -21,9 +24,12 @@ macOS arm64. Depends on Plasma `geom` v0.2.0, `gpu3d` **v0.10.0**
 (`allow_ffi: true`; `PointOpts.model`/`CylSpin`, `TargetOpts`, `PostChain`,
 `CustomShader`, `PointCloud`, SSAO `Ao`/`AoPass`/`draw_mesh_depth`/`set_ao`,
 `MeshOpts.alpha_test`/`alpha_cutoff`/`double_sided` available for Phase 3b
-vegetation), **`facade` v0.3.1** (pure dep on geom + png: `styles`,
-`facade_texture_set_wear`, `pick_variant_wear`, `style_spec`, `extra_tint`,
-`CityMesh`/`city_mesh_new`/`add_building`, `wall_fit`, `building_spec`),
+vegetation), **`facade` v0.4.1** (pure dep on geom + png: `styles`, `TexSet` incl.
+`wall_normal`, `facade_texture_set_wear`, `style_material` (`StyleMaterial`),
+`pick_variant_for_building`/`style_spec_variant`/`wall_fit_style_variant`,
+`storefront_sign_panel`/`sign_bay_probe`/`sign_light_mask_probe`,
+`hanging_sign`/`hanging_sign_code`, `extra_tint`,
+`CityMesh`/`city_mesh_new`/`add_building`, `building_spec`),
 **`showcase` v0.1.0** (`allow_ffi: true`; `PlaqueScene`, `Pose`, `Clock`,
 `SpinParams`, `project_labels`/`spin_labels`), `osmgeo`, `dem`, `imaging`
 (`allow_ffi: true`, ImageIO decode) and `sky.scene` (path dep `../sky.scene`,
@@ -818,3 +824,115 @@ roads with the road texture, draws tree cards with `alpha_to_coverage` +
 first frame (10 PNG decode + 85 ms heightfield; `terrain_hf_ms`/
 `terrain_build_ms` counters). Full evidence: `tests/fixtures/phase15/NOTES.md`
 and each phase `NOTES.md` Wave 9 Phase 2b sections.
+
+
+## Wave 9 Phase 3b — facade v0.4.1 adoption (variants, material v2, wall normals, Moon day gate)
+
+**Pin:** `plasma/facade` v0.3.1 (`87a5bea`) → **v0.4.1** (`1d7882b`).
+
+**Baked tiles (`data/assets/facade_tiles/`, 98 files = 96 PNGs + manifest + NOTES):**
+baked by the app-side checker `tools/facade_bake` (`blood run --release
+facade_bake.main -- --tiles-dir data/assets/facade_tiles`; mirrors
+`facade.main --tiles-dir`, which bakes the 48 default-variant PNGs with the
+same bytes for each primary variant). The app's uploaded set is the 6 styles ×
+their 2-variant pair × 8 components (wall, wall_lights, storefront,
+storefront_lights, roof, roof_pitched, gable, **wall_normal**) = **96 PNGs**,
+16,687,836 B on disk; `manifest.tsv` (file, style, variant, wear, component,
+w, h, bytes, sha256) + `NOTES.md`. Names:
+`<style>_v<variant>_<component>.png`. Wall-normal PNGs are **linear**
+(`0.5·n + 0.5`, mean R/G/B ≈ 128/127/229) and upload with `srgb = false`.
+Sizes: 1024² wall (sRGB), 512² wall lights, 256×128 storefront/lights, 256²
+roof/pitched, 512×256 gable, 512² wall normal (linear). Raw RGBA8 per set
+**7,602,176 B**; 12 sets **91,226,112 B = 87.0 MiB** (mip chains ~×1.33 ≈
+121.6 MB GPU). Phase3 fixture uploads 9 sets (68,419,584 B; 72 PNG decodes);
+stand-ins 4 sets; a fully loaded city 12 sets.
+
+**Variant policy (`sky.gpu`):** `facade_variant_pair(style)` = shipped default
+variant + next variant (brick 0/1, render 1/2, glass 0/1, grid 1/2,
+warehouse 3/0, civic 3/0); `facade_style_wear(style)` = style default wear;
+`facade_building_variant(style, seed, idx)` =
+`pair[facade.pick_variant_for_building(style, seed, idx) % 2]` (idx = building
+ordinal within its style). Every style therefore gets mixed structural
+variant families per building while uploading at most **2 variants per style
+(12 TexSets, ≤ 87.0 MiB)** instead of all 4 (24 sets, 174.5 MiB). `OsmFacadeGroup`,
+`FacadeGroupGpu`, `OsmStyleInfo`, `FacadeStyleGpu` carry `variant` and are
+keyed/uploaded lazily per used (style, variant). New counter `GroundGpu.facade_sets`
+(QA `ground_facade_sets`, e.g. 9 for phase3, 12 for phase13); `facade_tiles_png`
+now counts actual decoded PNGs (72 / 96 when `facade_tiles_dir` is set, 0 on
+the runtime-generator path).
+
+**Material v2 per group (`sky.gpu.facade_group_material(style, kind)`, all wired in
+`draw_facade_groups` via gpu3d v0.12 `MeshOpts`):**
+
+| Group kind | roughness | specular | env_reflect | metallic | normal map |
+| --- | --- | --- | --- | --- | --- |
+| `OSM_GROUP_UPPER` masonry (5 styles) | `masonry_roughness` 0.72–0.88 | `masonry_specular` 0.05–0.12 | `masonry_env` 0.03–0.12 | 0 | `wall_normal` (linear, mip/Aniso8, wrap), strength **1.0** |
+| `OSM_GROUP_UPPER` glass | `glass_roughness` 0.10 | `glass_specular` 0.95 | `glass_env` 0.85 | `glass_metallic` 0.50 | none |
+| `OSM_GROUP_FRONT` (storefront strip) | `storefront_roughness` 0.10–0.18 | `glass_specular` | `storefront_env` 0.78–0.90 | glass style: `glass_metallic`, else 0 | none |
+| `OSM_GROUP_ROOF` / `OSM_GROUP_PITCHED` | `roof_roughness` 0.80–0.91 | 0 | 0 | 0 | none |
+| `OSM_GROUP_GABLE` | `masonry_roughness` | `masonry_specular` | `masonry_env` | 0 | none (wall-base crop in metre UVs) |
+| `OSM_GROUP_EXTRA` (tint slots) | 0.75 | 0.05 | 0.03 | 0 | none |
+
+`FACADE_NORMAL_STRENGTH = 1.0`, `EXTRA_ROUGHNESS/SPECULAR/ENV = 0.75/0.05/0.03`.
+`SKY_NORMAL=off` is the normal-map A/B probe switch (`GroundGpu.normal_on`).
+`GpuContext.set_env` stays on per frame, so glass upper/storefront reflections
+are analytic sky gradient + Fresnel.
+Probes (1280×880, phase13): normal A/B on `city_closeup` — full frame 188,199 px
+changed > 2 luma (16.7 %, mean 2.46, max 124.1), brick front region 170..520 ×
+300..620 30,435 / 112,000 px (27.2 %, mean 3.70, max 103.5); env A/B — closeup
+260,050 px (23.1 %, mean 5.61, max 95.7), `city_day` glass tower x 400..640,
+y 320..600 15,392 px (22.9 %, mean 8.64, max 95.8). No over-darkening: full
+frame luma deltas +1.7 (day env) and clipping unchanged (city day/closeup/dusk/
+night 0 px ≥ 250; max R 240..249).
+
+**Emissive gains (facade v0.4.1 lights):** `HDR_FACADE_UPPER_MULT` 2.90 →
+**2.40** (effective 7.2, `HDR_FACADE_FRONT_MULT` stays 0.80) because the
+v0.4.1 wall_lights tile peaks at 246 (was 238) and bloom pushed R to 251 at
+dusk/night. Stand-in facade buildings now use the same per-group multipliers
+(`HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT/FRONT_MULT`). At 2.40: phase3
+dusk/night 77/70 px at R 250 (0.007 % < 1.5 %, max R 250); phase13 city 0 px
+≥ 250 (max 249); phase11 note.
+
+**Signage:** storefront `storefront_lights` now carries glyph-shaped lit
+sign masks (v0.4.1 `sign_light_mask_probe.ok`, precision/recall ≥ 0.99, max
+channel ≤ 236) and unique tenants per bay; hanging blade signs are now
+lettered 3-glyph code bars (extras `SLOT_SIGN_WARM` board + `SLOT_METAL` bars,
+no texture path needed). Verified in dusk/night captures (phase13 `city_dusk`
+9,102 / `city_night` 8,999 warm-bright storefront px rows 500..700) and the
+new street-level `phase13/city_signs.png` capture.
+
+**Moon sub-resolution daytime gate (`sky.gpu.moon_render_visible`):** the
+Moon sphere is lit through the ground-pass fill rig; at wide FOVs (78°) its
+true 0.5° disc is only ~2.7 px radius and a quarter-phase Moon rendered as a
+6-px charcoal dot (stray dark speck in `phase15/terrain_horizon.png` at
+483..489 × 156..162). `MOON_DAY_MIN_RADIUS_PX = 6.0`: skip the Moon when
+`render_sun_alt_deg > 0 && coverage <= 0 && moon.radius_px < 6.0`; zoomed views,
+eclipse (coverage > 0), and dusk/night always draw it (`sky_hdr.blood` uses
+the gate for `moon_visible`).
+
+**Bench (Apple M4, release, phase3 env, 1280×880; before = Phase 2b.1):**
+
+| Case | First frame ms (before → after) | Steady wall / GPU ms (before → after) |
+| --- | --- | --- |
+| HDR day | 367.0 → 444.6–468.0 (ground_build 325.8 → 395.3–412.8) | 4.1 / 1.4 → 4.5–5.3 / 1.6–2.0 |
+| HDR dusk | 337.5 → 434.6–462.6 | 13.8 / 5.6 → 13.7–13.9 / 5.9 |
+| HDR night | 347.0 → 444.2–457.1 | 11.5 / 4.2 → 11.7–12.1 / 4.4 |
+| Ground first | 319.2 → 421.6–481.5 (build 296.8 → 399.0–425.7; OSM 47.3 → 82.8–84.3) | — |
+| Ground steady day | — | 1.3 / 0.6 → 1.4–1.7 / 0.8–1.0 |
+| Ground steady night | — | 1.0 / 0.5 → 1.2–1.3 / 0.7 |
+
+Memory: facade tiles raw 39,321,600 → 68,419,584 B at 9 sets (phase3) /
+91,226,112 B at 12 sets (phase13) (+~33 % mip chains), plus 5,940 more stand-in
+facade tris and 16,308 more OSM extras tris in phase3.
+
+**Tests:** `tests/phase3b_facade_tests.blood` (variant policy, material
+mapping, linear normal map + baked parity, signage/lightbox/hanging sign
+probes, committed capture probes incl. moon gate/sky speck); updated
+`ground_tests.blood`, `phase3a1_tests.blood`, `phase3a2_tests.blood`,
+`terrain_tests.blood`, `ph7_sky_tests.blood`.
+
+**Limits (from facade v0.4.1):** KI-27 brick-scale closeup — 1024² wall tile
+texel density (~15×6 texels per brick) + gpu3d TBN epsilon (~5 m view width)
+keep sub-10 cm brick mortar relief soft in extreme closeups; gpu3d v0.12
+supports scalar `roughness` only (no roughness texture), so material v2 is per
+group/vertex-free scalar; interior mapping deferred (opaque glazing).

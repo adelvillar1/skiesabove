@@ -1212,3 +1212,36 @@ phase `NOTES.md`). Bench: HDR steady day 4.1 ms wall / 1.4 GPU, dusk 13.8 /
 5.6, night 11.5 / 4.2; first frame 367/338/347 ms (three.js quality targets
 preserved < 16 ms). `SKY_TERRAIN=off` was not kept (use the terrain
 layer toggle/QA); `SKY_SKY=legacy` still renders the terrain layer.
+
+
+## Wave 9 Phase 3b — facade v0.4.1 in the app
+
+- `plasma/facade` bumped to **v0.4.1** (`1d7882b`); `data/assets/facade_tiles/`
+  re-baked by `tools/facade_bake` to **96 PNGs** (12 sets = 6 styles ×
+  deterministic 2-variant pairs × 8 components incl. 512² linear
+  `wall_normal`) — raw RGBA8 91,226,112 B (87.0 MiB), PNG 16,687,836 B.
+- Per-building variants (`sky.gpu.facade_variant_pair` /
+  `facade_building_variant`) within the 2-variant-per-style upload cap; phase3
+  fixture 9 sets (72 PNGs, 68,419,584 B), phase13 12 sets, stand-ins 4 sets.
+  QA `ground_facade_sets` added (qa_ground 42/42, qa_city 37/37, qa_terrain
+  32/32; qa_hdr 20/20 with `ground_tris 177159`).
+- Material v2 per group: masonry upper walls get normal-mapped brick relief
+  (linear 512² map, mip/Aniso8, strength 1.0) + StyleMaterial masonry params;
+  glass upper walls glass_* env reflection; storefront strips storefront_*;
+  roofs roof_roughness; gables masonry; extras 0.75/0.05/0.03. Probes: normal
+  A/B closeup 188,199 px changed (16.7 %, brick region 30,435 px / 27.2 %,
+  max 103.5); env A/B glass tower 15,392 px (22.9 %, mean 8.64, max 95.8).
+- Signage: unique tenants, glyph-shaped lit sign lightboxes, lettered hanging
+  blade signs; new `tests/fixtures/phase13/city_signs.png` street-level dusk
+  capture (1,321,277 B, `df8fffae…`). `HDR_FACADE_UPPER_MULT` 2.90 → 2.40
+  (clipping ≤ 250, 70–77 px 0.007 % in phase3 dusk/night; 0 px in phase13).
+- Moon day gate: `sky.gpu.moon_render_visible` skips sub-resolution daytime
+  Moons (radius < 6 px, no eclipse) — fixes the stray dark speck in
+  `phase15/terrain_horizon.png` (root cause: 50 %-lit Moon at alt 31.21° az
+  128.45° rendered as a 6-px charcoal disc by the ground fill rig).
+- Captures: all OSM/building-showing captures regenerated (phase3, phase10,
+  phase11 OSM, phase13 incl. new city_signs, phase15); hashes/sizes in each
+  phase NOTES. Bench: HDR steady day 4.5–5.3/1.6–2.0 ms (was 4.1/1.4), dusk
+  13.7–13.9/5.9 (13.8/5.6), night 11.7–12.1/4.4 (11.5/4.2); first frame
+  444–468 ms (was 367; +72 PNG decodes + uploads). Limits: KI-27 brick-scale
+  closeup, scalar roughness only, interior mapping deferred.

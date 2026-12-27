@@ -15,13 +15,16 @@ namespace sky.gpu
 /// External-slot raw id for the ground-pass image (`sky.views` raw 1, ART raw 2).
 pub const GROUND_SLOT_RAW: u32 = 3u32
 
-/// One style's uploaded facade textures (Wave 8 Phase 3a; v0.3.1 adds the
-/// gable-end masonry tile): wall albedo (1024², sRGB, wrapped) + wall lights
-/// emissive (512²) + storefront strip (256×128) + storefront lights + flat
-/// roof tile + pitched roof tile (256²) + gable tile (512×256), all uploaded
-/// lazily for the styles actually present in the OSM dataset. When
-/// `GroundGpu.facade_tiles_dir` is set the app loads pre-baked PNGs from that
-/// directory instead of running the facade generators at runtime.
+/// One facade texture set's uploaded GPU textures (Wave 8 Phase 3a; Wave 9
+/// Phase 3b adds the v0.4.0 tangent-space wall normal map): wall albedo
+/// (1024², sRGB, wrapped) + wall lights emissive (512²) + storefront strip
+/// (256×128) + storefront lights + flat roof tile + pitched roof tile (256²)
+/// + gable tile (512×256) + wall normal map (512², linear, wrapped), all
+/// uploaded lazily for the (style, variant) sets actually present in the
+/// stand-ins / OSM dataset (at most 2 variants per style = 12 sets for six
+/// styles). When `GroundGpu.facade_tiles_dir` is set the app loads pre-baked
+/// PNGs from that directory instead of running the facade generators at
+/// runtime.
 @derive(Copy, Eq)
 pub struct FacadeStyleGpu {
     pub style: u64
@@ -34,13 +37,15 @@ pub struct FacadeStyleGpu {
     pub roof: Option<gpu3d.Texture>
     pub roof_pitched: Option<gpu3d.Texture>
     pub gable: Option<gpu3d.Texture>
+    pub wall_normal: Option<gpu3d.Texture>
     pub bytes: u64
 }
 
-/// One uploaded facade draw group: per-style walls / storefront band / flat
-/// roof / pitched roof or a tint-only extras slot.
+/// One uploaded facade draw group: per-(style, variant) walls / storefront
+/// band / flat roof / pitched roof / gable or a tint-only extras slot.
 pub struct FacadeGroupGpu {
     pub style: u64
+    pub variant: u64
     pub kind: u64
     pub slot: u64
     pub tris: u64
@@ -173,11 +178,13 @@ pub struct GroundGpu {
     /// draws the ground unshadowed (for shadow-delta pixel probes/tests).
     pub shadows_off: bool
     /// Wave 9 Phase 2b probe A/B switches (`SKY_ENV=off`, `SKY_A2C=off`,
-    /// `SKY_TRANSLUCENCY=off`): isolate env reflections, alpha-to-coverage
-    /// and foliage translucency in captures/tests; all default true.
+    /// `SKY_TRANSLUCENCY=off`, Wave 9 Phase 3b `SKY_NORMAL=off`): isolate env
+    /// reflections, alpha-to-coverage, foliage translucency and facade wall
+    /// normal maps in captures/tests; all default true.
     pub env_on: bool
     pub a2c_on: bool
     pub translucency_on: bool
+    pub normal_on: bool
     pub shadow_sun_alt: f64
     pub shadow_sun_az: f64
     pub shadow_terrain: bool
@@ -205,14 +212,19 @@ pub struct GroundGpu {
     pub gable_tris: u64
     pub extra_tris: u64
     pub road_tris: u64
+    /// Distinct facade styles present (6 for a city with all styles).
     pub styles_used: u64
+    /// Uploaded facade tile sets = distinct (style, variant) pairs (≤ 2 per
+    /// style: 12 sets for six styles).
+    pub facade_sets: u64
     pub facade_tex_bytes: u64
-    /// Directory holding pre-baked facade tile PNGs (`<style>_wall.png` etc.,
-    /// written by `facade.main --tiles-dir`); empty string = generate the
-    /// textures at runtime (tests / non-default variants).
+    /// Directory holding pre-baked facade tile PNGs (`<style>_v<variant>_wall.png`
+    /// etc., written by `tools/facade_bake`); empty string = generate the
+    /// textures at runtime (tests / unbaked variants).
     pub facade_tiles_dir: str
     /// Number of facade PNG tile files decoded from `facade_tiles_dir` in the
-    /// last OSM build (42 when all six styles load pre-baked tiles).
+    /// last OSM build (8 per uploaded set: `<style>_v<variant>_<component>.png`;
+    /// 96 when all 12 sets load pre-baked tiles).
     pub facade_tiles_png: u64
     pub osm_build_ms: f64
     pub horizon_built: bool
@@ -319,6 +331,7 @@ pub fn ground_gpu_new() -> GroundGpu {
         env_on: true,
         a2c_on: true,
         translucency_on: true,
+        normal_on: true,
         shadow_sun_alt: 0.0,
         shadow_sun_az: 0.0,
         shadow_terrain: false,
@@ -344,6 +357,7 @@ pub fn ground_gpu_new() -> GroundGpu {
         extra_tris: 0u64,
         road_tris: 0u64,
         styles_used: 0u64,
+        facade_sets: 0u64,
         facade_tex_bytes: 0u64,
         facade_tiles_dir: "".clone(),
         facade_tiles_png: 0u64,
@@ -464,6 +478,7 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
                 release_tex(st.roof, c)
                 release_tex(st.roof_pitched, c)
                 release_tex(st.gable, c)
+                release_tex(st.wall_normal, c)
             }
             g.facade_styles = Vec.new<FacadeStyleGpu>()
             for fa in g.flora_atlases.view_of() {
@@ -566,6 +581,7 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     g.extra_tris = 0u64
     g.road_tris = 0u64
     g.styles_used = 0u64
+    g.facade_sets = 0u64
     g.facade_tex_bytes = 0u64
     g.facade_tiles_png = 0u64
     g.osm_build_ms = 0.0
@@ -916,33 +932,41 @@ priv fn ensure_flora_bark(
     }
 }
 
-/// Uploads the facade tile sets for the union of styles needed by the static
-/// stand-in buildings and the OSM dataset; releases styles no longer needed.
-/// Each used style contributes 7 baked PNG decodes when `tiles_dir` is set
-/// (counting `facade_tiles_png = 7 * styles_used`, e.g. 42 for six styles).
+/// Uploads the facade tile sets for the union of (style, variant) sets needed
+/// by the static stand-in buildings and the OSM dataset (Wave 9 Phase 3b:
+/// at most 2 variants per style); releases sets no longer needed. Each set
+/// contributes 8 baked PNG decodes when `tiles_dir` is set
+/// (`<style>_v<variant>_<component>.png`, counting `facade_tiles_png` += 8 per
+/// newly uploaded set: 96 when all 12 sets load pre-baked tiles).
 priv fn ensure_facade_styles(
     mut g: GroundGpu,
     ctx: gpu3d.GpuContext,
     tiles_dir: str
 ) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
-    let needed = Vec.with_capacity<OsmStyleInfo>(facade.STYLE_COUNT)
+    let needed = Vec.with_capacity<OsmStyleInfo>(facade.STYLE_COUNT * FACADE_VARIANTS_PER_STYLE)
     for st in g.standin_styles.view_of() {
-        needed.push(OsmStyleInfo {
-            style: st.style,
-            variant: st.variant,
-            wear: st.wear,
-            buildings: st.buildings,
-            wall_tris: st.wall_tris,
-            roof_tris: st.roof_tris,
-            pitched_tris: st.pitched_tris,
-            gable_tris: st.gable_tris,
-            extra_tris: st.extra_tris
-        })
+        let have = false
+        for n in needed.view_of() {
+            if n.style == st.style && n.variant == st.variant { have = true }
+        }
+        if !have {
+            needed.push(OsmStyleInfo {
+                style: st.style,
+                variant: st.variant,
+                wear: st.wear,
+                buildings: st.buildings,
+                wall_tris: st.wall_tris,
+                roof_tris: st.roof_tris,
+                pitched_tris: st.pitched_tris,
+                gable_tris: st.gable_tris,
+                extra_tris: st.extra_tris
+            })
+        }
     }
     for st in g.osm_styles.view_of() {
         let have = false
         for n in needed.view_of() {
-            if n.style == st.style { have = true }
+            if n.style == st.style && n.variant == st.variant { have = true }
         }
         if !have {
             needed.push(OsmStyleInfo {
@@ -962,7 +986,7 @@ priv fn ensure_facade_styles(
     for st in g.facade_styles.view_of() {
         let want = false
         for n in needed.view_of() {
-            if n.style == st.style { want = true }
+            if n.style == st.style && n.variant == st.variant { want = true }
         }
         if want {
             keep.push(st)
@@ -974,13 +998,14 @@ priv fn ensure_facade_styles(
             release_tex(st.roof, ctx)
             release_tex(st.roof_pitched, ctx)
             release_tex(st.gable, ctx)
+            release_tex(st.wall_normal, ctx)
         }
     }
     g.facade_styles = keep
     for info in needed.view_of() {
         let have = false
         for st in g.facade_styles.view_of() {
-            if st.style == info.style { have = true }
+            if st.style == info.style && st.variant == info.variant { have = true }
         }
         if !have {
             let mut_png = 0u64
@@ -996,18 +1021,35 @@ priv fn ensure_facade_styles(
                 extra_tris: info.extra_tris
             }
             match upload_facade_style(ctx, info2, tiles_dir.clone(), mut mut_png) {
-                .Some(st) => g.facade_styles.push(st),
+                .Some(st) => {
+                    g.facade_styles.push(st)
+                    g.facade_tiles_png += mut_png
+                }
                 .None => return false
             }
         }
     }
-    g.styles_used = g.facade_styles.len()
+    let mut_sets = 0u64
     let mut_bytes = 0u64
     for st in g.facade_styles.view_of() {
+        mut_sets += 1u64
         mut_bytes += st.bytes
     }
+    // Distinct styles: count unique style ids (a style with 2 uploaded
+    // variants contributes 1).
+    let mut_distinct = 0u64
+    let si = 0u64
+    while si < facade.STYLE_COUNT {
+        let used = false
+        for st in g.facade_styles.view_of() {
+            if st.style == si { used = true }
+        }
+        if used { mut_distinct += 1u64 }
+        si += 1u64
+    }
+    g.styles_used = mut_distinct
+    g.facade_sets = mut_sets
     g.facade_tex_bytes = mut_bytes
-    g.facade_tiles_png = if tiles_dir.len() > 0u64 { g.styles_used * 7u64 } else { 0u64 }
     true
 }
 
@@ -1035,7 +1077,7 @@ priv fn ensure_standin(
     for grp in groups {
         match upload_mesh(ctx, grp.mesh) {
             .Some(m) => g.standin_groups.push(FacadeGroupGpu {
-                style: grp.style, kind: grp.kind, slot: grp.slot, tris: grp.tris, mesh: m
+                style: grp.style, variant: grp.variant, kind: grp.kind, slot: grp.slot, tris: grp.tris, mesh: m
             }),
             .None => return false
         }
@@ -1160,14 +1202,15 @@ priv fn ensure_trees(
     true
 }
 
-/// Uploads one style's seven facade tiles (sRGB wrapped textures) and returns
-/// the GPU handle bundle, or `.None` if any upload fails. When `tiles_dir` is
+/// Uploads one (style, variant) set's eight facade tiles and returns the GPU
+/// handle bundle, or `.None` if any upload fails. Wall albedo, lights,
+/// storefront strips, roofs and gable upload sRGB wrapped; the 512² wall
+/// normal map uploads LINEAR (`srgb = false`: bytes are `0.5n+0.5`) wrapped.
+/// All use mip chains + Aniso8 (`upload_rgba_mip`). When `tiles_dir` is
 /// non-empty the tiles are decoded from the pre-baked PNG set
-/// (`<style>_wall.png`, `<style>_wall_lights.png`, `<style>_storefront.png`,
-/// `<style>_storefront_lights.png`, `<style>_roof.png`, `<style>_roof_pitched.png`,
-/// `<style>_gable.png`) and `png_tiles` counts the 7 PNG decodes; otherwise
-/// the facade generators run at runtime (tests / other variants) and nothing
-/// is added to `png_tiles`.
+/// (`<style>_v<variant>_{wall,wall_lights,storefront,storefront_lights,roof,roof_pitched,gable,wall_normal}.png`,
+/// `png_tiles` += 8); otherwise the facade v0.4.1 generators run at runtime
+/// (tests / unbaked variants) and nothing is added to `png_tiles`.
 priv fn upload_facade_style(
     ctx: gpu3d.GpuContext,
     info: OsmStyleInfo,
@@ -1177,13 +1220,15 @@ priv fn upload_facade_style(
     let bytes = facade.texture_bytes_per_style()
     if tiles_dir.len() > 0u64 {
         let name = facade.style_name(info.style)
-        let .Some(wall_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_wall.png".clone()), 1024u64, 1024u64) else { return .None }
-        let .Some(wl_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_wall_lights.png".clone()), 512u64, 512u64) else { return .None }
-        let .Some(sf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_storefront.png".clone()), 256u64, 128u64) else { return .None }
-        let .Some(sl_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_storefront_lights.png".clone()), 256u64, 128u64) else { return .None }
-        let .Some(rf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_roof.png".clone()), 256u64, 256u64) else { return .None }
-        let .Some(rp_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_roof_pitched.png".clone()), 256u64, 256u64) else { return .None }
-        let .Some(gb_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_gable.png".clone()), 512u64, 256u64) else { return .None }
+        let pre = "${name}_v${info.variant}_".clone()
+        let .Some(wall_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}wall.png".clone()), 1024u64, 1024u64) else { return .None }
+        let .Some(wl_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}wall_lights.png".clone()), 512u64, 512u64) else { return .None }
+        let .Some(sf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}storefront.png".clone()), 256u64, 128u64) else { return .None }
+        let .Some(sl_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}storefront_lights.png".clone()), 256u64, 128u64) else { return .None }
+        let .Some(rf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof.png".clone()), 256u64, 256u64) else { return .None }
+        let .Some(rp_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof_pitched.png".clone()), 256u64, 256u64) else { return .None }
+        let .Some(gb_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}gable.png".clone()), 512u64, 256u64) else { return .None }
+        let .Some(wn_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}wall_normal.png".clone()), 512u64, 512u64) else { return .None }
         let .Some(wall) = upload_rgba_mip(ctx, wall_rgba.view_of(), 1024u64, 1024u64, true, true) else { return .None }
         let .Some(wall_lights) = upload_rgba_mip(ctx, wl_rgba.view_of(), 512u64, 512u64, true, true) else { return .None }
         let .Some(storefront) = upload_rgba_mip(ctx, sf_rgba.view_of(), 256u64, 128u64, true, true) else { return .None }
@@ -1191,7 +1236,8 @@ priv fn upload_facade_style(
         let .Some(roof) = upload_rgba_mip(ctx, rf_rgba.view_of(), 256u64, 256u64, true, true) else { return .None }
         let .Some(roof_pitched) = upload_rgba_mip(ctx, rp_rgba.view_of(), 256u64, 256u64, true, true) else { return .None }
         let .Some(gable) = upload_rgba_mip(ctx, gb_rgba.view_of(), 512u64, 256u64, true, true) else { return .None }
-        png_tiles += 7u64
+        let .Some(wall_normal) = upload_rgba_mip(ctx, wn_rgba.view_of(), 512u64, 512u64, false, true) else { return .None }
+        png_tiles += 8u64
         return .Some(FacadeStyleGpu {
             style: info.style,
             variant: info.variant,
@@ -1203,6 +1249,7 @@ priv fn upload_facade_style(
             roof: .Some(roof),
             roof_pitched: .Some(roof_pitched),
             gable: .Some(gable),
+            wall_normal: .Some(wall_normal),
             bytes: bytes
         })
     }
@@ -1214,6 +1261,7 @@ priv fn upload_facade_style(
     let .Some(roof) = upload_rgba_mip(ctx, ts.roof.rgba.view_of(), ts.roof.w, ts.roof.h, true, true) else { return .None }
     let .Some(roof_pitched) = upload_rgba_mip(ctx, ts.roof_pitched.rgba.view_of(), ts.roof_pitched.w, ts.roof_pitched.h, true, true) else { return .None }
     let .Some(gable) = upload_rgba_mip(ctx, ts.gable.rgba.view_of(), ts.gable.w, ts.gable.h, true, true) else { return .None }
+    let .Some(wall_normal) = upload_rgba_mip(ctx, ts.wall_normal.rgba.view_of(), ts.wall_normal.w, ts.wall_normal.h, false, true) else { return .None }
     .Some(FacadeStyleGpu {
         style: info.style,
         variant: info.variant,
@@ -1225,6 +1273,7 @@ priv fn upload_facade_style(
         roof: .Some(roof),
         roof_pitched: .Some(roof_pitched),
         gable: .Some(gable),
+        wall_normal: .Some(wall_normal),
         bytes: bytes
     })
 }
@@ -1292,6 +1341,7 @@ priv fn ensure_osm(
                     .Some(m) => {
                         g.facade_groups.push(FacadeGroupGpu {
                             style: grp.style,
+                            variant: grp.variant,
                             kind: grp.kind,
                             slot: grp.slot,
                             tris: grp.tris,
@@ -1560,6 +1610,7 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.extra_tris = 0u64
     g.road_tris = 0u64
     g.styles_used = 0u64
+    g.facade_sets = 0u64
     g.facade_tex_bytes = 0u64
     g.facade_tiles_png = 0u64
     g.osm_build_ms = 0.0
@@ -1578,11 +1629,105 @@ priv fn add_rgb(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
+/// Wave 9 Phase 3b: facade wall normal-map strength (masonry upper walls;
+/// `facade.wall_normal` 512² linear tangent-space map sharing the wall
+/// albedo UVs; gpu3d v0.12 material v2 `MeshOpts.normal_texture`).
+pub const FACADE_NORMAL_STRENGTH: f32 = 1.0f32
+/// Wave 9 Phase 3b: matte material v2 defaults for tint-only extras slots
+/// (rails, balconies, pilasters, plinth, roof units; `facade.extra_tint`).
+pub const EXTRA_ROUGHNESS: f32 = 0.75f32
+pub const EXTRA_SPECULAR: f32 = 0.05f32
+pub const EXTRA_ENV: f32 = 0.03f32
+
+/// Resolved material v2 parameters for one facade group kind
+/// (`OSM_GROUP_*`) from `facade.style_material(style)` (facade v0.4.1).
+/// - `OSM_GROUP_UPPER`: masonry styles → `masonry_*` + wall normal map
+///   (`normal = true`, strength `FACADE_NORMAL_STRENGTH`); glass style →
+///   `glass_*` including `glass_metallic` (no normal map).
+/// - `OSM_GROUP_FRONT`: `storefront_roughness` / `storefront_env` with
+///   `glass_specular`; `glass_metallic` only for the glass style.
+/// - `OSM_GROUP_ROOF` / `OSM_GROUP_PITCHED`: `roof_roughness` only (matte,
+///   no specular/env/metal).
+/// - `OSM_GROUP_GABLE`: masonry scalars (no normal map: the 512×256 gable
+///   tile is the plain wall-base crop in metre UVs, not the wall tile grid).
+/// - `OSM_GROUP_EXTRA`: matte defaults (`EXTRA_ROUGHNESS`/`SPECULAR`/`ENV`).
+@derive(Copy, Eq)
+pub struct FacadeMatParams {
+    pub roughness: f32
+    pub specular: f32
+    pub env_reflect: f32
+    pub metallic: f32
+    pub normal: bool
+    pub normal_strength: f32
+}
+
+pub fn facade_group_material(style: u64, kind: u64) -> FacadeMatParams {
+    let sm = facade.style_material(style)
+    if kind == OSM_GROUP_EXTRA {
+        FacadeMatParams {
+            roughness: EXTRA_ROUGHNESS, specular: EXTRA_SPECULAR, env_reflect: EXTRA_ENV,
+            metallic: 0.0f32, normal: false, normal_strength: 0.0f32
+        }
+    } else if kind == OSM_GROUP_UPPER {
+        if style == facade.STYLE_GLASS {
+            FacadeMatParams {
+                roughness: sm.glass_roughness.to_f32(), specular: sm.glass_specular.to_f32(),
+                env_reflect: sm.glass_env.to_f32(), metallic: sm.glass_metallic.to_f32(),
+                normal: false, normal_strength: 0.0f32
+            }
+        } else {
+            FacadeMatParams {
+                roughness: sm.masonry_roughness.to_f32(), specular: sm.masonry_specular.to_f32(),
+                env_reflect: sm.masonry_env.to_f32(), metallic: 0.0f32,
+                normal: true, normal_strength: FACADE_NORMAL_STRENGTH
+            }
+        }
+    } else if kind == OSM_GROUP_FRONT {
+        FacadeMatParams {
+            roughness: sm.storefront_roughness.to_f32(), specular: sm.glass_specular.to_f32(),
+            env_reflect: sm.storefront_env.to_f32(),
+            metallic: if style == facade.STYLE_GLASS { sm.glass_metallic.to_f32() } else { 0.0f32 },
+            normal: false, normal_strength: 0.0f32
+        }
+    } else if kind == OSM_GROUP_ROOF || kind == OSM_GROUP_PITCHED {
+        FacadeMatParams {
+            roughness: sm.roof_roughness.to_f32(), specular: 0.0f32, env_reflect: 0.0f32,
+            metallic: 0.0f32, normal: false, normal_strength: 0.0f32
+        }
+    } else if kind == OSM_GROUP_GABLE {
+        FacadeMatParams {
+            roughness: sm.masonry_roughness.to_f32(), specular: sm.masonry_specular.to_f32(),
+            env_reflect: sm.masonry_env.to_f32(), metallic: 0.0f32,
+            normal: false, normal_strength: 0.0f32
+        }
+    } else {
+        FacadeMatParams {
+            roughness: 1.0f32, specular: 0.0f32, env_reflect: 0.0f32,
+            metallic: 0.0f32, normal: false, normal_strength: 0.0f32
+        }
+    }
+}
+
 /// Draws every facade group (upper walls, storefront bands, flat/pitched
 /// roofs, wall-base textured gable ends, tint-only extras slots) with its
-/// style's textures, the shared three-light rig, pre-light aerial fade,
-/// shadows and optional AO. `emissive_upper`/`emissive_front` scale the
+/// (style, variant) texture set, the shared three-light rig, pre-light aerial
+/// fade, shadows and optional AO. `emissive_upper`/`emissive_front` scale the
 /// window-lights emissive per group kind (upper walls vs storefront strips).
+///
+/// Wave 9 Phase 3b material v2 per group (`facade.style_material`):
+/// - upper walls: masonry styles use `wall_normal` (linear 512² tangent-space
+///   map sharing the wall albedo UVs) at `FACADE_NORMAL_STRENGTH` +
+///   `masonry_roughness/specular/env`; the glass style uses
+///   `glass_roughness/specular/env/metallic` (analytic sky env reflections via
+///   `GpuContext.set_env`, no normal map on the painted-glazing tile).
+/// - storefront strips: `storefront_roughness`, `storefront_env` with the
+///   style's `glass_specular` (shopfront glazing; glass style keeps
+///   `glass_metallic`).
+/// - roofs/pitched: `roof_roughness` only (matte).
+/// - gables: masonry params (no normal map: the 512×256 gable tile uses the
+///   plain wall-base crop in metre UVs, not the wall-tile layout).
+/// - extras: matte tint defaults (`EXTRA_ROUGHNESS`/`SPECULAR`/`ENV`).
+/// `normal_on = false` (`SKY_NORMAL=off` probe) skips only the normal map.
 /// Returns the number of triangles submitted; fails on a GPU draw error.
 priv fn draw_facade_groups(
     rt: gpu3d.RenderTarget,
@@ -1596,7 +1741,8 @@ priv fn draw_facade_groups(
     emissive_upper: f32,
     emissive_front: f32,
     ao: bool,
-    phase: u64
+    phase: u64,
+    normal_on: bool
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     let tris = 0u64
     for grp in groups {
@@ -1609,6 +1755,10 @@ priv fn draw_facade_groups(
             // Tint-only extras slot: no style textures needed.
             let o = gpu3d.MeshOpts.default()
             o.tint = facade.extra_tint(grp.slot)
+            // Wave 9 Phase 3b: matte default material params for tint extras.
+            o.roughness = EXTRA_ROUGHNESS
+            o.specular = EXTRA_SPECULAR
+            o.env_reflect = EXTRA_ENV
             o.sun_dir = sun_dir
             o.sun_color = light.sun_color
             o.ambient = light.ambient
@@ -1622,7 +1772,7 @@ priv fn draw_facade_groups(
             let found = -1i64
             let i = 0u64
             while i < styles.len() {
-                if styles[i].style == grp.style { found = i.to_i64() }
+                if styles[i].style == grp.style && styles[i].variant == grp.variant { found = i.to_i64() }
                 i += 1u64
             }
             if found >= 0i64 {
@@ -1669,23 +1819,20 @@ priv fn draw_facade_groups(
                     o.fog = .Some(fog)
                     o.cull_back = false
                     o.ao = ao
-                    // Wave 9 Phase 2b material v2: masonry roughness 0.75 /
-                    // specular 0.06 / env 0.05; glass style groups get smooth
-                    // sky reflections (Wave 9 Phase 2b.1: roughness 0.10,
-                    // specular 1.0, env_reflect 0.8, metallic 0.35 so the
-                    // Fresnel sky lobe is visibly readable on the glass /
-                    // storefront groups under set_env while keeping the
-                    // facade albedo clip control).
-                    if grp.kind == OSM_GROUP_UPPER || grp.kind == OSM_GROUP_FRONT {
-                        if grp.style == facade.STYLE_GLASS {
-                            o.roughness = 0.10f32
-                            o.specular = 1.0f32
-                            o.env_reflect = 1.0f32
-                            o.metallic = 0.5f32
-                        } else {
-                            o.roughness = 0.75f32
-                            o.specular = 0.06f32
-                            o.env_reflect = 0.05f32
+                    // Wave 9 Phase 3b material v2 per group (`facade` v0.4.1
+                    // `style_material(style)` mapped by `facade_group_material`).
+                    let mp = facade_group_material(grp.style, grp.kind)
+                    o.roughness = mp.roughness
+                    o.specular = mp.specular
+                    o.env_reflect = mp.env_reflect
+                    o.metallic = mp.metallic
+                    if mp.normal && normal_on {
+                        match st.wall_normal {
+                            .Some(t) => {
+                                o.normal_texture = .Some(t)
+                                o.normal_strength = mp.normal_strength
+                            }
+                            .None => ()
                         }
                     }
                     rt.draw_mesh(grp.mesh, cam, o)?
@@ -2137,7 +2284,7 @@ pub fn ground_pump(
             // opaque flora bark + far silhouettes, then the 6 stand-in buildings
             let ft_fl = draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, flora_fog, sun_dir, false)?
             tris += ft_fl
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64)?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on)?
             tris += ft_st
         }
         // 2. OSM roads (draped) + buildings (facade albedo, window emissive,
@@ -2148,13 +2295,13 @@ pub fn ground_pump(
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64)?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64, g.normal_on)?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64, g.normal_on)?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on)?
                     tris += ft
                 }
             }
@@ -2393,11 +2540,12 @@ pub const HDR_EMISSIVE_GAIN: f32 = 3.0
 ///   luma 0.86 at gain 3.0): exactly at the threshold cliff — the large panes
 ///   clipped pale with hard edges. ×0.80 (effective gain 2.4) keeps them warm
 ///   and below the threshold so the halos come from the upper windows.
-/// Result (phase13 dusk / night): facade bloom pixels 0 → 178,709 / 163,462,
-/// bloom luma energy 0 → 1,050,756 / 930,896 (max delta 95.5 / 94.6), lit
-/// window cores max R ≤ 247/248, 0 px ≥ 250; halo ring around warm cores
-/// (+190% night, +80% dusk halo px).
-pub const HDR_FACADE_UPPER_MULT: f32 = 2.90
+/// - Wave 9 Phase 3b: the same per-group multipliers now also apply to the
+///   six stand-in facade buildings (they previously used raw gain 3.0), and
+///   the facade v0.4.1 wall_lights tile (max channel 246 vs v0.3.1's 238)
+///   pushed peak R to 251 on 2 px at ×2.90 → ×2.86 (effective gain 8.58)
+///   keeps max R ≤ 250 (measured 69 px at R=250, 0.0061 %, 0 px ≥ 251).
+pub const HDR_FACADE_UPPER_MULT: f32 = 2.40
 pub const HDR_FACADE_FRONT_MULT: f32 = 0.80
 
 /// Draws the storefront light-spill pools on the ground (Wave 8 Phase 3a.2):
@@ -2531,7 +2679,7 @@ pub fn ground_draw_prepared(
             // opaque flora bark + far silhouettes, then the 6 stand-in buildings.
             let ft_fl = draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, flora_fog, sun_dir, ao)?
             tris += ft_fl
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN, HDR_EMISSIVE_GAIN, ao, 0u64)?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on)?
             tris += ft_st
         }
         if osm_on {
@@ -2540,13 +2688,13 @@ pub fn ground_draw_prepared(
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 1u64)?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on)?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 2u64)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on)?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 0u64)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on)?
                     tris += ft
                 }
             }

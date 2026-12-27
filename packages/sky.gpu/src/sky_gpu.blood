@@ -1175,6 +1175,31 @@ pub fn moon_world_radius(moon_dist_km: f64) -> f64 {
     sky.scene.SKY_RADIUS * MOON_DIST_FACTOR * std.f64.tan(std.f64.asin(ratio))
 }
 
+/// Wave 9 Phase 3b: minimum Moon disc radius (px) at which a daytime Moon is
+/// drawn. At the default wide FOV the true 0.5° disc is only ~2.7 px radius;
+/// a half-phase (first-quarter) Moon then renders as a 6-px charcoal
+/// night-side disc (the ground-pass fill rig is calibrated for the ground's
+/// day balance, not the sky) and reads as a stray dark speck floating in the
+/// sky (`phase15/terrain_horizon.png`). Daytime discs below this radius are
+/// skipped; zoomed views (small FOV), eclipse captures (coverage > 0) and all
+/// dusk/night Moons still draw.
+pub const MOON_DAY_MIN_RADIUS_PX: f64 = 6.0
+
+/// True when the Moon sphere should be drawn this frame (Wave 9 Phase 3b):
+/// body visibility gate from `sky.scene.bodies` plus the sub-resolution
+/// daytime disc gate (`MOON_DAY_MIN_RADIUS_PX`).
+pub fn moon_render_visible(
+    visible: bool,
+    radius_px: f64,
+    render_sun_alt_deg: f64,
+    coverage: f64
+) -> bool {
+    if !visible { return false }
+    let day = render_sun_alt_deg > 0.0 && coverage <= 0.0
+    if day && radius_px < MOON_DAY_MIN_RADIUS_PX { return false }
+    true
+}
+
 /// Moon model matrix: translation to the Moon direction at `SKY_RADIUS *
 /// MOON_DIST_FACTOR` scaled by `moon_world_radius(moon_dist_km)`.
 pub fn moon_model_matrix(moon: MoonInfo, moon_dist_km: f64) -> geom.Mat4 {

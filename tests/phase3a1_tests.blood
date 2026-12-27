@@ -174,70 +174,91 @@ priv fn p31_clip_counts(img: png.Image) -> (u64, [u64; 3], u64, u64) {
     (mut_sat, mut_max, mut_warm, mut_core_nearwhite)
 }
 
-test "p3a1 facade tiles: 42 committed PNGs match the facade v0.3.1 generators byte-for-byte" {
+test "p3b facade tiles: 96 committed PNGs (12 uploaded sets) match the facade v0.4.1 generators byte-for-byte" {
     provide { std.sys.Host } {
         let dir = "../data/assets/facade_tiles"
         let manifest = std.sys.Fs.read_text("${dir}/manifest.tsv")?
         let notes = std.sys.Fs.read_text("${dir}/NOTES.md")?
-        assert manifest.lines().len() == 1u64 + 42u64
-        assert notes.contains("blood run --release facade.main -- --tiles-dir data/assets/facade_tiles")
-        let comps: [str; 7] = ["wall", "wall_lights", "storefront", "storefront_lights", "roof", "roof_pitched", "gable"]
+        assert manifest.lines().len() == 1u64 + 96u64
+        assert notes.contains("blood run --release facade_bake.main -- --tiles-dir data/assets/facade_tiles")
+        assert notes.contains("wall normal PNGs are LINEAR")
+        assert notes.contains("91,226,112")
+        let comps: [str; 8] = ["wall", "wall_lights", "storefront", "storefront_lights", "roof", "roof_pitched", "gable", "wall_normal"]
         let mut_total = 0u64
         let mut_seen = 0u64
+        let mut_normal = 0u64
+        let mut_line = 1u64
         let s = 0u64
         while s < facade.STYLE_COUNT {
-            let (v, wv) = facade.default_variant_wear(s)
-            let ts = facade.facade_texture_set_wear(s, v, wv)
-            let k = 0u64
-            while k < 7u64 {
-                let line_i = 1u64 + s * 7u64 + k
-                let f = manifest.lines()[line_i].split("\t")
-                assert f.len() == 7u64
-                let file = f[0]
-                assert (std.num.parse_u64(f[1]) ?? 99u64) == s
-                assert (std.num.parse_u64(f[2]) ?? 99u64) == v
-                assert (std.num.parse_u64(f[3]) ?? 99u64) == wv
-                assert f[4] == comps[k]
-                let bytes_n = std.num.parse_u64(f[5]) ?? 0u64
-                let sha = f[6]
-                let path = "${dir}/${file}"
-                let file_bytes = std.sys.Fs.read(path)?
-                assert file_bytes.len() == bytes_n
-                assert p31_hex(file_bytes.view_of()) == sha
-                let img = png.decode(file_bytes)?
-                mut_total += img.rgba.len()
-                // Exact decoded-pixel equality with the generator (RGBA) and
-                // exact PNG-byte equality with facade.to_png of the generated
-                // texture: the baked PNGs are bit-identical to runtime gen.
-                let want_sha = if k == 0u64 { p31_hex(ts.wall.rgba.view_of()) }
-                    else if k == 1u64 { p31_hex(ts.wall_lights.rgba.view_of()) }
-                    else if k == 2u64 { p31_hex(ts.storefront.rgba.view_of()) }
-                    else if k == 3u64 { p31_hex(ts.storefront_lights.rgba.view_of()) }
-                    else if k == 4u64 { p31_hex(ts.roof.rgba.view_of()) }
-                    else if k == 5u64 { p31_hex(ts.roof_pitched.rgba.view_of()) }
-                    else { p31_hex(ts.gable.rgba.view_of()) }
-                assert p31_hex(img.rgba.view_of()) == want_sha
-                let want_png = if k == 0u64 { facade.to_png(ts.wall) }
-                    else if k == 1u64 { facade.to_png(ts.wall_lights) }
-                    else if k == 2u64 { facade.to_png(ts.storefront) }
-                    else if k == 3u64 { facade.to_png(ts.storefront_lights) }
-                    else if k == 4u64 { facade.to_png(ts.roof) }
-                    else if k == 5u64 { facade.to_png(ts.roof_pitched) }
-                    else { facade.to_png(ts.gable) }
-                assert p31_hex(want_png.view_of()) == sha
-                if k == 0u64 { assert img.w == 1024u64 && img.h == 1024u64 }
-                if k == 1u64 { assert img.w == 512u64 && img.h == 512u64 }
-                if k == 2u64 || k == 3u64 { assert img.w == 256u64 && img.h == 128u64 }
-                if k == 4u64 || k == 5u64 { assert img.w == 256u64 && img.h == 256u64 }
-                if k == 6u64 { assert img.w == 512u64 && img.h == 256u64 }
-                mut_seen += 1u64
-                k += 1u64
+            let (va, vb) = sky.gpu.facade_variant_pair(s)
+            let wear = sky.gpu.facade_style_wear(s)
+            let pair: [u64; 2] = [va, vb]
+            let pi = 0u64
+            while pi < 2u64 {
+                let v = pair[pi]
+                let ts = facade.facade_texture_set_wear(s, v, wear)
+                let k = 0u64
+                while k < 8u64 {
+                    let f = manifest.lines()[mut_line].split("\t")
+                    assert f.len() == 9u64
+                    let file = f[0]
+                    assert file == "${facade.style_name(s)}_v${v}_${comps[k]}.png"
+                    assert (std.num.parse_u64(f[1]) ?? 99u64) == s
+                    assert (std.num.parse_u64(f[2]) ?? 99u64) == v
+                    assert (std.num.parse_u64(f[3]) ?? 99u64) == wear
+                    assert f[4] == comps[k]
+                    let w_n = std.num.parse_u64(f[5]) ?? 0u64
+                    let h_n = std.num.parse_u64(f[6]) ?? 0u64
+                    let bytes_n = std.num.parse_u64(f[7]) ?? 0u64
+                    let sha = f[8]
+                    let file_bytes = std.sys.Fs.read("${dir}/${file}")?
+                    assert file_bytes.len() == bytes_n
+                    assert p31_hex(file_bytes.view_of()) == sha
+                    let img = png.decode(file_bytes)?
+                    assert img.w == w_n && img.h == h_n
+                    mut_total += img.rgba.len()
+                    let want_sha = if k == 0u64 { p31_hex(ts.wall.rgba.view_of()) }
+                        else if k == 1u64 { p31_hex(ts.wall_lights.rgba.view_of()) }
+                        else if k == 2u64 { p31_hex(ts.storefront.rgba.view_of()) }
+                        else if k == 3u64 { p31_hex(ts.storefront_lights.rgba.view_of()) }
+                        else if k == 4u64 { p31_hex(ts.roof.rgba.view_of()) }
+                        else if k == 5u64 { p31_hex(ts.roof_pitched.rgba.view_of()) }
+                        else if k == 6u64 { p31_hex(ts.gable.rgba.view_of()) }
+                        else { p31_hex(ts.wall_normal.rgba.view_of()) }
+                    assert p31_hex(img.rgba.view_of()) == want_sha
+                    let want_png = if k == 0u64 { facade.to_png(ts.wall) }
+                        else if k == 1u64 { facade.to_png(ts.wall_lights) }
+                        else if k == 2u64 { facade.to_png(ts.storefront) }
+                        else if k == 3u64 { facade.to_png(ts.storefront_lights) }
+                        else if k == 4u64 { facade.to_png(ts.roof) }
+                        else if k == 5u64 { facade.to_png(ts.roof_pitched) }
+                        else if k == 6u64 { facade.to_png(ts.gable) }
+                        else { facade.to_png(ts.wall_normal) }
+                    assert p31_hex(want_png.view_of()) == sha
+                    if k == 0u64 { assert img.w == 1024u64 && img.h == 1024u64 }
+                    if k == 1u64 { assert img.w == 512u64 && img.h == 512u64 }
+                    if k == 2u64 || k == 3u64 { assert img.w == 256u64 && img.h == 128u64 }
+                    if k == 4u64 || k == 5u64 { assert img.w == 256u64 && img.h == 256u64 }
+                    if k == 6u64 { assert img.w == 512u64 && img.h == 256u64 }
+                    if k == 7u64 {
+                        assert img.w == 512u64 && img.h == 512u64
+                        // Linear normal PNG: alpha 255 everywhere, correct
+                        // facade.wall_normal_png parity, encoded 0.5*n+0.5.
+                        assert p31_hex(file_bytes.view_of()) == p31_hex(facade.wall_normal_png(s, v).view_of())
+                        mut_normal += 1u64
+                    }
+                    mut_seen += 1u64
+                    mut_line += 1u64
+                    k += 1u64
+                }
+                pi += 1u64
             }
             s += 1u64
         }
-        assert mut_seen == 42u64
-        assert mut_total == 39321600u64
-        assert mut_total == facade.texture_bytes_all_styles()
+        assert mut_seen == 96u64 && mut_normal == 12u64
+        // Raw RGBA8 bytes summed over the 96 decoded PNGs = 12 × 7,602,176.
+        assert mut_total == 91226112u64
+        assert mut_total == 12u64 * facade.texture_bytes_per_style()
     }
 }
 
@@ -407,14 +428,16 @@ test "p3a1 constellation lines: web-matching HDR compensation, night energy drop
 test "p3a1 emissive gains: constants, no clipping, warm cores, halo ring energy" {
     provide { std.sys.Host } {
         assert sky.gpu.HDR_EMISSIVE_GAIN == 3.0f32
-        assert sky.gpu.HDR_FACADE_UPPER_MULT > 2.8f32 && sky.gpu.HDR_FACADE_UPPER_MULT < 3.0f32
+        // Wave 9 Phase 3b: facade v0.4.1 wall_lights max 246 (was 238) raised
+        // the bloom halo peak to R 251 at 2.86–2.90; 2.40 keeps max R 250.
+        assert sky.gpu.HDR_FACADE_UPPER_MULT > 2.3f32 && sky.gpu.HDR_FACADE_UPPER_MULT < 2.5f32
         assert sky.gpu.HDR_FACADE_FRONT_MULT > 0.78f32 && sky.gpu.HDR_FACADE_FRONT_MULT < 0.82f32
         // Upper wall lights (peak R 185 → Rec.601 HDR luma ~0.52 at gain 3.0,
         // below the 0.85 bloom threshold) cross it at the effective upper gain;
         // the storefront tile (0.86 at gain 3.0) is lowered back below it.
         let upper_gain = sky.gpu.HDR_EMISSIVE_GAIN * sky.gpu.HDR_FACADE_UPPER_MULT
         let front_gain = sky.gpu.HDR_EMISSIVE_GAIN * sky.gpu.HDR_FACADE_FRONT_MULT
-        assert upper_gain > 8.6f32 && upper_gain < 8.8f32
+        assert upper_gain > 7.1f32 && upper_gain < 7.3f32
         assert front_gain > 2.3f32 && front_gain < 2.5f32
         assert 0.52 * (upper_gain / sky.gpu.HDR_EMISSIVE_GAIN) > 0.85
         assert 0.86 * (front_gain / sky.gpu.HDR_EMISSIVE_GAIN) < 0.85
