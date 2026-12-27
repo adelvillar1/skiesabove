@@ -1,0 +1,244 @@
+/// Wave 10 Phase 6: kerb + sidewalk ribbons along the OSM road polylines
+/// (terrain v0.3.0 `offset_polyline` / `kerb_ribbon_mesh` /
+/// `sidewalk_ribbon_mesh`) and the `streetscape` v0.1.0 street scatter
+/// (lamps, bollards, signposts, benches, bins, hydrants, hedges, fences,
+/// parked cars, zebra crossings). Pure builders only (no GPU/IO); the runtime
+/// uploads and draws them in `ground_gpu.blood`.
+namespace sky.gpu
+
+/// Kerb cross-section (0.2 m wide × 0.12 m high) along each road edge; the
+/// sidewalk ribbon (1.8 m, lift 0.12 m, 2 cm crown) begins at the kerb's outer
+/// edge and fills the 2.0 m road shoulder band so the painted kerb/sidewalk
+/// texture band is removed from the asphalt map entirely.
+pub const KERB_WIDTH_M: f64 = 0.20
+pub const KERB_HEIGHT_M: f64 = 0.12
+pub const SIDEWALK_WIDTH_M: f64 = 1.80
+pub const SIDEWALK_LIFT_M: f64 = 0.12
+pub const SIDEWALK_CROWN_M: f64 = 0.02
+/// Sidewalk paver texture world tile (m) — reuses `build_pavement_texture`.
+pub const SIDEWALK_TILE_M: f64 = 2.4
+/// Kerb ribbon UV tile length (m) — matches `terrain.KERB_UV_TILE_M`.
+pub const KERB_TILE_M: f64 = 8.0
+/// Street scatter seed (streetscape v0.1.0 default params, moderate density).
+pub const STREET_SEED: u64 = 7001u64
+/// Up to this many OSM roads receive a zebra crossing on a junction approach.
+pub const STREET_CROSSING_ROADS: u64 = 2u64
+
+/// Appends a terrain `RibbonMesh` into a ground-pass `MeshBuf`, translating
+/// every vertex y by `GROUND_Y` and remapping UVs for the sidewalk paver
+/// texture (`remap_uv = true`: u across width -> tiles of `SIDEWALK_TILE_M`).
+priv fn append_ribbon(mut out: MeshBuf, rm: terrain.RibbonMesh, remap_uv: bool) -> u64 {
+    let nt = rm.tris
+    if nt == 0u64 {
+        return 0u64
+    }
+    let base = (out.positions.len() / 3u64).to_u32()
+    let nv = rm.positions.len() / 3u64
+    let dy = GROUND_Y.to_f32()
+    let i = 0u64
+    while i < nv {
+        out.positions.push(rm.positions[i * 3u64])
+        out.positions.push(rm.positions[i * 3u64 + 1u64] + dy)
+        out.positions.push(rm.positions[i * 3u64 + 2u64])
+        i += 1u64
+    }
+    let ni = 0u64
+    while ni < rm.normals.len() {
+        out.normals.push(rm.normals[ni])
+        ni += 1u64
+    }
+    let uk = (SIDEWALK_WIDTH_M / SIDEWALK_TILE_M).to_f32()
+    let vk = (KERB_TILE_M / SIDEWALK_TILE_M).to_f32()
+    let ui = 0u64
+    while ui + 1u64 < rm.uvs.len() {
+        if remap_uv {
+            out.uvs.push(rm.uvs[ui] * uk)
+            out.uvs.push(rm.uvs[ui + 1u64] * vk)
+        } else {
+            out.uvs.push(rm.uvs[ui])
+            out.uvs.push(rm.uvs[ui + 1u64])
+        }
+        ui += 2u64
+    }
+    let ii = 0u64
+    while ii < rm.indices.len() {
+        out.indices.push(rm.indices[ii] + base)
+        ii += 1u64
+    }
+    nt
+}
+
+/// Draped kerb ribbons along both sides of every OSM road: for each side the
+/// road-edge polyline is offset `car_half` (or `-(car_half + kerb_w)` on the
+/// negative side so the kerb spans back to the carriageway edge) with
+/// `terrain.offset_polyline`, then extruded with `terrain.kerb_ribbon_mesh`
+/// (0.2 m × 0.12 m). Per-road lift step avoids coplanar z-fighting at
+/// junctions. Returns the merged ground-pass mesh; `tris()` is the count.
+pub fn build_kerb_mesh(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> MeshBuf {
+    let out = MeshBuf.new()
+    if paths.len() == 0u64 {
+        return out
+    }
+    let policy = osmgeo.RoadPolicy.default()
+    let pi = 0u64
+    for p in paths {
+        if p.points_xz.len() < 4u64 {
+            continue
+        }
+        let half = app_road_width(policy, p.class) * 0.5
+        let lift = TERRAIN_ROAD_LIFT_M + pi.to_f64() * 0.004
+        let offp = terrain.offset_polyline(p.points_xz.view_of(), half)
+        let rm_p = terrain.kerb_ribbon_mesh(hf, offp.view_of(), KERB_WIDTH_M, KERB_HEIGHT_M, lift)
+        let _ = append_ribbon(mut out, rm_p, false)
+        let offn = terrain.offset_polyline(p.points_xz.view_of(), -(half + KERB_WIDTH_M))
+        let rm_n = terrain.kerb_ribbon_mesh(hf, offn.view_of(), KERB_WIDTH_M, KERB_HEIGHT_M, lift)
+        let _ = append_ribbon(mut out, rm_n, false)
+        pi += 1u64
+    }
+    out
+}
+
+/// Draped sidewalk ribbons beside every kerb: offset polyline at
+/// `car_half + kerb_w` (+ side) or `-(car_half + kerb_w + sidewalk_w)`
+/// (- side, the ribbon's offsets run +side toward the kerb), then
+/// `terrain.sidewalk_ribbon_mesh` (1.8 m wide, lift 0.12 m flush with the kerb
+/// top, 2 cm crown) with UVs remapped for the `build_pavement_texture` paver
+/// tile (2.4 m).
+pub fn build_sidewalk_mesh(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> MeshBuf {
+    let out = MeshBuf.new()
+    if paths.len() == 0u64 {
+        return out
+    }
+    let policy = osmgeo.RoadPolicy.default()
+    let pi = 0u64
+    for p in paths {
+        if p.points_xz.len() < 4u64 {
+            continue
+        }
+        let half = app_road_width(policy, p.class) * 0.5
+        let lift = TERRAIN_ROAD_LIFT_M + pi.to_f64() * 0.004 + SIDEWALK_LIFT_M
+        let offp = terrain.offset_polyline(p.points_xz.view_of(), half + KERB_WIDTH_M)
+        let rm_p = terrain.sidewalk_ribbon_mesh(hf, offp.view_of(), SIDEWALK_WIDTH_M, lift, SIDEWALK_CROWN_M)
+        let _ = append_ribbon(mut out, rm_p, true)
+        let offn = terrain.offset_polyline(p.points_xz.view_of(), -(half + KERB_WIDTH_M + SIDEWALK_WIDTH_M))
+        let rm_n = terrain.sidewalk_ribbon_mesh(hf, offn.view_of(), SIDEWALK_WIDTH_M, lift, SIDEWALK_CROWN_M)
+        let _ = append_ribbon(mut out, rm_n, true)
+        pi += 1u64
+    }
+    out
+}
+
+/// Procedural kerb-stone texture (64², sRGB): light grey concrete with a
+/// 1 m joint every 1/8 of the 8 m `u` tile, fine grain and a soft top-edge
+/// highlight; repeat-sampled on the kerb ribbon (v across the profile).
+pub fn build_kerb_texture() -> TexRgba {
+    let n = 64u64
+    let rgba = Vec.with_capacity<u8>(n * n * 4u64)
+    let y = 0u64
+    while y < n {
+        let fy = (y.to_f64() + 0.5) / n.to_f64()
+        let x = 0u64
+        while x < n {
+            let fx = (x.to_f64() + 0.5) / n.to_f64()
+            let grind = hash2(x.to_f64() * 0.71, y.to_f64() * 0.67) * 0.5 + hash2(x.to_f64() * 0.23 + 4.0, y.to_f64() * 0.29) * 0.5
+            let seam = fx * 8.0 - std.f64.floor(fx * 8.0)
+            let joint = if seam < 0.07 { 0.80 } else { 1.0 }
+            let top = if fy < 0.12 { 1.05 } else if fy > 0.86 { 0.86 } else { 1.0 }
+            let v = (0.54 + grind * 0.06) * joint * top
+            rgba.push(byte_from_unit(clamp(v + 0.01, 0.0, 1.0)))
+            rgba.push(byte_from_unit(clamp(v, 0.0, 1.0)))
+            rgba.push(byte_from_unit(clamp(v - 0.015, 0.0, 1.0)))
+            rgba.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    TexRgba { w: n, h: n, rgba: rgba }
+}
+
+/// Builds the `streetscape.RoadSpec` list for the OSM road polylines: terrain
+/// centreline heights (`ys` per polyline point), app carriageway half width,
+/// 1.8 m sidewalks matching the kerb ribbon band, both-side parking, and one
+/// zebra crossing on a junction approach for up to `STREET_CROSSING_ROADS`
+/// roads longer than 18 m (at 38 % of the length, clamped 8–32 m).
+pub fn build_street_roads(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> Vec<streetscape.RoadSpec> {
+    let out = Vec.with_capacity<streetscape.RoadSpec>(paths.len())
+    let policy = osmgeo.RoadPolicy.default()
+    let mut_cx = 0u64
+    let pi = 0u64
+    for p in paths {
+        if p.points_xz.len() < 4u64 {
+            continue
+        }
+        let narrow = p.class == "residential" || p.class == "unclassified"
+            || p.class == "living_street" || p.class == "service"
+        let wide = p.class == "primary" || p.class == "secondary" || p.class == "trunk"
+            || p.class == "primary_link" || p.class == "secondary_link" || p.class == "motorway"
+        let cls = if wide && !narrow { streetscape.ROAD_ARTERIAL } else { streetscape.ROAD_RESIDENTIAL }
+        let half = app_road_width(policy, p.class) * 0.5
+        let npts = p.points_xz.len() / 2u64
+        let ys = Vec.with_capacity<f64>(npts)
+        let k = 0u64
+        while k < npts {
+            ys.push(terrain.height_at(hf, p.points_xz[k * 2u64], p.points_xz[k * 2u64 + 1u64]))
+            k += 1u64
+        }
+        let mut_road = streetscape.RoadSpec {
+            pts: clone_f64_slice(p.points_xz.view_of()),
+            ys: ys,
+            class: cls,
+            carriage_half_m: half,
+            sidewalk_w_m: SIDEWALK_WIDTH_M,
+            crossings_s: Vec.with_capacity<f64>(0u64),
+            both_sides: true
+        }
+        let len = streetscape.road_length_m(mut_road)
+        if mut_cx < STREET_CROSSING_ROADS && len > 18.0 {
+            let mut_s = len * 0.38
+            if mut_s < 8.0 { mut_s = 8.0 }
+            if mut_s > 32.0 { mut_s = 32.0 }
+            if mut_s < len - 2.0 {
+                streetscape.road_add_crossing(mut mut_road, mut_s)
+                mut_cx += 1u64
+            }
+        }
+        out.push(mut_road)
+        pi += 1u64
+    }
+    out
+}
+
+/// Clones a `[f64]` slice into an owned `Vec<f64>` (keeps streetscape exports
+/// decoupled from views).
+pub fn clone_f64_slice(v: [f64]) -> Vec<f64> {
+    let out = Vec.with_capacity<f64>(v.len())
+    let mut_i = 0u64
+    while mut_i < v.len() {
+        out.push(v[mut_i])
+        mut_i += 1u64
+    }
+    out
+}
+
+/// Scatters the phase-6 moderate streetscape along the OSM roads: lamps every
+/// 35 m alternating sides (tall on arterials / short on residential), 1
+/// bollard + signpost at each crossing corner, seeded frontage benches/bins/
+/// hydrants/hedges/fences (halved probabilities), parked cars in 11 m bays
+/// 2.4–2.6 m from the centreline with 55 % gaps / 40 % fill (≈18 % bays
+/// occupied — sparse parking bays with gaps; keeps the day frame near the
+/// 8 ms wall target), and the zebra crossings added by `build_street_roads`.
+pub fn build_street_batch(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> streetscape.StreetBatch {
+    let roads = build_street_roads(hf, paths)
+    let params = streetscape.ScatterParams.default()
+    params.car_spacing_m = 11.0
+    params.car_gap_prob = 0.55
+    params.car_fill_prob = 0.40
+    params.bench_prob = 0.10
+    params.bin_prob = 0.12
+    params.hydrant_prob = 0.07
+    params.hedge_prob = 0.06
+    params.fence_prob = 0.04
+    params.sign_prob = 0.10
+    params.bollards_per_corner = 1u64
+    streetscape.scatter_street(params, roads.view_of())
+}

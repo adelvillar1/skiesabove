@@ -246,6 +246,115 @@ pub fn build_ground_cover_opts(
     }
 }
 
+/// Wave 10 Phase 6 dense grass clumps (Decision 9, flora v0.6.0): 24–30-tri
+/// `grass_clump_mesh_kind` clumps scattered through
+/// `flora.ground_cover_batch_clump` (clumped patches + bare gaps from the
+/// library density mask) over a 46 m square around the observer, gated again
+/// by heading-anchored `ground_density_at` patches, clearing roads, building
+/// footprints/aprons, tree trunks, the camera and steep slopes, with terrain
+/// heights patched per record (`GROUND_Y + height_at - 0.02`) and an olive
+/// terrain-matched tint 0.40–0.55 (dry variation), capped at 400 clumps.
+pub const COVER_CLUMP_SEED: u64 = 0x9C0E7A5E20261228u64
+pub const COVER_CLUMP_SPAN_M: f64 = 46.0
+pub const COVER_CLUMP_DENSITY: f64 = 0.60
+pub const COVER_CLUMP_RADIUS_M: f64 = 24.0
+pub const COVER_CLUMP_MAX: u64 = 400u64
+pub const COVER_CLUMP_SCALE_MIN: f64 = 0.85
+pub const COVER_CLUMP_SCALE_MAX: f64 = 1.50
+pub const COVER_CLUMP_PATCH_LO: f64 = 0.32
+pub const COVER_CLUMP_PATCH_HI: f64 = 0.56
+pub const COVER_CLUMP_SEAT_M: f64 = 0.02
+
+pub struct ClumpLayout {
+    pub records: Vec<f32>,
+    pub kinds: Vec<u64>,
+    pub count: u64,
+    pub tris: u64
+}
+
+/// Builds the dense grass-clump scatter for the observer's near ground:
+/// `flora.ground_cover_batch_clump` emits 20-float instance records on a
+/// jittered 1.15 m cell grid gated by its own density mask; this builder
+/// filters them against the avoid set (roads/buildings), tree trunks, camera,
+/// slope and a heading-anchored patch gate, patches each translation y to
+/// `GROUND_Y + height_at(hf, x, z) - COVER_CLUMP_SEAT_M`, overwrites the tint
+/// with an olive 0.40–0.55 variation and assigns one of the 3 clump kinds.
+pub fn build_grass_clumps(
+    verts: [geom.Vec3],
+    tris: [osmgeo.Tri],
+    sites: [TreeSite],
+    hf_opt: Option<terrain.Heightfield>
+) -> ClumpLayout {
+    let avoid = build_avoid(verts, tris)
+    let raw = flora.ground_cover_batch_clump(
+        COVER_CLUMP_SEED,
+        -COVER_CLUMP_SPAN_M * 0.5, -COVER_CLUMP_SPAN_M * 0.5,
+        COVER_CLUMP_SPAN_M, COVER_CLUMP_SPAN_M,
+        COVER_CLUMP_DENSITY,
+        0.0, 0.0, 0.0,
+        COVER_CLUMP_SCALE_MIN, COVER_CLUMP_SCALE_MAX
+    )
+    let out = Vec.with_capacity<f32>(0u64)
+    let kinds = Vec.with_capacity<u64>(0u64)
+    let mut_kept = 0u64
+    let mut_tris = 0u64
+    let n = raw.count
+    let k = 0u64
+    while k < n && mut_kept < COVER_CLUMP_MAX {
+        let base = k * 20u64
+        let x = raw.records[base + 12u64].to_f64()
+        let z = raw.records[base + 14u64].to_f64()
+        let rad = std.f64.hypot(x, z)
+        if rad <= COVER_CLUMP_RADIUS_M && rad >= COVER_CAMERA_CLEAR_M {
+            let patch = flora.ground_density_at(x * 0.86 + 13.0, z * 0.86 - 7.0, COVER_CLUMP_SEED ^ 0x51EDu64)
+            let gate = std.f64.smoothstep(COVER_CLUMP_PATCH_LO, COVER_CLUMP_PATCH_HI, patch)
+            let roll = flora.hash_unit(flora.hash_u(COVER_CLUMP_SEED, k, 77u64), 0x6772u64, 5u64)
+            if gate > 0.15 && roll < 0.35 + 0.65 * gate {
+                let ok = !cover_road_hit(avoid.edges.view_of(), x, z, COVER_ROAD_CLEAR_M + 0.4)
+                    && !cover_building_hit(avoid.rects.view_of(), x, z, COVER_BUILDING_CLEAR_M + 0.3)
+                    && cover_slope(hf_opt, x, z) <= COVER_MAX_SLOPE
+                    && !cover_tree_hit(sites, x, z, COVER_TREE_CLEAR_M)
+                if ok {
+                    let h = flora.hash_u(COVER_CLUMP_SEED ^ 0x5A3Du64, k, 11u64)
+                    let u1 = flora.hash_unit(h, 0x11u64, 1u64)
+                    let u2 = flora.hash_unit(h, 0x22u64, 2u64)
+                    let u3 = flora.hash_unit(h, 0x33u64, 3u64)
+                    let dry = flora.hash_unit(h, 0x44u64, 4u64) < 0.22
+                    let mut_tr = 0.42 + 0.08 * u1
+                    let mut_tg = 0.44 + 0.11 * u2
+                    let mut_tb = 0.40 + 0.07 * u3
+                    if dry {
+                        mut_tr = mut_tr + 0.04
+                        mut_tg = mut_tg + 0.01
+                        mut_tb = mut_tb - 0.02
+                    }
+                    mut_tr = clamp(mut_tr, 0.40, 0.55)
+                    mut_tg = clamp(mut_tg, 0.40, 0.55)
+                    mut_tb = clamp(mut_tb, 0.40, 0.55)
+                    let j = 0u64
+                    while j < 16u64 {
+                        out.push(raw.records[base + j])
+                        j += 1u64
+                    }
+                    let wy = GROUND_Y + cover_y(hf_opt, x, z) - COVER_CLUMP_SEAT_M
+                    out.push(mut_tr.to_f32())
+                    out.push(mut_tg.to_f32())
+                    out.push(mut_tb.to_f32())
+                    out.push(0.0f32)
+                    // Patch y in the just-appended copy of the record.
+                    out[out.len() - 7u64] = wy.to_f32()
+                    let kind = if dry { 1u64 } else if u3 < 0.34 { 2u64 } else { 0u64 }
+                    kinds.push(kind)
+                    mut_tris += if kind == 2u64 { 24u64 } else if kind == 1u64 { 28u64 } else { 26u64 }
+                    mut_kept += 1u64
+                }
+            }
+        }
+        k += 1u64
+    }
+    ClumpLayout { records: out, kinds: kinds, count: mut_kept, tris: mut_tris }
+}
+
 /// Back-compatible builder with tufts enabled (the improved probe layout);
 /// the shipped default calls `build_ground_cover_opts(..., false)`.
 pub fn build_ground_cover(

@@ -102,12 +102,30 @@ pub struct FloraInstGpu {
     pub mesh: gpu3d.Mesh
 }
 
+/// One uploaded streetscape draw group (Wave 10 Phase 6): a `prop_group`
+/// part mesh + its instance batch (records from `streetscape.export_*` with
+/// the y translation shifted by `GROUND_Y`). `emissive` 0 = none, 1 = lamp
+/// lens (`LAMP_LENS_EMISSIVE`), 2 = car tail lights (`CAR_TAIL_EMISSIVE`).
+pub struct StreetDrawGpu {
+    pub kind: u64,
+    pub variant: u64,
+    pub part: u64,
+    pub slot: u64,
+    pub emissive: u64,
+    pub tint: [f32; 3],
+    pub tris: u64,
+    pub count: u64,
+    pub mesh: gpu3d.Mesh,
+    pub batch: gpu3d.InstanceBatch
+}
+
 pub const FLORA_KIND_BARK: u64 = 0
 pub const FLORA_KIND_CARD: u64 = 1
 pub const FLORA_KIND_SLOT: u64 = 2
-/// Texture table sizes (flora v0.5.1): atlas slots 0..8 + ATLAS_ROCK 10
-/// (slot 9 = ATLAS_NONE, never uploaded); 6 bark albedo + 6 bark normal maps.
-pub const FLORA_ATLAS_SLOTS: u64 = 11u64
+/// Texture table sizes (flora v0.6.0): atlas slots 0..8 + ATLAS_ROCK 10 +
+/// ATLAS_GRASS_BLADES 11 (slot 9 = ATLAS_NONE, never uploaded); 6 bark albedo
+/// + 6 bark normal maps.
+pub const FLORA_ATLAS_SLOTS: u64 = 12u64
 pub const FLORA_BARK_SLOTS: u64 = 6u64
 /// Species / LOD counts (flora v0.5.1 `SPECIES_COUNT` / 3 LODs).
 pub const FLORA_TREE_SPECIES: u64 = 7u64
@@ -233,6 +251,49 @@ pub struct GroundGpu {
     pub cover_tufts: u64,
     pub cover_rocks: u64,
     pub cover_tris: u64,
+    /// Wave 10 Phase 6 dense grass clumps (flora v0.6.0): 3 canonical clump
+    /// kind meshes + batches, counts and tris.
+    pub cover_grass_on: bool,
+    pub cover_clumps: u64,
+    pub cover_clump_tris: u64,
+    pub clump_meshes: Vec<gpu3d.Mesh>,
+    pub clump_batches: Vec<gpu3d.InstanceBatch>,
+    pub clump_counts: Vec<u64>,
+    pub clump_tri_each: Vec<u64>,
+    /// Wave 10 Phase 6 wind (`GpuContext.set_time`) time in seconds + switch.
+    pub wind_time: f32,
+    pub wind_on: bool,
+    /// Wave 10 Phase 6 kerb + sidewalk ribbon meshes along OSM roads + kerb
+    /// texture (pavement texture reused for sidewalks).
+    pub kerb_mesh: Option<gpu3d.Mesh>,
+    pub sidewalk_mesh: Option<gpu3d.Mesh>,
+    pub kerb_tex: Option<gpu3d.Texture>,
+    pub kerb_tris: u64,
+    pub sidewalk_tris: u64,
+    /// Wave 10 Phase 6 streetscape scatter (lamps/bollards/benches/bins/
+    /// hydrants/signposts/signals/fences/hedges/parked cars/crossings) drawn
+    /// instanced from the streetscape atlas, plus lamp glow points + spill
+    /// quads for dusk/night.
+    pub street_on: bool,
+    pub streetscape_dir: str,
+    pub street_draws: Vec<StreetDrawGpu>,
+    pub street_glow_cloud: Option<gpu3d.PointCloud>,
+    pub street_glow_n: u64,
+    pub street_spills: Vec<streetscape.SpillQuad>,
+    pub street_props: u64,
+    pub street_tris: u64,
+    /// Tris actually drawn by `draw_street` (+ street glow spills) in the last
+    /// render; `street_tris` is the instancing-batch total (includes aux car
+    /// parts not drawn separately), so `tris_last` uses this counter.
+    pub street_drawn: u64,
+    pub street_lamps: u64,
+    pub street_cars: u64,
+    pub street_crossings: u64,
+    pub street_kinds: u64,
+    pub street_build_ms: f64,
+    pub street_atlas: Option<gpu3d.Texture>,
+    pub street_atlas_bytes: u64,
+    pub street_png: u64,
     /// Building apron pavement mesh + concrete-paver texture (OSM buildings).
     pub pavement_mesh: Option<gpu3d.Mesh>,
     pub pavement_tex: Option<gpu3d.Texture>,
@@ -432,6 +493,37 @@ pub fn ground_gpu_new() -> GroundGpu {
         cover_tufts: 0u64,
         cover_rocks: 0u64,
         cover_tris: 0u64,
+        cover_grass_on: true,
+        cover_clumps: 0u64,
+        cover_clump_tris: 0u64,
+        clump_meshes: Vec.new<gpu3d.Mesh>(),
+        clump_batches: Vec.new<gpu3d.InstanceBatch>(),
+        clump_counts: Vec.new<u64>(),
+        clump_tri_each: Vec.new<u64>(),
+        wind_time: 0.0f32,
+        wind_on: true,
+        kerb_mesh: .None,
+        sidewalk_mesh: .None,
+        kerb_tex: .None,
+        kerb_tris: 0u64,
+        sidewalk_tris: 0u64,
+        street_on: true,
+        streetscape_dir: "".clone(),
+        street_draws: Vec.new<StreetDrawGpu>(),
+        street_glow_cloud: .None,
+        street_glow_n: 0u64,
+        street_spills: Vec.new<streetscape.SpillQuad>(),
+        street_props: 0u64,
+        street_tris: 0u64,
+        street_drawn: 0u64,
+        street_lamps: 0u64,
+        street_cars: 0u64,
+        street_crossings: 0u64,
+        street_kinds: 0u64,
+        street_build_ms: 0.0,
+        street_atlas: .None,
+        street_atlas_bytes: 0u64,
+        street_png: 0u64,
         pavement_mesh: .None,
         pavement_tex: .None,
         pavement_tex_bytes: 0u64,
@@ -729,6 +821,33 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     g.cover_tufts = 0u64
     g.cover_rocks = 0u64
     g.cover_tris = 0u64
+    g.cover_clumps = 0u64
+    g.cover_clump_tris = 0u64
+    g.clump_meshes = Vec.new<gpu3d.Mesh>()
+    g.clump_batches = Vec.new<gpu3d.InstanceBatch>()
+    g.clump_counts = Vec.new<u64>()
+    g.clump_tri_each = Vec.new<u64>()
+    g.kerb_mesh = .None
+    g.sidewalk_mesh = .None
+    g.kerb_tex = .None
+    g.kerb_tris = 0u64
+    g.sidewalk_tris = 0u64
+    g.street_draws = Vec.new<StreetDrawGpu>()
+    g.street_glow_cloud = .None
+    g.street_glow_n = 0u64
+    g.street_spills = Vec.new<streetscape.SpillQuad>()
+    g.street_props = 0u64
+    g.street_tris = 0u64
+    g.street_drawn = 0u64
+    g.street_drawn = 0u64
+    g.street_lamps = 0u64
+    g.street_cars = 0u64
+    g.street_crossings = 0u64
+    g.street_kinds = 0u64
+    g.street_build_ms = 0.0
+    g.street_atlas = .None
+    g.street_atlas_bytes = 0u64
+    g.street_png = 0u64
     g.pavement_mesh = .None
     g.pavement_tex = .None
     g.pavement_tris = 0u64
@@ -1464,8 +1583,20 @@ priv fn release_cover(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu
     g.rock_mesh = .None
     g.grass_batch = .None
     g.rock_batch = .None
+    for cm in g.clump_meshes.view_of() {
+        release_mesh(.Some(cm), ctx)
+    }
+    for cb in g.clump_batches.view_of() {
+        let _ = try { cb.release(ctx)?; true } catch { _ => false }
+    }
+    g.clump_meshes = Vec.new<gpu3d.Mesh>()
+    g.clump_batches = Vec.new<gpu3d.InstanceBatch>()
+    g.clump_counts = Vec.new<u64>()
+    g.clump_tri_each = Vec.new<u64>()
     g.cover_tufts = 0u64
     g.cover_rocks = 0u64
+    g.cover_clumps = 0u64
+    g.cover_clump_tris = 0u64
     g.cover_tris = 0u64
 }
 
@@ -1526,7 +1657,59 @@ priv fn ensure_cover(
         }
         if !ensure_flora_atlas(mut g, ctx, flora.ATLAS_ROCK) { return false }
     }
-    g.cover_tris = cover.tuft_count * 6u64 + cover.rock_count * 110u64
+    g.cover_clumps = 0u64
+    g.cover_clump_tris = 0u64
+    if g.cover_grass_on {
+        let cl = match avoid_geom {
+            .Some(geo) => build_grass_clumps(geo.verts.view_of(), geo.tris.view_of(), layout.sites.view_of(), hf_opt),
+            .None => {
+                let ev = Vec.new<geom.Vec3>()
+                let et = Vec.new<osmgeo.Tri>()
+                build_grass_clumps(ev.view_of(), et.view_of(), layout.sites.view_of(), hf_opt)
+            }
+        }
+        let clump_kind = 0u64
+        while clump_kind < 3u64 {
+            let recs = Vec.with_capacity<f32>(cl.count * 20u64)
+            let cnt = 0u64
+            let j = 0u64
+            while j < cl.count {
+                if cl.kinds[j] == clump_kind {
+                    let base = j * 20u64
+                    let q = 0u64
+                    while q < 20u64 {
+                        recs.push(cl.records[base + q])
+                        q += 1u64
+                    }
+                    cnt += 1u64
+                }
+                j += 1u64
+            }
+            if cnt > 0u64 {
+                let cm = flora.grass_clump_mesh_kind(COVER_CLUMP_SEED + clump_kind, clump_kind)
+                let nt = cm.mesh.indices.len() / 3u64
+                let mb = flora_mesh_raw(cm.mesh)
+                match upload_mesh(ctx, mb) {
+                    .Some(m) => g.clump_meshes.push(m),
+                    .None => return false
+                }
+                let made_c: Option<gpu3d.InstanceBatch> = try { .Some(ctx.instance_batch(recs.view_of())?) } catch { _ => .None }
+                match made_c {
+                    .Some(b) => {
+                        g.clump_batches.push(b)
+                        g.clump_counts.push(cnt)
+                        g.clump_tri_each.push(nt)
+                        g.cover_clumps += cnt
+                        g.cover_clump_tris += nt * cnt
+                    }
+                    .None => return false
+                }
+                if !ensure_flora_atlas(mut g, ctx, flora.ATLAS_GRASS_BLADES) { return false }
+            }
+            clump_kind += 1u64
+        }
+    }
+    g.cover_tris = cover.tuft_count * 6u64 + cover.rock_count * 110u64 + g.cover_clump_tris
     g.cover_build_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
     g.cover_built = true
     g.cover_key = tree_key
@@ -2004,6 +2187,7 @@ priv fn ensure_osm(
         .None => ()
     }
     g.pavement_tris = 0u64
+    release_street(mut g, ctx)
     g.building_count = 0u64
     g.wall_tris = 0u64
     g.roof_tris = 0u64
@@ -2064,6 +2248,17 @@ priv fn ensure_osm(
             let tiles_dir = g.facade_tiles_dir.clone()
             if !ensure_facade_styles(mut g, ctx, tiles_dir) {
                 return false
+            }
+            // Wave 10 Phase 6: kerb + sidewalk ribbons and the streetscape
+            // scatter along the same OSM road polylines (terrain heightfield).
+            match hf_opt {
+                .Some(hf0) => {
+                    let hf = clone_heightfield(hf0)
+                    if !ensure_street(mut g, ctx, road_paths, hf) {
+                        return false
+                    }
+                }
+                .None => ()
             }
             let t1 = std.perf.now_ns()
             g.osm_build_ms = (t1 - t0).to_f64() / 1_000_000.0
@@ -2275,6 +2470,25 @@ priv fn ensure_shadow(
                 }
                 .None => ()
             }
+            if g.flora_atlases.len() > flora.ATLAS_GRASS_BLADES {
+                match g.flora_atlases[flora.ATLAS_GRASS_BLADES] {
+                    .Some(t) => {
+                        let ci = 0u64
+                        while ci < g.clump_meshes.len() && ci < g.clump_batches.len() {
+                            let o = gpu3d.MeshOpts.default()
+                            o.cast_shadow = true
+                            o.cull_back = false
+                            o.albedo = .Some(t)
+                            o.alpha_test = true
+                            o.alpha_cutoff = 0.5f32
+                            o.double_sided = true
+                            sm.draw_mesh_instanced(ctx, g.clump_meshes[ci], g.clump_batches[ci], o)?
+                            ci += 1u64
+                        }
+                    }
+                    .None => ()
+                }
+            }
             for grp in g.standin_groups.view_of() {
                 let o = gpu3d.MeshOpts.default()
                 o.cast_shadow = true
@@ -2288,6 +2502,14 @@ priv fn ensure_shadow(
                 o.cast_shadow = true
                 o.cull_back = false
                 sm.draw_mesh(ctx, grp.mesh, o)?
+            }
+            for sd in g.street_draws.view_of() {
+                if sd.emissive == 0u64 {
+                    let o = gpu3d.MeshOpts.default()
+                    o.cast_shadow = true
+                    o.cull_back = false
+                    sm.draw_mesh_instanced(ctx, sd.mesh, sd.batch, o)?
+                }
             }
         }
         sm.end(ctx)?
@@ -2468,6 +2690,10 @@ pub const EXTRA_ENV: f32 = 0.03f32
 /// (facade v0.5.0 recipe: 2.6–3.2× since dark glass albedo gives low metal F0;
 /// glass towers `orm_reflection_probe` expected 0.52–0.56, masonry 0.38–0.40).
 pub const FACADE_ENV_BOOST: f32 = 2.8f32
+/// Wave 10 Phase 6 glass env boost: the glass style's dark ORM-metal albedo
+/// gives low F0 so 2.8× read weak on the blue tower (Phase 5 vision); glass
+/// upper walls use 4.0× (masonry keeps 2.8×).
+pub const FACADE_ENV_BOOST_GLASS: f32 = 4.0f32
 /// Wave 10 Phase 5 detail-normal tile (facade v0.5.0 512² 2.4 m brick detail
 /// tile, gpu3d v0.13.1 `detail_normal` mode): the merged per-style upper wall
 /// group's UV unit is one 1024² wall tile = 4 bays × 4 floors ≈ 12 m, so
@@ -2501,7 +2727,7 @@ pub fn facade_group_material(style: u64, kind: u64) -> FacadeMatParams {
         if style == facade.STYLE_GLASS {
             FacadeMatParams {
                 roughness: sm.glass_roughness.to_f32(), specular: sm.glass_specular.to_f32(),
-                env_reflect: sm.glass_env.to_f32() * FACADE_ENV_BOOST, metallic: sm.glass_metallic.to_f32(),
+                env_reflect: sm.glass_env.to_f32() * FACADE_ENV_BOOST_GLASS, metallic: sm.glass_metallic.to_f32(),
                 normal: false, normal_strength: 0.0f32, orm: true, detail_normal: false
             }
         } else {
@@ -2924,6 +3150,11 @@ priv fn draw_flora_bark_inst(
             o.specular = m.specular
             o.env_reflect = m.env_reflect
             o.translucency = 0.0f32
+            o.backlight_floor = 0.0f32
+            // Wave 10 Phase 6 wind (flora v0.6.0): canonical per-species spec
+            // (height == canonical tree height; base at local y = 0).
+            let w = flora.flora_wind(grp.species)
+            o.wind = .Some(gpu3d.Wind.new(w.amp, w.freq, w.height, w.dir))
             o.tint = [1.0f32, 1.0f32, 1.0f32]
             o.cull_back = true
             o.sun_dir = sun_dir
@@ -2984,6 +3215,12 @@ priv fn draw_flora_cards_inst(
                     o.double_sided = true
                     o.alpha_to_coverage = a2c_on
                     o.translucency = if trans_on { m.translucency } else { 0.0f32 }
+                    // Wave 10 Phase 6 (flora v0.6.0): back-light floor for the
+                    // transmission term (0.35 leafy / 0.30 conifer+pine / 0) and
+                    // per-species wind sway (canonical tree height).
+                    o.backlight_floor = if trans_on { m.backlight_floor } else { 0.0f32 }
+                    let w = flora.flora_wind(grp.species)
+                    o.wind = .Some(gpu3d.Wind.new(w.amp, w.freq, w.height, w.dir))
                     o.roughness = m.roughness
                     o.specular = m.specular
                     o.env_reflect = m.env_reflect
@@ -3110,6 +3347,76 @@ priv fn draw_ground_cover(
                 .None => ()
             }
             .None => ()
+        }
+        .None => ()
+    }
+    tris
+}
+
+/// Wave 10 Phase 6 dense grass-clump draw: 3 canonical `grass_clump_mesh_kind`
+/// meshes instanced from their filtered 20-float records, alpha-tested cutout
+/// (`ATLAS_GRASS_BLADES` sRGB mip), cull-none without normal flip (up-biased
+/// blade normals), A2C on the 4x MSAA HDR target, `grass_clump_wind()` wind
+/// sway, `flora_material(SHRUB)` back-light floor 0.35 and `GRASS_TRANSLUCENCY`,
+/// receiving the sun shadow map. Returns triangles submitted.
+priv fn draw_grass_clumps(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    meshes: [gpu3d.Mesh],
+    batches: [gpu3d.InstanceBatch],
+    counts: [u64],
+    tri_each: [u64],
+    atlases: [Option<gpu3d.Texture>],
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    ao: bool,
+    a2c_on: bool,
+    wind_on: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let tris = 0u64
+    if meshes.len() == 0u64 || atlases.len() <= flora.ATLAS_GRASS_BLADES {
+        return 0u64
+    }
+    match atlases[flora.ATLAS_GRASS_BLADES] {
+        .Some(tex) => {
+            let w = flora.grass_clump_wind()
+            let gm = flora.flora_material(flora.SPECIES_SHRUB)
+            let i = 0u64
+            while i < meshes.len() && i < batches.len() && i < counts.len() {
+                let o = gpu3d.MeshOpts.default()
+                o.albedo = .Some(tex)
+                o.alpha_test = true
+                o.alpha_cutoff = 0.5f32
+                o.cull_back = false
+                o.alpha_to_coverage = a2c_on
+                o.translucency = GRASS_TRANSLUCENCY
+                o.backlight_floor = gm.backlight_floor
+                o.roughness = GRASS_ROUGHNESS
+                o.specular = GRASS_SPECULAR
+                o.env_reflect = GRASS_ENV_REFLECT
+                if wind_on {
+                    o.wind = .Some(gpu3d.Wind.new(w.amp, w.freq, w.height, w.dir))
+                }
+                o.tint = [1.0f32, 1.0f32, 1.0f32]
+                o.sun_dir = sun_dir
+                o.sun_color = light.sun_color
+                o.ambient = add_rgb(tree_ambient(light), scale_rgb(light.floor, 0.40))
+                o.hemi = .Some(gpu3d.Hemi.new(
+                    scale_rgb(hemi.sky, GRASS_HEMI_LIFT),
+                    scale_rgb(hemi.ground, GRASS_HEMI_LIFT)
+                ))
+                o.fog = .Some(fog)
+                o.receive_shadow = true
+                o.ao = ao
+                o.depth_test = true
+                rt.draw_mesh_instanced(meshes[i], cam, batches[i], o)?
+                if i < tri_each.len() {
+                    tris += tri_each[i] * counts[i]
+                }
+                i += 1u64
+            }
         }
         .None => ()
     }
@@ -3421,6 +3728,7 @@ pub fn ground_pump(
         .Some(c) => c,
         .None => return false
     }
+    let _ = try { ctx.set_time(if g.wind_on { g.wind_time } else { 0.0f32 })?; true } catch { _ => false }
 
     // Target sized to the viewport.
     if g.target is .None || g.target_w != tw || g.target_h != th {
@@ -3556,6 +3864,7 @@ pub fn ground_pump(
                 let mut_acc = 0u64
                 mut_acc += draw_flora_bark_inst(rt, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_barks.view_of(), g.flora_bark_normals.view_of(), light, hemi, flora_fog, sun_dir, false, g.normal_on)?
                 mut_acc += draw_ground_cover(rt, cam, g.grass_mesh, g.grass_batch, g.cover_tufts, g.rock_mesh, g.rock_batch, g.cover_rocks, g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on)?
+                mut_acc += draw_grass_clumps(rt, cam, g.clump_meshes.view_of(), g.clump_batches.view_of(), g.clump_counts.view_of(), g.clump_tri_each.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.wind_on)?
                 mut_acc
             }
             tris += mut_ft_fl
@@ -3567,6 +3876,7 @@ pub fn ground_pump(
         if osm_on {
             let _ = draw_roads(rt, cam, g.roads_mesh, g.road_tex, light, hemi, fog, sun_dir, shadows_on, false)?
             tris += g.road_tris
+            tris += draw_kerb_sidewalk(rt, cam, g.kerb_mesh, g.kerb_tex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, shadows_on, false)?
             let _ = draw_pavement(rt, cam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, shadows_on, false)?
             tris += g.pavement_tris
             if g.facade_styles.len() > 0u64 {
@@ -3580,6 +3890,18 @@ pub fn ground_pump(
                 } else {
                     let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on)?
                     tris += ft
+                }
+            }
+            g.street_drawn = 0u64
+            if g.street_draws.len() > 0u64 {
+                let st_leg = draw_street(rt, cam, g.street_draws.view_of(), g.street_atlas, light, hemi, fog, sun_dir, false, shadows_on)?
+                g.street_drawn = st_leg
+                tris += st_leg
+                if !g.spills_off && g.street_glow_n > 0u64 {
+                    let lit = light.lit.to_f32()
+                    if lit > 0.01f32 {
+                        tris += draw_street_glow(rt, cam, view, g.street_glow_cloud, g.street_spills.view_of(), g.spill_tex, g.terrain_hf, lit)?
+                    }
                 }
             }
         }
@@ -3829,6 +4151,25 @@ pub fn ground_prepass(
                 }
                 .None => ()
             }
+            if g.flora_atlases.len() > flora.ATLAS_GRASS_BLADES {
+                match g.flora_atlases[flora.ATLAS_GRASS_BLADES] {
+                    .Some(t) => {
+                        let ci = 0u64
+                        while ci < g.clump_meshes.len() && ci < g.clump_batches.len() {
+                            let co = gpu3d.MeshOpts.default()
+                            co.albedo = .Some(t)
+                            co.alpha_test = true
+                            co.alpha_cutoff = 0.5f32
+                            co.double_sided = true
+                            co.cull_back = false
+                            co.depth_test = true
+                            rt.draw_mesh_depth_instanced(g.clump_meshes[ci], cam, g.clump_batches[ci], co)?
+                            ci += 1u64
+                        }
+                    }
+                    .None => ()
+                }
+            }
             match g.rock_batch {
                 .Some(rb) => {
                     match g.rock_mesh {
@@ -3846,6 +4187,19 @@ pub fn ground_prepass(
             match g.roads_mesh {
                 .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
                 .None => ()
+            }
+            match g.kerb_mesh {
+                .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
+                .None => ()
+            }
+            match g.sidewalk_mesh {
+                .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
+                .None => ()
+            }
+            for sd in g.street_draws.view_of() {
+                if sd.emissive == 0u64 {
+                    rt.draw_mesh_depth_instanced(sd.mesh, cam, sd.batch, o)?
+                }
             }
             match g.pavement_mesh {
                 .Some(m) => { rt.draw_mesh_depth(m, cam, o)?; () }
@@ -4046,6 +4400,7 @@ pub fn ground_draw_prepared(
                 let mut_acc = 0u64
                 mut_acc += draw_flora_bark_inst(rt, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_barks.view_of(), g.flora_bark_normals.view_of(), light, hemi, flora_fog, sun_dir, ao, g.normal_on)?
                 mut_acc += draw_ground_cover(rt, cam, g.grass_mesh, g.grass_batch, g.cover_tufts, g.rock_mesh, g.rock_batch, g.cover_rocks, g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on)?
+                mut_acc += draw_grass_clumps(rt, cam, g.clump_meshes.view_of(), g.clump_batches.view_of(), g.clump_counts.view_of(), g.clump_tri_each.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on, g.wind_on)?
                 mut_acc
             }
             tris += mut_ft_fl
@@ -4055,6 +4410,7 @@ pub fn ground_draw_prepared(
         if osm_on {
             let _ = draw_roads(rt, cam, g.roads_mesh, g.road_tex, light, hemi, fog, sun_dir, shadows_on, ao)?
             tris += g.road_tris
+            tris += draw_kerb_sidewalk(rt, cam, g.kerb_mesh, g.kerb_tex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
             let _ = draw_pavement(rt, cam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
             tris += g.pavement_tris
             if g.facade_styles.len() > 0u64 {
@@ -4068,6 +4424,20 @@ pub fn ground_draw_prepared(
                 } else {
                     let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on)?
                     tris += ft
+                }
+            }
+            g.street_drawn = 0u64
+            if g.street_draws.len() > 0u64 {
+                let st_d = draw_street(rt, cam, g.street_draws.view_of(), g.street_atlas, light, hemi, fog, sun_dir, ao, shadows_on)?
+                g.street_drawn = st_d
+                tris += st_d
+                if !g.spills_off && g.street_glow_n > 0u64 {
+                    let lit = light.lit.to_f32()
+                    if lit > 0.01f32 {
+                        let sg_d = draw_street_glow(rt, cam, view, g.street_glow_cloud, g.street_spills.view_of(), g.spill_tex, g.terrain_hf, lit)?
+                        g.street_drawn += sg_d
+                        tris += sg_d
+                    }
                 }
             }
         }
@@ -4113,4 +4483,492 @@ pub fn ground_draw_prepared(
             false
         }
     }
+}
+
+
+// ---------------------------------------------------------------- Wave 10 Phase 6 streetscape
+
+/// Material constants for street furniture / parked cars (streetscape atlas
+/// sRGB mip Aniso8): semi-rough painted metal / concrete / rubber.
+pub const STREET_ROUGHNESS: f32 = 0.70f32
+pub const STREET_SPECULAR: f32 = 0.05f32
+pub const STREET_ENV_REFLECT: f32 = 0.04f32
+/// Lamp lens emissive gain at dusk/night (clip-safe: probe max R <= 250).
+pub const STREET_LENS_GAIN: f32 = 0.88f32
+/// Car tail-light emissive gain at dusk/night (low, tail lights only).
+pub const STREET_TAIL_GAIN: f32 = 0.68f32
+/// Lamp spill quad alpha multiplier (Screen blend, radial `spill_tex`).
+pub const STREET_SPILL_GAIN: f32 = 0.55f32
+/// Additive lamp core/halo sprite colour scale (clip-safe: core pixel ≤ 250).
+pub const STREET_GLOW_GAIN: f32 = 0.72f32
+
+priv fn prop_mesh_to_ground(pm: streetscape.PropMesh) -> MeshBuf {
+    let out = MeshBuf.new()
+    let i = 0u64
+    while i < pm.positions.len() {
+        out.positions.push(pm.positions[i])
+        i += 1u64
+    }
+    let ni = 0u64
+    while ni < pm.normals.len() {
+        out.normals.push(pm.normals[ni])
+        ni += 1u64
+    }
+    let ui = 0u64
+    while ui < pm.uvs.len() {
+        out.uvs.push(pm.uvs[ui])
+        ui += 1u64
+    }
+    let ii = 0u64
+    while ii < pm.indices.len() {
+        out.indices.push(pm.indices[ii])
+        ii += 1u64
+    }
+    out
+}
+
+/// Shifts the translation y of every 20-float instance record by `dy`
+/// (column-major Mat4 m[13] = record[13]; tints/uv_flip untouched).
+priv fn street_records_y(recs: [f32], dy: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(recs.len())
+    let i = 0u64
+    while i < recs.len() {
+        out.push(recs[i])
+        i += 1u64
+    }
+    let n = recs.len() / 20u64
+    let k = 0u64
+    while k < n {
+        out[k * 20u64 + 13u64] = recs[k * 20u64 + 13u64] + dy
+        k += 1u64
+    }
+    out
+}
+
+/// Releases the Wave 10 Phase 6 street GPU handles (kerb/sidewalk meshes, kerb
+/// texture, streetscape prop meshes/batches, glow cloud, atlas) and zeroes
+/// their counters.
+priv fn release_street(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu3d.GpuMetal } {
+    release_mesh(g.kerb_mesh, ctx)
+    release_mesh(g.sidewalk_mesh, ctx)
+    release_tex(g.kerb_tex, ctx)
+    g.kerb_mesh = .None
+    g.sidewalk_mesh = .None
+    g.kerb_tex = .None
+    g.kerb_tris = 0u64
+    g.sidewalk_tris = 0u64
+    for sd in g.street_draws.view_of() {
+        release_mesh(.Some(sd.mesh), ctx)
+        let _ = try { sd.batch.release(ctx)?; true } catch { _ => false }
+    }
+    g.street_draws = Vec.new<StreetDrawGpu>()
+    release_tex(g.street_atlas, ctx)
+    g.street_atlas = .None
+    g.street_atlas_bytes = 0u64
+    match g.street_glow_cloud {
+        .Some(c) => { let _ = try { c.release(ctx)?; true } catch { _ => false } }
+        .None => ()
+    }
+    g.street_glow_cloud = .None
+    g.street_glow_n = 0u64
+    g.street_spills = Vec.new<streetscape.SpillQuad>()
+    g.street_props = 0u64
+    g.street_tris = 0u64
+    g.street_lamps = 0u64
+    g.street_cars = 0u64
+    g.street_crossings = 0u64
+    g.street_kinds = 0u64
+    g.street_png = 0u64
+    g.street_build_ms = 0.0
+}
+
+/// Builds + uploads the kerb/sidewalk ribbons and the streetscape scatter for
+/// the OSM roads (terrain heightfield `hf`): kerb mesh + kerb texture, sidewalk
+/// mesh (pavement texture reuse), streetscape atlas (from `streetscape_dir`),
+/// one uploaded `prop_group` part mesh + instance batch per (kind, variant,
+/// part) group, the lamp glow point cloud (2 additive sprites per lamp) and
+/// the lamp spill quads. `g.street_on = false` (`SKY_STREETSCAPE=off`) skips
+/// the scatter (kerbs/sidewalks stay on).
+priv fn ensure_street(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    paths: [OsmRoadPath],
+    hf: terrain.Heightfield
+) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
+    let t0 = std.perf.now_ns()
+    release_street(mut g, ctx)
+    if paths.len() == 0u64 {
+        g.street_build_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        return true
+    }
+    // 1. Kerb + sidewalk ribbon meshes.
+    let km = build_kerb_mesh(hf, paths)
+    let kt = km.tris()
+    if kt > 0u64 {
+        match upload_mesh(ctx, km) {
+            .Some(m) => g.kerb_mesh = .Some(m),
+            .None => return false
+        }
+    }
+    g.kerb_tris = kt
+    let sm = build_sidewalk_mesh(hf, paths)
+    let st = sm.tris()
+    if st > 0u64 {
+        match upload_mesh(ctx, sm) {
+            .Some(m) => g.sidewalk_mesh = .Some(m),
+            .None => return false
+        }
+    }
+    g.sidewalk_tris = st
+    let kt_tex = build_kerb_texture()
+    match upload_tex_mip(ctx, kt_tex, true, true) {
+        .Some(t) => g.kerb_tex = .Some(t),
+        .None => return false
+    }
+    // 2. Streetscape scatter (skippable).
+    if g.street_on {
+        let dir = g.streetscape_dir.clone()
+        if dir.len() > 0u64 {
+            let p = std.path.join(dir, "atlas_streetscape.png".clone())
+            match load_rgba_png(p, 1024u64, 1024u64) {
+                .Some(rgba) => {
+                    match upload_rgba_mip(ctx, rgba.view_of(), 1024u64, 1024u64, true, true) {
+                        .Some(t) => {
+                            g.street_atlas = .Some(t)
+                            g.street_atlas_bytes = 1024u64 * 1024u64 * 4u64
+                            g.street_png += 1u64
+                        }
+                        .None => return false
+                    }
+                }
+                .None => ()
+            }
+        }
+        if g.street_atlas is .Some(_) {
+            let hfc = clone_heightfield(hf)
+            let b = build_street_batch(hfc, paths)
+            let batch = b
+            g.street_props = streetscape.batch_count(batch)
+            g.street_tris = streetscape.batch_tris(batch)
+            g.street_lamps = streetscape.count_by_kind(batch, streetscape.PROP_LAMP_TALL) + streetscape.count_by_kind(batch, streetscape.PROP_LAMP_SHORT)
+            g.street_cars = streetscape.count_by_kind(batch, streetscape.PROP_PARKED_CAR)
+            g.street_crossings = streetscape.count_by_kind(batch, streetscape.PROP_ZEBRA_CROSSING)
+            g.street_kinds = streetscape.batch_kinds_used(batch)
+            let dy = GROUND_Y.to_f32()
+            let kind = 0u64
+            while kind < streetscape.PROP_KIND_COUNT {
+                let variant = 0u64
+                while variant < 6u64 {
+                    let recs = streetscape.export_group_records(batch, kind, variant)
+                    if recs.len() > 0u64 {
+                        let grp = streetscape.prop_group(kind, variant)
+                        let painted = street_records_y(recs.view_of(), dy)
+                        let mut_aux: Option<Vec<f32>> = .None
+                        let mut_wheels: Option<Vec<f32>> = .None
+                        if kind == streetscape.PROP_PARKED_CAR {
+                            let ar = streetscape.export_car_part_records_variant(batch, variant)
+                            mut_aux = .Some(street_records_y(ar.view_of(), dy))
+                            let wr = streetscape.export_wheel_records_variant(batch, variant)
+                            mut_wheels = .Some(street_records_y(wr.view_of(), dy))
+                        }
+                        let pi = 0u64
+                        while pi < grp.parts.len() {
+                            let part = grp.parts[pi]
+                            let mut_is_wheel = false
+                            let mut_use_aux = false
+                            if kind == streetscape.PROP_PARKED_CAR {
+                                if part.part == streetscape.PART_WHEEL {
+                                    mut_is_wheel = true
+                                } else if part.part == streetscape.PART_GLASS || part.part == streetscape.PART_TAILLIGHTS || part.part == streetscape.PART_HEADLIGHTS {
+                                    mut_use_aux = true
+                                }
+                            }
+                            let use_recs: [f32] = if mut_use_aux {
+                                match mut_aux {
+                                    .Some(v) => v.view_of(),
+                                    .None => painted.view_of()
+                                }
+                            } else {
+                                painted.view_of()
+                            }
+                            let rn = use_recs.len() / 20u64
+                            if rn > 0u64 {
+                                let pm = prop_mesh_to_ground(part.mesh)
+                                let nt = pm.tris()
+                                let mesh_opt: Option<gpu3d.Mesh> = try { .Some(ctx.mesh(pm.positions.view_of(), pm.normals.view_of(), pm.uvs.view_of(), pm.indices.view_of())?) } catch { _ => .None }
+                                let .Some(mesh) = mesh_opt else { return false }
+                                let made_b: Option<gpu3d.InstanceBatch> = try { .Some(ctx.instance_batch(use_recs)?) } catch { _ => .None }
+                                let .Some(ib) = made_b else { return false }
+                                let mut_em = 0u64
+                                if part.emissive && part.part == streetscape.PART_LENS { mut_em = 1u64 }
+                                if part.emissive && part.part == streetscape.PART_TAILLIGHTS { mut_em = 2u64 }
+                                g.street_draws.push(StreetDrawGpu {
+                                    kind: kind, variant: variant, part: part.part, slot: part.slot,
+                                    emissive: mut_em, tint: part.tint, tris: nt, count: rn,
+                                    mesh: mesh, batch: ib
+                                })
+                                if pi == 0u64 {
+                                    let _ = mut_is_wheel
+                                }
+                            }
+                            pi += 1u64
+                        }
+                    }
+                    variant += 1u64
+                }
+                kind += 1u64
+            }
+            // Lamp glow point cloud: core + halo sprites per lamp.
+            let glows = streetscape.lamp_glow_list(batch)
+            if glows.len() > 0u64 {
+                let pos = Vec.with_capacity<f32>(glows.len() * 6u64)
+                let col = Vec.with_capacity<f32>(glows.len() * 8u64)
+                let sizes = Vec.with_capacity<f32>(glows.len() * 2u64)
+                let alphas = Vec.with_capacity<f32>(glows.len() * 2u64)
+                for gl in glows {
+                    let gx = gl.pos[0].to_f32()
+                    let gy = (gl.pos[1] + GROUND_Y).to_f32()
+                    let gz = gl.pos[2].to_f32()
+                    pos.push(gx)
+                    pos.push(gy)
+                    pos.push(gz)
+                    pos.push(gx)
+                    pos.push(gy)
+                    pos.push(gz)
+                    col.push(streetscape.LAMP_CORE_COLOUR[0] * STREET_GLOW_GAIN)
+                    col.push(streetscape.LAMP_CORE_COLOUR[1] * STREET_GLOW_GAIN)
+                    col.push(streetscape.LAMP_CORE_COLOUR[2] * STREET_GLOW_GAIN)
+                    col.push(streetscape.LAMP_CORE_ALPHA)
+                    col.push(streetscape.LAMP_HALO_COLOUR[0] * STREET_GLOW_GAIN)
+                    col.push(streetscape.LAMP_HALO_COLOUR[1] * STREET_GLOW_GAIN)
+                    col.push(streetscape.LAMP_HALO_COLOUR[2] * STREET_GLOW_GAIN)
+                    col.push(streetscape.LAMP_HALO_ALPHA)
+                    sizes.push(streetscape.LAMP_CORE_SPRITE_PX)
+                    sizes.push(streetscape.LAMP_HALO_SPRITE_PX)
+                    alphas.push(streetscape.LAMP_CORE_ALPHA)
+                    alphas.push(streetscape.LAMP_HALO_ALPHA)
+                }
+                let made_pc: Option<gpu3d.PointCloud> = try { .Some(ctx.point_cloud(pos.view_of(), col.view_of(), sizes.view_of(), alphas.view_of())?) } catch { _ => .None }
+                match made_pc {
+                    .Some(pc) => {
+                        g.street_glow_cloud = .Some(pc)
+                        g.street_glow_n = alphas.len()
+                    }
+                    .None => ()
+                }
+            }
+            let spills = streetscape.spill_quads(batch)
+            for sq in spills {
+                g.street_spills.push(sq)
+            }
+        }
+    }
+    g.street_build_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    true
+}
+
+/// Draws the kerb + sidewalk ribbon meshes (kerb: `kerb_tex`, concrete paver
+/// ribbon; sidewalk: `pavement_tex` reused with the remapped 2.4 m paver UVs):
+/// shared three-light rig + floor, pre-light OSM fog, sun shadows and AO.
+priv fn draw_kerb_sidewalk(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    kerb_mesh: Option<gpu3d.Mesh>,
+    kerb_tex: Option<gpu3d.Texture>,
+    kerb_tris: u64,
+    sidewalk_mesh: Option<gpu3d.Mesh>,
+    sidewalk_tex: Option<gpu3d.Texture>,
+    sidewalk_tris: u64,
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    shadows_on: bool,
+    ao: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let tris = 0u64
+    match kerb_mesh {
+        .Some(m) => match kerb_tex {
+            .Some(tex) => {
+                let o = gpu3d.MeshOpts.default()
+                o.albedo = .Some(tex)
+                o.roughness = 0.88f32
+                o.specular = 0.05f32
+                o.env_reflect = 0.02f32
+                o.tint = [1.0f32, 1.0f32, 1.0f32]
+                o.sun_dir = sun_dir
+                o.sun_color = light.sun_color
+                o.ambient = add_rgb(light.ambient, light.floor)
+                o.hemi = .Some(hemi)
+                o.fog = .Some(fog)
+                o.receive_shadow = shadows_on
+                o.cull_back = false
+                o.ao = ao
+                rt.draw_mesh(m, cam, o)?
+                tris += kerb_tris
+            }
+            .None => ()
+        }
+        .None => ()
+    }
+    match sidewalk_mesh {
+        .Some(m) => match sidewalk_tex {
+            .Some(tex) => {
+                let o = gpu3d.MeshOpts.default()
+                o.albedo = .Some(tex)
+                o.roughness = 0.90f32
+                o.specular = 0.04f32
+                o.env_reflect = 0.02f32
+                o.tint = [1.0f32, 1.0f32, 1.0f32]
+                o.sun_dir = sun_dir
+                o.sun_color = light.sun_color
+                o.ambient = add_rgb(light.ambient, light.floor)
+                o.hemi = .Some(hemi)
+                o.fog = .Some(fog)
+                o.receive_shadow = shadows_on
+                o.cull_back = false
+                o.ao = ao
+                rt.draw_mesh(m, cam, o)?
+                tris += sidewalk_tris
+            }
+            .None => ()
+        }
+        .None => ()
+    }
+    tris
+}
+
+/// Draws every uploaded streetscape prop part instanced from the streetscape
+/// atlas (sRGB mip Aniso8), roughness 0.70 / specular 0.05 / env 0.04, shared
+/// three-light rig + floor, pre-light OSM fog, sun shadows and AO; lamp lens
+/// (emissive 1) and car tail lights (emissive 2) add warm HDR emissive at
+/// dusk/night only (`lit`).
+priv fn draw_street(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    draws: [StreetDrawGpu],
+    atlas: Option<gpu3d.Texture>,
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    ao: bool,
+    shadows_on: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let tris = 0u64
+    let tex = match atlas {
+        .Some(t) => t,
+        .None => return 0u64
+    }
+    let lit = light.lit.to_f32()
+    for sd in draws {
+        let o = gpu3d.MeshOpts.default()
+        o.albedo = .Some(tex)
+        o.tint = sd.tint
+        o.roughness = STREET_ROUGHNESS
+        o.specular = STREET_SPECULAR
+        o.env_reflect = STREET_ENV_REFLECT
+        o.sun_dir = sun_dir
+        o.sun_color = light.sun_color
+        o.ambient = add_rgb(light.ambient, light.floor)
+        o.hemi = .Some(hemi)
+        o.fog = .Some(fog)
+        o.receive_shadow = shadows_on
+        o.cull_back = true
+        o.ao = ao
+        // gpu3d adds `emissive` directly (pre-tonemap); scale the colour by
+        // the phase-6 clip-safe gains (lens 0.95 / tail 0.68 at lit) so lamp
+        // lens and tail lights stay ≤ 250.
+        if sd.emissive == 1u64 && lit > 0.01f32 {
+            o.emissive = scale_rgb(streetscape.LAMP_LENS_EMISSIVE, STREET_LENS_GAIN * lit)
+        } else if sd.emissive == 2u64 && lit > 0.01f32 {
+            o.emissive = scale_rgb(streetscape.CAR_TAIL_EMISSIVE, STREET_TAIL_GAIN * lit)
+        }
+        rt.draw_mesh_instanced(sd.mesh, cam, sd.batch, o)?
+        tris += sd.tris * sd.count
+    }
+    tris
+}
+
+/// Draws the dusk/night street glow: additive lamp sprites (core + halo per
+/// lamp, attenuated at `LAMP_SPRITE_REF_DIST`) and Screen-blended warm spill
+/// quads (`LAMP_SPILL_STRENGTH` × `STREET_SPILL_GAIN` × lit) draped on the
+/// terrain (`spill_y`). Returns triangles (2 quads per spill; points = 0).
+priv fn draw_street_glow(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    view: sky.scene.View,
+    glow: Option<gpu3d.PointCloud>,
+    spills: [streetscape.SpillQuad],
+    tex_opt: Option<gpu3d.Texture>,
+    hf_opt: Option<terrain.Heightfield>,
+    lit: f32
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let tris = 0u64
+    match glow {
+        .Some(pc) => {
+            let po = gpu3d.PointOpts.default()
+            po.additive = true
+            po.fade = lit
+            po.attenuate = true
+            po.ref_dist = streetscape.LAMP_SPRITE_REF_DIST
+            rt.draw_points(pc, cam, po)?
+        }
+        .None => ()
+    }
+    if spills.len() > 0u64 && tex_opt is .Some(_) {
+        let tex = match tex_opt {
+            .Some(t) => t,
+            .None => return tris
+        }
+        let w = view.width.to_f32()
+        let h = view.height.to_f32()
+        let aspect = w / h
+        let qo = gpu3d.QuadOpts.default()
+        qo.alpha = STREET_SPILL_GAIN * lit
+        qo.blend = .Screen
+        for sq in spills {
+            let cx = sq.centre[0]
+            let cz = sq.centre[2]
+            let hw = sq.width_m * 0.5
+            let hl = sq.length_m * 0.5
+            let x0 = (cx - hw).to_f32()
+            let x1 = (cx + hw).to_f32()
+            let z0 = (cz - hl).to_f32()
+            let z1 = (cz + hl).to_f32()
+            let y00 = spill_y(hf_opt, x0.to_f64(), z0.to_f64()) + streetscape.LAMP_SPILL_LIFT_M
+            let y10 = spill_y(hf_opt, x1.to_f64(), z0.to_f64()) + streetscape.LAMP_SPILL_LIFT_M
+            let y01 = spill_y(hf_opt, x0.to_f64(), z1.to_f64()) + streetscape.LAMP_SPILL_LIFT_M
+            let y11 = spill_y(hf_opt, x1.to_f64(), z1.to_f64()) + streetscape.LAMP_SPILL_LIFT_M
+            let mut_c: [f32; 8] = [0.0f32; 8]
+            let mut_ok = true
+            match cam.project(aspect, w, h, geom.Vec3.new(x0.to_f64(), y00, z0.to_f64())) {
+                .Some(p) => { mut_c[0] = p.0; mut_c[1] = p.1 }
+                .None => { mut_ok = false }
+            }
+            match cam.project(aspect, w, h, geom.Vec3.new(x1.to_f64(), y10, z0.to_f64())) {
+                .Some(p) => { mut_c[2] = p.0; mut_c[3] = p.1 }
+                .None => { mut_ok = false }
+            }
+            match cam.project(aspect, w, h, geom.Vec3.new(x0.to_f64(), y01, z1.to_f64())) {
+                .Some(p) => { mut_c[4] = p.0; mut_c[5] = p.1 }
+                .None => { mut_ok = false }
+            }
+            match cam.project(aspect, w, h, geom.Vec3.new(x1.to_f64(), y11, z1.to_f64())) {
+                .Some(p) => { mut_c[6] = p.0; mut_c[7] = p.1 }
+                .None => { mut_ok = false }
+            }
+            if mut_ok {
+                let minx = std.f32.min(std.f32.min(mut_c[0], mut_c[2]), std.f32.min(mut_c[4], mut_c[6]))
+                let maxx = std.f32.max(std.f32.max(mut_c[0], mut_c[2]), std.f32.max(mut_c[4], mut_c[6]))
+                let miny = std.f32.min(std.f32.min(mut_c[1], mut_c[3]), std.f32.min(mut_c[5], mut_c[7]))
+                let maxy = std.f32.max(std.f32.max(mut_c[1], mut_c[3]), std.f32.max(mut_c[5], mut_c[7]))
+                if maxx > 0.0 && minx < w && maxy > 0.0 && miny < h && maxx > minx && maxy > miny {
+                    rt.draw_textured_quad_corners(tex, mut_c, qo)?
+                    tris += 2u64
+                }
+            }
+        }
+    }
+    tris
 }

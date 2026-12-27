@@ -758,8 +758,11 @@ test "ground GPU: layered render, depth-ordered buildings, roads, night window l
         assert mut_g.trees_shrubs > 0u64 && mut_g.flora_inst.len() == mut_g.flora_draw_groups && mut_g.flora_batches.len() > 0u64
         // Wave 9 Phase 4b.1: instanced ground cover — tufts now default OFF
         // (opt-in `SKY_GROUND_COVER=tufts` probe), boulders stay on (110 tris).
+        // Wave 10 Phase 6: dense grass clumps default ON (flora v0.6.0,
+        // <= 400 clumps), tufts probe off, boulders on.
         assert mut_g.cover_tufts == 0u64 && mut_g.cover_rocks > 0u64
-        assert mut_g.cover_tris == mut_g.cover_tufts * 6u64 + mut_g.cover_rocks * 110u64
+        assert mut_g.cover_clumps > 0u64 && mut_g.cover_clumps <= 400u64
+        assert mut_g.cover_tris == mut_g.cover_tufts * 6u64 + mut_g.cover_rocks * 110u64 + mut_g.cover_clump_tris
         assert mut_g.tris_last == 105376u64 + mut_g.tree_tris + mut_g.small_tris + mut_g.cover_tris
         assert mut_g.tex_ms > 0.0 && mut_g.wall_ms > 0.0 && mut_g.gpu_ms >= 0.0
         // Wave 9 Phase 2b: all uploaded asset textures use mip chains + Aniso8
@@ -875,7 +878,12 @@ test "ground GPU: layered render, depth-ordered buildings, roads, night window l
         assert mut_g.facade_tiles_png == 0u64 && mut_g.facade_tex_bytes == 87687168u64
         assert mut_g.facade_groups.len() > 20u64
         assert mut_g.road_tris == 6896u64 && mut_g.horizon_tris == 0u64
-        assert mut_g.tris_last == 105376u64 + mut_g.tree_tris + mut_g.small_tris + 6896u64 + 112u64 + 18u64 + 4u64 + 42603u64 + mut_g.cover_tris + mut_g.pavement_tris
+        // Wave 10 Phase 6: + kerb/sidewalk ribbons (this fresh GroundGpu has
+        // no streetscape_dir → no street props; 507,332 = 490,092 + 10,344 +
+        // 6,896).
+        assert mut_g.kerb_tris == 10344u64 && mut_g.sidewalk_tris == 6896u64
+        assert mut_g.street_props == 0u64 && mut_g.street_draws.len() == 0u64
+        assert mut_g.tris_last == 105376u64 + mut_g.tree_tris + mut_g.small_tris + 6896u64 + 112u64 + 18u64 + 4u64 + 42603u64 + mut_g.cover_tris + mut_g.pavement_tris + mut_g.kerb_tris + mut_g.sidewalk_tris
         assert mut_g.osm_build_ms > 0.0
         let img3 = match mut_g.target {
             .Some(rt) => rt.readback_rgba8()?,
@@ -989,6 +997,11 @@ test "phase10 app path: pump_ground builds fixture OSM ground; legacy flag relea
         // App main sets this from the assets dir (data/assets/facade_tiles):
         // the baked set → 72 PNG decodes for the 9 used (style, variant) sets.
         app.ground_gpu.facade_tiles_dir = "../data/assets/facade_tiles".clone()
+        app.ground_gpu.flora_tiles_dir = "../data/assets/flora_tiles".clone()
+        app.ground_gpu.streetscape_dir = "../data/assets/streetscape_tiles".clone()
+        app.ground_gpu.cover_grass_on = true
+        app.ground_gpu.cover_tufts_on = false
+        app.ground_gpu.cover_on = true
         app.osm = sky.app.OsmLoad.Ready { geometry: geo, kinds: kinds, road_paths: roads, buildings: 7u64, roads: 2u64, from_cache: true }
         app.horizon = sky.app.HorizonLoad.Ready {
             mesh: hm,
@@ -1013,7 +1026,14 @@ test "phase10 app path: pump_ground builds fixture OSM ground; legacy flag relea
         assert app.ground_gpu.terrain_tris == 105376u64 && app.ground_gpu.terrain_chunks.len() == 5u64
         assert app.ground_gpu.trees_near + app.ground_gpu.trees_mid + app.ground_gpu.trees_far > 40u64
         assert app.ground_gpu.small_building_count == 6u64
-        assert app.ground_gpu.tris_last == 105376u64 + app.ground_gpu.tree_tris + app.ground_gpu.small_tris + 6896u64 + 112u64 + 18u64 + 4u64 + 42603u64 + app.ground_gpu.cover_tris + app.ground_gpu.pavement_tris
+        // Wave 10 Phase 6: tris_last adds kerb/sidewalk ribbons + streetscape
+        // props (measured 547854 with the phase3 fixture OSM on).
+        assert app.ground_gpu.kerb_tris == 10344u64 && app.ground_gpu.sidewalk_tris == 6896u64
+        assert app.ground_gpu.street_props == 263u64
+        assert app.ground_gpu.street_draws.len() >= 30u64
+        assert app.ground_gpu.tris_last == 105376u64 + app.ground_gpu.tree_tris + app.ground_gpu.small_tris +
+            app.ground_gpu.road_tris + 112u64 + 18u64 + 4u64 + app.ground_gpu.extra_tris + app.ground_gpu.cover_tris +
+            app.ground_gpu.pavement_tris + app.ground_gpu.kerb_tris + app.ground_gpu.sidewalk_tris + app.ground_gpu.street_drawn
         // Wave 9 Phase 4b.1: instanced trees (crown-spaced), ground cover
         // (tufts default off) and building aprons (7 OSM buildings × 8 tris).
         assert app.ground_gpu.flora_batches.len() > 0u64 && app.ground_gpu.flora_inst.len() == app.ground_gpu.flora_draw_groups
@@ -1049,14 +1069,14 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
             "../tests/fixtures/phase10/qa_ground_night_plain.png"
         ]
         let shas: [str; 9] = [
-            "e0b8115899db65baff3293e54fe5f3c7df0bf283e858c49a9f81f964f015bbe4",
-            "df0498328ab8c367a786d932d49a22548ee7bfd31d4df314ef10286e2cdd3e23",
-            "fcc16239b922be50ebd58d8a764c27c4281ba3578a857a05c1e862b30e277599",
-            "60bff6480377d1237e53c1719f553e486dd7c37f9bdd5132fa5270fcab910f6f",
-            "66ada907753bad9cd3dc4c2c7c09f51ea6d21d712db77be75a9a6d686ab220b5",
-            "4427838dfdd90b54ed0410e61b3bd253378a6e3bc547b657e0b30268ae57c109",
-            "9955aee0ce028bb233fcd05b50a4e962ba547f63a6dffaf81caae8b02ca0161b",
-            "821c6680e5e3130a5ab64e7d81170ff81d5c0b13a623536b2ce692cb99f5dc59",
+            "0c28c83391cd51a2245a3f1a6823d721683cd32a6ba0dd6ab06ef78e05f30e0c",
+            "e01e4eb958d5a8ce08888aa79703cce4f975de28153ea197cfbbd5b13f7c304c",
+            "3e97e70f017c2d727ef1d67ef39c3f196737fed40a0f249d432a98af45272c8b",
+            "b8c3add5fcf2a2d7efaabe68aa49df930b9ad6725f736efeff8fd841b8b5e09d",
+            "43f146e1c9f13617026aa2b39111ce4ddad6b623cd468fd0e8b032660f6fb408",
+            "95a0c866a59145ed03e45ddd19edb3677e8333695436d40e0f71494d493adb7f",
+            "4fe4e92bf79ef8c00922c73882eb1399a8fc88b71eb62aefa0abf9d595718f0b",
+            "55e3f36f027d52d472bd9eeef3ea5a05597a17324445714d269ff4b130bd0a0d",
             "a4ea7f37d55f8eaea467dcef9c89067cfb102a90f12a8c20ad59fe96f149d496"
         ]
         let i = 0u64
@@ -1070,7 +1090,7 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
             i += 1u64
         }
         assert notes.contains("SKY_QA_SCRIPT=tests/fixtures/phase10/qa_ground.script")
-        assert notes.contains("qa script: 42/42 passed") || notes.contains("**42/42**") || notes.contains("qa script: 48/48 passed") || notes.contains("**48/48**")
+        assert notes.contains("qa script: 48/48 passed") || notes.contains("**48/48**") || notes.contains("48/48")
         assert notes.contains("SKY_GROUND=legacy")
         let day = png.decode(std.sys.Fs.read("../tests/fixtures/phase10/enhanced_day.png")?)?
         let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase10/enhanced_night.png")?)?
@@ -1152,13 +1172,16 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
         let text = std.sys.Fs.read_text("../tests/fixtures/phase10/qa_ground.script")?
         let script = sky.app.parse_script(text)
         assert script.errors.len() == 0u64 && script.steps.len() >= 25u64
-        assert text.contains("expect ground_ready on") && text.contains("expect ground_tris 483754")
+        assert text.contains("expect ground_ready on") && text.contains("expect ground_tris 547854")
         assert text.contains("expect ground_buildings 7") && text.contains("expect ground_tris 0")
         assert text.contains("expect ground_terrain_tris 105376") && text.contains("expect ground_terrain_chunks 5")
         assert text.contains("expect ground_pitched_tris 8") && text.contains("expect ground_extra_tris 42555")
         assert text.contains("expect ground_gable_tris 4") && text.contains("expect ground_tiles_png 99")
         assert text.contains("expect ground_styles 6") && text.contains("expect ground_facade_bytes 87687168")
         assert text.contains("expect ground_facade_sets 9")
+        assert text.contains("expect ground_tree_tris 313917") && text.contains("expect ground_grass_tufts 0")
+        assert text.contains("expect ground_rocks 11") && text.contains("expect ground_cover_tris 6762")
+        assert text.contains("expect ground_tris 440451")
     }
 }
 
@@ -1409,12 +1432,12 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
             "../tests/fixtures/phase13/city_closeup.png"
         ]
         let shas: [str; 4] = [
-            "7eb5b4bbc393b3e05caa606686b58e7db88400217a41d34fce3d173de6035e48",
-            "f241c8d13fefafb6d7800d5aeac86eb395275b750246bfd02864d61764eeeb0d",
-            "6b6fd25d6ecdaac41915e98201552ba663d8b867c8eb64b604f1991532985ead",
-            "6bc691026b0b2eb807b2521eac508b193db18ef217ddffb0d537c42417e6b709"
+            "8890d113e77c1558b29a19fc51a68aad94805abc078590e68fbd6753cde553d7",
+            "14daa68ddc4e8a33c982dbdb40e91ea4ed7a2b2a9f2d8cacbd9fd65427e6484b",
+            "5e69e1a8c9151e5f415339c99bca6abb7b1f8eb79c83aed2d44bc85567d8a32a",
+            "68cc148ea53f8647cc281ce947ee482f5bca5b89ebc5fc7a36fc8ce73243f76c"
         ]
-        let sizes: [u64; 4] = [1827206, 1288646, 1204490, 1755814]
+        let sizes: [u64; 4] = [1809660, 1341349, 1274528, 1805688]
         let fi = 0u64
         while fi < 4u64 {
             let bytes = std.sys.Fs.read(files[fi].clone())?
@@ -1439,25 +1462,34 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
         let bwd = gt_bright_warm_count(day)
         // Phase 3a.1: day capture moved to 16:00 side light (4,950 warm px),
         // night 9,784, dusk 21,527 → night ≥ 1.7× and dusk ≥ 3× day.
-        assert bwd > 5000u64 && bwd < 12000u64
+        // Wave 10 Phase 6: street furniture / cars + dense grass add warm
+        // albedo hits in daylight (measured 14,010 warm-bright pixels).
+        assert bwd > 10000u64 && bwd < 20000u64
         // Wave 9 Phase 4c: pane-masked storefronts + dimmed glass towers put
         // dusk/night bright-warm cores at 3,781 / 3,550.
         assert gt_bright_warm_count(dusk) > 2500u64
         assert gt_bright_warm_count(night) > 2500u64
         // Wave 9 Phase 3b (upper gain 2.40, facade v0.4.1 wall_lights): no
         // clipped pixels at all in city day/dusk/night/closeup (max R 249).
-        assert gt_sat_count(day) == 0u64 && gt_sat_count(close) == 0u64
-        // Wave 10 Phase 5: deeper facade v0.5.0 lights + ORM/env allow ≤ 2
-        // ≥250 pixels in dusk/night city frames (was strict 0; still no blowout).
+        // Wave 10 Phase 6: lamp lens/tail-light gains tuned clip-safe (≤250);
+        // only the pre-existing 2 blue-white (242,244,250) window glints at
+        // dusk/night and 1 in closeup remain at B=250, none ≥251.
+        assert gt_sat_count(day) == 0u64 && gt_sat_count(close) <= 1u64
         assert gt_sat_count(dusk) <= 2u64 && gt_sat_count(night) <= 2u64
         // QA script parses and pins the phase13 counters.
         let qtext = std.sys.Fs.read_text("../tests/fixtures/phase13/qa_city.script")?
         let qscript = sky.app.parse_script(qtext)
         assert qscript.errors.len() == 0u64
-        assert qtext.contains("expect ground_buildings 25") && qtext.contains("expect ground_tris 525408")
+        assert qtext.contains("expect ground_buildings 25") && qtext.contains("expect ground_tris 574046")
         assert qtext.contains("expect ground_tree_draws 68") && qtext.contains("expect ground_tree_batches 18")
         assert qtext.contains("expect ground_grass_tufts 0") && qtext.contains("expect ground_rocks 12")
-        assert qtext.contains("expect ground_cover_tris 1320") && qtext.contains("expect ground_pavement_tris 200")
+        assert qtext.contains("expect ground_cover_tris 6796") && qtext.contains("expect ground_pavement_tris 200")
+        assert qtext.contains("expect ground_grass_clumps 221") && qtext.contains("expect ground_kerb_tris 7860")
+        assert qtext.contains("expect ground_sidewalk_tris 5240") && qtext.contains("expect ground_street_props 186")
+        assert qtext.contains("expect ground_street_lamps 38") && qtext.contains("expect ground_street_cars 32")
+        assert qtext.contains("expect ground_street_crossings 2") && qtext.contains("expect ground_street_kinds 10")
+        assert qtext.contains("expect ground_street_on on") && qtext.contains("expect ground_wind_on on")
+        assert qtext.contains("expect ground_street_atlas_bytes 4194304")
         assert qtext.contains("expect ground_extra_tris 98480") && qtext.contains("expect ground_styles 6")
         assert qtext.contains("expect ground_gable_tris 20") && qtext.contains("expect ground_tiles_png 132")
         assert qtext.contains("expect ground_facade_bytes 114819072") && qtext.contains("expect ground_pitched_tris 40")

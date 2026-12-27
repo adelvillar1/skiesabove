@@ -1,0 +1,361 @@
+// Wave 10 Phase 6 tests: flora v0.6.0 (wind, backlight floor, branch scaffolds,
+// grass clumps) + streetscape v0.1.0 (kerb/sidewalk ribbons, street furniture,
+// parked cars, crossings, glow/spill) + Golden CO real-DEM site fixture +
+// cloud gate + glass env boost. All deterministic: fixed wind time t = 0.
+
+priv fn p106_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn p106_hex(b: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+test "p10p6 flora v0.6.0: wind specs, backlight floor, grass clump scatter + records, road/kerb textures" {
+    // Wind specs (Decision 7) + back-light floor (Decision 8).
+    assert flora.flora_wind(flora.SPECIES_BROADLEAF).amp > 0.0f32
+    assert flora.flora_wind(flora.SPECIES_CONIFER).amp < flora.flora_wind(flora.SPECIES_BROADLEAF).amp
+    assert flora.flora_wind(flora.SPECIES_BROADLEAF).height > 5.0f32
+    assert flora.flora_material(flora.SPECIES_BROADLEAF).backlight_floor == 0.35f32
+    assert flora.flora_material(flora.SPECIES_MAPLE).backlight_floor == 0.35f32
+    assert flora.flora_material(flora.SPECIES_CONIFER).backlight_floor == 0.30f32
+    assert flora.flora_material(flora.SPECIES_PINE).backlight_floor == 0.30f32
+    assert flora.flora_material(flora.SPECIES_BARE).backlight_floor == 0.0f32
+    assert flora.ATLAS_GRASS_BLADES == 11u64 && flora.GRASS_CLUMPS_MAX == 400u64
+    assert flora.grass_clump_wind().height == 0.50f32
+    // Tree topology moved to v6 (build_tree dispatches to v6; near branch
+    // scaffolds / raised crown base).
+    let tp = flora.build_tree(flora.SPECIES_BROADLEAF, 137u64, flora.LOD_NEAR)
+    assert flora.tree_parts_bark_tris(tp) > 1000u64 && flora.tree_parts_card_tris(tp) > 4000u64
+    let bv = flora.branch_visibility(flora.SPECIES_BROADLEAF, 101u64)
+    assert bv.near_low_fill < bv.mid_low_fill - 0.05
+    // Grass clump builder: <= 400 clumps, 20-float records, olive tint
+    // 0.40-0.55, terrain-seated y, obstacles avoided.
+    let hf = sky.gpu.app_terrain_heightfield()
+    let ev = Vec.new<geom.Vec3>()
+    let et = Vec.new<osmgeo.Tri>()
+    let sites = Vec.new<sky.gpu.TreeSite>()
+    let cl = sky.gpu.build_grass_clumps(ev.view_of(), et.view_of(), sites.view_of(), .Some(sky.gpu.clone_heightfield(hf)))
+    assert cl.count > 0u64 && cl.count <= 400u64
+    assert cl.records.len() == cl.count * 20u64 && cl.kinds.len() == cl.count
+    assert cl.tris >= cl.count * 24u64 && cl.tris <= cl.count * 30u64
+    let k = 0u64
+    while k < cl.count {
+        let base = k * 20u64
+        let x = cl.records[base + 12u64].to_f64()
+        let y = cl.records[base + 13u64].to_f64()
+        let z = cl.records[base + 14u64].to_f64()
+        let r = cl.records[base + 16u64]
+        let g = cl.records[base + 17u64]
+        let b = cl.records[base + 18u64]
+        assert r >= 0.40f32 && r <= 0.55f32 && g >= 0.40f32 && g <= 0.55f32 && b >= 0.40f32 && b <= 0.55f32
+        let expect_y = sky.gpu.GROUND_Y + terrain.height_at(hf, x, z) - sky.gpu.COVER_CLUMP_SEAT_M
+        assert p106_close(y, expect_y, 1e-4)
+        assert cl.kinds[k] <= 2u64
+        k += 1u64
+    }
+    // Deterministic.
+    let cl2 = sky.gpu.build_grass_clumps(ev.view_of(), et.view_of(), sites.view_of(), .Some(sky.gpu.clone_heightfield(hf)))
+    assert cl2.count == cl.count && cl2.records == cl.records
+    // Road texture no longer paints a bright kerb/sidewalk band.
+    let tex = sky.gpu.build_road_texture()
+    let shoulder = tex.rgba[(300u64 * 512u64 + 60u64) * 4u64]
+    let gutter = tex.rgba[(300u64 * 512u64 + 120u64) * 4u64]
+    let edge = tex.rgba[(300u64 * 512u64 + 146u64) * 4u64]
+    assert shoulder <= 70u8 && gutter < shoulder && edge > 180u8
+    let ktex = sky.gpu.build_kerb_texture()
+    assert ktex.w == 64u64 && ktex.h == 64u64
+    let kv = ktex.rgba[(300u64 * 64u64 * 4u64) % ktex.rgba.len()]
+    assert kv > 60u8
+}
+
+test "p10p6 kerb/sidewalk ribbons flush on the terrain + Golden DEM site heightfield" {
+    provide { std.sys.Host } {
+    // Kerb + sidewalk ribbon flush heights on the Chicago terrain.
+    let hf = sky.gpu.app_terrain_heightfield()
+    let pts: [f64; 8] = [-60.0, 30.0, -20.0, 30.0, 20.0, 30.0, 60.0, 30.0]
+    let path = sky.gpu.OsmRoadPath { class: "residential".clone(), points_xz: sky.gpu.clone_f64_slice(pts) }
+    let paths: [sky.gpu.OsmRoadPath; 1] = [path]
+    let kerbs = sky.gpu.build_kerb_mesh(hf, paths)
+    let walks = sky.gpu.build_sidewalk_mesh(hf, paths)
+    assert kerbs.tris() > 0u64 && walks.tris() > 0u64
+    // Both sides: 120 m road at 2 m steps = 60 segments × 6 tris × 2 sides kerbs;
+    // sidewalk 4 tris × 60 × 2 sides.
+    assert kerbs.tris() >= 720u64 && kerbs.tris() % 12u64 == 0u64 && walks.tris() >= 480u64 && walks.tris() % 8u64 == 0u64
+    let policy = osmgeo.RoadPolicy.default()
+    let half = sky.gpu.app_road_width(policy, "residential") * 0.5
+    assert p106_close(half, 3.5, 1e-9)
+    // Kerb mesh vertices sit at terrain + road lift .. + kerb height (0.12).
+    let expected_lift = sky.gpu.TERRAIN_ROAD_LIFT_M
+    let mut_max = -1000.0
+    let vi = 0u64
+    while vi < kerbs.positions.len() / 3u64 {
+        let x = kerbs.positions[vi * 3u64].to_f64()
+        let y = kerbs.positions[vi * 3u64 + 1u64].to_f64()
+        let z = kerbs.positions[vi * 3u64 + 2u64].to_f64()
+        let d = y - (sky.gpu.GROUND_Y + terrain.height_at(hf, x, z) + expected_lift)
+        if d > mut_max { mut_max = d }
+        vi += 1u64
+    }
+    assert p106_close(mut_max, sky.gpu.KERB_HEIGHT_M, 0.02)
+    // Sidewalk top reaches walk lift + crown, outer edge flush with kerb top.
+    let mut_smax = -1000.0
+    let wi = 0u64
+    while wi < walks.positions.len() / 3u64 {
+        let x = walks.positions[wi * 3u64].to_f64()
+        let y = walks.positions[wi * 3u64 + 1u64].to_f64()
+        let z = walks.positions[wi * 3u64 + 2u64].to_f64()
+        let d = y - (sky.gpu.GROUND_Y + terrain.height_at(hf, x, z) + expected_lift)
+        if d > mut_smax { mut_smax = d }
+        wi += 1u64
+    }
+    assert p106_close(mut_smax, sky.gpu.SIDEWALK_LIFT_M + sky.gpu.SIDEWALK_CROWN_M, 0.02)
+    // Street roads: both sides, 1.8 m sidewalks, zebra crossing on long road.
+    let roads = sky.gpu.build_street_roads(hf, paths)
+    assert roads.len() == 1u64
+    assert roads[0u64].crossings_s.len() == 1u64 && roads[0u64].both_sides
+    let batch = sky.gpu.build_street_batch(hf, paths)
+    assert streetscape.batch_count(batch) > 5u64
+    assert streetscape.count_by_kind(batch, streetscape.PROP_ZEBRA_CROSSING) == 1u64
+    // Golden CO real DEM fixture: app heightfield matches the fixture grid
+    // (< 0.01 m error), relief > 300 m (546 m full DEM), fixture JSON present.
+    let gcenter = geodesy.LatLon.new(39.7555, -105.2211)
+    let .Some(gd) = sky.data.load_dem_grid_from_dir(gcenter, "../tests/fixtures/dem/golden".clone(), 14u32, 2500.0, 1024u64) else { assert false; return }
+    assert gd.tiles_used == 16u64 && gd.base_elev_m > 1600.0
+    let ghf = sky.gpu.app_terrain_heightfield_from_dem(gd.grid)
+    assert ghf.max_h - ghf.min_h > 500.0
+    let g0 = terrain.height_at(ghf, 0.0, 0.0)
+    let pts2: [[f64; 2]; 8] = [[60.0, -80.0], [-140.0, 220.0], [400.0, 300.0], [-600.0, -500.0], [900.0, 700.0], [-1200.0, 1100.0], [1500.0, -900.0], [-1700.0, 1700.0]]
+    let abs_hf = terrain.heightfield_from_dem_grid(gd.grid)
+    let ag0 = terrain.height_at(abs_hf, 0.0, 0.0)
+    let max_err = 0.0
+    for p in pts2 {
+        let e = std.f64.abs(terrain.height_at(ghf, p[0u64], p[1u64]) - g0 - (terrain.height_at(abs_hf, p[0u64], p[1u64]) - ag0))
+        if e > max_err { max_err = e }
+    }
+    assert max_err < 0.01
+    // Golden fixture JSON + generator present with the synthetic-on-real-DEM note.
+    let go = std.sys.Fs.read_text("../tests/fixtures/phase16/golden_osm.json")?
+    assert go.contains("\"generator\": \"skiesabove-blood gen_golden.py") && go.contains("Golden Main Street")
+    let gen = std.sys.Fs.read_text("../tests/fixtures/phase16/gen_golden.py")?
+    assert gen.contains("39.7555") && gen.contains("golden_osm.json")
+    }
+}
+
+test "p10p6 GPU: wind fixed-t determinism, backlight/wind opts, grass clumps, cloud day gate, glass env probe" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let sh = ui.Window.open(320.0, 220.0, "p106 gpu", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        let mut_sh = sh
+        let mut_app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets.clone(), 320.0, 220.0)
+        mut_app.gpu_dir = "../data/gpu".clone()
+        mut_app.ground_gpu.facade_tiles_dir = "../data/assets/facade_tiles".clone()
+        mut_app.ground_gpu.terrain_tiles_dir = "../data/assets/terrain_tiles".clone()
+        mut_app.ground_gpu.flora_tiles_dir = "../data/assets/flora_tiles".clone()
+        mut_app.ground_gpu.streetscape_dir = "../data/assets/streetscape_tiles".clone()
+        mut_app.ground_gpu.terrain_hf = .Some(sky.gpu.app_terrain_heightfield())
+        mut_app.wind_fixed = .Some(0.0)
+        mut_app.wind_on = true
+        mut_app.sky_gpu.clouds_on = true
+        assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+        // Wind determinism: t=0 hash, same-t no-op, t=1.5 differs, back to 0 matches.
+        let h0 = match mut_app.sky_gpu.out {
+            .Some(rt) => p106_hex((rt.readback_rgba8()?).rgba.view_of()),
+            .None => { assert false; "".clone() }
+        }
+        assert !sky.app.pump_ground(mut mut_app, mut mut_sh)
+        // Wind t=1.5 (still fixed) must re-render and change pixels.
+        mut_app.wind_fixed = .Some(1.5)
+        assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+        let h15 = match mut_app.sky_gpu.out {
+            .Some(rt) => p106_hex((rt.readback_rgba8()?).rgba.view_of()),
+            .None => { assert false; "".clone() }
+        }
+        assert h15 != h0
+        mut_app.wind_fixed = .Some(0.0)
+        assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+        let h0b = match mut_app.sky_gpu.out {
+            .Some(rt) => p106_hex((rt.readback_rgba8()?).rgba.view_of()),
+            .None => { assert false; "".clone() }
+        }
+        assert h0b == h0
+        // SKY_WIND=off: no wind option → differs from t=0 (wind displacement at
+        // t=0 is non-zero because of the per-instance hash phase).
+        mut_app.wind_on = false
+        assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+        let hoff = match mut_app.sky_gpu.out {
+            .Some(rt) => p106_hex((rt.readback_rgba8()?).rgba.view_of()),
+            .None => { assert false; "".clone() }
+        }
+        assert hoff != h0
+        assert !mut_app.ground_gpu.wind_on
+        assert mut_app.ground_gpu.cover_clumps > 0u64 && mut_app.ground_gpu.cover_clumps <= 400u64
+        assert mut_app.ground_gpu.clump_batches.len() >= 1u64 && mut_app.ground_gpu.clump_meshes.len() == mut_app.ground_gpu.clump_batches.len()
+        assert mut_app.ground_gpu.cover_tris == mut_app.ground_gpu.cover_rocks * 110u64 + mut_app.ground_gpu.cover_clump_tris
+        assert mut_app.ground_gpu.flora_atlases[flora.ATLAS_GRASS_BLADES] is .Some(_)
+        // Glass env boost: glass upper walls 4.0×, masonry stays 2.8×.
+        assert sky.gpu.FACADE_ENV_BOOST == 2.8f32 && sky.gpu.FACADE_ENV_BOOST_GLASS == 4.0f32
+        let smg = facade.style_material(facade.STYLE_GLASS)
+        let gm = sky.gpu.facade_group_material(facade.STYLE_GLASS, sky.gpu.OSM_GROUP_UPPER)
+        assert p106_close(gm.env_reflect.to_f64(), smg.glass_env * 4.0, 1e-5)
+        let smb = facade.style_material(facade.STYLE_BRICK)
+        let bm = sky.gpu.facade_group_material(facade.STYLE_BRICK, sky.gpu.OSM_GROUP_UPPER)
+        assert p106_close(bm.env_reflect.to_f64(), smb.masonry_env * 2.8, 1e-5)
+        // Cloud day gate: clouds on vs off differ at day; dusk/night identical.
+        mut_app.sky_gpu.cloud_coverage = 0.38
+        mut_app.state = sky.model.reduce(mut_app.state, sky.model.Action.ToggleLayer(.Clouds))
+        assert !mut_app.state.layers.clouds
+        assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+        let hclear = match mut_app.sky_gpu.out {
+            .Some(rt) => p106_hex((rt.readback_rgba8()?).rgba.view_of()),
+            .None => { assert false; "".clone() }
+        }
+        assert hclear != h0
+        let jds: [f64; 2] = [2461213.576388889, 2461395.75]
+        for jd in jds {
+            mut_app.state = sky.model.State.default(jd)
+            assert mut_app.state.layers.clouds
+            mut_app.wind_fixed = .Some(0.0)
+            mut_app.wind_on = true
+            mut_app.sky_gpu.failed = false
+            assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+            let a = match mut_app.sky_gpu.out {
+                .Some(rt) => p106_hex((rt.readback_rgba8()?).rgba.view_of()),
+                .None => { assert false; "".clone() }
+            }
+            mut_app.state = sky.model.reduce(mut_app.state, sky.model.Action.ToggleLayer(.Clouds))
+            assert !mut_app.state.layers.clouds
+            assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+            let b = match mut_app.sky_gpu.out {
+                .Some(rt) => p106_hex((rt.readback_rgba8()?).rgba.view_of()),
+                .None => { assert false; "".clone() }
+            }
+            assert a == b
+        }
+        let _ = sky.gpu.sky_hdr_release(mut mut_app.sky_gpu, mut mut_app.ground_gpu, mut mut_sh)
+    }
+}
+
+test "p10p6 GPU: streetscape scatter + kerb/sidewalk draws on phase13 city; SKY_STREETSCAPE=off switch" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
+        let td = std.r#test.TempDir.with_prefix("p106st")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let store = td.join("cache")?
+        let center = geodesy.LatLon.new(41.8781, -87.6298)
+        let raw = std.sys.Fs.read("../tests/fixtures/phase13/osm_city.json") ?? []
+        let outcome = sky.data.load_osm(center.clone(), store.clone(), sky.data.OsmOptions.default(), true, { req =>
+            net.Response { status: 200u32, body: raw.clone(), class: .Ok }
+        })
+        let assets = sky.data.load_assets("../data/assets")?
+        let sh = ui.Window.open(320.0, 220.0, "p106 street", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        let mut_sh = sh
+        let mut_app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets.clone(), 320.0, 220.0)
+        mut_app.gpu_dir = "../data/gpu".clone()
+        mut_app.ground_gpu.facade_tiles_dir = "../data/assets/facade_tiles".clone()
+        mut_app.ground_gpu.terrain_tiles_dir = "../data/assets/terrain_tiles".clone()
+        mut_app.ground_gpu.flora_tiles_dir = "../data/assets/flora_tiles".clone()
+        mut_app.ground_gpu.streetscape_dir = "../data/assets/streetscape_tiles".clone()
+        mut_app.ground_gpu.street_on = true
+        let .Some(dg) = sky.data.load_dem_grid_from_dir(center, "../tests/fixtures/dem/chicago".clone(), 14u32, 2500.0, 1024u64) else { assert false; return }
+        mut_app.ground_gpu.terrain_hf = .Some(sky.gpu.app_terrain_heightfield_from_dem(dg.grid))
+        match outcome {
+            .Ready { geometry, kinds, road_paths, buildings, roads, from_cache } => {
+                let hints = Vec.with_capacity<sky.gpu.OsmBuildingHint>(kinds.len())
+                for k in move kinds {
+                    hints.push(sky.gpu.OsmBuildingHint { id: k.id, kind: k.kind })
+                }
+                let rpaths = Vec.with_capacity<sky.gpu.OsmRoadPath>(road_paths.len())
+                for rp in move road_paths {
+                    rpaths.push(sky.gpu.OsmRoadPath { class: rp.class, points_xz: rp.points_xz })
+                }
+                mut_app.osm = sky.app.OsmLoad.Ready { geometry: geometry, kinds: hints, road_paths: rpaths, buildings: buildings, roads: roads, from_cache: from_cache }
+            }
+            .Unavailable { .. } => assert false
+        }
+        mut_app.state.layers = mut_app.state.layers.with(.Osm, true)
+        mut_app.osm_rev = 1u64
+        assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+        assert mut_app.ground_gpu.building_count == 25u64
+        assert mut_app.ground_gpu.kerb_tris > 0u64 && mut_app.ground_gpu.sidewalk_tris > 0u64
+        assert mut_app.ground_gpu.street_on && mut_app.ground_gpu.street_atlas is .Some(_)
+        assert mut_app.ground_gpu.street_png == 1u64 && mut_app.ground_gpu.street_atlas_bytes == 4194304u64
+        assert mut_app.ground_gpu.street_props > 20u64 && mut_app.ground_gpu.street_tris > 10000u64
+        assert mut_app.ground_gpu.street_draws.len() > 6u64
+        assert mut_app.ground_gpu.street_lamps > 0u64 && mut_app.ground_gpu.street_cars > 0u64
+        assert mut_app.ground_gpu.street_crossings > 0u64 && mut_app.ground_gpu.street_kinds > 2u64
+        assert mut_app.ground_gpu.street_glow_n == mut_app.ground_gpu.street_lamps * 2u64
+        assert mut_app.ground_gpu.street_spills.len() == mut_app.ground_gpu.street_lamps
+        assert mut_app.ground_gpu.cover_clumps > 0u64
+        let tris_on = mut_app.ground_gpu.tris_last
+        let kerbs = mut_app.ground_gpu.kerb_tris
+        let walks = mut_app.ground_gpu.sidewalk_tris
+        // Off switch: fresh app with street_on=false → no props/crossings/glow,
+        // kerb + sidewalk ribbons stay.
+        let mut_app2 = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 320.0, 220.0)
+        mut_app2.gpu_dir = "../data/gpu".clone()
+        mut_app2.ground_gpu.facade_tiles_dir = "../data/assets/facade_tiles".clone()
+        mut_app2.ground_gpu.terrain_tiles_dir = "../data/assets/terrain_tiles".clone()
+        mut_app2.ground_gpu.flora_tiles_dir = "../data/assets/flora_tiles".clone()
+        mut_app2.ground_gpu.streetscape_dir = "../data/assets/streetscape_tiles".clone()
+        mut_app2.ground_gpu.street_on = false
+        mut_app2.ground_gpu.terrain_hf = .Some(sky.gpu.app_terrain_heightfield_from_dem(dg.grid))
+        let raw2 = std.sys.Fs.read("../tests/fixtures/phase13/osm_city.json") ?? []
+        let outcome2 = sky.data.load_osm(center, store.clone(), sky.data.OsmOptions.default(), true, { req =>
+            net.Response { status: 200u32, body: raw2.clone(), class: .Ok }
+        })
+        match outcome2 {
+            .Ready { geometry, kinds, road_paths, buildings, roads, from_cache } => {
+                let hints = Vec.with_capacity<sky.gpu.OsmBuildingHint>(kinds.len())
+                for k in move kinds {
+                    hints.push(sky.gpu.OsmBuildingHint { id: k.id, kind: k.kind })
+                }
+                let rpaths = Vec.with_capacity<sky.gpu.OsmRoadPath>(road_paths.len())
+                for rp in move road_paths {
+                    rpaths.push(sky.gpu.OsmRoadPath { class: rp.class, points_xz: rp.points_xz })
+                }
+                mut_app2.osm = sky.app.OsmLoad.Ready { geometry: geometry, kinds: hints, road_paths: rpaths, buildings: buildings, roads: roads, from_cache: from_cache }
+            }
+            .Unavailable { .. } => assert false
+        }
+        mut_app2.state.layers = mut_app2.state.layers.with(.Osm, true)
+        mut_app2.osm_rev = 1u64
+        assert sky.app.pump_ground(mut mut_app2, mut mut_sh)
+        assert !mut_app2.ground_gpu.street_on
+        assert mut_app2.ground_gpu.street_props == 0u64 && mut_app2.ground_gpu.street_draws.len() == 0u64
+        assert mut_app2.ground_gpu.street_glow_cloud is .None && mut_app2.ground_gpu.street_spills.len() == 0u64
+        assert mut_app2.ground_gpu.kerb_tris == kerbs && mut_app2.ground_gpu.sidewalk_tris == walks
+        assert mut_app2.ground_gpu.tris_last < tris_on
+        let _ = sky.gpu.sky_hdr_release(mut mut_app.sky_gpu, mut mut_app.ground_gpu, mut mut_sh)
+        let _ = sky.gpu.sky_hdr_release(mut mut_app2.sky_gpu, mut mut_app2.ground_gpu, mut mut_sh)
+    }
+}
+
+test "p10p6 phase16 fixtures: captures decode 1280x880, NOTES hashes/commands, qa_streetscape parses" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase16/NOTES.md")?
+        let files: [str; 6] = [
+            "../tests/fixtures/phase16/streetscape_day.png",
+            "../tests/fixtures/phase16/streetscape_dusk.png",
+            "../tests/fixtures/phase16/city_walk.png",
+            "../tests/fixtures/phase16/trees_closeup.png",
+            "../tests/fixtures/phase16/sky_clouds.png",
+            "../tests/fixtures/phase16/terrain_dem_hills.png"
+        ]
+        for p in files {
+            let bytes = std.sys.Fs.read(p.clone())?
+            let sha = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+            assert notes.contains(sha)
+            let img = png.decode(bytes)?
+            assert img.w == 1280u64 && img.h == 880u64
+        }
+        let qtext = std.sys.Fs.read_text("../tests/fixtures/phase16/qa_streetscape.script")?
+        let qscript = sky.app.parse_script(qtext)
+        assert qscript.errors.len() == 0u64 && qscript.steps.len() >= 45u64
+        assert qtext.contains("expect ground_street_props 186") && qtext.contains("expect ground_grass_clumps 221")
+        assert qtext.contains("expect ground_kerb_tris 7860") && qtext.contains("expect ground_sidewalk_tris 5240")
+        assert qtext.contains("expect ground_street_lamps 38") && qtext.contains("expect ground_street_cars 32")
+        assert notes.contains("SKY_CAPTURE_YAW=-140") && notes.contains("gen_golden.py")
+        assert notes.contains("2/5") && notes.contains("FACADE_ENV_BOOST_GLASS")
+        assert notes.contains("50/50 passed") && notes.contains("231/231")
+    }
+}

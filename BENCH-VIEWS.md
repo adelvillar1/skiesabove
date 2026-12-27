@@ -420,3 +420,49 @@ repaints at the existing 33 ms tick (~30 fps).
 | Galaxy Atlas ngc1300, edge-on | 229,300 | 208.9 | 2.3 | 1.9 | 434.1 |
 | Milky Way oblique/face/edge/Sun (4 presets) | 320,900 | 201.6 | 2.7–3.2 | 2.4–2.8 | 313.8–364.5 |
 | Solar overview / Earth / comets (bake: sun 38.5, surfaces 83.2, halo 7.9 ms; decode 255.7, upload 53.9, build 309.6 ms) | 30,000 | 309.6 | 0.6–1.0 | 0.3–0.4 | 1029.3–1615.7 |
+
+## Wave 10 Phase 6 — HDR bench after flora v0.6.0 + streetscape v0.1.0 + kerbs (measured 2026-12-27, release build)
+
+Command (shipping defaults, phase3 fixture + OSM + horizon, 1280×880
+headless, Blood 0.0.19, Apple M4 arm64, macOS 27.2.1, host load avg 3.2–4.2
+with a GUI app running — wall medians noisy, GPU medians stable):
+
+```sh
+SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase3 SKY_LAYERS=osm,horizon \
+  SKY_STORE_DIR=$(mktemp -d) SKY_HDR_BENCH=1 /tmp/skyapp
+SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase3 SKY_LAYERS=osm,horizon \
+  SKY_STORE_DIR=$(mktemp -d) SKY_GROUND_BENCH=1 /tmp/skyapp
+```
+
+Two final runs (tris 547,854 day / 547,896 dusk·night with OSM; 51,084 fewer
+than the un-tuned first Phase 6 pass 598,938 after street scatter tuning):
+
+| Measurement | Day | Dusk | Night |
+| --- | ---: | ---: | ---: |
+| First frame total ms | 623.3–728.5 | 595.4–610.7 | 567.2–569.6 |
+| — tex_ms | 14.4–16.4 | 10.7–15.8 | 10.4–12.0 |
+| — ground_build_ms | 479.9–546.6 | 477.9–485.0 | 452.9–460.6 |
+| Steady wall ms (30 frames) | 9.0–11.4 | 8.1–8.8 | 8.5–8.9 |
+| Steady combined GPU ms | 4.8–6.0 | 5.5–7.5 | 6.9–7.1 |
+| — scene GPU ms | 3.7–4.9 | 4.5–6.0 | 5.3–6.3 |
+| — post GPU ms | 0.5 | 0.5–0.6 | 0.6–0.7 |
+| — AO GPU ms | 0.2–0.3 | 0 | 0 |
+| Steady fps | 87.8–111.4 | 113.7–123.4 | 112.5–117.4 |
+| Points / lines / tris | 10 / 258 / 547,854 | 20,689 / 187 / 547,896 | 29,455 / 258 / 547,896 |
+
+Ground bench (`SKY_GROUND_BENCH=1`, phase3 fixture): first **585.0 ms** (tex
+0.2, build 475.6, osm 126.9, flora 111.7, cover 10.7, shadow 11.0; tris
+547,854, 20 flora PNGs, 42,205,184 B); steady day **4.8 ms wall / 4.0 GPU**
+(combined 5.4 ms, 184.8 fps, shadow on); night **2.9 / 2.1** (3.5 ms, 286.0
+fps, shadow off). Phase 5 reference: first 544.0 ms (build 504.5), steady day
+2.2/1.3, night 1.9/1.2.
+
+Targets from the Phase 6 plan: day ≤ 8.0 ms wall, dusk ≤ 15.0, night ≤ 13.0,
+16 ms hard gate. Dusk/night and the gate pass with ~1.5–1.9× headroom; **day
+wall 9.0–11.4 ms is above the 8.0 target on this loaded host** (GPU 4.8–6.0,
+Phase 5 was 5.4–5.7 wall / 2.1 GPU on a quieter host). A paired
+`SKY_STREETSCAPE=off` run measured day wall 9.1 vs 8.9 with streets on (GPU
+5.2 vs 4.7), so the street layer is within host noise at the tuned density
+(186 props / 41,368 tris / 44 draws phase13; 263 / 60,874 / 44 phase3).
+Recorded honestly; no further cut-order step (grass 400→150) was applied
+because it would not recover the ~1–3 ms host-load delta.

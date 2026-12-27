@@ -427,8 +427,25 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     // Wave 10 Phase 5 analytic clouds: SKY_CLOUD_T/COVER/DENSITY env knobs.
     app.sky_gpu.clouds_on = app.state.layers.clouds
     app.sky_gpu.cloud_time = parse_f64_or(env_or("SKY_CLOUD_T", "30.0"), 30.0)
-    app.sky_gpu.cloud_coverage = parse_f64_or(env_or("SKY_CLOUD_COVER", "0.45"), 0.45)
+    // Wave 10 Phase 6 cloud tuning: default coverage lowered 0.45 -> 0.38.
+    app.sky_gpu.cloud_coverage = parse_f64_or(env_or("SKY_CLOUD_COVER", "0.38"), 0.38)
     app.sky_gpu.cloud_density = parse_f64_or(env_or("SKY_CLOUD_DENSITY", "1.0"), 1.0)
+    // Wave 10 Phase 6 wind: `SKY_WIND_T=<s>` freezes the wind clock (captures/
+    // bench default t = 0; live ticks advance it), `SKY_WIND=off` disables wind.
+    app.wind_fixed = match std.sys.Env.var_non_empty("SKY_WIND_T") {
+        .Some(v) => .Some(parse_f64_or(v, 0.0)),
+        .None => .None
+    }
+    app.wind_on = match std.sys.Env.var_non_empty("SKY_WIND") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    // Wave 10 Phase 6 streetscape: atlas root + `SKY_STREETSCAPE=off` switch.
+    app.ground_gpu.streetscape_dir = std.path.join(app.assets_dir.clone(), "streetscape_tiles".clone())
+    app.ground_gpu.street_on = match std.sys.Env.var_non_empty("SKY_STREETSCAPE") {
+        .Some(v) => v != "off",
+        .None => true
+    }
     // Wave 10 Phase 5 DEM terrain (Decision 16): fixture (committed z14
     // terrarium tiles), live (cache/network) or off (procedural fallback +
     // visible `procedural terrain (no DEM)` status line).
@@ -447,12 +464,17 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => v != "off",
         .None => true
     }
+    // Wave 10 Phase 6 ground cover: dense grass clumps default ON
+    // (`SKY_GROUND_COVER=grass`); `tufts` keeps the legacy tuft probe, `off`
+    // disables all ground cover (clumps, tufts and boulders).
     app.ground_gpu.cover_on = true
     app.ground_gpu.cover_tufts_on = false
+    app.ground_gpu.cover_grass_on = true
     match std.sys.Env.var_non_empty("SKY_GROUND_COVER") {
         .Some(v) => {
             app.ground_gpu.cover_on = v != "off"
             app.ground_gpu.cover_tufts_on = v == "tufts"
+            app.ground_gpu.cover_grass_on = v == "grass" || (v != "off" && v != "tufts")
         }
         .None => ()
     }

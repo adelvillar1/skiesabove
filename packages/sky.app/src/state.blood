@@ -156,6 +156,12 @@ pub struct AppState {
     pub capture_fov: Option<f64>
     pub capture_pitch: Option<f64>
     pub capture_eye_y: Option<f64>
+    /// Wave 10 Phase 6 wind time (seconds): live ticks accumulate `wind_live_s`
+    /// (default 0 → captures/bench at t=0), `SKY_WIND_T` freezes it, `SKY_WIND=off`
+    /// disables the wind option entirely.
+    pub wind_live_s: f64,
+    pub wind_fixed: Option<f64>,
+    pub wind_on: bool
 }
 
 /// Runtime data configuration (store/cache root, optional fixtures dir, and
@@ -283,7 +289,10 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         assets_dir: "data/assets".clone(),
         capture_fov: .None,
         capture_pitch: .None,
-        capture_eye_y: .None
+        capture_eye_y: .None,
+        wind_live_s: 0.0,
+        wind_fixed: .None,
+        wind_on: true
     }
 }
 
@@ -735,6 +744,8 @@ pub fn apply_tick(mut app: AppState, now_ns: u64) {
     let clamped = geom.clamp(dt, 0.0, 0.1)
     if clamped > 0.0 {
         reduce_state(mut app, sky.model.Action.Tick(clamped))
+        // Wave 10 Phase 6: live wind clock (captures/bench never tick → t = 0).
+        app.wind_live_s += clamped
         if app.views.open {
             let _ = app.views.advance(clamped)
         }
@@ -1539,6 +1550,15 @@ priv fn app_view(app: AppState, width: f64, height: f64) -> sky.scene.View {
 pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
     gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO
 } {
+    // Wave 10 Phase 6 wind clock: fixed `SKY_WIND_T` or the live tick clock.
+    let wind_t = match app.wind_fixed {
+        .Some(v) => v,
+        .None => app.wind_live_s
+    }
+    app.ground_gpu.wind_time = wind_t.to_f32()
+    app.ground_gpu.wind_on = app.wind_on
+    app.sky_gpu.wind_time = wind_t.to_f32()
+    app.sky_gpu.wind_on = app.wind_on
     if app.sky_legacy {
         // A/B legacy path: release the HDR runtime (drops its context and
         // forgets the ground handles that lived in it), then run the old path.

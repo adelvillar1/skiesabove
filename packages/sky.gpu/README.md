@@ -5,7 +5,12 @@ and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
 Way and Solar System view cards, the Wave 5c on-sky constellation ART
 overlay, or the Wave 6b enhanced ground pass.
 
-Status: **v0.11.0** (Wave 9 realism leap complete: Wave 9 Phase 5 closeout
+Status: **v0.11.0** (Wave 10 Phase 6: flora v0.6.0 v6 trees + wind +
+`backlight_floor` + grass clumps, streetscape v0.1.0 props/cars/crossings +
+lamp lens/glow/spill + tail lights, terrain v0.3.0 kerb/sidewalk ribbons on
+both OSM road sides, Golden CO DEM site fixture, cloud tuning + glass env
+boost `FACADE_ENV_BOOST_GLASS 4.0`; record in `tests/fixtures/phase16/NOTES.md`
+and root README; Wave 9 realism leap complete: Wave 9 Phase 5 closeout
 star/line altitude gate + upper-window texel clamp; Phase 4b flora v0.5.1
 instanced growth-model trees, ground cover, aprons; Phase 3b `facade` v0.4.1
 per-building variant pairs within a 2-variant-per-style cap, material v2 per

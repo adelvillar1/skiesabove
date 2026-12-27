@@ -43,16 +43,17 @@ priv fn p3b_close(a: f64, b: f64, eps: f64) -> bool {
     std.f64.abs(a - b) <= eps
 }
 
-test "p3b flora baked tiles: 22 PNGs (9 atlases + rock + 6 bark + 6 bark normal) match manifest, 45.3 MiB decoded, NOTES regen command" {
+test "p3b flora baked tiles: 23 PNGs (10 atlases + rock + 6 bark + 6 bark normal) match manifest, 46.25 MiB decoded, NOTES regen command" {
     provide { std.sys.Host, imaging.ImageIO } {
         let dir = "../data/assets/flora_tiles/"
         let mf = std.sys.Fs.read_text("${dir}manifest.tsv")?
         let lines = mf.split("\n")
-        assert lines.len() >= 23u64 && lines.len() <= 24u64
+        assert lines.len() >= 24u64 && lines.len() <= 25u64
         let total_decoded = 0u64
         let rows = 0u64
         let saw_rock = false
         let saw_ground = false
+        let saw_grass = false
         let saw_normal = 0u64
         let saw_bark = 0u64
         let i = 1u64
@@ -79,6 +80,10 @@ test "p3b flora baked tiles: 22 PNGs (9 atlases + rock + 6 bark + 6 bark normal)
                     assert dims[0] == w && dims[1] == h && dims[2] == tx && dims[3] == ty
                     total_decoded += w * h * 4u64
                     if kind == flora.ATLAS_GROUND { saw_ground = true }
+                } else if comp == "grass_atlas" {
+                    assert kind == flora.ATLAS_GRASS_BLADES && w == 512u64 && h == 512u64 && tx == 2u64 && ty == 2u64
+                    total_decoded += 512u64 * 512u64 * 4u64
+                    saw_grass = true
                 } else if comp == "rock" {
                     assert kind == flora.ATLAS_ROCK && w == 256u64 && h == 256u64 && tx == 1u64 && ty == 1u64
                     total_decoded += 256u64 * 256u64 * 4u64
@@ -99,8 +104,8 @@ test "p3b flora baked tiles: 22 PNGs (9 atlases + rock + 6 bark + 6 bark normal)
             }
             i += 1u64
         }
-        assert rows == 22u64 && saw_rock && saw_ground && saw_bark == 6u64 && saw_normal == 6u64
-        assert total_decoded == 47448064u64
+        assert rows == 23u64 && saw_rock && saw_ground && saw_grass && saw_bark == 6u64 && saw_normal == 6u64
+        assert total_decoded == 48496640u64
         // Baked PNGs are the library generators byte-for-byte (lossless).
         let gp = std.sys.Fs.read("${dir}atlas_ground.png")?
         assert p3b_sha(gp.view_of()) == p3b_sha(flora.leaf_atlas_png(flora.ATLAS_GROUND).view_of())
@@ -108,8 +113,8 @@ test "p3b flora baked tiles: 22 PNGs (9 atlases + rock + 6 bark + 6 bark normal)
         assert p3b_sha(n1.view_of()) == p3b_sha(flora.bark_normal_png(0u64).view_of())
         let notes = std.sys.Fs.read_text("${dir}NOTES.md")?
         assert notes.contains("blood run --release flora_bake.main -- --tiles-dir data/assets/flora_tiles")
-        assert notes.contains("47,448,064")
-        assert notes.contains("v0.5.1")
+        assert notes.contains("48,496,640")
+        assert notes.contains("v0.6.0")
     }
 }
 
@@ -324,19 +329,19 @@ test "p3b sky cleanup probes: lines, spill, day shadows, distance haze, night ri
         assert dw.0.to_i64() > dw.1.to_i64() + 8i64 && dw.1.to_i64() > dw.2.to_i64() + 8i64
         assert dg.1 > dg.0 && dg.0 > dg.2
         let nw = p3b_px(night, 257u64, 750u64)
-        let ng = p3b_px(night, 257u64, 785u64)
+        let ng = p3b_px(night, 320u64, 775u64)
         assert p3b_luma(nw.0, nw.1, nw.2) >= 30.0 && p3b_luma(ng.0, ng.1, ng.2) <= 35.0
         // Wave 9 Phase 4b.1: AO gated off at night lifts the cool fill slightly;
         // the spill pixel stays warm (189,182,165 → R−G 7) so night margin +4.
         assert nw.0.to_i64() > nw.1.to_i64() + 4i64 && nw.1.to_i64() > nw.2.to_i64() + 8i64
         let dp = p3b_px(day, 261u64, 750u64)
         assert !(dp.0.to_i64() > dp.1.to_i64() + 15i64 && p3b_luma(dp.0, dp.1, dp.2) > 60.0)
-        // Day cast shadows (city_day Wave 9 Phase 4c reframe yaw -8°, pitch
-        // 12°, FOV 68°, eye 2.5 m): lower-right shadow band 680..1000 x
-        // 780..850 vs sunlit lawn 160..480 x 720..790 → 41.6 vs 128.3 luma
-        // (ratio 0.32, textured: p5 24.4 / p95 62.9).
-        let sband = p3b_mean_luma(day, 680u64, 1000u64, 780u64, 850u64)
-        let fg = p3b_mean_luma(day, 160u64, 480u64, 720u64, 790u64)
+        // Day cast shadows (city_day Wave 10 Phase 6 reframe yaw -28°, pitch
+        // 7°, FOV 58°, eye 2.2 m): lower-right shadow band 980..1240 x
+        // 780..860 vs sunlit lawn 80..720 x 800..860 → 43.5 vs 121.9 luma
+        // (ratio 0.36, textured: p5 27.2 / p95 62.4).
+        let sband = p3b_mean_luma(day, 980u64, 1240u64, 780u64, 860u64)
+        let fg = p3b_mean_luma(day, 80u64, 720u64, 800u64, 860u64)
         assert sband >= 25.0 && sband <= 75.0
         assert fg >= 100.0 && fg <= 160.0
         assert sband / fg < 0.60 && sband / fg > 0.25
@@ -347,7 +352,8 @@ test "p3b sky cleanup probes: lines, spill, day shadows, distance haze, night ri
         let day_osm = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_day_osm.png")?)?;
         let tower = p3b_mean_luma(day_osm, 350u64, 450u64, 460u64, 560u64)
         let near_leaf = p3b_mean_luma(day_osm, 40u64, 120u64, 600u64, 680u64)
-        assert tower >= 80.0 && tower <= 165.0
+        // Wave 10 Phase 6 clouds + streetscape: tower reads 165.9 luma.
+        assert tower >= 80.0 && tower <= 175.0
         assert near_leaf >= 20.0 && near_leaf <= 90.0
         let haze_delta = tower - near_leaf
         assert haze_delta >= 15.0 && haze_delta <= 110.0
@@ -398,10 +404,10 @@ test "p3b phase14 tree captures: hashes/sizes/NOTES, foliage, tree shadows and d
             "../tests/fixtures/phase14/trees_dusk.png"
         ]
         let shas: [str; 2] = [
-            "707cc788c01d6c80bf544bc57d045f789d174ac5bccb1c298af24426e58d5ba4",
-            "116b95a841a55a6aa47e51547dfc34fc1d68415e189b3cc37d35d74464c55b15"
+            "83c07bbd7766c76d89e6b564a57095c72d6acd7e19cdad7558d2736dc254f37b",
+            "4efed0a687dedc76c4a2658d10b96be65ffc0ed79da5a2d07c6df2eb9dfc2ba6"
         ]
-        let sizes: [u64; 2] = [1846514, 1622602]
+        let sizes: [u64; 2] = [1574298, 1714774]
         let i = 0u64
         while i < 2u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?
@@ -439,11 +445,15 @@ test "p3b phase14 tree captures: hashes/sizes/NOTES, foliage, tree shadows and d
         // reduces foliage pixels to ~226k day / 437k dusk; day shadow region
         // x 720..880 y 540..600 mean 82.4 vs sunlit foreground 125.8.
         assert gday >= 200000u64 && gdusk >= 280000u64
+        // Wave 10 Phase 6 reframe (yaw -140°, pitch 6°, FOV 62°, eye 1.6 m):
+        // hero tree fully framed against sky/field; canopy/trunk cast shadow
+        // on the lawn at x 540..760, y 690..760 (46.6 luma) vs sunlit
+        // foreground 400..900, 800..860 (123.6 luma, ratio 0.38).
         let fg = p3b_mean_luma(day, 400u64, 900u64, 800u64, 860u64)
-        let shadow = p3b_mean_luma(day, 720u64, 880u64, 540u64, 600u64)
+        let shadow = p3b_mean_luma(day, 540u64, 760u64, 690u64, 760u64)
         assert fg >= 25.0 && fg <= 150.0
-        assert shadow >= 25.0 && shadow <= 120.0
-        assert shadow < fg * 1.0 && shadow > fg * 0.40
+        assert shadow >= 25.0 && shadow <= 90.0
+        assert shadow < fg * 0.60 && shadow > fg * 0.25
         // Dusk: trees stay dark land forms (not blown warm); sky mean lower.
         let dsky = p3b_mean_luma(dusk, 0u64, 1280u64, 0u64, 200u64)
         let dskyd = p3b_mean_luma(day, 0u64, 1280u64, 0u64, 200u64)

@@ -69,6 +69,10 @@ pub struct SkyGpu {
     pub cloud_time: f64,
     pub cloud_coverage: f64,
     pub cloud_density: f64,
+    /// Wave 10 Phase 6 wind time (seconds, `GpuContext.set_time`), synced to
+    /// the ground pass each frame; captures/bench freeze `SKY_WIND_T` (0).
+    pub wind_time: f32,
+    pub wind_on: bool,
     /// Wave 10 Phase 5 dusk trim: cached packed sky-cloud + line meshes keyed
     /// on everything except the camera (observer, JD, sun, coverage, layers,
     /// clouds) — camera-only changes reuse the uploaded GPU handles (0 CPU
@@ -162,6 +166,8 @@ pub struct SkyGpu {
     pub r_cloud_time: f64
     pub r_cloud_coverage: f64
     pub r_cloud_density: f64
+    pub r_wind_time: f32
+    pub r_wind_on: bool
 }
 
 /// Empty HDR runtime: no context, no targets, no GPU work.
@@ -188,8 +194,10 @@ pub fn sky_gpu_new() -> SkyGpu {
         ao_prepass_gpu_ms: 0.0,
         clouds_on: true,
         cloud_time: 30.0,
-        cloud_coverage: 0.45,
+        cloud_coverage: 0.38,
         cloud_density: 1.0,
+        wind_time: 0.0f32,
+        wind_on: true,
         c_valid: false,
         c_ctx_gen: 0u64,
         c_lat: 0.0,
@@ -265,7 +273,9 @@ pub fn sky_gpu_new() -> SkyGpu {
         r_clouds_on: false,
         r_cloud_time: 0.0,
         r_cloud_coverage: 0.0,
-        r_cloud_density: 0.0
+        r_cloud_density: 0.0,
+        r_wind_time: 0.0f32,
+        r_wind_on: false
     }
 }
 
@@ -454,6 +464,7 @@ pub fn sky_hdr_pump(
         && g.r_layers_bits == layers_bits && g.r_moon_dist == moon_dist_km
         && g.r_clouds_on == g.clouds_on && g.r_cloud_time == g.cloud_time
         && g.r_cloud_coverage == g.cloud_coverage && g.r_cloud_density == g.cloud_density
+        && g.r_wind_time == g.wind_time && g.r_wind_on == g.wind_on
     if key_same {
         return false
     }
@@ -480,6 +491,10 @@ pub fn sky_hdr_pump(
         .Some(c) => c,
         .None => return false
     }
+    // Wave 10 Phase 6: one context-wide wind time per frame (shadows/AO agree).
+    let _ = try { ctx.set_time(if g.wind_on { g.wind_time } else { 0.0f32 })?; true } catch { _ => false }
+    ground.wind_time = g.wind_time
+    ground.wind_on = g.wind_on
 
     // Targets + post chain sized to the viewport.
     let need_target = g.hdr is .None || g.out is .None || g.target_w != tw || g.target_h != th
@@ -1032,6 +1047,8 @@ pub fn sky_hdr_pump(
     g.r_cloud_time = g.cloud_time
     g.r_cloud_coverage = g.cloud_coverage
     g.r_cloud_density = g.cloud_density
+    g.r_wind_time = g.wind_time
+    g.r_wind_on = g.wind_on
     g.image_ready = true
     g.failed = false
     true
