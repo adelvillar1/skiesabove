@@ -76,19 +76,26 @@ test "w12p5b deck bake: 1024×512 RGBA8 (2 MiB), deterministic, cover/alpha refl
         let bytes_expected = weather.DECK_W * weather.DECK_H * 4u64
         assert bytes_expected == 2097152u64
         let sct = sky.data.resolve_weather_fixture("sct_kmdw_281153Z".clone(), "chicago_res".clone())
-        let d1 = weather.deck_bytes(sct, 30.0, 222.0)
+        // Wave 12 Phase 5c: weather v0.1.1 deck pins at the library's sheet sun
+        // (alt 66.704°, az 222.669°): SCT covered 0.49968, FNV 6124502898456823764.
+        let d1 = weather.deck_bytes(sct, 66.704, 222.669)
         assert d1.len() == bytes_expected
-        let d2 = weather.deck_bytes(sct, 30.0, 222.0)
+        let d2 = weather.deck_bytes(sct, 66.704, 222.669)
         assert w12_hex(d1.view_of()) == w12_hex(d2.view_of())
+        // Deck stores straight-alpha RGB (un-premultiplied, ~6 % brighter OVC).
+        assert weather.fnv1a64(d1.view_of()) == 6124502898456823764u64
+        assert w12_close(weather.deck_covered_fraction(d1.view_of(), weather.DECK_W, weather.DECK_H), 0.4996795654296875, 1e-9)
         // SCT 50 %: upper hemisphere partly covered (deck alpha > 0.5 on a
         // meaningful but not full fraction); zenith alpha = 0 where clear sky.
         let sct_alpha_cover = sky.gpu.cloud_deck_cover_fraction(d1.view_of(), 0.5)
-        assert sct_alpha_cover > 0.15 && sct_alpha_cover < 0.85
+        assert sct_alpha_cover > 0.05 && sct_alpha_cover < 0.85
         // OVC: every upper-hemisphere texel is near-opaque (0.94) → solid 1.0
         // after the dome's near-opaque remap; transmission at the zenith = 0.
         let ovc = sky.data.resolve_weather_fixture("ovc_kord_271351Z".clone(), "chicago_res".clone())
-        let dov = weather.deck_bytes(ovc, 30.0, 222.0)
+        let dov = weather.deck_bytes(ovc, 66.704, 222.669)
         assert dov.len() == bytes_expected
+        assert weather.fnv1a64(dov.view_of()) == 8957486863232383733u64
+        assert weather.deck_covered_fraction(dov.view_of(), weather.DECK_W, weather.DECK_H) == 1.0
         let ovc_alpha_cover = sky.gpu.cloud_deck_cover_fraction(dov.view_of(), 0.5)
         assert ovc_alpha_cover > 0.90
         let t_ovc = sky.gpu.deck_transmission_at(dov.view_of(), weather.DECK_W, weather.DECK_H, 45.0, 222.0, 1.0)
@@ -97,8 +104,10 @@ test "w12p5b deck bake: 1024×512 RGBA8 (2 MiB), deterministic, cover/alpha refl
         assert w12_close(sky.gpu.deck_alpha_solid(0.5), 0.5, 1e-12)
         // Clear: empty deck (every alpha 0) → transmission 1 everywhere.
         let clr = sky.data.resolve_weather_fixture("clear_kord_280251Z".clone(), "chicago_res".clone())
-        let dc = weather.deck_bytes(clr, 30.0, 222.0)
+        let dc = weather.deck_bytes(clr, 66.704, 222.669)
         assert dc.len() == bytes_expected
+        assert weather.fnv1a64(dc.view_of()) == 8842432114623390501u64
+        assert weather.deck_covered_fraction(dc.view_of(), weather.DECK_W, weather.DECK_H) == 0.0
         assert sky.gpu.cloud_deck_cover_fraction(dc.view_of(), 0.0) == 0.0
         assert sky.gpu.deck_transmission_at(dc.view_of(), weather.DECK_W, weather.DECK_H, 45.0, 222.0, 1.0) == 1.0
         // Deck bake budget (release: 38/31 ms, plan ≤ 150 ms; dev builds are

@@ -242,10 +242,12 @@ pub struct SkyGpu {
     pub cloud_sky_occ: bool
     pub cloud_occluded_points: u64
     /// Lit-disc planets (D21c): `SKY_PLANETS_DISC=on|off` (default on), the
-    /// count drawn last frame and the cached Saturn ring mesh.
+    /// count drawn last frame and the cached Saturn ring halves (far drawn
+    /// before the globe, near after it — no ring/globe depth test).
     pub planet_disc_on: bool
     pub planet_disc_count: u64
-    pub planet_ring_mesh: Option<gpu3d.Mesh>
+    pub planet_ring_far: Option<gpu3d.Mesh>
+    pub planet_ring_near: Option<gpu3d.Mesh>
     pub planet_ring_key: u64
     pub planet_ring_ctx_gen: u64
     // dirty-key mirrors for the Phase 5b inputs
@@ -408,7 +410,8 @@ pub fn sky_gpu_new() -> SkyGpu {
         cloud_occluded_points: 0u64,
         planet_disc_on: true,
         planet_disc_count: 0u64,
-        planet_ring_mesh: .None,
+        planet_ring_far: .None,
+        planet_ring_near: .None,
         planet_ring_key: 0u64,
         planet_ring_ctx_gen: 0u64,
         r_cloud_data_on: false,
@@ -478,8 +481,10 @@ pub fn sky_hdr_release(
             g.moon_tex = .None
             release_opt_tex(g.cloud_deck_tex, c)
             g.cloud_deck_tex = .None
-            release_opt_mesh(g.planet_ring_mesh, c)
-            g.planet_ring_mesh = .None
+            release_opt_mesh(g.planet_ring_far, c)
+            g.planet_ring_far = .None
+            release_opt_mesh(g.planet_ring_near, c)
+            g.planet_ring_near = .None
             match g.post {
                 .Some(pc) => { let _ = try { pc.release(c)?; true } catch { _ => false } }
                 .None => ()
@@ -1251,6 +1256,54 @@ pub fn sky_hdr_pump(
                     if trans > 0.02 {
                         let wr = planet_disc_world_radius(disc.radius_px, view.fov_y_deg, view.height)
                         let col = sky.scene.planet_color(disc.name.clone())
+                        // Saturn ring (Wave 12 Phase 5c): cache the two ring halves
+                        // and draw the far half before the globe / the near half
+                        // after it, both without depth test against the globe (the
+                        // ring/globe depth gap is below the depth precision at the
+                        // sky shell at telescopic FOV → z-fighting shards).
+                        if disc.has_ring {
+                            let cd = planet_world_dir(disc.alt_deg, disc.az_deg)
+                            let r_dist = sky.scene.SKY_RADIUS * sky.scene.PLANET_SPHERE_FACTOR
+                            let center = geom.Vec3.new(cd.x * r_dist, cd.y * r_dist, cd.z * r_dist)
+                            let yaw_r = view.yaw_deg * sky.scene.DEG
+                            let pitch_r = view.pitch_deg * sky.scene.DEG
+                            let right = geom.Vec3.new(std.f64.cos(yaw_r), 0.0, std.f64.sin(yaw_r))
+                            let up = geom.Vec3.new(
+                                -std.f64.sin(yaw_r) * std.f64.sin(pitch_r),
+                                std.f64.cos(pitch_r),
+                                std.f64.cos(yaw_r) * std.f64.sin(pitch_r)
+                            )
+                            let ring_key = planet_ring_key(
+                                disc.alt_deg, disc.az_deg, wr,
+                                view.yaw_deg, view.pitch_deg, view.fov_y_deg, view.width
+                            )
+                            if g.planet_ring_far is .None || g.planet_ring_near is .None || g.planet_ring_key != ring_key || g.planet_ring_ctx_gen != g.ctx_gen {
+                                release_opt_mesh(g.planet_ring_far, ctx)
+                                g.planet_ring_far = .None
+                                release_opt_mesh(g.planet_ring_near, ctx)
+                                g.planet_ring_near = .None
+                                let fmb = build_saturn_ring_half(center, cd, right, up, wr, SATURN_RING_OPEN, true)
+                                let nmb = build_saturn_ring_half(center, cd, right, up, wr, SATURN_RING_OPEN, false)
+                                let fm_opt: Option<gpu3d.Mesh> = try {
+                                    .Some(ctx.mesh(fmb.positions.view_of(), fmb.normals.view_of(), fmb.uvs.view_of(), fmb.indices.view_of())?)
+                                } catch { _ => .None }
+                                let nm_opt: Option<gpu3d.Mesh> = try {
+                                    .Some(ctx.mesh(nmb.positions.view_of(), nmb.normals.view_of(), nmb.uvs.view_of(), nmb.indices.view_of())?)
+                                } catch { _ => .None }
+                                match fm_opt {
+                                    .Some(fm) => { g.planet_ring_far = .Some(fm) }
+                                    .None => ()
+                                }
+                                match nm_opt {
+                                    .Some(nm) => { g.planet_ring_near = .Some(nm) }
+                                    .None => ()
+                                }
+                                if g.planet_ring_far is .Some(_) && g.planet_ring_near is .Some(_) {
+                                    g.planet_ring_key = ring_key
+                                    g.planet_ring_ctx_gen = g.ctx_gen
+                                }
+                            }
+                        }
                         let o = gpu3d.MeshOpts.default()
                         o.model = planet_disc_model_matrix(disc.alt_deg, disc.az_deg, wr)
                         o.albedo = .None
@@ -1281,41 +1334,8 @@ pub fn sky_hdr_pump(
                         o.ao = false
                         match moon_mesh_opt {
                             .Some(mm) => {
-                                hdr.draw_mesh(mm, cam, o)?
-                                mut_disc_n += 1u64
                                 if disc.has_ring {
-                                    let cd = planet_world_dir(disc.alt_deg, disc.az_deg)
-                                    let r_dist = sky.scene.SKY_RADIUS * sky.scene.PLANET_SPHERE_FACTOR
-                                    let center = geom.Vec3.new(cd.x * r_dist, cd.y * r_dist, cd.z * r_dist)
-                                    let yaw_r = view.yaw_deg * sky.scene.DEG
-                                    let pitch_r = view.pitch_deg * sky.scene.DEG
-                                    let right = geom.Vec3.new(std.f64.cos(yaw_r), 0.0, std.f64.sin(yaw_r))
-                                    let up = geom.Vec3.new(
-                                        -std.f64.sin(yaw_r) * std.f64.sin(pitch_r),
-                                        std.f64.cos(pitch_r),
-                                        std.f64.cos(yaw_r) * std.f64.sin(pitch_r)
-                                    )
-                                    let ring_key = planet_ring_key(
-                                        disc.alt_deg, disc.az_deg, wr,
-                                        view.yaw_deg, view.pitch_deg, view.fov_y_deg, view.width
-                                    )
-                                    if g.planet_ring_mesh is .None || g.planet_ring_key != ring_key || g.planet_ring_ctx_gen != g.ctx_gen {
-                                        release_opt_mesh(g.planet_ring_mesh, ctx)
-                                        g.planet_ring_mesh = .None
-                                        let rmb = build_saturn_ring_mesh(center, cd, right, up, wr, SATURN_RING_OPEN)
-                                        let rm_opt: Option<gpu3d.Mesh> = try {
-                                            .Some(ctx.mesh(rmb.positions.view_of(), rmb.normals.view_of(), rmb.uvs.view_of(), rmb.indices.view_of())?)
-                                        } catch { _ => .None }
-                                        match rm_opt {
-                                            .Some(rm) => {
-                                                g.planet_ring_mesh = .Some(rm)
-                                                g.planet_ring_key = ring_key
-                                                g.planet_ring_ctx_gen = g.ctx_gen
-                                            }
-                                            .None => ()
-                                        }
-                                    }
-                                    match g.planet_ring_mesh {
+                                    match g.planet_ring_far {
                                         .Some(rm) => {
                                             let ro = gpu3d.MeshOpts.default()
                                             ro.emissive = SATURN_RING_EMISSIVE
@@ -1324,7 +1344,28 @@ pub fn sky_hdr_pump(
                                             ro.alpha = (SATURN_RING_ALPHA * trans).to_f32()
                                             ro.blend_alpha = true
                                             ro.cull_back = false
-                                            ro.depth_test = true
+                                            ro.depth_test = false
+                                            ro.cast_shadow = false
+                                            ro.receive_shadow = false
+                                            ro.ao = false
+                                            hdr.draw_mesh(rm, cam, ro)?
+                                        }
+                                        .None => ()
+                                    }
+                                }
+                                hdr.draw_mesh(mm, cam, o)?
+                                mut_disc_n += 1u64
+                                if disc.has_ring {
+                                    match g.planet_ring_near {
+                                        .Some(rm) => {
+                                            let ro = gpu3d.MeshOpts.default()
+                                            ro.emissive = SATURN_RING_EMISSIVE
+                                            ro.ambient = [0.0, 0.0, 0.0]
+                                            ro.sun_color = [0.0, 0.0, 0.0]
+                                            ro.alpha = (SATURN_RING_ALPHA * trans).to_f32()
+                                            ro.blend_alpha = true
+                                            ro.cull_back = false
+                                            ro.depth_test = false
                                             ro.cast_shadow = false
                                             ro.receive_shadow = false
                                             ro.ao = false

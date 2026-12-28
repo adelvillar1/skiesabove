@@ -383,6 +383,8 @@ pub enum QaExpect {
     CloudsCoverPct(u64),
     CloudsLayers(u64),
     CloudDeckBound(bool),
+    CloudDeckFnv(u64),
+    CloudDeckCover(f64, f64),
     CloudsOcc(f64, f64),
     CloudsOccludeOn(bool),
     CloudsDraw(bool),
@@ -1649,6 +1651,13 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         let b = parse_bool(ws[2u64]) ?? return .None
         return .Some(QaExpect.CloudDeckBound(b))
     }
+    if f == "cloud_deck_fnv" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.CloudDeckFnv(v))
+    }
+    if f == "cloud_deck_cover" {
+        match expect_num(ws, 0.001) { .Some((v, t)) => return .Some(QaExpect.CloudDeckCover(v, t)), .None => return .None }
+    }
     if f == "clouds_occ" {
         match expect_num(ws, 0.005) { .Some((v, t)) => return .Some(QaExpect.CloudsOcc(v, t)), .None => return .None }
     }
@@ -2055,6 +2064,8 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .CloudsCoverPct(v) => count_result(line, "clouds_cover_pct", r.app.weather_now.cover.to_u64(), v),
         .CloudsLayers(v) => count_result(line, "clouds_layers", r.app.weather_now.layers.len(), v),
         .CloudDeckBound(b) => bool_result(line, "cloud_deck_bound", r.app.sky_gpu.cloud_deck_tex is .Some(_), b),
+        .CloudDeckFnv(v) => count_result(line, "cloud_deck_fnv", if r.app.sky_gpu.cloud_deck.len() >= sky.gpu.CLOUD_DECK_BYTES { weather.fnv1a64(r.app.sky_gpu.cloud_deck.view_of()) } else { 0u64 }, v),
+        .CloudDeckCover(v, t) => num_result(line, "cloud_deck_cover", if r.app.sky_gpu.cloud_deck.len() >= sky.gpu.CLOUD_DECK_BYTES { weather.deck_covered_fraction(r.app.sky_gpu.cloud_deck.view_of(), r.app.sky_gpu.cloud_deck_w, r.app.sky_gpu.cloud_deck_h) } else { 0.0 }, v, t),
         .CloudsOcc(v, t) => num_result(line, "clouds_occ", r.app.sky_gpu.cloud_occ, v, t),
         .CloudsOccludeOn(b) => bool_result(line, "clouds_occlude_on", r.app.sky_gpu.cloud_sky_occ, b),
         .CloudsDraw(b) => bool_result(line, "clouds_draw", r.app.sky_gpu.cloud_draws, b),

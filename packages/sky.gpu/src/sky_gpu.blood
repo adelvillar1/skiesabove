@@ -473,28 +473,46 @@ inline float4 sb_cloud_deck(float3 d, float3 sunDir, float sunAlt, float3 hor,
     float hF = sb_fbm(pq * 2.1f + float2(4.3f, 1.9f), 2);
     float det = hC * 0.70f + hF * 0.30f;
     // Thin (cirrus) layers: wind-sheared fibre field (bands aligned one way
-    // in the horizontal plane, not radial).
+    // in the horizontal plane, not radial) plus a fine 0.35° fibre octave
+    // (Wave 12 Phase 5c) so the v0.1.1 veil reads fibrous, not airbrushed.
     float thin = 1.0f - smoothstep(0.28f, 0.62f, a0);
     float2 pqT = float2(pq.x * 0.55f, pq.y * 1.55f + 3.1f);
-    float detT = sb_fbm(pqT, 3) * 0.62f + sb_fbm(pqT * 3.3f + float2(1.7f, 5.2f), 2) * 0.38f;
+    // Fine stretched strand field (Wave 12 Phase 5c): rotated ~35° in the
+    // tangent frame to follow the visible cirrus bearing, ~0.4° strand width
+    // × ~7° length, driving both the thin alpha erosion and a brightness
+    // modulation so cirrus reads as fibrous strands, not an airbrushed band.
+    float2 qf = float2(0.82f * pq.x - 0.57f * pq.y, 0.57f * pq.x + 0.82f * pq.y);
+    float fib = sb_fbm(float2(qf.x * 0.55f + 6.1f, qf.y * 9.0f + 2.3f), 3);
+    float detT = sb_fbm(pqT, 3) * 0.42f + sb_fbm(pqT * 3.3f + float2(1.7f, 5.2f), 2) * 0.26f
+        + fib * 0.32f;
     float detA = mix(det, detT, thin * 0.75f);
     float edge0 = clamp(4.0f * a0 * (1.0f - a0), 0.0f, 1.0f);
     // Multiplicative erosion: modulates the deck's coverage (strong on partial
     // alpha edges, gentle on thin veils, none in clear sky) so no cloud is
-    // created from zero.
-    float eroF = 1.0f + (detA - 0.5f) * eroAmt * 2.0f * (0.20f + 0.80f * edge0) * (1.0f - 0.65f * thin);
+    // created from zero. Wave 12 Phase 5c: thin veils keep most of the erosion
+    // amplitude (fibrous transparency variation, was ×0.35).
+    float eroF = 1.0f + (detA - 0.5f) * eroAmt * 2.0f * (0.20f + 0.80f * edge0) * (1.0f - 0.25f * thin);
     float eroded = clamp(a0 * eroF, 0.0f, 1.0f);
     // Feathered coverage: alpha tracks the deck's own transparency (a 50 %
     // layer stays a translucent veil) with a smooth quadratic start and a
     // soft fade of the faintest fringe (no hard silhouette, no cloud from 0).
-    float aa = clamp(eroded * alphaGain, 0.0f, 1.0f);
-    aa = aa * aa * (3.0f - 2.0f * aa) * smoothstep(0.004f, 0.06f, a0);
+    // Thick cloud gets a crisper edge ramp (scalloped erosion stays visible
+    // instead of a wide fuzzy fringe).
+    float aaRaw = clamp(eroded * alphaGain, 0.0f, 1.0f);
+    float aaSoft = aaRaw * aaRaw * (3.0f - 2.0f * aaRaw) * smoothstep(0.004f, 0.06f, a0);
+    float aaThick = smoothstep(0.10f, 0.68f, aaRaw) * smoothstep(0.004f, 0.05f, a0);
+    float aa = mix(aaThick, aaSoft, thin);
     // Near-opaque deck (overcast): no erosion holes, full opacity.
     aa = mix(aa, 1.0f, smoothstep(0.86f, 0.94f, a0));
     if (aa <= 0.002f) return float4(0.0f, 0.0f, 0.0f, 0.0f);
     // Directional shading: the deck's own density ~1.3° toward the sun gives
     // sun-facing bright flanks / shaded lee sides; the two-octave billow field
-    // adds smooth relief in the tangent frame.
+    // adds smooth relief in the tangent frame. Wave 12 Phase 5c adds
+    // silhouette-normal dome shading for thick cloud (the v0.1.1 cumulus paint
+    // is nearly uniform in RGB): the outward gradient of the deck alpha in the
+    // tangent frame acts as the dome normal, so the sun-facing top/flank is
+    // bright and the flat underside falls into cool shade — no uniform grey
+    // core / bright rim.
     float3 dS = normalize(d + sunDir * 0.022f);
     float uS = atan2(dS.x, -dS.z) / 6.2831853f + 0.5f;
     float vS = 0.5f - asin(clamp(dS.y, 0.0f, 1.0f)) / 3.14159265f;
@@ -509,29 +527,66 @@ inline float4 sb_cloud_deck(float3 d, float3 sunDir, float sunAlt, float3 hor,
     float3 eastT = float3(cos(azD), 0.0f, sin(azD));
     float3 upT = cross(eastT, d);
     float2 lT = float2(dot(sunDir, eastT), dot(sunDir, upT));
+    float2 lHat = lT / max(length(lT), 1e-4f);
     float2 nT = float2(-gx * relief, -gz * relief);
     float slope = length(nT);
-    float dirS = dot(nT / max(slope, 1e-4f), lT / max(length(lT), 1e-4f));
-    float litD = clamp(0.60f + 0.70f * gA + 0.50f * dirS * smoothstep(0.02f, 0.30f, slope)
-        + 0.16f * (1.0f - smoothstep(0.25f, 0.72f, a0)), 0.0f, 1.0f);
-    float3 cs = tx.rgb / max(tx.a, 0.03f);
+    float dirS = dot(nT / max(slope, 1e-4f), lHat);
+    float eG = 0.016f;
+    float aE2 = tex.sample(smp, float2(uD + eG / (6.2831853f * ce), vD)).a;
+    float aW2 = tex.sample(smp, float2(uD - eG / (6.2831853f * ce), vD)).a;
+    float aU2 = tex.sample(smp, float2(uD, max(vD - eG / 3.14159265f, 0.0f))).a;
+    float aD2 = tex.sample(smp, float2(uD, min(vD + eG / 3.14159265f, 0.5f))).a;
+    float2 gn = float2(-(aE2 - aW2), -(aU2 - aD2));
+    float gmag = length(gn);
+    float2 nOut = gn / max(gmag, 1e-4f);
+    float domeLit = 0.5f + 0.5f * dot(nOut, lHat);
+    float rimW = smoothstep(0.12f, 0.70f, gmag / max(a0, 0.25f));
+    // Overcast detection: a wide (±3°) minimum of the deck alpha stays high
+    // on a solid ceiling and drops around any cumulus puff, so the overcast
+    // ceiling keeps its neutral grey while cumulus gets sunlit white output.
+    float eW = 0.055f;
+    float wMin = min(min(tex.sample(smp, float2(uD + eW, vD)).a, tex.sample(smp, float2(uD - eW, vD)).a),
+                     min(tex.sample(smp, float2(uD, max(vD - eW * 0.32f, 0.0f))).a,
+                         tex.sample(smp, float2(uD, min(vD + eW * 0.32f, 0.5f))).a));
+    float overcastW = smoothstep(0.75f, 0.90f, wMin);
+    float baseLit = mix(0.80f, 0.62f, overcastW);
+    float cuLit = clamp(mix(baseLit, 0.30f + 0.78f * domeLit, rimW)
+        + 0.30f * dirS * smoothstep(0.02f, 0.30f, slope)
+        + ((det * 0.5f + fib * 0.5f) - 0.5f) * 0.30f * (1.0f - thin) * (1.0f - overcastW), 0.0f, 1.0f);
+    float litThin = clamp(0.62f + 0.70f * gA, 0.0f, 1.0f);
+    float litD = mix(cuLit, litThin, thin);
+    // weather v0.1.1 stores straight-alpha RGB (un-premultiplied): use the
+    // sampled colour as-is (v0.1.0 was premultiplied and needed `tx.rgb / a`,
+    // which over-brightened v0.1.1 edges and cirrus into a white halo).
+    float3 cs = tx.rgb;
     // Thin (high) cloud: gently lift the deck's shaded grey toward its
-    // brightest channel so the midday veil reads whiter (not heavy grey).
+    // brightest channel so the midday veil reads whiter (not heavy grey), and
+    // modulate brightness with the fine fibre field (fibrous veil strands).
     float cmax = max(cs.r, max(cs.g, cs.b));
-    cs = mix(cs, float3(cmax) * float3(1.02f, 1.02f, 1.00f), 0.55f * thin);
-    cs = pow(clamp(cs, 0.0f, 1.0f), float3(mix(1.0f, 0.80f, thin)));
+    cs = mix(cs, float3(cmax) * float3(1.02f, 1.02f, 1.00f), 0.30f * thin);
+    cs *= mix(1.0f, 0.66f + 0.68f * fib, thin);
+    cs = pow(clamp(cs, 0.0f, 1.0f), float3(mix(1.0f, 0.85f, thin)));
     float3 cl0 = pow(clamp(cs, 0.0f, 1.0f), float3(2.2f)) * 0.94f;
     float dayF = smoothstep(-0.08f, 0.18f, sunAlt);
-    // High thin cloud is bright white; keep the shaded flank light (0.68) so
-    // midday scattered decks do not read with heavy grey cores.
-    float3 cl = cl0 * mix(float3(0.68f, 0.73f, 0.82f), float3(1.07f, 1.05f, 1.01f), litD) * (0.92f + 0.10f * dayF);
+    // Thick cloud shade is cool blue-grey, top-lit; thin veils keep a light
+    // flank so midday scattered decks do not read with heavy grey cores.
+    float3 shadeC = mix(float3(0.60f, 0.68f, 0.82f), float3(0.68f, 0.73f, 0.82f), thin);
+    float3 cl = cl0 * mix(shadeC, float3(1.22f, 1.20f, 1.15f), litD) * (0.92f + 0.10f * dayF);
+    // Sunlit cumulus is brighter than the pale-blue dome: lift only the
+    // cumulus path (overcast ceiling keeps its neutral grey, veils unchanged).
+    cl *= mix(1.0f, 1.38f, (1.0f - thin) * (1.0f - overcastW));
     // Solid cloud interiors (overcast ceiling): neutral grey, not blue.
     float solid = smoothstep(0.80f, 0.93f, a0);
     float clL = dot(cl, float3(0.2126f, 0.7152f, 0.0722f));
     cl = mix(cl, float3(clL) * float3(1.00f, 1.00f, 1.01f), 0.55f * solid);
     float fwd = pow(max(dot(d, sunDir), 0.0f), 4.0f);
     float aaE = clamp(4.0f * aa * (1.0f - aa), 0.0f, 1.0f);
-    cl += float3(1.0f, 0.97f, 0.90f) * (0.22f * fwd + 0.45f * fwd * aaE + 0.06f * aaE * (1.0f - litD)) * silverGain * (0.30f + 0.70f * dayF);
+    // Silver lining is a thin-cloud forward-scatter effect: keep the broad
+    // forward glow mild and gate the rim terms to thin veils (thick cumulus
+    // keeps its dome shading, no bright ring).
+    cl += float3(1.0f, 0.97f, 0.90f) * (0.22f * fwd * mix(0.35f, 1.0f, thin)
+        + (0.45f * fwd + 0.06f * (1.0f - litD)) * aaE * thin)
+        * silverGain * (0.30f + 0.70f * dayF);
     float hzMix = 1.0f - smoothstep(0.03f, 0.22f, d.y);
     cl = mix(cl, hor * 1.02f + float3(0.015f, 0.015f, 0.016f), hzMix * 0.45f);
     float nightF = smoothstep(-0.20f, 0.06f, sunAlt);
@@ -634,8 +689,8 @@ fragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(
 
     // --- Wave 12 Phase 5b: data-driven cloud deck (look path A). u_tex0 is the
     // deterministic 1024x512 RGBA8 equirect deck from Plasma `weather`
-    // (premultiplied sRGB colour + coverage alpha; row 0 zenith, row h/2
-    // horizon, u = azimuth). Full-resolution erosion + directional shading +
+    // v0.1.1 (straight-alpha sRGB colour + coverage alpha; row 0 zenith,
+    // row h/2 horizon, u = azimuth). Full-resolution erosion + directional shading +
     // silver lining + horizon compression are evaluated per screen pixel here
     // so the deck texels are never magnified as a flat bitmap.
     float dataOn = U[8].x;

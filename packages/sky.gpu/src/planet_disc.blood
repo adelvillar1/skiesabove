@@ -231,19 +231,24 @@ pub fn planet_ring_key(
     mut_h
 }
 
-/// Saturn ring mesh (two thin annuli with the Cassini gap): world-space
-/// vertices around `center` in the plane spanned by `right` (sky-plane
-/// direction, ring major axis) and `up` (projected pole, ring minor axis),
-/// offset toward/away the camera by `cos(open)` so the near half crosses the
-/// globe and the far half passes behind it (depth-tested, drawn after the
-/// planet sphere with depth write off). `radius_world` is the planet radius.
-pub fn build_saturn_ring_mesh(
+/// Saturn ring mesh — one half (Wave 12 Phase 5c) of the two thin annuli with
+/// the Cassini gap: `far = true` is the half behind the globe (sin(t) ≥ 0,
+/// depth offset away from the camera), `far = false` the near half in front.
+/// World-space vertices around `center` in the plane spanned by `right` (ring
+/// major axis) and `up`/`view_dir` (ring minor axis + depth): the near half
+/// crosses in front of the globe and the far half passes behind it. The halves
+/// are drawn around the planet sphere without depth-testing the ring against
+/// the sphere (at telescopic FOV the ring/globe depth separation is smaller
+/// than the 32-bit depth precision at the sky shell → earlier z-fighting
+/// shards across the globe).
+pub fn build_saturn_ring_half(
     center: geom.Vec3,
     view_dir: geom.Vec3,
     right: geom.Vec3,
     up: geom.Vec3,
     radius_world: f64,
-    open: f64
+    open: f64,
+    far: bool
 ) -> MeshBuf {
     let m = MeshBuf.new()
     let cos_b = std.f64.sqrt(geom.clamp(1.0 - open * open, 0.0, 1.0))
@@ -276,13 +281,17 @@ pub fn build_saturn_ring_mesh(
         }
         let seg = 0u64
         while seg < SATURN_RING_SEGS {
-            let a0 = base + seg * 2u64
-            let a1 = a0 + 1u64
-            let b0 = base + (seg + 1u64) * 2u64
-            let b1 = b0 + 1u64
-            // two-sided ring (cull off): winding is cosmetic
-            m.indices.push(a0.to_u32()); m.indices.push(b0.to_u32()); m.indices.push(a1.to_u32())
-            m.indices.push(a1.to_u32()); m.indices.push(b0.to_u32()); m.indices.push(b1.to_u32())
+            let t_mid = ((seg.to_f64() + 0.5) / SATURN_RING_SEGS.to_f64()) * sky.scene.TAU
+            let seg_far = std.f64.sin(t_mid) >= 0.0
+            if seg_far == far {
+                let a0 = base + seg * 2u64
+                let a1 = a0 + 1u64
+                let b0 = base + (seg + 1u64) * 2u64
+                let b1 = b0 + 1u64
+                // two-sided ring (cull off): winding is cosmetic
+                m.indices.push(a0.to_u32()); m.indices.push(b0.to_u32()); m.indices.push(a1.to_u32())
+                m.indices.push(a1.to_u32()); m.indices.push(b0.to_u32()); m.indices.push(b1.to_u32())
+            }
             seg += 1u64
         }
     }
