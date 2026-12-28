@@ -485,7 +485,11 @@ pub fn apply_loc_site(
     cfg: DataConfig,
     site: str,
     mode: sky.data.DataSrc,
-    lod_near_m: f64
+    lod_near_m: f64,
+    lod_mid_m: f64,
+    ov_x: f64,
+    ov_z: f64,
+    ov_on: bool
 ) -> () needs { std.sys.Fs, std.sys.Clock } {
     let _ = cfg
     let loc_site = match sky.data.parse_sky_site(site.clone()) {
@@ -493,7 +497,7 @@ pub fn apply_loc_site(
         .None => return
     }
     app.ground_gpu.loc_near_m = lod_near_m
-    app.ground_gpu.loc_mid_m = lod_near_m * (300.0 / 80.0)
+    app.ground_gpu.loc_mid_m = lod_mid_m
     if mode is sky.data.DataSrc.Off {
         app.loc_on = false
         app.loc_buildings = 0u64
@@ -519,14 +523,20 @@ pub fn apply_loc_site(
                 app.state.observer = sky.model.Observer { name: nm, lat_deg: st.lat, lon_deg: st.lon, zone: zone }
             }
             let bldgs = sky.gpu.loc_bldgs_from(bundle.buildings.view_of())
-            let vx = st.view_x
-            let vz = st.view_z
-            if st.has_view {
+            // Wave 11 Phase 5.1: capture-time viewpoint override
+            // (`SKY_CAPTURE_VIEW_X/Z` metres in the bundle frame): stand at
+            // the chosen road point instead of the bundle `view`, so a
+            // capture can frame the site's subject without re-baking the
+            // fixture. The bundle `view` stays the default observer spot.
+            let use_view = st.has_view || ov_on
+            let vx = if ov_on { ov_x } else { st.view_x }
+            let vz = if ov_on { ov_z } else { st.view_z }
+            if use_view {
                 sky.gpu.loc_shift_bldgs(mut bldgs, vx, vz)
-                app.state.look.yaw_deg = st.view_yaw_deg
-                if app.state.look.pitch_deg < 1.0 {
-                    app.state.look.pitch_deg = 4.0
+                if !ov_on {
+                    app.state.look.yaw_deg = st.view_yaw_deg
                 }
+                app.state.look.pitch_deg = 3.0
             }
             let n = bldgs.len()
             let region_nm = sky.gpu.loc_region(loc_site.clone())
@@ -535,7 +545,7 @@ pub fn apply_loc_site(
             for r in bundle.roads.view_of() {
                 if r.class == "footway" { continue }
                 let pts = r.points_xz.clone()
-                if st.has_view {
+                if use_view {
                     let i = 0u64
                     while i < pts.len() / 2u64 {
                         pts[i * 2u64] = pts[i * 2u64] - vx

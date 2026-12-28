@@ -112,6 +112,12 @@ pub struct SkyGpu {
     /// false`): disables the UnrealBloom pass in `PostSettings` so captures
     /// with/without bloom can be differenced to measure halo energy.
     pub bloom_enabled: bool
+    /// Wave 11 Phase 5.1 street-level bloom clamp (loc city path): multiplies
+    /// the web `bloom_strength` (0.55) and raises the bright-pass threshold
+    /// (0.85) so the narrow bright sky wedge between towers does not smear a
+    /// white veil across the canyon (defaults 1.0 / 0.0 = web parity).
+    pub bloom_strength_scale: f32
+    pub bloom_threshold_add: f32
     /// True when the last rendered frame ran the AO depth pre-pass + compute.
     pub ao_ran: bool
     pub ao_gpu_ms: f64
@@ -244,6 +250,8 @@ pub fn sky_gpu_new() -> SkyGpu {
         c_moon: MoonInfo { visible: false, alt_deg: 0.0, az_deg: 0.0, radius_px: 0.0 },
         c_sun_info: SunInfo { visible: false, alt_deg: 0.0, az_deg: 0.0, radius_px: 0.0 },
         bloom_enabled: true,
+        bloom_strength_scale: 1.0f32,
+        bloom_threshold_add: 0.0f32,
         tex_loaded: false,
         tex_ms: 0.0,
         last_points: 0u64,
@@ -1033,7 +1041,7 @@ pub fn sky_hdr_pump(
             .Some(sp) => {
                 let ok_ssr = try {
                     sp.compute(hdr, cam, gpu3d.Ssr.new(
-                        ground.ssr_steps, SSR_MAX_DISTANCE_M, SSR_THICKNESS_M, SSR_STRENGTH
+                        ground.ssr_steps, SSR_MAX_DISTANCE_M, SSR_THICKNESS_M, ground.ssr_strength
                     ))?;
                     true
                 } catch { _ => false }
@@ -1053,6 +1061,8 @@ pub fn sky_hdr_pump(
         if !g.bloom_enabled {
             ps.bloom_enabled = false
         }
+        ps.bloom_strength = ps.bloom_strength * g.bloom_strength_scale
+        ps.bloom_threshold = ps.bloom_threshold + g.bloom_threshold_add
         if mut_ssr_ran {
             match mut_ssr_used {
                 .Some(sp) => {

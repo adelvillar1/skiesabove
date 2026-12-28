@@ -452,12 +452,49 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => sky.data.parse_data_src(v) ?? sky.data.default_data_src(),
         .None => sky.data.default_data_src()
     }
-    let lod_near_m = parse_f64_or(env_or("SKY_LOD_NEAR", "80.0"), 80.0)
+    let lod_near_m = parse_f64_or(env_or("SKY_LOD_NEAR", "130.0"), 130.0)
+    let lod_mid_m = parse_f64_or(env_or("SKY_LOD_MID", "400.0"), 400.0)
+    // Wave 11 Phase 5.1: capture-time viewpoint override
+    // (`SKY_CAPTURE_VIEW_X/Z=<m>` in the bundle frame) — stands at the chosen
+    // road point so a capture frames the site subject; the bundle `view`
+    // stays the default observer spot for interactive/QA runs.
+    let view_x_env = std.sys.Env.var_non_empty("SKY_CAPTURE_VIEW_X")
+    let view_z_env = std.sys.Env.var_non_empty("SKY_CAPTURE_VIEW_Z")
+    let mut_ov_on = view_x_env.is_some() && view_z_env.is_some()
+    let mut_ov_x = 0.0
+    let mut_ov_z = 0.0
+    match view_x_env {
+        .Some(s) => { mut_ov_x = parse_f64_or(s, 0.0) }
+        .None => { mut_ov_on = false }
+    }
+    match view_z_env {
+        .Some(s) => { mut_ov_z = parse_f64_or(s, 0.0) }
+        .None => { mut_ov_on = false }
+    }
     let loc_site_arg = match site_env {
         .Some(v) => v,
         .None => "synthetic".clone()
     }
-    apply_loc_site(mut app, cfg.clone(), loc_site_arg, data_src, lod_near_m)
+    apply_loc_site(mut app, cfg.clone(), loc_site_arg, data_src, lod_near_m, lod_mid_m, mut_ov_x, mut_ov_z, mut_ov_on)
+    // Wave 11 Phase 5.1 street-level clamp for the real-data city path: the
+    // Loop canyon's narrow bright sky wedge bloomed into a white veil over the
+    // whole vanishing point (web bloom strength 0.55 / threshold 0.85 smears
+    // the day sky's blue channel) and the 20..700 m web aerial fade washed the
+    // far blocks to horizon white. Loc runs use a lighter bloom (strength ×
+    // `SKY_BLOOM_SCALE` default 0.45, threshold + `SKY_BLOOM_THRESH` default
+    // 0.08) and the 60..1800 m `loc_haze` fade; synthetic captures keep the
+    // web defaults byte-for-byte.
+    if app.loc_on {
+        app.ground_gpu.loc_haze = true
+        app.sky_gpu.bloom_strength_scale = parse_f64_or(env_or("SKY_BLOOM_SCALE", "0.45"), 0.45).to_f32()
+        app.sky_gpu.bloom_threshold_add = parse_f64_or(env_or("SKY_BLOOM_THRESH", "0.08"), 0.08).to_f32()
+        // Dusk/Loop glass: SSR delta strength 0.8 → 0.6 so pane reflections
+        // stay a subtle sky/interior lift instead of smearing lit panes.
+        app.ground_gpu.ssr_strength = parse_f64_or(env_or("SKY_SSR_STRENGTH", "0.6"), 0.6).to_f32()
+        // Dusk window emissive: x0.85 keeps the lit-window glints <= 250 in
+        // the Loop dusk capture (was 2 px >= 250 at 1.0) with panes readable.
+        app.ground_gpu.emissive_scale = parse_f64_or(env_or("SKY_EMISSIVE_SCALE", "0.85"), 0.85).to_f32()
+    }
     // Wave 11 Phase 5 engine switches: SSR on glass/storefronts (12-step
     // default, `SKY_SSR=off` A/B, `SKY_SSR_STEPS=24|48`), facade wall detail
     // parallax (`SKY_PARALLAX=off` A/B), shadow-pass cutout LOD clamp
@@ -585,6 +622,18 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         }
     }
     load_layers_if_needed(mut app, cfg)
+    // Wave 11 Phase 5.1: `SKY_STATUS=off` hides the data status lines
+    // (`loc: … buildings …`, `OSM: …`, `real horizon …`) for beauty captures;
+    // default keeps them (earlier HUD/OSM captures carry the status text).
+    let status_off = match std.sys.Env.var_non_empty("SKY_STATUS") {
+        .Some(v) => v == "off",
+        .None => false
+    }
+    if status_off {
+        app.status_osm = "".clone()
+        app.status_horizon = "".clone()
+        app.status_terrain = "".clone()
+    }
     match std.sys.Env.var_non_empty("SKY_CARD") {
         .Some(name) => open_card(mut app, name),
         .None => ()

@@ -15,12 +15,15 @@ namespace sky.gpu
 /// External-slot raw id for the ground-pass image (`sky.views` raw 1, ART raw 2).
 pub const GROUND_SLOT_RAW: u32 = 3u32
 
-/// Wave 11 Phase 5 LOD band radii (m) from the observer (eye frame at 0,0):
-/// near <= 80 m, mid <= 300 m, far beyond (spike 0b: 80 m keeps the
-/// residential disc at ~22 k tris; 120 m blows the 250 k cap). `SKY_LOD_NEAR`
-/// overrides the near radius; mid stays near * 300/80.
-pub const LOD_NEAR_DEFAULT_M: f64 = 80.0
-pub const LOD_MID_DEFAULT_M: f64 = 300.0
+/// Wave 11 Phase 5.1 LOD band radii (m) from the observer (eye frame at 0,0):
+/// near <= 130 m, mid <= 400 m, far beyond. Was 80 / 300: at 80 m the near
+/// band held only 12 of 493 chicago_res buildings, so foreground buildings
+/// read coarse at street level (orchestrator vision). 130 m puts the
+/// street-front houses and Loop brick block in the near band (porch, garage,
+/// corbels, facade extra families) while keeping the building triangle total
+/// inside the 250 k cap; `SKY_LOD_NEAR` / `SKY_LOD_MID` override the radii.
+pub const LOD_NEAR_DEFAULT_M: f64 = 130.0
+pub const LOD_MID_DEFAULT_M: f64 = 400.0
 /// Wave 11 Phase 5 SSR (gpu3d v0.14): 12-step default (gate <= +0.7 ms GPU
 /// day), `SKY_SSR=off` A/B, `SKY_SSR_STEPS=24|48` probe.
 pub const SSR_STEPS_DEFAULT: u64 = 12u64
@@ -327,11 +330,23 @@ pub struct GroundGpu {
     pub loc_near_m: f64,
     pub loc_mid_m: f64,
     pub loc_stats: LocCityStats,
+    /// Wave 11 Phase 5.1 street-level haze clamp: `SKY_SITE` loc captures use a
+    /// looser OSM aerial fade (60..1800 m, fog colour ×0.90) so the far blocks
+    /// of a 1200 m district keep contrast instead of washing to horizon white
+    /// (the default 20..700 m web fade is tuned for a 350 m synthetic city).
+    pub loc_haze: bool,
     /// Wave 11 Phase 5: facade-wall detail parallax (`SKY_PARALLAX=off` A/B)
     /// and SSR receiver flag on glass/storefront groups (`SKY_SSR=off`).
     pub parallax_on: bool,
     pub ssr_on: bool,
     pub ssr_steps: u64,
+    /// Wave 11 Phase 5.1: SSR delta strength (default web-tuned `SSR_STRENGTH`
+    /// 0.8; loc city path uses 0.6 — see main.blood street clamp).
+    pub ssr_strength: f32,
+    /// Wave 11 Phase 5.1: multiplier on the facade emissive gains
+    /// (`HDR_EMISSIVE_GAIN` × upper/front mult; default 1.0 = unchanged; loc
+    /// city path uses 0.85 so dusk window glints stay below 250).
+    pub emissive_scale: f32,
     pub shadow_sun_alt: f64
     pub shadow_sun_az: f64
     pub shadow_terrain: bool
@@ -536,9 +551,12 @@ pub fn ground_gpu_new() -> GroundGpu {
         loc_near_m: LOD_NEAR_DEFAULT_M,
         loc_mid_m: LOD_MID_DEFAULT_M,
         loc_stats: loc_city_stats_new(),
+        loc_haze: false,
         parallax_on: true,
         ssr_on: true,
         ssr_steps: SSR_STEPS_DEFAULT,
+        ssr_strength: SSR_STRENGTH,
+        emissive_scale: 1.0f32,
         shadow_sun_alt: 0.0,
         shadow_sun_az: 0.0,
         shadow_terrain: false,
@@ -3846,6 +3864,10 @@ pub fn ground_pump(
     let map_view = view.eye_y_m > 50.0
     let fog = if map_view {
         gpu3d.Fog.new_pre_light(light.fog_colour, 20000.0, 40000.0)
+    } else if g.loc_haze {
+        let lf = light.fog_colour
+        let lfc: [f32; 3] = [lf[0] * 0.90f32, lf[1] * 0.90f32, lf[2] * 0.90f32]
+        gpu3d.Fog.new_pre_light(lfc, LOC_FOG_NEAR_M, LOC_FOG_FAR_M)
     } else {
         gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
     }
@@ -4385,6 +4407,10 @@ pub fn ground_draw_prepared(
     let map_view = view.eye_y_m > 50.0
     let fog = if map_view {
         gpu3d.Fog.new_pre_light(light.fog_colour, 20000.0, 40000.0)
+    } else if g.loc_haze {
+        let lf = light.fog_colour
+        let lfc: [f32; 3] = [lf[0] * 0.90f32, lf[1] * 0.90f32, lf[2] * 0.90f32]
+        gpu3d.Fog.new_pre_light(lfc, LOC_FOG_NEAR_M, LOC_FOG_FAR_M)
     } else {
         gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
     }
@@ -4422,7 +4448,7 @@ pub fn ground_draw_prepared(
                 mut_acc
             }
             tris += mut_ft_fl
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on)?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on)?
             tris += ft_st
         }
         if osm_on {
@@ -4434,13 +4460,13 @@ pub fn ground_draw_prepared(
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on)?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on)?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on, g.parallax_on, g.ssr_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on, g.parallax_on, g.ssr_on)?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on)?
                     tris += ft
                 }
             }

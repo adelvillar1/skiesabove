@@ -17,7 +17,8 @@ probes: `tests/fixtures/phase17/NOTES.md`.
   `typology.resolve(TypologyInput) -> TypologySpec` → `facade.BuildingSpec` →
   `facade.add_building_polygon` on the exact footprint rings (metric UV,
   siding style, OBB gable/hip, DF hip, saw-tooth, mansard, house vs apartment
-  facades, LOD bands near ≤ 80 m / mid ≤ 300 m / far, `SKY_LOD_NEAR` override).
+  facades, LOD bands near ≤ 130 m / mid ≤ 400 m / far, `SKY_LOD_NEAR` /
+  `SKY_LOD_MID` override).
   Default `SKY_SITE` unset/`synthetic` keeps the existing phase13 path
   byte-identical; `SKY_DATA_SRC=off` falls back to the seeded scatter with
   the `no location data (seeded fallback)` status line. Status line:
@@ -1642,7 +1643,12 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 | `SKY_SSR_STEPS=24\|48` | Wave 11 Phase 5 SSR step probe (default 12); 24 vs 12 changes 17.4 % px, 48 vs 12 23.3 % px |
 | `SKY_PARALLAX=off` | Wave 11 Phase 5 facade-wall detail parallax probe (default ON, 0.06 UV / 8 taps; chicago_res A/B 19.91 % px) |
 | `SKY_DAPPLE=off` | Wave 11 Phase 5 shadow-pass cutout LOD clamp probe: `cutout_lod_max = -1.0` (v0.13.1 sampler) instead of the 1.0 default (tree-crown dapple A/B 1.16 % px) |
-| `SKY_LOD_NEAR=<m>` | Wave 11 Phase 5 loc-building LOD near radius (default 80; mid = near × 300/80) |
+| `SKY_LOD_NEAR=<m>` / `SKY_LOD_MID=<m>` | Wave 11 Phase 5.1 loc-building LOD radii (defaults 130 / 400; were 80 / 300; QA chicago_res view near 46 / mid 447 / far 0, 28,972 tris) |
+| `SKY_CAPTURE_VIEW_X=<m>` / `SKY_CAPTURE_VIEW_Z=<m>` | Wave 11 Phase 5.1 capture-only loc observer override (bundle-frame metres; replaces site.json `view` for the phase17 beauty captures; QA still uses the bundle view) |
+| `SKY_STATUS=off` | Wave 11 Phase 5.1: hide the data-status lines (`loc: …`, terrain/DEM) in captures — the phase17 PNGs are HUD/status off; stdout still prints them |
+| `SKY_BLOOM_SCALE=<f>` / `SKY_BLOOM_THRESH=<f>` | Wave 11 Phase 5.1 loc street clamp (default 0.45 / 0.08; synthetic keeps 1.0 / 0.0) — bloom strength scale + threshold add |
+| `SKY_SSR_STRENGTH=<f>` | Wave 11 Phase 5.1 loc SSR delta strength (default 0.6; `SSR_STRENGTH` 0.8 stays the synthetic/global default) — Loop dusk A/B 0.70 % px, pane block-SD ratio 0.999 |
+| `SKY_EMISSIVE_SCALE=<f>` | Wave 11 Phase 5.1 loc facade emissive multiplier (default 0.85; synthetic 1.0) — keeps lit-window glints ≤ 250 at dusk |
 | `SKY_CAPTURE_EYE_Y=<m>` | Wave 9 Phase 2b.1 capture-only camera eye height (e.g. `2.5`/`3.0`/`8.0`); `SKY_CAPTURE_PITCH` honoured on its own since Wave 8 Phase 3b |
 | `SKY_ART_BENCH=1` | Wave 5c ART bench: first-frame lazy decode/upload, 30 cached frames, same-key no-op and 8-azimuth sweep (`BENCH-VIEWS.md`) |
 | `SKY_VIEW_BENCH=1` | Wave 5a/5b per-view bench (galaxy m31/m51/ngc1300, Milky Way 4 presets, Solar overview/Earth/comets + bake breakdown): build, median wall/GPU ms and fps at 1098×828 (`BENCH-VIEWS.md`) |
