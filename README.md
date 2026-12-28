@@ -1,4 +1,125 @@
-# Skies Above — Blood app (Wave 10 Phase 6.1 done: gpu3d v0.13.1, facade v0.5.0, terrain v0.3.0, flora v0.6.0; streetscape removed)
+# Skies Above — Blood app (v1.1.0 — Wave 10 complete: gpu3d v0.13.1, facade v0.5.0, terrain v0.3.0, flora v0.6.0, showcase v0.1.0, viewcard v0.1.1; streetscape out of scope)
+
+## Wave 10 Phase 7 — closeout: About card, version 1.1.0, DMG (2026-12-27)
+
+**Version 1.1.0.** `sky.hud.APP_VERSION = "1.1.0"` (`packages/sky.hud/src/about.blood`)
+is the single app version constant; `scripts/package_dmg.sh` default VERSION is
+1.1.0 (comment line 5) and the generated Info.plist writes
+`CFBundleShortVersionString` / `CFBundleVersion` = VERSION.
+
+- **HUD About card** (`sky.hud.about` / `about_draw.blood`, `sky.app.open_about` /
+  `close_about` / `toggle_about` / `flush_about_uploads`): the right-column
+  toggles gain an `ABOUT` pill (shown in interactive runs and with
+  `SKY_HUD_ABOUT=1`; default hidden in captures so earlier HUD baselines stay
+  byte-identical) that opens a centred modal overlay in the existing HUD/card
+  language: 256² app icon (`data/assets/about_icon.png`, downscaled from
+  `packaging/AppIcon-1024.png`; 58,627 B, `4bfc1d2b…`), "Skies Above",
+  `Version 1.1.0`, tagline, and the three data attribution lines — `Map data
+  © OpenStreetMap contributors (ODbL)`, `Elevation: Mapzen terrarium (SRTM
+  et al.)`, `Built with Plasma (gpu3d, terrain, facade, flora)`. Esc, ✕ and the
+  scrim close it (`Msg.CloseAbout`); one modal at a time (opening About closes
+  picker/card/views and vice versa). Env: `SKY_ABOUT=1` opens it before
+  capture, `SKY_HUD_ABOUT=1` shows the pill in captures. Evidence:
+  `tests/fixtures/phase16/about_hud.png` (890,901 B, `43495476…`, 1280×880),
+  `qa_about.script` **5/5**, selftest `about card toggles` (95/95), tests
+  `wave10p7_tests.blood` 2. Vision: icon + version + all three attributions
+  legible, no clipping; ABOUT pill highlighted.
+- **DMG 1.1.0:** `scripts/package_dmg.sh 1.1.0` → `dist/SkiesAbove-1.1.0.dmg`
+  (gitignored, untracked) — **85,864,644 B**, sha256
+  `70fbfd207c6da776f4d050a42fee0dbed075b1d71748c2aacdf1e25bce1ce162`.
+  Verified from the mounted image (`hdiutil attach -nobrowse -readonly`):
+  Info.plist OK (`com.alejandrodelvillar.skiesabove`, version 1.1.0 both keys),
+  `AppIcon.icns` byte-identical to `packaging/AppIcon.icns` (`75a66100…`),
+  `codesign -dv` → `Signature=adhoc` / `Identifier=com.alejandrodelvillar.skiesabove`,
+  copied-out binary 5,118,416 B same sha256, headless night capture from the
+  copied-out app 1280×880 (`36060d06…`), About-on capture from the bundle
+  renders the icon (`b2530c3c…`), detach clean. Full verification lines:
+  `packaging/NOTES.md` §"Release artifact — 1.1.0".
+- **Docs:** `NOTICE.md` gains the Location data section (OSM ODbL 1.0, Mapzen
+  terrarium tiles, no ESA WorldCover data, **no GlobalBuildingAtlas data
+  shipped** — GBA.Height/GBA.LoD1 are CC BY-NC research-only, Plasma libraries
+  MIT/own, app icon provenance); `data/assets/NOTES.md` records the About
+  icon; `packaging/NOTES.md` the 1.1.0 artifact; `tests/fixtures/phase16/NOTES.md`
+  rewritten for the 6.1 scope (no streetscape references beyond the
+  out-of-scope/library-only note); `BENCH-VIEWS.md` adds the Phase 7 bench.
+
+### Wave 10 delivered (summary; full records in the phase NOTES + plan)
+
+Pins: gpu3d **v0.13.1** (`93c7f1c`), facade **v0.5.0** (`e11121f`), terrain
+**v0.3.0** (`28cf827`), flora **v0.6.0** (`4062d00`), showcase v0.1.0,
+viewcard v0.1.1. Features: ORM maps (R AO / G roughness / B metal / A spare) on
+facade/terrain/roads/trees; env reflection 2D face sets captured per 5° sun
+bucket (`SKY_ENV=faces|analytic|off`); 512² brick detail-normal tile at slot 9
+(`MeshOpts.detail_normal`, `detail_scale` 5.0); real Chicago/Golden z14 DEM
+terrain (`sky.data.load_dem_grid*` → `terrain.heightfield_from_dem_grid`,
+`SKY_TERRAIN_DEM=fixture|live|off`, visible `procedural terrain (no DEM)`
+fallback) + horizon reconciliation (phase3 z10 fixture from the real DEM, max
+0.1° at 45°); wind (`MeshOpts.wind` + `GpuContext.set_time`, `SKY_WIND_T`,
+`SKY_WIND=off`) and `backlight_floor` 0.35/0.30; trees v6 (branch scaffolds,
+raised crown base, 103 trees/300,888 tris phase13); kerb + sidewalk ribbons
+(7,860/5,240 tris phase13; painted kerb band removed); Golden CO real-DEM site
+fixture (`SKY_SITE=golden`, 8 buildings/2 roads, heightfield error < 0.01 m,
+setback 0 violations); shopfront side-face fix (`fold_side_storefronts`);
+HDR Sun/Moon radius fix; `Pcf.Wide` + ±180 m shadow corridor; opt-in contact
+shadows (`SKY_CONTACT=on`, cut by default); dusk trim (sky/Milky build caches,
+halo gate); glass `FACADE_ENV_BOOST_GLASS = 4.0`; clouds analytic opt-in
+(`Layers.clouds` default OFF, `SKY_CLOUDS=on` showcase); grass clumps opt-in
+(`SKY_GROUND_COVER=grass`, default OFF); **streetscape out of scope** (library
+stays in Plasma CATALOG only). Interior mapping 0b NO-GO (per-pane mask +
+deeper room-gradient lights fallback).
+
+### Known limits (Wave 10 — honest list)
+
+- **Clouds** are a stylised analytic layer (vision 2/5) — opt-in only,
+  `SKY_CLOUDS=on` showcase; not realism-grade; data-driven clouds deferred.
+- **Grass clumps** opt-in (`SKY_GROUND_COVER=grass`) read as low-poly clumped
+  cards; no LOD beyond near/mid/far trees.
+- **Structures**: glass reflections are sky/ground/horizon env only (no local
+  building reflections — SSR needs a gpu3d post pass, Wave 11); storefront
+  panes are a per-pane gain mask (no interior rooms, 0b NO-GO); brick detail
+  is a 512² 2.4 m detail-normal tile (KI-27); corbels/plaque and shadow
+  softness remain below the high-end CG bar.
+- **Terrain**: DEM accuracy fine but material reads flat in grazing light,
+  speckle in near detail; far ridge faint through haze in `terrain_dem_hills`.
+- **Vegetation**: tree crowns still card-solid/loaf-like in closeup.
+- **Fixtures**: legacy phase3/phase13 synthetic buildings violate the ≥ 3.4 m
+  setback behind sidewalk ribbons (1 / 10 buildings; Golden compliant).
+- **Pixels**: 2 pre-existing blue-white window glint pixels at B = 250 in
+  dusk/night (0 ≥ 251).
+- **Packaged app**: committed DEM fixtures are not bundled → default
+  `SKY_TERRAIN_DEM=fixture` falls back to `procedural terrain (no DEM)` with
+  the visible status line (use `live` or add tiles); `SKY_QA=selftest` needs
+  repo fixtures.
+- **Perf**: bench numbers were measured at host load avg 4.3–4.8 (Wave 11
+  spikes); all targets pass on this run (day wall 5.2–7.2 ≤ 8.0, dusk 5.8–6.2
+  ≤ 15.0, night 6.7–7.0 ≤ 13.0, first frame 556–675 ms ≤ 0.9 s) but a true
+  quiet-host re-measure is still owed. Phase 6.1's 13.5–17.0 ms day wall was a
+  load-32.9 outlier.
+- **Realism bar (rev 6):** Wave 10 is the enabling engine/material step;
+  terrain/vegetation/structures still read REVIEW against the high-end CG bar —
+  residuals carried to Wave 11 (D4–D10).
+
+### Testing (Wave 10 closeout, fresh rsync copy, release)
+
+- `blood check` → ok; `cd tests && BLOOD_NO_VERDICT_CACHE=1 blood test . --release`
+  → **233/233** (231 + 2 `wave10p7_tests`); selftest **95/95** ×2.
+- QA scripts (14, documented envs in each fixture NOTES):
+  `qa_day_night` 50/50, `qa_picker` 16/16, `qa_card` 18/18, `qa_locate` 18/18,
+  `qa_views` 60/60, `qa_solar` 54/54, `qa_art` 34/34, `qa_anim` 30/30,
+  `qa_ground` 48/48, `qa_hdr` **20/20** (default layers — the script pins the
+  default-layer `ground_tris 329,723`; forcing `SKY_LAYERS=osm,horizon` yields
+  19/20, not a defect), `qa_city` 48/48, `qa_terrain` 32/32, `qa_about` 5/5;
+  `qa_streetscape` removed (streetscape out of scope). Golden matrix **6/6**
+  (`report.json` `fa9081d8…` unchanged).
+- Captures: `diff -rq tests/fixtures` after re-running the QA/capture commands
+  is empty (byte-reproducible); phase16 `about_hud.png` added.
+- Bench (host load avg 4.3–4.8 — quiet-host caveat): day steady 5.2–7.2 ms
+  wall / 2.6–3.9 GPU; dusk 5.8–6.2 / 4.5–4.7; night 6.7–7.0 / 5.1–5.7; first
+  frame 556–675 ms; tris 501,780 (`BENCH-VIEWS.md` §Phase 7).
+- Env hooks added in Wave 10: `SKY_CLOUDS=on`, `SKY_GROUND_COVER=grass|tufts|off`,
+  `SKY_TERRAIN_DEM=fixture|live|off`, `SKY_SITE=chicago|golden`, `SKY_WIND_T`,
+  `SKY_WIND=off`, `SKY_CONTACT=on`, `SKY_ENV=faces|analytic|off`, `SKY_A2C=on`,
+  `SKY_HUD_ABOUT=1`, `SKY_ABOUT=1` (see the env hook table below).
 
 ## Wave 10 Phase 6.1 — fix round (2026-12-27; scope change: streetscape OUT)
 
@@ -1385,8 +1506,8 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 
 | Env | Purpose |
 | --- | --- |
-| `SKY_QA=selftest` | headless HUD render + 94 named state checks, prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
-| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*`, Stage B `view_play`/`view_time`/`view_diff`/`view_speed`/`view_now` and expects `view_playing`/`view_diff`/`solar_speed`/`spin_myr`/`solar_jd`/`diff_mix`, Wave 7 `sky_hdr_ready`/`sky_points`/`sky_lines`/`sky_glare`/`post_bloom`/`post_ao`/`sky_engine`, and Wave 8 ground verbs `ground_pitched_tris`/`ground_extra_tris`/`ground_styles`/`ground_facade_bytes`; the driver pumps the ground/HDR pass after each action); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
+| `SKY_QA=selftest` | headless HUD render + 95 named state checks (incl. `about card toggles`, Wave 10 Phase 7), prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
+| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, Wave 10 Phase 7 `about_toggle`/`about_close` + expects `about_open`/`about_image_w`/`about_image_h`, Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*`, Stage B `view_play`/`view_time`/`view_diff`/`view_speed`/`view_now` and expects `view_playing`/`view_diff`/`solar_speed`/`spin_myr`/`solar_jd`/`diff_mix`, Wave 7 `sky_hdr_ready`/`sky_points`/`sky_lines`/`sky_glare`/`post_bloom`/`post_ao`/`sky_engine`, and Wave 8/10 ground verbs `ground_pitched_tris`/`ground_extra_tris`/`ground_styles`/`ground_facade_bytes`/`ground_grass_clumps`/`ground_clump_tris`/`ground_kerb_tris`/`ground_sidewalk_tris`/`ground_wind_on`/`ground_orms`/`ground_env_mode`/`ground_clouds`; the driver pumps the ground/HDR pass after each action); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
 | `SKY_QA_MATRIX=1` | capture/compare the 6-frame golden matrix (`golden` thresholds + `report.json`); optional `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>` |
 | `SKY_GROUND_BENCH=1` | Wave 6b ground-pass bench: first-frame build (incl. shadow depth pass `shadow_pass_ms`) + 30 steady day/night frames (wall/GPU ms, upper-sky CPU, combined fps, `shadow=on/off`) at 1280×880 (`BENCH-VIEWS.md`) |
 | `SKY_HDR_BENCH=1` | Wave 7 whole-scene HDR bench: first-frame build (context, targets, dome MSL compile, Moon decode/upload, ground + shadow, AO pass) + 30 steady day/dusk/night frames (wall/GPU ms, scene GPU, prepass/AO GPU, post GPU) at 1280×880 (`BENCH-VIEWS.md`) |
@@ -1394,8 +1515,12 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 | `SKY_AO=off` | Wave 7 Phase 4 AO escape hatch: skip `ground_prepass`/`AoPass.compute`/AO binding; byte-identical to Phase 3 (before AO) for day/day_osm renders |
 | `SKY_GROUND=legacy` | A/B switch (legacy sky path only): draw the old micro3d ground/ridge/horizon/OSM triangles instead of the gpu3d ground pass |
 | `SKY_TERRAIN_TILES=off` | Wave 9 Phase 2b: skip committed `data/assets/terrain_tiles` PNGs and use the runtime `terrain.bake_chunk_material` fallback (byte-identical output) |
-| `SKY_ENV=off` | Wave 9 Phase 2b probe: do not `set_env` the analytic dome sky (material v2 env reflections off; glass/terrain A/B) |
-| `SKY_A2C=off` | Wave 9 Phase 2b probe: tree cards use binary alpha cutoff instead of hardware alpha-to-coverage |
+| `SKY_ENV=faces\|analytic\|off` | Wave 10 Phase 5 env reflection mode (Decision 2): `faces` = captured 6-face env set per 5° sun bucket (default), `analytic` = analytic dome EnvSky (Wave 9 path), `off` = no env reflection (glass/terrain A/B) |
+| `SKY_A2C=on` | Wave 9 Phase 2b/4b probe: tree cards use hardware alpha-to-coverage (default OFF — binary alpha cutoff; A2C read as screen-door halftone over dense crowns) |
+| `SKY_TERRAIN_DEM=fixture\|live\|off` | Wave 10 Phase 5 real-DEM terrain (Decision 16): `fixture` = committed z14 terrarium tiles under `tests/fixtures/dem/<site>` (default), `live` = cache-first `sky.data.load_dem_grid` (network when allowed), `off` = procedural fallback + visible `procedural terrain (no DEM)` status line |
+| `SKY_CONTACT=on` | Wave 10 Phase 5 opt-in `Ao.full_res` contact shadows (day only); default OFF (cut by plan cut order) |
+| `SKY_HUD_ABOUT=1` | Wave 10 Phase 7: show the `ABOUT` pill in the right-column toggles on captures (interactive runs always show it; default false keeps earlier HUD baselines byte-identical) |
+| `SKY_ABOUT=1` | Wave 10 Phase 7: open the About overlay before capture/render (`tests/fixtures/phase16/about_hud.png`; QA verbs `msg about_toggle`/`msg about_close`, expects `about_open`/`about_image_w`/`about_image_h`) |
 | `SKY_TRANSLUCENCY=off` | Wave 9 Phase 2b probe: tree card `MeshOpts.translucency = 0` (foliage back-lit transmission A/B) |
 | `SKY_NORMAL=off` | Wave 9 Phase 3b probe: skip `wall_normal` normal-map binding on facade groups (normal A/B) |
 | `SKY_SHADOWS=off` | Wave 8 Phase 3a probe: force `GroundGpu.shadows_off` (no sun shadow map pass; `shadow=off` in bench) |

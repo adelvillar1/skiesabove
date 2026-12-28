@@ -108,6 +108,17 @@ pub struct AppState {
     pub card_images: imaging.ImageStore,
     /// Card image keys queued for release on the next window flush.
     pub card_release: Vec<str>,
+    /// Wave 10 Phase 7 About card overlay state (closed until ABOUT /
+    /// `Msg.ToggleAbout` / `SKY_ABOUT=1`).
+    pub about: sky.hud.AboutState,
+    /// Uploaded About-icon handles keyed by `AboutState.key`.
+    pub about_images: imaging.ImageStore,
+    /// About icon keys queued for release on the next window flush.
+    pub about_release: Vec<str>,
+    /// ABOUT pill visibility: true in interactive runs and with
+    /// `SKY_HUD_ABOUT=1`; false by default so earlier HUD captures stay
+    /// byte-identical.
+    pub about_ready: bool,
     /// Root of the constellation card art (`data/art`, with `cards/<slug>.card.webp`).
     pub art_dir: str,
     /// Phase 6c IP-location fixture path from `SKY_IPLOC_FIXTURE` (when set,
@@ -270,6 +281,10 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         card: sky.hud.CardState.closed(),
         card_images: imaging.ImageStore.new(),
         card_release: Vec.new<str>(),
+        about: sky.hud.AboutState.closed(),
+        about_images: imaging.ImageStore.new(),
+        about_release: Vec.new<str>(),
+        about_ready: false,
         art_dir: "data/art".clone(),
         ip_loc_fixture: .None,
         clock_zone: "".clone(),
@@ -939,6 +954,9 @@ pub fn open_picker(mut app: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys
     if app.views.open {
         sky.views.ViewState.close(mut app.views)
     }
+    if app.about.open {
+        close_about(mut app)
+    }
     let saved = sky.data.load_saved_places_or_empty(app.cfg.store_dir.clone())
     let obs = app.state.observer.clone()
     let p = sky.hud.PickerState.open_for(obs)
@@ -1196,6 +1214,9 @@ pub fn open_card(mut app: AppState, move name: str) needs { std.sys.Fs, imaging.
     if app.views.open {
         sky.views.ViewState.close(mut app.views)
     }
+    if app.about.open {
+        close_about(mut app)
+    }
     if app.card.key.len() > 0u64 {
         app.card_release.push(app.card.key.clone())
     }
@@ -1283,6 +1304,100 @@ pub fn flush_card_uploads(mut app: AppState, mut window: ui.Window) -> bool need
     changed
 }
 
+// ---------------------------------------------------------------- Wave 10 Phase 7 About
+
+/// Open the About overlay: closes any other modal, reads and decodes
+/// `<assets_dir>/about_icon.png` (256² RGBA) through Plasma `imaging`. A
+/// missing file or decode failure leaves the card open with `image_error =
+/// true` (the panel shows a small `icon unavailable` note). Never fails.
+pub fn open_about(mut app: AppState) needs { std.sys.Fs, imaging.ImageIO } {
+    if app.picker.open { close_picker(mut app) }
+    if app.card.open { close_card(mut app) }
+    if app.views.open { sky.views.ViewState.close(mut app.views) }
+    if app.about.key.len() > 0u64 {
+        app.about_release.push(app.about.key.clone())
+    }
+    app.about = sky.hud.AboutState.opened()
+    let path = std.path.join(app.assets_dir.clone(), sky.hud.ABOUT_ICON_FILE.clone())
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        _ => .None
+    }
+    match bytes_opt {
+        .Some(bytes) => {
+            let dec_opt: Option<imaging.Decoded> = try {
+                .Some(imaging.decode_any(bytes.view_of())?)
+            } catch {
+                _ => .None
+            }
+            match dec_opt {
+                .Some(img) => {
+                    app.about.img_w = img.w
+                    app.about.img_h = img.h
+                    app.about.rgba = img.rgba
+                    app.about.image_error = false
+                }
+                .None => {
+                    app.about.image_error = true
+                }
+            }
+        }
+        .None => {
+            app.about.image_error = true
+        }
+    }
+}
+
+/// Close the About overlay: queues its uploaded icon key for release on the
+/// next window flush and resets the state to closed.
+pub fn close_about(mut app: AppState) {
+    if app.about.key.len() > 0u64 {
+        app.about_release.push(app.about.key.clone())
+    }
+    app.about = sky.hud.AboutState.closed()
+}
+
+/// Toggle the About overlay (ABOUT pill / `Msg.ToggleAbout`).
+pub fn toggle_about(mut app: AppState) needs { std.sys.Fs, imaging.ImageIO } {
+    if app.about.open {
+        close_about(mut app)
+    } else {
+        open_about(mut app)
+    }
+}
+
+/// Flush About-icon uploads/releases into the window (called from the
+/// interactive runner loop and before QA capture paths, like
+/// `flush_card_uploads`). Uploads the decoded RGBA buffer once into
+/// `app.about_images` under `app.about.key` and clears the buffer; queued
+/// release keys are freed first. Returns true when anything changed.
+pub fn flush_about_uploads(mut app: AppState, mut window: ui.Window) -> bool needs { ui.WindowHost } {
+    let changed = false
+    if app.about_release.len() > 0u64 {
+        let pending = std.mem.replace(mut app.about_release, Vec.new<str>())
+        for key in pending {
+            let _ = app.about_images.release(key, mut window)
+        }
+        changed = true
+    }
+    if app.about.open && app.about.rgba.len() > 0u64 && app.about.image is .None {
+        let key = app.about.key.clone()
+        let w = app.about.img_w
+        let h = app.about.img_h
+        let rgba = app.about.rgba.clone()
+        match app.about_images.upload(key, rgba.view_of(), w, h, mut window) {
+            .Some(id) => {
+                app.about.image = .Some(id)
+                app.about.rgba = Vec.new<u8>()
+                changed = true
+            }
+            .None => ()
+        }
+    }
+    changed
+}
+
 // ---------------------------------------------------------------- Wave 5a views
 
 /// Root of the Wave 5a GPU view data (`SKY_GPU_DIR`, else `data/gpu` /
@@ -1335,6 +1450,7 @@ priv fn read_gpu_text(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
 pub fn open_galaxy_view(mut app: AppState, id: str) needs { std.sys.Fs } {
     if app.picker.open { close_picker(mut app) }
     if app.card.open { close_card(mut app) }
+    if app.about.open { close_about(mut app) }
     app.hud.preset_open = false
     let mut_vs = app.views.clone()
     let choose = if id.len() > 0u64 { id.clone() } else { "m31".clone() }
@@ -1377,6 +1493,7 @@ pub fn open_galaxy_view(mut app: AppState, id: str) needs { std.sys.Fs } {
 pub fn open_milky_view(mut app: AppState) needs { std.sys.Fs } {
     if app.picker.open { close_picker(mut app) }
     if app.card.open { close_card(mut app) }
+    if app.about.open { close_about(mut app) }
     app.hud.preset_open = false
     let mut_vs = app.views.clone()
     match mut_vs.milky.clone() {
@@ -1419,6 +1536,7 @@ pub fn open_milky_view(mut app: AppState) needs { std.sys.Fs } {
 pub fn open_solar_view(mut app: AppState) needs { std.sys.Fs } {
     if app.picker.open { close_picker(mut app) }
     if app.card.open { close_card(mut app) }
+    if app.about.open { close_about(mut app) }
     app.hud.preset_open = false
     let jd = app.state.time.jd
     let mut_vs = app.views.clone()
@@ -1863,7 +1981,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
         }
         .SnapHeading(h) => reduce_state(mut app, sky.model.Action.SnapHeading(h))
         .PanKey(dyaw, dpitch) => {
-            if !app.picker.open && !app.card.open && !app.views.open {
+            if !app.picker.open && !app.card.open && !app.views.open && !app.about.open {
                 reduce_state(mut app, sky.model.Action.PanLook(dyaw, dpitch))
             }
         }
@@ -1886,7 +2004,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
         }
         .PointerRelease => { app.drag_target = 0u8 }
         .SkyDown(x, y, t) => {
-            if !app.picker.open && !app.card.open && !app.views.open {
+            if !app.picker.open && !app.card.open && !app.views.open && !app.about.open {
                 app.drag_target = 1u8
                 app.sky_down_x = x
                 app.sky_down_y = y
@@ -1896,7 +2014,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             }
         }
         .SkyMove(x, y) => {
-            if app.drag_target == 1u8 && !app.picker.open && !app.card.open && !app.views.open {
+            if app.drag_target == 1u8 && !app.picker.open && !app.card.open && !app.views.open && !app.about.open {
                 let dx = (x - app.sky_last_x).to_f64()
                 let dy = (y - app.sky_last_y).to_f64()
                 app.sky_last_x = x
@@ -1906,7 +2024,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             }
         }
         .SkyUp(x, y, t) => {
-            if app.drag_target == 1u8 && !app.picker.open && !app.card.open && !app.views.open {
+            if app.drag_target == 1u8 && !app.picker.open && !app.card.open && !app.views.open && !app.about.open {
                 app.drag_target = 0u8
                 let travel_x = (x - app.sky_down_x).to_f64()
                 let travel_y = (y - app.sky_down_y).to_f64()
@@ -1919,12 +2037,12 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             }
         }
         .SkyCancel => {
-            if !app.picker.open && !app.card.open && !app.views.open {
+            if !app.picker.open && !app.card.open && !app.views.open && !app.about.open {
                 app.drag_target = 0u8
             }
         }
         .Wheel(dy) => {
-            if !app.picker.open && !app.card.open && !app.views.open {
+            if !app.picker.open && !app.card.open && !app.views.open && !app.about.open {
                 reduce_state(mut app, sky.model.Action.Zoom(dy.to_f64()))
             }
         }
@@ -1992,6 +2110,8 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
         }
         .OpenCard(name) => open_card(mut app, name)
         .CloseCard => close_card(mut app)
+        .ToggleAbout => toggle_about(mut app)
+        .CloseAbout => close_about(mut app)
         .OpenGalaxyAtlas => open_galaxy_view(mut app, "m31".clone())
         .ViewGalaxy(id) => {
             if app.views.open && app.views.is_galaxy() && app.views.cat is .Some(_) {

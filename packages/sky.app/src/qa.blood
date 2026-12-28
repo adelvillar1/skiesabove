@@ -52,6 +52,10 @@
 ///   card_open <name>                  open the constellation card (rest of line)
 ///   card_close                        close the card (same message as Esc / ✕ / scrim)
 ///
+/// Wave 10 Phase 7 About card verbs (`msg`):
+///   about_toggle                      toggle the About overlay (ABOUT pill)
+///   about_close                       close the About overlay (Esc / ✕ / scrim)
+///
 /// Expect fields (`expect`):
 ///   yaw|pitch|fov|jd|lat|lon|draft_lat|draft_lon|sun_alt|sun_az|moon_alt|
 ///   moon_az|coverage <value> [tol]
@@ -68,6 +72,10 @@
 ///   picker_tiles|picker_results|picker_saved|picker_missing <count>
 ///   picker_status|picker_search_status|picker_saved_note|picker_pending_name|
 ///   picker_coords|picker_result0|picker_saved0 <rest of line>
+///
+/// Wave 10 Phase 7 About card expect fields:
+///   about_open on|off
+///   about_image_w|about_image_h <pixels>
 ///
 /// Phase-6b constellation card expect fields:
 ///   card_open on|off
@@ -181,6 +189,10 @@ pub enum QaExpect {
     CardOpen(bool),
     CardImageW(u64),
     CardImageH(u64),
+    // Wave 10 Phase 7 About card expectations:
+    AboutOpen(bool),
+    AboutImageW(u64),
+    AboutImageH(u64),
     LocOk(bool),
     // Wave 5a view card expectations:
     ViewOpen(bool),
@@ -612,6 +624,15 @@ priv fn parse_msg(ws: [str]) -> Option<QaAction> {
     if verb == "card_close" {
         if ws.len() != 2u64 { return .None }
         return .Some(QaAction.Msg(sky.hud.Msg.CloseCard))
+    }
+    // Wave 10 Phase 7 About card verbs:
+    if verb == "about_toggle" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ToggleAbout))
+    }
+    if verb == "about_close" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.CloseAbout))
     }
     // Wave 5a view card verbs:
     if verb == "galaxy_open" {
@@ -1090,6 +1111,21 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         let v = parse_u64(ws[2u64]) ?? return .None
         return .Some(QaExpect.CardImageH(v))
     }
+    if f == "about_open" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.AboutOpen(b))
+    }
+    if f == "about_image_w" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.AboutImageW(v))
+    }
+    if f == "about_image_h" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.AboutImageH(v))
+    }
     if f == "loc_ok" {
         if ws.len() != 3u64 { return .None }
         let b = parse_bool(ws[2u64]) ?? return .None
@@ -1453,6 +1489,9 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .CardOpen(b) => bool_result(line, "card_open", r.app.card.open, b),
         .CardImageW(v) => count_result(line, "card_image_w", r.app.card.img_w, v),
         .CardImageH(v) => count_result(line, "card_image_h", r.app.card.img_h, v),
+        .AboutOpen(b) => bool_result(line, "about_open", r.app.about.open, b),
+        .AboutImageW(v) => count_result(line, "about_image_w", r.app.about.img_w, v),
+        .AboutImageH(v) => count_result(line, "about_image_h", r.app.about.img_h, v),
         .LocOk(b) => bool_result(line, "loc_ok", r.app.hud.loc_status_ok, b),
         .ViewOpen(b) => bool_result(line, "view_open", r.app.views.open, b),
         .ViewKind(want) => {

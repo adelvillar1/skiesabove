@@ -278,7 +278,9 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
                 drag_target: s.drag_target,
                 picker: s.picker.clone(),
                 picker_ready: s.picker_ready,
-                card: s.card.clone()
+                card: s.card.clone(),
+                about: s.about.clone(),
+                about_ready: s.about_ready
             }
             sky.hud.draw_hud(mut v, hud_data, vp.w, vp.h)
             if s.views.open {
@@ -521,6 +523,12 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     if std.sys.Env.var_non_empty("SKY_HUD_PICKER") is .Some(_) {
         app.picker_ready = true
     }
+    // Wave 10 Phase 7: `SKY_HUD_ABOUT=1` shows the ABOUT pill in captures
+    // (interactive runs set `about_ready = true`; default false keeps
+    // earlier HUD baseline captures byte-identical).
+    if std.sys.Env.var_non_empty("SKY_HUD_ABOUT") is .Some(_) {
+        app.about_ready = true
+    }
     if hud_on {
         app.hud = sky.hud.HudUi.new(app.state.observer.clone())
         match std.sys.Env.var_non_empty("SKY_HUD_PANELS") {
@@ -546,6 +554,11 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     match std.sys.Env.var_non_empty("SKY_CARD") {
         .Some(name) => open_card(mut app, name),
         .None => ()
+    }
+    // Wave 10 Phase 7: `SKY_ABOUT=1` opens the About overlay before capture
+    // (used for `tests/fixtures/phase16/about_hud.png`).
+    if std.sys.Env.var_non_empty("SKY_ABOUT") is .Some(_) {
+        open_about(mut app)
     }
     refresh_clock(mut app)
     app
@@ -576,6 +589,7 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
     defer sh.close()
     let _ = flush_picker_uploads(mut app, mut sh)
     let _ = flush_card_uploads(mut app, mut sh)
+    let _ = flush_about_uploads(mut app, mut sh)
     let _ = pump_view(mut app, mut sh)
     let art_changed = pump_art(mut app, mut sh)
     let ground_changed = pump_ground(mut app, mut sh)
@@ -616,11 +630,12 @@ priv fn flush_runner(mut state: AppState, mut runner: ui.app.Runner<ui.app.Main,
                 .Some(lw) => {
                     let picker_changed = flush_picker_uploads(mut state, mut lw.sh)
                     let card_changed = flush_card_uploads(mut state, mut lw.sh)
+                    let about_changed = flush_about_uploads(mut state, mut lw.sh)
                     let view_changed = pump_view(mut state, mut lw.sh)
                     let art_changed = pump_art(mut state, mut lw.sh)
                     let ground_changed = pump_ground(mut state, mut lw.sh)
                     runner.restore_slot(ix, move lw)
-                    picker_changed || card_changed || view_changed || art_changed || ground_changed
+                    picker_changed || card_changed || about_changed || view_changed || art_changed || ground_changed
                 }
                 .None => false
             }
@@ -1325,6 +1340,7 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
             .Capture { path: cap_path } => {
                 let _ = flush_picker_uploads(mut qs.app, mut sh)
                 let _ = flush_card_uploads(mut qs.app, mut sh)
+                let _ = flush_about_uploads(mut qs.app, mut sh)
                 let _ = pump_view(mut qs.app, mut sh)
                 let _ = pump_art(mut qs.app, mut sh)
                 let _ = pump_ground(mut qs.app, mut sh)
@@ -1345,6 +1361,7 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
                 // pumps are cheap no-ops.
                 let _ = flush_picker_uploads(mut qs.app, mut sh)
                 let _ = flush_card_uploads(mut qs.app, mut sh)
+                let _ = flush_about_uploads(mut qs.app, mut sh)
                 let _ = pump_view(mut qs.app, mut sh)
                 let _ = pump_art(mut qs.app, mut sh)
                 let _ = pump_ground(mut qs.app, mut sh)
@@ -1424,6 +1441,8 @@ priv fn qa_matrix(assets: sky.data.Assets) -> u8 needs {
         app.hud.sky_open = true
         app.hud.layers_open = true
         app.card = sky.hud.CardState.closed()
+        app.about = sky.hud.AboutState.closed()
+        app.about_ready = false
         let rc = capture_once(opath.clone(), mut app)
         if rc != 0u8 {
             print_out("matrix: capture failed for ${mv.name}\n")
@@ -1576,6 +1595,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
         let app = prepare_app(jd, move assets, DEFAULT_WIDTH, DEFAULT_HEIGHT, cfg, true)
         app.picker_ready = true
+        app.about_ready = true
         run_interactive(move app)
     }
     rc

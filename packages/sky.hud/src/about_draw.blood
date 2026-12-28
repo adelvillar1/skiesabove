@@ -1,0 +1,128 @@
+/// Wave 10 Phase 7 About card modal drawing: full-viewport scrim + centred
+/// dark panel consistent with the HUD/card language — app icon (256² RGBA
+/// PNG decoded and uploaded by `sky.app`), "Skies Above", version label,
+/// tagline, close ✕, and the short data attribution lines. Esc, ✕ and the
+/// scrim close it (`Msg.CloseAbout`).
+namespace sky.hud
+
+/// Draw the About modal overlay. Call as a direct child of the root `zstack`
+/// after the card overlay; when `a.open` is false this declares nothing.
+pub fn draw_about(mut v: ui.View<Msg>, a: AboutState) {
+    if !a.open {
+        return
+    }
+    let scrim = ui.Color.srgb(0u8, 0u8, 0u8, 0.62)
+    let stack_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(scrim)
+    })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let panel_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(ui.Color.srgb(10u8, 14u8, 22u8, 0.98)),
+        border_w: 1.0,
+        border: .Some(c_gold_a(0.28)),
+        radius: 12.0,
+        pad: ui.Insets.all(18.0)
+    })
+    let inner = a.clone()
+    v.stack("about_overlay", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+        v.rect("about_backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(Msg.CloseAbout)
+        v.decorative()
+        v.col("about_center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("about_middle", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                v.col("about_panel", ui.Box {
+                    style: panel_st,
+                    w: .Fixed { pt: ABOUT_PANEL_W },
+                    h: .Hug,
+                    gap: 10.0
+                }) { mut v =>
+                    v.key(.Escape, ui.Mods {}, Msg.CloseAbout)
+                    draw_about_header(mut v, inner.clone())
+                    draw_about_attributions(mut v)
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+priv fn draw_about_header(mut v: ui.View<Msg>, a: AboutState) {
+    let kicker_st = style_text(mut v, 9.5, ui.FACE_MONO, c_gold())
+    let name_st = style_text(mut v, 22.0, ui.FACE_SEMIBOLD, c_ink())
+    let ver_st = style_text(mut v, 10.5, ui.FACE_MONO, c_gold())
+    let tag_st = style_text(mut v, 9.0, ui.FACE_REGULAR, c_dim())
+    let close_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.05)),
+        hover_bg: .Some(c_hover()),
+        color: .Some(c_ink()),
+        border_w: 1.0,
+        border: .Some(c_hairline()),
+        radius: 7.0,
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+    })
+    v.row("about_header", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }) { mut v =>
+        draw_about_icon(mut v, a.clone())
+        v.col("about_titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text("about_kicker", ABOUT_KICKER.clone(), kicker_st)
+            v.text("about_name", APP_NAME.clone(), name_st)
+            v.text("about_version", about_version_text(), ver_st)
+            v.text_box("about_tagline", ABOUT_TAGLINE.clone(), .Fill, .Hug, tag_st)
+        }
+        v.button_box("about_close", "✕", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, close_st, Msg.CloseAbout)
+    }
+}
+
+priv fn draw_about_icon(mut v: ui.View<Msg>, a: AboutState) {
+    let frame_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(4u8, 6u8, 10u8, 0.92)),
+        border_w: 1.0,
+        border: .Some(c_hairline()),
+        radius: 10.0,
+        clip_children: true
+    })
+    let err_st = style_text(mut v, 8.6, ui.FACE_MONO, c_faint())
+    v.col("about_icon_frame", ui.Box {
+        style: frame_st,
+        w: .Fixed { pt: ABOUT_ICON_SIZE },
+        h: .Fixed { pt: ABOUT_ICON_SIZE },
+        justify: .Center,
+        align: .Center
+    }) { mut v =>
+        if a.image_error {
+            v.text_box("about_icon_error", "icon unavailable", .Fill, .Hug, err_st)
+        } else {
+            match a.image {
+                .Some(id) => {
+                    v.image("about_icon_img", ui.Size { w: ABOUT_ICON_SIZE, h: ABOUT_ICON_SIZE }, id)
+                }
+                .None => {
+                    v.text("about_icon_wait", "…", err_st)
+                }
+            }
+        }
+    }
+}
+
+priv fn about_line(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = style_text(mut v, 10.0, ui.FACE_MONO, c_text())
+    v.text_box(key, text, .Fill, .Hug, st)
+}
+
+priv fn draw_about_attributions(mut v: ui.View<Msg>) {
+    let head_st = style_text(mut v, 9.0, ui.FACE_MONO, c_gold())
+    let rule_st = v.style(ui.Style { bg: .Some(c_hairline()) })
+    v.col("about_attrib", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+        v.rect("about_rule", ui.Box { style: rule_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+        v.text("about_section", ABOUT_SECTION.clone(), head_st)
+        about_line(mut v, "about_data", ABOUT_ATTRIB_DATA.clone())
+        about_line(mut v, "about_elevation", ABOUT_ATTRIB_ELEVATION.clone())
+        about_line(mut v, "about_built", ABOUT_ATTRIB_BUILT.clone())
+    }
+}

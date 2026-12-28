@@ -1632,6 +1632,51 @@ priv fn st_cards(
         "Orion 736x1100 → ${f4v(f1.w.to_f64())}x${f4v(f1.h.to_f64())} @ ${f4v(f1.x.to_f64())},${f4v(f1.y.to_f64())}; Andromeda 1100x877 → ${f4v(f2.w.to_f64())}x${f4v(f2.h.to_f64())} @ ${f4v(f2.y.to_f64())}; square 440x440; panel 820x640")
 }
 
+// ---------------------------------------------------------------- About card (Wave 10 Phase 7)
+
+/// Wave 10 Phase 7 About card checks: version/attribution copy constants,
+/// open/close state + modal input gate + Esc-close message, and the 256² icon
+/// decode through Plasma `imaging` (the same decoder `open_about` uses).
+priv fn st_about(
+    mut out: Vec<CheckResult>,
+    assets: sky.data.Assets,
+    cfg: DataConfig,
+    assets_root: str
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO } {
+    let copy_ok = sky.hud.APP_NAME == "Skies Above"
+        && sky.hud.APP_VERSION == "1.1.0"
+        && sky.hud.about_version_text() == "Version 1.1.0"
+        && sky.hud.ABOUT_ATTRIB_DATA == "Map data © OpenStreetMap contributors (ODbL)"
+        && sky.hud.ABOUT_ATTRIB_ELEVATION == "Elevation: Mapzen terrarium (SRTM et al.)"
+        && sky.hud.ABOUT_ATTRIB_BUILT == "Built with Plasma (gpu3d, terrain, facade, flora)"
+        && sky.hud.ABOUT_ICON_FILE == "about_icon.png" && sky.hud.ABOUT_ICON_PX == 256u64
+    let ap = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    ap.assets_dir = assets_root.clone()
+    ap.about_ready = true
+    st_send(mut ap, sky.hud.Msg.ToggleAbout)
+    let open_ok = ap.about.open && ap.about.key == "about_icon"
+        && ap.about.img_w == 256u64 && ap.about.img_h == 256u64
+        && ap.about.rgba.len() == 256u64 * 256u64 * 4u64 && !ap.about.image_error
+        && ap.about.image is .None
+    let look0 = ap.state.look.clone()
+    st_send(mut ap, sky.hud.Msg.SkyDown(600.0, 400.0, 0u64))
+    st_send(mut ap, sky.hud.Msg.Wheel(100.0))
+    st_send(mut ap, sky.hud.Msg.PanKey(5.0, 5.0))
+    let gated_ok = ap.state.look.yaw_deg == look0.yaw_deg
+        && ap.state.look.pitch_deg == look0.pitch_deg
+        && ap.state.look.fov_deg == look0.fov_deg && ap.drag_target == 0u8
+    st_send(mut ap, sky.hud.Msg.CloseAbout)
+    let closed_ok = !ap.about.open && ap.about.key == "" && ap.about.image is .None
+        && ap.about_release.len() == 1u64 && ap.about_release[0u64] == "about_icon"
+    st_send(mut ap, sky.hud.Msg.ToggleAbout)
+    let reopen_ok = ap.about.open && ap.about.img_w == 256u64 && ap.about.img_h == 256u64
+    st_send(mut ap, sky.hud.Msg.ToggleAbout)
+    let toggle_ok = !ap.about.open && ap.about_release.len() == 2u64
+    add_check(mut out, "about card toggles",
+        copy_ok && open_ok && gated_ok && closed_ok && reopen_ok && toggle_ok,
+        "copy=${bool_s(copy_ok)} open=${bool_s(open_ok)} gate=${bool_s(gated_ok)} close=${bool_s(closed_ok)} reopen=${bool_s(reopen_ok)} toggle=${bool_s(toggle_ok)} icon 256x256")
+}
+
 // ---------------------------------------------------------------- local clock / locate (Phase 6c)
 
 priv fn st_lc(jd: f64, zone: str) -> Option<sky.hud.LocalClock> needs { std.sys.Fs, std.sys.Process } {
@@ -2510,6 +2555,15 @@ pub fn run_selftest(
         .None => "data/art".clone()
     }
     st_cards(mut out, assets.clone(), cfg.clone(), art_root)
+    let assets_root = match resolve_first([
+        "data/assets".clone(),
+        "../data/assets".clone(),
+        "../../data/assets".clone()
+    ]) {
+        .Some(d) => d,
+        .None => "data/assets".clone()
+    }
+    st_about(mut out, assets.clone(), cfg.clone(), assets_root)
     st_clock_locate(mut out, assets.clone(), cfg.clone())
     st_dome_gradient(mut out, assets.clone())
     st_views(mut out, assets.clone(), cfg.clone())

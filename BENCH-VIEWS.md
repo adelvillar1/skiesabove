@@ -493,3 +493,38 @@ folded side-storefront quads stay inside wall tris at 400 phase13). The day
 (4.9–5.1) is statistically unchanged from Phase 6 (4.8–6.0), so removing the
 three clump draws and the street layer is a small GPU saving. Re-measure on a
 quiet host before citing day wall again.
+
+## Wave 10 Phase 7 — closeout bench, shipping defaults (measured 2026-12-27, release build)
+
+Same command/env as Phase 6 (phase3 fixture + `osm,horizon`, 1280×880
+headless, gpu3d v0.13.1 / facade v0.5.0 / terrain v0.3.0 / flora v0.6.0,
+clouds + grass clumps default OFF, streetscape removed). Host load average
+**4.31–4.79** (Wave 11 spikes running on the machine; still above the ≤ 2
+quiet-host rule) — numbers are recorded with that caveat, but this run came
+out **inside every target** (the Phase 6.1 13.5–17.0 ms day wall was the
+host-load 32.9 outlier; a true quiet-host number still needs a re-run):
+
+```sh
+SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase3 SKY_LAYERS=osm,horizon \
+  SKY_STORE_DIR=$(mktemp -d) SKY_HDR_BENCH=1 blood run --release sky.app.main
+```
+
+Two runs (load avg 4.79 → 4.65):
+
+| Measurement | Day | Dusk | Night |
+| --- | ---: | ---: | ---: |
+| First frame total ms | 580.6–674.8 | 566.4–575.7 | 556.0–561.3 |
+| — ground_build_ms | 448.2–508.6 | 443.7–460.1 | 443.5–447.9 |
+| Steady wall ms (30 frames) | 5.2–7.2 | 5.8–6.2 | 6.7–7.0 |
+| Steady combined GPU ms | 2.6–3.9 | 4.5–4.7 | 5.1–5.7 |
+| — scene GPU ms | 2.1–3.3 | 3.9–4.1 | 4.6–5.0 |
+| — post GPU ms | 0.5–0.6 | 0.5 | 0.5 |
+| — AO GPU ms (day) | 0.2–0.4 | 0 | 0 |
+| Steady fps | 138–193 | 163–172 | 143–150 |
+| Points / lines / tris | 10 / 258 / 501,780 | 20,689 / 187 / 501,780 | 29,455 / 258 / 501,780 |
+
+Targets: day ≤ 8.0 ✓ (5.2–7.2), dusk ≤ 15.0 ✓ (5.8–6.2), night ≤ 13.0 ✓
+(6.7–7.0), 16 ms gate ✓, first frame ≤ 0.9 s ✓ (556–675 ms) — with the
+host-load caveat above. `SKY_GROUND_BENCH=1` (load avg 4.31): first frame
+554.1 ms (build 455.1, shadow 3.4, tris 501,780), steady day 2.7 wall / 1.8
+GPU (306 fps, `frame_total 3.3 ms`), night 2.3 / 1.4 (344 fps).

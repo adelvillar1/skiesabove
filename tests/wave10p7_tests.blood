@@ -1,0 +1,65 @@
+// Wave 10 Phase 7 tests: About card copy/version constants, packaging version
+// sync (package_dmg.sh default + Info.plist strings), NOTICE attributions,
+// and the phase16 About capture + QA script.
+
+priv fn w10p7_hex(b: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+test "w10p7 About card copy, version 1.1.0 sync + NOTICE attributions" {
+    provide { std.sys.Host } {
+        // Version/name/copy constants.
+        assert sky.hud.APP_NAME == "Skies Above"
+        assert sky.hud.APP_VERSION == "1.1.0"
+        assert sky.hud.about_version_text() == "Version 1.1.0"
+        assert sky.hud.ABOUT_ATTRIB_DATA == "Map data © OpenStreetMap contributors (ODbL)"
+        assert sky.hud.ABOUT_ATTRIB_ELEVATION == "Elevation: Mapzen terrarium (SRTM et al.)"
+        assert sky.hud.ABOUT_ATTRIB_BUILT == "Built with Plasma (gpu3d, terrain, facade, flora)"
+        assert sky.hud.ABOUT_ICON_FILE == "about_icon.png" && sky.hud.ABOUT_ICON_PX == 256u64
+        // Pure state constructors.
+        let closed = sky.hud.AboutState.closed()
+        assert !closed.open && closed.image is .None && closed.key == "" && !closed.image_error
+        let opened = sky.hud.AboutState.opened()
+        assert opened.open && opened.key == "about_icon" && opened.img_w == 0u64 && opened.img_h == 0u64
+        // package_dmg.sh default VERSION and plist strings use ${VERSION}.
+        let sh = std.sys.Fs.read_text("../scripts/package_dmg.sh")?
+        assert sh.contains("VERSION=")
+        assert sh.contains(":-1.1.0}")
+        assert sh.contains("version defaults to 1.1.0")
+        assert sh.contains("<key>CFBundleShortVersionString</key>")
+        assert sh.contains("<key>CFBundleVersion</key>")
+        assert sh.contains("CFBundleIdentifier</key><string>com.alejandrodelvillar.skiesabove</string>")
+        // NOTICE attributions actually used (OSM ODbL, Mapzen terrarium, no GBA
+        // data shipped, Plasma libs).
+        let notice = std.sys.Fs.read_text("../NOTICE.md")?
+        assert notice.contains("OpenStreetMap contributors")
+        assert notice.contains("ODbL")
+        assert notice.contains("Mapzen terrarium")
+        assert notice.contains("GlobalBuildingAtlas")
+        assert notice.contains("No GlobalBuildingAtlas data")
+        assert notice.contains("Plasma libraries")
+        // Icon asset: 256x256 PNG decodes through Plasma imaging.
+        let icon = std.sys.Fs.read("../data/assets/about_icon.png")?
+        let img = png.decode(icon)?
+        assert img.w == 256u64 && img.h == 256u64
+        assert icon.len() > 10000u64
+    }
+}
+
+test "w10p7 phase16 About capture + qa_about script: decodes 1280x880, NOTES hashes/commands" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase16/NOTES.md")?
+        let bytes = std.sys.Fs.read("../tests/fixtures/phase16/about_hud.png")?
+        let sha = w10p7_hex(bytes.view_of())
+        assert notes.contains(sha)
+        let img = png.decode(bytes)?
+        assert img.w == 1280u64 && img.h == 880u64
+        assert notes.contains("SKY_ABOUT=1") && notes.contains("SKY_HUD_ABOUT=1")
+        assert notes.contains("qa_about.script") && notes.contains("about_hud.png")
+        let script = std.sys.Fs.read_text("../tests/fixtures/phase16/qa_about.script")?
+        assert script.contains("msg about_toggle") && script.contains("msg about_close")
+        assert script.contains("expect about_open on") && script.contains("expect about_open off")
+        assert script.contains("expect about_image_w 256") && script.contains("expect about_image_h 256")
+        assert script.contains("capture tests/fixtures/phase16/about_hud.png")
+    }
+}
