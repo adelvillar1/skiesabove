@@ -1,0 +1,238 @@
+// Wave 12 Phase 8 tests — change-scoped capture verification.
+// Light fixture-data tests: tests/fixtures/captures.json parses, rows carry
+// path/bytes/sha256/phase/tags/command/notes, every tag is in the fixed policy
+// vocabulary, >= 70% rows have a documented command, plus the curated family
+// invariants and tooling/doc wiring (no PNG hashing here — scripts/captures.py
+// check is the hash gate).
+
+namespace sky.tests
+
+priv fn w12p8_in_vocab(t: str, vocab: [str; 34]) -> bool {
+    let found = false
+    let i = 0u64
+    while i < 34u64 {
+        if t == vocab[i] { found = true }
+        i += 1u64
+    }
+    found
+}
+
+priv fn w12p8_vocab() -> [str; 34] {
+    [
+        "env-face", "ssr", "light-rig", "look", "exposure", "dome-key",
+        "sky-points", "milky", "sky-lines", "planets", "stars", "moon",
+        "weather", "clouds", "night-sky", "glass", "facade", "terrain",
+        "flora", "trees", "sward", "shrubs", "roads", "kerbs", "markings",
+        "dem", "sites", "hud", "panels", "chips", "about", "toggles",
+        "envelope", "matrix"
+    ]
+}
+
+test "w12p8 captures manifest parses: rows, fields, vocabulary, commands >= 70%" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("../tests/fixtures/captures.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        assert root.field("schema")?.as_str()? == "skiesabove-captures/1".clone()
+        let vocab = w12p8_vocab()
+        let voc_cur = root.field("vocabulary")?
+        let voc_n = 0u64
+        while true {
+            let nv = voc_cur.next_elem()?
+            if nv is .None { break }
+            if nv is .Some(vc) {
+                assert vc.as_str()? == vocab[voc_n].clone()
+                voc_n += 1u64
+            }
+        }
+        assert voc_n == 34u64
+        let rows = root.field("rows")?
+        assert rows.kind()? is .Array
+        let row_count = 0u64
+        let cmd_count = 0u64
+        let null_cmd = 0u64
+        while true {
+            let nxt = rows.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(entry) {
+                row_count += 1u64
+                let path = entry.field("path")?.as_str()?
+                assert path.starts_with("tests/fixtures/".clone()) && path.ends_with(".png".clone())
+                assert entry.field("bytes")?.as_u64()? > 0u64
+                assert entry.field("sha256")?.as_str()?.len() == 64u64
+                assert entry.field("phase")?.as_str()?.starts_with("phase".clone())
+                let notes = entry.field("notes")?.as_str()?
+                assert notes.starts_with("tests/fixtures/".clone()) && notes.ends_with("NOTES.md".clone())
+                let tags = entry.field("tags")?
+                assert tags.kind()? is .Array
+                let tag_n = 0u64
+                while true {
+                    let nt = tags.next_elem()?
+                    if nt is .None { break }
+                    if nt is .Some(tc) {
+                        assert w12p8_in_vocab(tc.as_str()?, vocab)
+                        tag_n += 1u64
+                    }
+                }
+                assert tag_n >= 1u64
+                let cmd_cur = entry.field("command")?
+                if cmd_cur.kind()? is .Null {
+                    null_cmd += 1u64
+                } else {
+                    let cs = cmd_cur.as_str()?
+                    assert cs.len() > 0u64
+                    cmd_count += 1u64
+                }
+            }
+        }
+        assert row_count >= 100u64
+        // Current committed capture set: 107 capture PNGs (128 phase*/ PNGs
+        // minus 21 runtime fixture tiles: 9 phase3 terrain + 12 phase5 tiles;
+        // tests/fixtures/dem/ carries 56 more data tiles, excluded).
+        assert row_count == 107u64
+        assert cmd_count * 10u64 >= row_count * 7u64
+        assert null_cmd == 1u64
+    }
+}
+
+test "w12p8 tag table invariants + tooling/docs wiring" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("../tests/fixtures/captures.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        let rows = root.field("rows")?
+        let row_count = 0u64
+        let night_rows = 0u64
+        let envface_rows = 0u64
+        let glass_rows = 0u64
+        let matrix_rows = 0u64
+        let matrix_bad = false
+        let saw_loop_night = false
+        let loop_night_ok = false
+        let saw_clouds_sct = false
+        let clouds_sct_ok = false
+        let saw_site_chips = false
+        let site_chips_ok = false
+        let saw_about = false
+        let about_ok = false
+        let saw_layers = false
+        let layers_ok = false
+        let saw_galaxy = false
+        let galaxy_ok = false
+        let saw_dem_data = false
+        while true {
+            let nxt = rows.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(entry) {
+                row_count += 1u64
+                let path = entry.field("path")?.as_str()?
+                let tags = entry.field("tags")?
+                let has_night = false
+                let has_envface = false
+                let has_glass = false
+                let has_matrix = false
+                let has_weather = false
+                let has_clouds = false
+                let has_chips = false
+                let has_about = false
+                let has_toggles = false
+                let has_hud = false
+                let has_panels = false
+                let has_sky_points = false
+                let has_stars = false
+                let has_sites = false
+                let has_terrain = false
+                let has_flora = false
+                let tag_n = 0u64
+                while true {
+                    let nt = tags.next_elem()?
+                    if nt is .None { break }
+                    if nt is .Some(tc) {
+                        let t = tc.as_str()?
+                        tag_n += 1u64
+                        if t == "night-sky" { has_night = true }
+                        if t == "env-face" { has_envface = true }
+                        if t == "glass" { has_glass = true }
+                        if t == "matrix" { has_matrix = true }
+                        if t == "weather" { has_weather = true }
+                        if t == "clouds" { has_clouds = true }
+                        if t == "chips" { has_chips = true }
+                        if t == "about" { has_about = true }
+                        if t == "toggles" { has_toggles = true }
+                        if t == "hud" { has_hud = true }
+                        if t == "panels" { has_panels = true }
+                        if t == "sky-points" { has_sky_points = true }
+                        if t == "stars" { has_stars = true }
+                        if t == "sites" { has_sites = true }
+                        if t == "terrain" { has_terrain = true }
+                        if t == "flora" { has_flora = true }
+                    }
+                }
+                if has_night { night_rows += 1u64 }
+                if has_envface { envface_rows += 1u64 }
+                if has_glass { glass_rows += 1u64 }
+                if has_matrix {
+                    matrix_rows += 1u64
+                    if !(has_hud && has_panels) { matrix_bad = true }
+                }
+                if path == "tests/fixtures/phase18/loop_night.png" {
+                    saw_loop_night = true
+                    loop_night_ok = has_night && has_glass && has_sites && has_terrain && has_flora
+                }
+                if path == "tests/fixtures/phase18/clouds_sct.png" {
+                    saw_clouds_sct = true
+                    clouds_sct_ok = has_weather && has_clouds && has_glass
+                }
+                if path == "tests/fixtures/phase18/site_chips.png" {
+                    saw_site_chips = true
+                    site_chips_ok = tag_n == 3u64 && has_chips && has_hud && has_panels
+                }
+                if path == "tests/fixtures/phase16/about_hud.png" {
+                    saw_about = true
+                    about_ok = tag_n == 3u64 && has_about && has_hud && has_panels
+                }
+                if path == "tests/fixtures/phase18/layers_weather_veg.png" {
+                    saw_layers = true
+                    layers_ok = has_hud && has_panels && has_toggles && has_weather
+                }
+                if path == "tests/fixtures/phase7/galaxy_m31_observed.png" {
+                    saw_galaxy = true
+                    galaxy_ok = has_sky_points && has_stars && !has_night
+                }
+                if path.starts_with("tests/fixtures/dem/".clone()) { saw_dem_data = true }
+            }
+        }
+        // Night-only family is a minority; env-face/glass dominate the scene
+        // captures (change scoping keeps night-sky changes cheap).
+        assert night_rows * 2u64 < row_count
+        assert envface_rows * 10u64 >= row_count * 7u64
+        assert glass_rows * 10u64 >= row_count * 7u64
+        assert matrix_rows == 6u64 && !matrix_bad
+        assert saw_loop_night && loop_night_ok
+        assert saw_clouds_sct && clouds_sct_ok
+        assert saw_site_chips && site_chips_ok
+        assert saw_about && about_ok
+        assert saw_layers && layers_ok
+        assert saw_galaxy && galaxy_ok
+        assert !saw_dem_data
+
+        // Tooling + docs wiring.
+        let tool = std.sys.Fs.read_text("../scripts/captures.py")?
+        assert tool.contains("def cmd_check")
+        assert tool.contains("def cmd_affected")
+        assert tool.contains("def cmd_guard")
+        assert tool.contains("def cmd_repin")
+        assert tool.contains("def run_selftest")
+        assert tool.contains("captures_changes.jsonl")
+        assert tool.contains("--change-tags")
+        assert tool.contains("SKY_QA_MATRIX=1")
+        let gen = std.sys.Fs.read_text("../scripts/gen_captures_manifest.py")?
+        assert gen.contains("VOCAB")
+        assert gen.contains("DATA_PNG_PREFIXES")
+        assert gen.contains("phase3/terrain/") && gen.contains("phase5/tiles/")
+        let readme = std.sys.Fs.read_text("../README.md")?
+        assert readme.contains("captures.py")
+        assert readme.contains("CHANGE SET:")
+        let notes = std.sys.Fs.read_text("../tests/fixtures/captures_NOTES.md")?
+        assert notes.contains("Phase 8")
+        assert notes.contains("sky-lines,night-sky")
+    }
+}

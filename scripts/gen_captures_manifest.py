@@ -1,0 +1,598 @@
+#!/usr/bin/env python3
+"""Generate tests/fixtures/captures.json — the single source of truth for
+committed capture PNGs (Wave 12 Phase 8, change-scoped QA loop).
+
+One row per committed *capture* PNG under tests/fixtures/:
+    { path, bytes, sha256, phase, tags, command, notes }
+
+Data PNGs (runtime fixture tiles, not captures) are excluded:
+    tests/fixtures/dem/**            DEM terrarium tiles
+    tests/fixtures/phase3/terrain/** terrain fixture tiles
+    tests/fixtures/phase5/tiles/**   OSM picker tiles
+bytes + sha256 are derived from the files on disk (hashlib). Tags come from the
+curated family table below (fixed vocabulary from
+references/qa-change-scoped-verification.md). Commands are curated from each
+phase's NOTES.md documented capture commands and the Phase 7 recapture script
+(scratch w12p7/regen_all.sh); a capture whose full command is not documented in
+the repo gets null (never guess).
+
+Run from anywhere:  python3 scripts/gen_captures_manifest.py [--check]
+  --check  do not write; exit 1 if tests/fixtures/captures.json is stale.
+"""
+
+import hashlib
+import json
+import os
+import sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FIXTURES = os.path.join(REPO, "tests", "fixtures")
+OUT = os.path.join(FIXTURES, "captures.json")
+
+SCHEMA = "skiesabove-captures/1"
+
+# Fixed input-tag vocabulary (policy reference, ordered). Tags are emitted in
+# this order for deterministic output.
+VOCAB = [
+    "env-face", "ssr", "light-rig", "look", "exposure", "dome-key",
+    "sky-points", "milky", "sky-lines", "planets", "stars", "moon",
+    "weather", "clouds", "night-sky", "glass", "facade", "terrain",
+    "flora", "trees", "sward", "shrubs", "roads", "kerbs", "markings",
+    "dem", "sites", "hud", "panels", "chips", "about", "toggles",
+    "envelope", "matrix",
+]
+
+# Data PNGs under tests/fixtures/ that are runtime fixture tiles, not captures.
+DATA_PNG_PREFIXES = (
+    "dem/",
+    "phase3/terrain/",
+    "phase5/tiles/",
+)
+
+# ---------------------------------------------------------------------------
+# Curated tag families (reviewable table). Every capture PNG must be covered
+# by exactly one entry; an unclassified PNG is an error (no silent fallback).
+# ---------------------------------------------------------------------------
+
+DAY_GROUND = [
+    "env-face", "light-rig", "look", "exposure", "glass", "facade", "terrain",
+    "flora", "trees", "sward", "shrubs", "roads", "dem",
+]
+NIGHT_GROUND = [
+    "night-sky", "dome-key", "env-face", "light-rig", "look", "exposure",
+    "glass", "facade", "terrain", "flora", "trees", "sward", "shrubs", "roads",
+    "dem", "sky-points", "milky", "stars", "sky-lines",
+]
+DUSK_GROUND = list(NIGHT_GROUND)
+GH_GROUND = ["dome-key"] + list(DAY_GROUND)  # golden hour (sun 10 deg)
+
+SITE_DAY = DAY_GROUND + ["kerbs", "markings", "sites", "ssr"]
+SITE_NIGHT = NIGHT_GROUND + ["kerbs", "markings", "sites", "ssr"]
+SITE_GH = GH_GROUND + ["kerbs", "markings", "sites", "ssr"]
+
+JUNCTION = [
+    "env-face", "light-rig", "look", "exposure", "facade", "terrain", "dem",
+    "roads", "kerbs", "markings", "sites",
+]
+SCRUB = [
+    "env-face", "light-rig", "look", "exposure", "glass", "facade", "terrain",
+    "dem", "flora", "trees", "sward", "shrubs", "sites",
+]
+GLASS_CLOSEUP = [
+    "env-face", "ssr", "glass", "facade", "light-rig", "look", "exposure",
+    "terrain", "dem", "flora", "trees", "sward", "shrubs", "roads", "kerbs",
+    "markings", "sites",
+]
+
+TAGS = {}
+
+
+def put(paths, tags):
+    for p in paths:
+        if p in TAGS:
+            raise SystemExit("duplicate tag entry: %s" % p)
+        TAGS[p] = list(tags)
+
+
+# --- phase 2: first full default view (HUD off) ----------------------------
+put(["phase2/chicago_day.png"], [
+    "env-face", "light-rig", "look", "exposure", "glass", "facade", "terrain",
+    "flora", "trees", "sward", "shrubs", "roads", "dem",
+    "sky-points", "milky", "stars", "sky-lines", "planets", "moon",
+])
+put(["phase2/chicago_night.png"], [
+    "night-sky", "dome-key", "env-face", "light-rig", "look", "exposure",
+    "glass", "facade", "terrain", "flora", "trees", "sward", "shrubs", "roads",
+    "dem", "sky-points", "milky", "stars", "sky-lines", "planets", "moon",
+])
+
+# --- phase 3: OSM + horizon fixture ----------------------------------------
+put(["phase3/chicago_osm_horizon.png"], DAY_GROUND + ["ssr"])
+
+# --- phase 4: HUD captures, QA driver capture, golden matrix ---------------
+put(["phase4/hud_day.png"], DAY_GROUND + ["hud", "panels"])
+put(["phase4/hud_night.png"], NIGHT_GROUND + ["hud", "panels"])
+put(["phase4/qa/qa_script_capture.png"], DAY_GROUND + ["hud", "panels", "moon"])
+put(["phase4/matrix/day_1280x880.png", "phase4/matrix/day_1024x768.png"],
+    ["matrix"] + DAY_GROUND + ["hud", "panels"])
+put(["phase4/matrix/dusk_1280x880.png", "phase4/matrix/dusk_1024x768.png"],
+    ["matrix"] + DUSK_GROUND + ["hud", "panels"])
+put(["phase4/matrix/night_1280x880.png", "phase4/matrix/night_1024x768.png"],
+    ["matrix"] + NIGHT_GROUND + ["hud", "panels"])
+
+# --- phase 5/6: picker, constellation card, located ------------------------
+put(["phase5/picker_open.png"], DAY_GROUND + ["hud", "panels"])
+put(["phase6/constellation_card.png"], NIGHT_GROUND + ["hud", "panels"])
+put(["phase6/located.png"], DAY_GROUND + ["hud", "panels"])
+
+# --- view cards (phase 7 galaxy/milky, phase 8 solar, phase 12 anim) -------
+put(["phase7/galaxy_m31_observed.png", "phase7/galaxy_m31_face.png",
+     "phase7/galaxy_ngc4565_edge.png", "phase12/galaxy_m31_t10.png"],
+    ["sky-points", "stars"])
+put(["phase7/milkyway_oblique.png", "phase7/milkyway_face.png",
+     "phase7/milkyway_sun.png", "phase12/milky_diff_t10.png"],
+    ["sky-points", "milky", "stars"])
+put(["phase8/solar_overview.png", "phase8/solar_earth.png",
+     "phase8/solar_saturn.png", "phase8/solar_comets.png",
+     "phase8/solar_comet_1p.png", "phase12/solar_1x.png"],
+    ["sky-points", "planets", "stars", "moon"])
+
+# --- phase 9: on-sky ART overlay (main view + HUD drawer) ------------------
+put(["phase9/art_night.png", "phase9/art_off.png", "phase9/art_orion.png"],
+    NIGHT_GROUND + ["hud", "panels"])
+put(["phase9/art_day.png", "phase9/art_day_off.png"],
+    DAY_GROUND + ["sky-points", "stars", "hud", "panels"])
+
+# --- phase 10: enhanced ground pass ----------------------------------------
+put(["phase10/enhanced_day.png"], DAY_GROUND + ["sky-points"])
+put(["phase10/enhanced_night.png"], NIGHT_GROUND)
+put(["phase10/enhanced_day_osm.png"], DAY_GROUND + ["ssr"])
+put(["phase10/enhanced_night_osm.png"], NIGHT_GROUND + ["ssr"])
+put(["phase10/enhanced_dusk_osm.png"], DUSK_GROUND + ["ssr"])
+put(["phase10/enhanced_shadows_osm.png"], DAY_GROUND + ["ssr"])
+put(["phase10/qa_ground_capture.png"], DAY_GROUND + ["ssr", "hud", "panels"])
+put(["phase10/qa_ground_off.png"], DAY_GROUND + ["hud", "panels"])
+put(["phase10/qa_ground_night_plain.png"], [
+    "night-sky", "dome-key", "light-rig", "look", "exposure",
+    "sky-points", "milky", "stars", "sky-lines", "hud", "panels",
+])
+
+# --- phase 11: HDR pipeline -------------------------------------------------
+put(["phase11/hdr_day.png"], DAY_GROUND + ["sky-points"])
+put(["phase11/hdr_dusk.png"], DUSK_GROUND)
+put(["phase11/hdr_night.png"], NIGHT_GROUND)
+put(["phase11/hdr_day_osm.png"], DAY_GROUND + ["ssr"])
+put(["phase11/hdr_night_osm.png"], NIGHT_GROUND + ["ssr"])
+put(["phase11/hdr_sun_glare.png"], DAY_GROUND + ["sky-points"])
+put(["phase11/hdr_eclipse.png"], [
+    "light-rig", "look", "exposure", "sky-points", "moon", "stars", "sky-lines",
+])
+
+# --- phase 13: synthetic city ----------------------------------------------
+for name, base in [
+    ("city_day.png", DAY_GROUND),
+    ("city_closeup.png", DAY_GROUND),
+    ("city_dusk.png", DUSK_GROUND),
+    ("city_night.png", NIGHT_GROUND),
+    ("city_signs.png", DUSK_GROUND),
+]:
+    put(["phase13/" + name], base + ["kerbs", "markings", "ssr"])
+
+# --- phase 14/15: trees + terrain ------------------------------------------
+put(["phase14/trees_day.png"], DAY_GROUND)
+put(["phase14/trees_dusk.png"], DUSK_GROUND)
+put(["phase15/terrain_day.png", "phase15/terrain_horizon.png",
+     "phase15/terrain_map.png"], DAY_GROUND)
+put(["phase15/terrain_dusk.png"], DUSK_GROUND)
+put(["phase15/qa_terrain_day.png"], DAY_GROUND + ["hud", "panels"])
+put(["phase15/qa_terrain_dusk.png"], DUSK_GROUND + ["hud", "panels"])
+
+# --- phase 16: clouds, golden DEM hills, About -----------------------------
+put(["phase16/trees_closeup.png"], DAY_GROUND)
+put(["phase16/sky_clouds.png"], [
+    "env-face", "light-rig", "look", "exposure", "terrain", "dem",
+    "flora", "trees", "sward", "shrubs", "weather", "clouds", "sky-points",
+])
+put(["phase16/terrain_dem_hills.png"], DAY_GROUND + ["sites"])
+put(["phase16/about_hud.png"], ["hud", "panels", "about"])
+
+# --- phase 17: real-data city path -----------------------------------------
+put(["phase17/loop_day.png", "phase17/res_dev_day.png",
+     "phase17/ind_day.png", "phase17/golden_day.png",
+     "phase17/res_dev_ssr_off.png", "phase17/trees_blades_closeup.png",
+     "phase17/loc_switch_golden.png", "phase17/loc_switch_res.png"],
+    SITE_DAY)
+put(["phase17/loop_dusk.png", "phase17/loop_ssr_off.png"], SITE_NIGHT)
+put(["phase17/junction_loop.png", "phase17/junction_res.png",
+     "phase17/junction_ind.png", "phase17/junction_golden.png"], JUNCTION)
+put(["phase17/golden_scrub.png"], SCRUB)
+
+# --- phase 18: Wave 12 light/life captures ---------------------------------
+put(["phase18/loop_day.png", "phase18/res_day.png", "phase18/ind_day.png",
+     "phase18/golden_day.png"], SITE_DAY)
+put(["phase18/loop_goldenhour.png", "phase18/res_goldenhour.png",
+     "phase18/hero_res_goldenhour.png", "phase18/ind_goldenhour.png",
+     "phase18/golden_goldenhour.png"], SITE_GH)
+put(["phase18/loop_night.png", "phase18/hero_loop_dusk.png",
+     "phase18/res_night.png", "phase18/golden_night.png"], SITE_NIGHT)
+put(["phase18/glass_closeup.png"], GLASS_CLOSEUP)
+put(["phase18/golden_scrub.png"], SCRUB)
+for name in ["clouds_clear.png", "clouds_sct.png", "clouds_ovc.png"]:
+    put(["phase18/" + name], DAY_GROUND + ["kerbs", "markings", "sites", "ssr", "weather", "clouds"])
+put(["phase18/clouds_night_ovc.png"],
+    NIGHT_GROUND + ["kerbs", "markings", "sites", "ssr", "weather", "clouds"])
+put(["phase18/planets_zoom.png", "phase18/saturn_zoom.png"],
+    ["sky-points", "planets", "light-rig", "look", "exposure"])
+put(["phase18/layers_weather_veg.png"], ["hud", "panels", "toggles", "weather"])
+put(["phase18/qa_light_env.png"], SITE_GH + ["ssr"])
+put(["phase18/site_chips.png"], ["hud", "panels", "chips"])
+put(["phase18/tod_strip.png"], [
+    "night-sky", "dome-key", "env-face", "light-rig", "look", "exposure",
+    "glass", "facade", "terrain", "flora", "trees", "sward", "shrubs", "roads",
+    "kerbs", "markings", "dem", "sites", "ssr", "stars", "sky-lines",
+])
+
+# ---------------------------------------------------------------------------
+# Curated capture commands (run from repo root; $APP = release binary built
+# with `blood build sky.app.main -o /tmp/skyapp --release`). Sources: each
+# phase NOTES.md documented commands + scratch w12p7/regen_all.sh. null where
+# the repo does not document a complete runnable command.
+# ---------------------------------------------------------------------------
+
+
+def cap(png, jd, extra=""):
+    return ("SKY_STORE_DIR=$(mktemp -d) " + extra +
+            "SKY_CAPTURE_PNG=%s SKY_CAPTURE_JD=%s SKY_CAPTURE_SIZE=1280x880 $APP" % (png, jd))
+
+
+def qa(script, env=""):
+    return (env + "SKY_STORE_DIR=$(mktemp -d) SKY_QA_SCRIPT=%s $APP" % script)
+
+
+P17_BASE = ("SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_SITE=%s SKY_LAYERS=osm "
+            "SKY_STATUS=off SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_SSR=%s "
+            "SKY_CAPTURE_VIEW_X=%s SKY_CAPTURE_VIEW_Z=%s SKY_CAPTURE_YAW=%s "
+            "SKY_CAPTURE_PITCH=%s SKY_CAPTURE_FOV=%s SKY_CAPTURE_EYE_Y=%s "
+            "SKY_CAPTURE_JD=%s SKY_CAPTURE_PNG=tests/fixtures/phase17/%s $APP")
+
+
+def p17(png, site, vx, vz, yaw, pitch, fov, eye, jd, ssr="on"):
+    return P17_BASE % (site, ssr, vx, vz, yaw, pitch, fov, eye, jd, png)
+
+
+P18_BASE = ("SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_SITE=%s SKY_LAYERS=osm "
+            "%sSKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=%s "
+            "SKY_CAPTURE_VIEW_Z=%s SKY_CAPTURE_YAW=%s SKY_CAPTURE_PITCH=%s "
+            "SKY_CAPTURE_FOV=%s SKY_CAPTURE_EYE_Y=%s SKY_CAPTURE_JD=%s %s"
+            "SKY_CAPTURE_PNG=tests/fixtures/phase18/%s $APP")
+
+
+def p18(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
+    status = "SKY_STATUS=off " if status_off else ""
+    return P18_BASE % (site, status, vx, vz, yaw, pitch, fov, eye, jd, extra, png)
+
+
+P3_OSM = "SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase3 SKY_LAYERS=osm,horizon "
+P18_RES = ("SKY_CAPTURE_VIEW_X=127.9 SKY_CAPTURE_VIEW_Z=111.0 SKY_CAPTURE_YAW=80 "
+           "SKY_CAPTURE_PITCH=6 SKY_CAPTURE_FOV=62 SKY_CAPTURE_EYE_Y=2.4 ")
+
+COMMANDS = {
+    # phase 2
+    "phase2/chicago_day.png": cap("tests/fixtures/phase2/chicago_day.png", "2461213.25"),
+    "phase2/chicago_night.png": cap("tests/fixtures/phase2/chicago_night.png", "2461395.75"),
+    # phase 3
+    "phase3/chicago_osm_horizon.png": cap(
+        "tests/fixtures/phase3/chicago_osm_horizon.png", "2461213.375", P3_OSM),
+    # phase 4
+    "phase4/hud_day.png": cap(
+        "tests/fixtures/phase4/hud_day.png", "2461213.25",
+        "SKY_HUD=1 SKY_HUD_PANELS=sky,layers "),
+    "phase4/hud_night.png": cap(
+        "tests/fixtures/phase4/hud_night.png", "2461395.75",
+        "SKY_HUD=1 SKY_HUD_PANELS=sky,layers "),
+    "phase4/qa/qa_script_capture.png": qa(
+        "tests/fixtures/phase4/qa/qa_day_night.script",
+        "SKY_DATA_FIXTURES=tests/fixtures/phase3 "),
+    # phase 5/6
+    "phase5/picker_open.png": qa(
+        "tests/fixtures/phase5/qa_picker.script",
+        "SKY_TILE_FIXTURES=tests/fixtures/phase5 "
+        "SKY_SEARCH_FIXTURE=plasma/geocode/tests/fixtures/search_chicago.json "
+        "SKY_HUD_PICKER=1 SKY_HUD_PANELS=sky,layers "),
+    "phase6/constellation_card.png": cap(
+        "tests/fixtures/phase6/constellation_card.png", "2461395.75",
+        "SKY_HUD=1 SKY_HUD_PANELS=sky,layers SKY_CARD=Orion "),
+    "phase6/located.png": qa(
+        "tests/fixtures/phase6/qa_locate.script",
+        "SKY_IPLOC_FIXTURE=plasma/geocode/tests/fixtures/ip_locate_sample.json "
+        "SKY_HUD_PICKER=1 SKY_HUD_PANELS=sky,layers "),
+    # phase 7/8/9/12 QA-script captures
+    "phase7/galaxy_m31_observed.png": qa("tests/fixtures/phase7/qa_views.script"),
+    "phase7/galaxy_m31_face.png": qa("tests/fixtures/phase7/qa_views.script"),
+    "phase7/galaxy_ngc4565_edge.png": qa("tests/fixtures/phase7/qa_views.script"),
+    "phase7/milkyway_oblique.png": qa("tests/fixtures/phase7/qa_views.script"),
+    "phase7/milkyway_face.png": qa("tests/fixtures/phase7/qa_views.script"),
+    "phase7/milkyway_sun.png": qa("tests/fixtures/phase7/qa_views.script"),
+    "phase8/solar_overview.png": qa("tests/fixtures/phase8/qa_solar.script"),
+    "phase8/solar_earth.png": qa("tests/fixtures/phase8/qa_solar.script"),
+    "phase8/solar_saturn.png": qa("tests/fixtures/phase8/qa_solar.script"),
+    "phase8/solar_comets.png": qa("tests/fixtures/phase8/qa_solar.script"),
+    "phase8/solar_comet_1p.png": qa("tests/fixtures/phase8/qa_solar.script"),
+    "phase9/art_night.png": qa("tests/fixtures/phase9/qa_art.script"),
+    "phase9/art_off.png": qa("tests/fixtures/phase9/qa_art.script"),
+    "phase9/art_orion.png": qa("tests/fixtures/phase9/qa_art.script"),
+    "phase9/art_day.png": qa("tests/fixtures/phase9/qa_art.script"),
+    "phase9/art_day_off.png": qa("tests/fixtures/phase9/qa_art.script"),
+    "phase12/galaxy_m31_t10.png": qa("tests/fixtures/phase12/qa_anim.script"),
+    "phase12/milky_diff_t10.png": qa("tests/fixtures/phase12/qa_anim.script"),
+    "phase12/solar_1x.png": qa("tests/fixtures/phase12/qa_anim.script"),
+    # phase 10
+    "phase10/enhanced_day.png": cap("tests/fixtures/phase10/enhanced_day.png", "2461213.25"),
+    "phase10/enhanced_night.png": cap("tests/fixtures/phase10/enhanced_night.png", "2461395.75"),
+    "phase10/enhanced_day_osm.png": cap(
+        "tests/fixtures/phase10/enhanced_day_osm.png", "2461213.375", P3_OSM),
+    "phase10/enhanced_night_osm.png": cap(
+        "tests/fixtures/phase10/enhanced_night_osm.png", "2461395.75", P3_OSM),
+    "phase10/enhanced_dusk_osm.png": cap(
+        "tests/fixtures/phase10/enhanced_dusk_osm.png", "2461213.576388889", P3_OSM),
+    "phase10/enhanced_shadows_osm.png": cap(
+        "tests/fixtures/phase10/enhanced_shadows_osm.png", "2461213.083333333", P3_OSM),
+    "phase10/qa_ground_capture.png": qa(
+        "tests/fixtures/phase10/qa_ground.script", P3_OSM),
+    "phase10/qa_ground_off.png": qa(
+        "tests/fixtures/phase10/qa_ground.script", P3_OSM),
+    "phase10/qa_ground_night_plain.png": qa(
+        "tests/fixtures/phase10/qa_ground.script", P3_OSM),
+    # phase 11
+    "phase11/hdr_day.png": cap("tests/fixtures/phase11/hdr_day.png", "2461213.25"),
+    "phase11/hdr_dusk.png": cap("tests/fixtures/phase11/hdr_dusk.png", "2461213.576388889"),
+    "phase11/hdr_night.png": cap("tests/fixtures/phase11/hdr_night.png", "2461395.75"),
+    "phase11/hdr_day_osm.png": cap(
+        "tests/fixtures/phase11/hdr_day_osm.png", "2461213.375", P3_OSM),
+    "phase11/hdr_night_osm.png": cap(
+        "tests/fixtures/phase11/hdr_night_osm.png", "2461395.75", P3_OSM),
+    "phase11/hdr_sun_glare.png": (
+        "SKY_STORE_DIR=$(mktemp -d) SKY_CAPTURE_PNG=tests/fixtures/phase11/hdr_sun_glare.png "
+        "SKY_CAPTURE_JD=2461213.083333333 SKY_CAPTURE_YAW=92.0268 SKY_CAPTURE_PITCH=38.7931 $APP"),
+    "phase11/hdr_eclipse.png": (
+        "SKY_STORE_DIR=$(mktemp -d) SKY_CAPTURE_PNG=tests/fixtures/phase11/hdr_eclipse.png "
+        "SKY_CAPTURE_JD=2460409.279166667 SKY_CAPTURE_YAW=201.3258 SKY_CAPTURE_PITCH=53.9921 "
+        "SKY_CAPTURE_FOV=12 $APP"),
+    # phase 13
+    "phase13/city_day.png": cap(
+        "tests/fixtures/phase13/city_day.png", "2461213.145833333",
+        "SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase13 SKY_LAYERS=osm "
+        "SKY_CAPTURE_YAW=-8 SKY_CAPTURE_PITCH=12 SKY_CAPTURE_FOV=68 SKY_CAPTURE_EYE_Y=2.5 "),
+    "phase13/city_dusk.png": cap(
+        "tests/fixtures/phase13/city_dusk.png", "2461213.576388889",
+        "SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase13 SKY_LAYERS=osm "),
+    "phase13/city_night.png": cap(
+        "tests/fixtures/phase13/city_night.png", "2461395.75",
+        "SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase13 SKY_LAYERS=osm "),
+    "phase13/city_closeup.png": cap(
+        "tests/fixtures/phase13/city_closeup.png", "2461213.083333333",
+        "SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase13 SKY_LAYERS=osm "
+        "SKY_CAPTURE_YAW=-26.565 SKY_CAPTURE_PITCH=5.5 SKY_CAPTURE_FOV=24 "),
+    "phase13/city_signs.png": cap(
+        "tests/fixtures/phase13/city_signs.png", "2461213.576388889",
+        "SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase13 SKY_LAYERS=osm "
+        "SKY_CAPTURE_YAW=-30.6 SKY_CAPTURE_PITCH=0 SKY_CAPTURE_FOV=36 SKY_CAPTURE_EYE_Y=3.0 "),
+    # phase 14
+    "phase14/trees_day.png": cap(
+        "tests/fixtures/phase14/trees_day.png", "2461213.25",
+        P3_OSM + "SKY_CAPTURE_YAW=-140 SKY_CAPTURE_PITCH=6 SKY_CAPTURE_FOV=62 SKY_CAPTURE_EYE_Y=1.6 "),
+    "phase14/trees_dusk.png": cap(
+        "tests/fixtures/phase14/trees_dusk.png", "2461213.576388889",
+        P3_OSM + "SKY_CAPTURE_YAW=0 SKY_CAPTURE_PITCH=10 SKY_CAPTURE_FOV=66 "),
+    # phase 15
+    "phase15/terrain_day.png": cap(
+        "tests/fixtures/phase15/terrain_day.png", "2461213.447916667",
+        P3_OSM + "SKY_CAPTURE_YAW=20 SKY_CAPTURE_PITCH=-2 SKY_CAPTURE_FOV=78 "),
+    "phase15/terrain_dusk.png": cap(
+        "tests/fixtures/phase15/terrain_dusk.png", "2461213.576388889",
+        P3_OSM + "SKY_CAPTURE_YAW=20 SKY_CAPTURE_PITCH=-2 SKY_CAPTURE_FOV=78 "),
+    "phase15/terrain_horizon.png": cap(
+        "tests/fixtures/phase15/terrain_horizon.png", "2461213.375",
+        P3_OSM + "SKY_CAPTURE_YAW=0 SKY_CAPTURE_PITCH=-4 SKY_CAPTURE_FOV=78 "),
+    "phase15/terrain_map.png": cap(
+        "tests/fixtures/phase15/terrain_map.png", "2461213.447916667",
+        P3_OSM + "SKY_CAPTURE_YAW=20 SKY_CAPTURE_PITCH=-32 SKY_CAPTURE_FOV=78 "),
+    "phase15/qa_terrain_day.png": qa("tests/fixtures/phase15/qa_terrain.script", P3_OSM),
+    "phase15/qa_terrain_dusk.png": qa("tests/fixtures/phase15/qa_terrain.script", P3_OSM),
+    # phase 16
+    "phase16/trees_closeup.png": cap(
+        "tests/fixtures/phase16/trees_closeup.png", "2461213.25",
+        P3_OSM + "SKY_CAPTURE_YAW=-140 SKY_CAPTURE_PITCH=6 SKY_CAPTURE_FOV=54 SKY_CAPTURE_EYE_Y=1.6 "),
+    "phase16/sky_clouds.png": cap(
+        "tests/fixtures/phase16/sky_clouds.png", "2461213.25",
+        "SKY_OFFLINE=1 SKY_CLOUDS=on SKY_CAPTURE_YAW=55 SKY_CAPTURE_PITCH=34 SKY_CAPTURE_FOV=70 "),
+    "phase16/terrain_dem_hills.png": cap(
+        "tests/fixtures/phase16/terrain_dem_hills.png", "2461213.375",
+        "SKY_OFFLINE=1 SKY_SITE=golden SKY_DATA_FIXTURES=tests/fixtures/phase16 SKY_LAYERS=osm "
+        "SKY_CAPTURE_YAW=15 SKY_CAPTURE_PITCH=-8 SKY_CAPTURE_FOV=74 SKY_CAPTURE_EYE_Y=30 "),
+    "phase16/about_hud.png": qa(
+        "tests/fixtures/phase16/qa_about.script", "SKY_OFFLINE=1 SKY_HUD=1 SKY_HUD_ABOUT=1 "),
+    # phase 17
+    "phase17/loop_day.png": p17("loop_day.png", "chicago", "40", "-9", "118", "12", "70", "8.0", "2461213.333333"),
+    "phase17/res_dev_day.png": p17("res_dev_day.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4", "2461213.333333"),
+    "phase17/ind_day.png": p17("ind_day.png", "chicago_ind", "-95", "60", "345", "4", "65", "3.0", "2461213.333333"),
+    "phase17/golden_day.png": p17("golden_day.png", "golden", "-120", "180", "190", "-4", "70", "24.0", "2461213.333333"),
+    "phase17/loop_dusk.png": p17("loop_dusk.png", "chicago", "40", "-9", "118", "12", "70", "8.0", "2461213.576388889"),
+    "phase17/loop_ssr_off.png": p17("loop_ssr_off.png", "chicago", "40", "-9", "118", "12", "70", "8.0", "2461213.576388889", ssr="off"),
+    "phase17/res_dev_ssr_off.png": p17("res_dev_ssr_off.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4", "2461213.333333", ssr="off"),
+    "phase17/junction_loop.png": p17("junction_loop.png", "chicago", "53.67", "-12.37", "-107.1", "-10", "60", "3.0", "2461213.333333"),
+    "phase17/junction_res.png": p17("junction_res.png", "chicago_res", "125.36", "114.42", "72.7", "-10", "60", "3.0", "2461213.333333"),
+    "phase17/junction_ind.png": p17("junction_ind.png", "chicago_ind", "-74.25", "-236.86", "128.8", "-10", "60", "3.0", "2461213.333333"),
+    "phase17/junction_golden.png": p17("junction_golden.png", "golden", "-11.09", "17.51", "-53.4", "-10", "60", "3.0", "2461213.333333"),
+    "phase17/trees_blades_closeup.png": p17("trees_blades_closeup.png", "chicago_res", "127.9", "111.0", "242", "1", "55", "1.25", "2461213.333333"),
+    "phase17/golden_scrub.png": p17("golden_scrub.png", "golden", "625", "-125", "200", "-2", "62", "2.2", "2461213.333333"),
+    "phase17/loc_switch_golden.png": qa(
+        "tests/fixtures/phase17/qa_location.script",
+        "SKY_OFFLINE=1 SKY_SITE=synthetic SKY_LAYERS=osm SKY_QA_HUD=off SKY_QA_EYE_Y=30 "),
+    "phase17/loc_switch_res.png": qa(
+        "tests/fixtures/phase17/qa_location.script",
+        "SKY_OFFLINE=1 SKY_SITE=synthetic SKY_LAYERS=osm SKY_QA_HUD=off SKY_QA_EYE_Y=30 "),
+    # phase 18
+    "phase18/loop_day.png": p18("loop_day.png", "chicago", "40", "-9", "118", "12", "70", "8.0", "2461213.333333"),
+    "phase18/loop_goldenhour.png": p18("loop_goldenhour.png", "chicago", "40", "-9", "118", "12", "70", "8.0", "2461213.516227"),
+    "phase18/loop_night.png": p18("loop_night.png", "chicago", "40", "-9", "118", "12", "70", "8.0", "2461216.667"),
+    "phase18/hero_loop_dusk.png": p18("hero_loop_dusk.png", "chicago", "40", "-9", "118", "12", "70", "8.0", "2461213.576388889"),
+    "phase18/res_day.png": p18("res_day.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4", "2461213.333333"),
+    "phase18/res_goldenhour.png": p18("res_goldenhour.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4", "2461213.516227"),
+    "phase18/res_night.png": p18("res_night.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4", "2461199.667"),
+    "phase18/hero_res_goldenhour.png": p18("hero_res_goldenhour.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4", "2461213.516227"),
+    "phase18/ind_day.png": p18("ind_day.png", "chicago_ind", "-95", "60", "345", "4", "65", "3.0", "2461213.333333"),
+    "phase18/ind_goldenhour.png": p18("ind_goldenhour.png", "chicago_ind", "-95", "60", "345", "4", "65", "3.0", "2461213.516227"),
+    "phase18/golden_day.png": p18("golden_day.png", "golden", "-120", "180", "190", "-4", "70", "24.0", "2461213.333333"),
+    "phase18/golden_goldenhour.png": p18("golden_goldenhour.png", "golden", "-120", "180", "190", "-4", "70", "24.0", "2461213.561883"),
+    "phase18/golden_night.png": p18("golden_night.png", "golden", "-120", "180", "190", "-4", "70", "24.0", "2461220.708"),
+    "phase18/glass_closeup.png": p18("glass_closeup.png", "chicago", "40", "-9", "145", "25", "40", "8.0", "2461213.333333"),
+    "phase18/golden_scrub.png": p18("golden_scrub.png", "golden", "625", "-125", "200", "-2", "62", "2.2", "2461213.333333"),
+    "phase18/clouds_clear.png": p18(
+        "clouds_clear.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4",
+        "2461213.291667", extra="SKY_WEATHER=fixture:clear_kord_280251Z "),
+    "phase18/clouds_sct.png": p18(
+        "clouds_sct.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4",
+        "2461213.291667", extra="SKY_WEATHER=fixture:sct_kmdw_281153Z "),
+    "phase18/clouds_ovc.png": p18(
+        "clouds_ovc.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4",
+        "2461213.291667", extra="SKY_WEATHER=fixture:ovc_kord_271351Z "),
+    "phase18/clouds_night_ovc.png": p18(
+        "clouds_night_ovc.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4",
+        "2461199.667", extra="SKY_WEATHER=fixture:ovc_kord_271351Z ", status_off=False),
+    "phase18/planets_zoom.png": p18(
+        "planets_zoom.png", "chicago_res", "127.9", "111.0", "130.089", "24.1623", "0.018", "2.4", "2461374.0"),
+    "phase18/saturn_zoom.png": p18(
+        "saturn_zoom.png", "chicago_res", "127.9", "111.0", "192.6146", "50.422", "0.022", "2.4", "2461278.875"),
+    "phase18/layers_weather_veg.png": (
+        "SKY_OFFLINE=1 SKY_HUD=1 SKY_HUD_PANELS=layers SKY_STORE_DIR=$(mktemp -d) "
+        "SKY_SITE=chicago_res SKY_LAYERS=osm SKY_LOD_NEAR=130 SKY_LOD_MID=400 " + P18_RES +
+        "SKY_CAPTURE_JD=2461213.291667 SKY_CAPTURE_PNG=tests/fixtures/phase18/layers_weather_veg.png $APP"),
+    "phase18/qa_light_env.png": qa(
+        "tests/fixtures/phase18/qa_light.script",
+        "SKY_OFFLINE=1 SKY_SITE=chicago_res SKY_LAYERS=osm SKY_QA_HUD=off "),
+    "phase18/site_chips.png": qa(
+        "tests/fixtures/phase18/qa_site.script", "SKY_OFFLINE=1 SKY_HUD_PANELS=sky "),
+    # Composite of six chicago_res frames at fixed JDs (mosaic helper is not
+    # in the repo — command intentionally null, see captures_NOTES.md).
+    "phase18/tod_strip.png": None,
+}
+
+# Matrix baselines are produced by the golden matrix run (all six at once).
+for _m in ["day_1280x880", "day_1024x768", "dusk_1280x880", "dusk_1024x768",
+           "night_1280x880", "night_1024x768"]:
+    COMMANDS["phase4/matrix/%s.png" % _m] = "SKY_STORE_DIR=$(mktemp -d) SKY_QA_MATRIX=1 $APP"
+
+
+def is_data_png(rel):
+    return any(rel.startswith(p) for p in DATA_PNG_PREFIXES)
+
+
+def walk_pngs():
+    """Yield repo-relative paths ('tests/fixtures/...') of capture PNGs sorted."""
+    out = []
+    for root, dirs, files in os.walk(FIXTURES):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for name in files:
+            if not name.lower().endswith(".png"):
+                continue
+            rel = os.path.relpath(os.path.join(root, name), FIXTURES).replace(os.sep, "/")
+            if is_data_png(rel):
+                continue
+            out.append("tests/fixtures/" + rel)
+    return sorted(out)
+
+
+def notes_for(path):
+    d = os.path.dirname(os.path.join(REPO, path))
+    while True:
+        cand = os.path.join(d, "NOTES.md")
+        if os.path.isfile(cand):
+            return os.path.relpath(cand, REPO).replace(os.sep, "/")
+        parent = os.path.dirname(d)
+        if parent == d or not d.startswith(FIXTURES):
+            raise SystemExit("no NOTES.md ancestor for %s" % path)
+        d = parent
+
+
+def phase_of(path):
+    # tests/fixtures/phase18/loop_day.png -> phase18
+    parts = path.split("/")
+    return parts[2]
+
+
+def sort_tags(tags):
+    bad = [t for t in tags if t not in VOCAB]
+    if bad:
+        raise SystemExit("unknown tags %r" % bad)
+    # de-duplicate, emit in vocabulary order
+    present = set(tags)
+    return [t for t in VOCAB if t in present]
+
+
+def build_rows():
+    paths = walk_pngs()
+    rel_paths = [p[len("tests/fixtures/"):] for p in paths]
+    missing = [p for p in rel_paths if p not in TAGS]
+    if missing:
+        raise SystemExit("unclassified capture PNGs (add tags in TAGS table):\n  "
+                         + "\n  ".join(missing))
+    extra = [p for p in TAGS if p not in set(rel_paths)]
+    if extra:
+        raise SystemExit("TAGS entries for files that do not exist:\n  " + "\n  ".join(sorted(extra)))
+    cmd_missing = [p for p in rel_paths if p not in COMMANDS]
+    if cmd_missing:
+        raise SystemExit("no COMMANDS entry (use None explicitly):\n  " + "\n  ".join(cmd_missing))
+    rows = []
+    for p in paths:
+        full = os.path.join(REPO, p)
+        rel = p[len("tests/fixtures/"):]
+        with open(full, "rb") as f:
+            data = f.read()
+        rows.append({
+            "path": p,
+            "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "phase": phase_of(p),
+            "tags": sort_tags(TAGS[rel]),
+            "command": COMMANDS[rel],
+            "notes": notes_for(p),
+        })
+    return rows
+
+
+def build_manifest():
+    rows = build_rows()
+    return {
+        "schema": SCHEMA,
+        "generated_by": "scripts/gen_captures_manifest.py",
+        "vocabulary": VOCAB,
+        "rows": rows,
+    }
+
+
+def serialize(manifest):
+    return json.dumps(manifest, indent=2, sort_keys=False, ensure_ascii=True) + "\n"
+
+
+def main(argv):
+    manifest = build_manifest()
+    text = serialize(manifest)
+    if "--check" in argv:
+        old = None
+        if os.path.isfile(OUT):
+            with open(OUT, "r", encoding="utf-8") as f:
+                old = f.read()
+        if old != text:
+            sys.stderr.write("captures.json is stale — run scripts/gen_captures_manifest.py\n")
+            return 1
+        print("captures.json up to date (%d rows)" % len(manifest["rows"]))
+        return 0
+    with open(OUT, "w", encoding="utf-8") as f:
+        f.write(text)
+    print("wrote %s (%d rows)" % (os.path.relpath(OUT, REPO), len(manifest["rows"])))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
