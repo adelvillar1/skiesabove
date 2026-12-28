@@ -19,6 +19,11 @@ Five polar rings (105,376 tris): albedo RGBA8 sRGB + normal RGBA8 linear
 (roughness in alpha) + ORM RGBA8 linear (R AO / G rough / B metal) = 15 PNGs,
 plus 2 × 1024² detail normal+height PNGs (`detail_ground.png` grass-soil,
 `detail_rock.png`; RGB normal, A height; gpu3d v0.14 slot 9 `detail_normal`
-world-UV 32 m tile) = 17 PNGs. Upload albedo+normal+ORM 36.0 MiB + detail
-8.0 MiB = 44.0 MiB base (46,137,344 B; +33 % mips). `manifest.tsv` pins ring,
+world-UV 32 m tile) and the Wave 12 Phase 5a terrain v0.6.0 far-ring hires
+bake (`ring4_hires_{albedo,normal,orm}.png` 2048×512, `ring_specs_far_hires`)
+= 20 PNGs. Upload albedo+normal+ORM 36.0 MiB + ring4 hires 12.0 MiB + detail
+8.0 MiB = 56.0 MiB base (58,720,256 B; +33 % mips). Material v6: Grass004
+lawn tile (shas in `data/assets/terrain_materials/SOURCES.md`), material
+bake on the ABSOLUTE heightfield (KI-33), detail tile stays 32 m / 0.5
+(KI-35). `manifest.tsv` pins ring,
 dimensions, bytes, sha256 and mean roughness.

@@ -26,13 +26,16 @@ pub const TERRAIN_ROUGHNESS: f32 = 1.0
 /// mode, gpu3d v0.14 `detail_normal = true`, world-UV 32 m tile, strength
 /// 0.25). The legacy 512² luma overlay is retired from the app.
 pub const TERRAIN_DETAIL_SCALE: f32 = 32.0
-pub const TERRAIN_DETAIL_STRENGTH: f32 = 0.25
+pub const TERRAIN_DETAIL_STRENGTH: f32 = 0.5
 pub const TERRAIN_DETAIL_TILE_PX: u64 = 1024u64
 /// Wave 10 Phase 5 aerial perspective on terrain chunks + far ring (gpu3d
 /// v0.13 `MeshOpts.aerial`): in-scatter toward the sky horizon colour; eye
-/// distance fog (`Fog`) stays. Density tuned so the far ring blends into the
-/// horizon instead of cutting out.
-pub const TERRAIN_AERIAL_DENSITY: f32 = 0.00055
+/// distance fog (`Fog`) stays. Wave 12 Phase 5a (spike 0T): reduced extinction
+/// 0.00055 → 0.00008 with sun-side in-scatter (`sun_hint` 0.80) so the far
+/// ring keeps ridge contrast (Golden hill band p10–p90 2.14×).
+pub const TERRAIN_AERIAL_DENSITY: f32 = 0.00008
+/// Sun-side in-scatter hint for the terrain `Aerial` (0T 0.35 → 0.80).
+pub const TERRAIN_AERIAL_SUN_HINT: f32 = 0.80
 pub const TERRAIN_NORMAL_STRENGTH: f32 = 0.65
 pub const TERRAIN_SPECULAR: f32 = 0.04
 pub const TERRAIN_ENV_REFLECT: f32 = 0.03
@@ -56,8 +59,8 @@ pub const ROAD_V2_ENV_REFLECT: f32 = 0.02
 /// Terrain haze: terrain blends toward a blue-grey ridge colour (not the pale
 /// sky horizon) with the gradient starting later and capped ~0.5 at the far
 /// ring edge (Wave 9 Phase 4b.1; was sky-horizon white 260..950 m).
-pub const TERRAIN_FOG_NEAR_M: f32 = 90.0
-pub const TERRAIN_FOG_FAR_M: f32 = 1200.0
+pub const TERRAIN_FOG_NEAR_M: f32 = 150.0
+pub const TERRAIN_FOG_FAR_M: f32 = 4000.0
 /// Wave 11 Phase 6: the 0.58 albedo contrast compression (`terrain_tone_albedo`)
 /// is REMOVED — terrain v0.4.0 material v4 bakes from CC0 scanned 512² tiles
 /// with its own calibrated macro/meso/micro tone (plan Decision 8).
@@ -158,6 +161,23 @@ pub fn app_terrain_ring_specs() -> Vec<terrain.RingSpec> {
     terrain.ring_specs_default()
 }
 
+/// Wave 12 Phase 5a (terrain v0.6.0): far ring 4 baked at 2048×512
+/// (`FAR_RING_HIRES_TEX_W/H`, +9 MiB base). Geometry (segments/rows/ranges)
+/// is identical to the default ring 4; only `tex_w/tex_h` differ.
+pub fn app_terrain_ring_specs_hires() -> Vec<terrain.RingSpec> {
+    terrain.ring_specs_far_hires()
+}
+
+/// Default for the terrain v0.6.0 far-ring 2048×512 bake (`SKY_FAR=hires`
+/// forces it; `std` forces the 1024×256 ring 4). Flipped to true after the
+/// quiet-host cost check if inside +1 ms.
+pub const FAR_HIRES_DEFAULT_ON: bool = false
+
+/// Tile file name for the 2048×512 far ring bake (`ring4_hires_<kind>.png`).
+pub fn terrain_tile_name_hires(kind: str) -> str {
+    "ring4_hires_${kind}.png"
+}
+
 /// Builds the app's five polar terrain chunk meshes from `app_terrain_ring_specs`.
 pub fn app_terrain_chunks(hf: terrain.Heightfield) -> Vec<terrain.ChunkMesh> {
     let specs = app_terrain_ring_specs()
@@ -179,6 +199,21 @@ pub fn terrain_road_opts() -> terrain.RoadOpts {
         uv_tile_m: TERRAIN_ROAD_UV_TILE_M,
         smooth: true
     }
+}
+
+/// Wave 12 Phase 5a: both heightfields from one DEM grid — `abs` in absolute
+/// metres for the material bake (KI-33 altitude rules) and `shifted` with
+/// `height_at(0,0)=0` for geometry/roads/placement.
+pub struct TerrainHfs {
+    pub abs: terrain.Heightfield,
+    pub shifted: terrain.Heightfield
+}
+
+pub fn app_terrain_hfs_from_dem(grid: terrain.DemGrid) -> TerrainHfs {
+    let abs = terrain.heightfield_from_dem_grid(grid)
+    let shifted = terrain_heightfield_shifted(clone_heightfield(abs))
+    let abs2 = clone_heightfield(abs)
+    TerrainHfs { abs: abs2, shifted: shifted }
 }
 
 /// Wave 10 Phase 5 (Decision 16): builds the app terrain heightfield from a

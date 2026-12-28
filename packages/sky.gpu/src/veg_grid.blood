@@ -406,5 +406,775 @@ pub fn build_grass_blades(
     }
     layer += 1u64
     }
-    ClumpLayout { records: out, kinds: kinds, count: mut_kept, tris: mut_kept * 112u64 }
+    ClumpLayout { records: out, kinds: kinds, count: mut_kept, tris: mut_kept * 112u64, candidates: 0u64, rej_road: 0u64, rej_building: 0u64, rej_slope: 0u64, rej_camera: 0u64, rej_class: 0u64, rej_tree: 0u64 }
+}
+
+// ---------------------------------------------------------------- Wave 12 Phase 5a: soft gating + scrub
+
+/// Per-filter rejection counters for the soft-gated tree scatter.
+@derive(Copy)
+pub struct TreeRej {
+    pub camera: u64,
+    pub radius: u64,
+    pub road: u64,
+    pub building: u64,
+    pub slope: u64,
+    pub spacing: u64,
+    pub class: u64,
+    pub cap: u64
+}
+
+pub fn tree_rej_new() -> TreeRej {
+    TreeRej { camera: 0u64, radius: 0u64, road: 0u64, building: 0u64, slope: 0u64, spacing: 0u64, class: 0u64, cap: 0u64 }
+}
+
+/// Soft-gated scatter result (Wave 12 Phase 5a): the `FloraLayout` site list
+/// plus street/kept counts and per-filter rejection counters.
+pub struct SoftTreeLayout {
+    pub sites: Vec<TreeSite>,
+    pub near: u64,
+    pub mid: u64,
+    pub far: u64,
+    pub shrubs: u64,
+    pub street: u64,
+    pub kept_veg: u64,
+    pub rej: TreeRej
+}
+
+/// Total site cap for the soft-gated scatter (chicago_res target >= 350).
+pub const VEG_SOFT_TOTAL_CAP: u64 = 900u64;
+/// Street-tree cells (built-dominant) need this soft density (trees/ha) to
+/// enter the scatter and receive a street species mix.
+pub const VEG_SOFT_BUILT_MIN_TPH: f64 = 2.0;
+/// Scrub density: shrubs per ha at scrub fraction 1.0.
+pub const SCRUB_SHRUBS_PER_HA: f64 = 90.0;
+/// Per-cell shrub cap.
+pub const SCRUB_CELL_CAP: u64 = 480u64;
+/// Shrub spacing (m).
+pub const SCRUB_SPACING_M: f64 = 2.4;
+pub const SCRUB_SEED: u64 = 0x5C2AB5EED2026123u64;
+/// Scrub scatter radius around the observer (m): Golden's OSM scrub cells sit
+/// 637–1000 m from the default observer, so 750 m covers the scrub field when
+/// the camera is reframed to cell (12,9) and keeps the default view truthful
+/// (0 eligible cells within 350 m).
+pub const SCRUB_SCATTER_RADIUS_M: f64 = 750.0;
+pub const SCRUB_TOTAL_CAP: u64 = 900u64;
+
+/// Soft-gated per-cell density table for one site.
+pub struct SoftVegCells {
+    pub tph: Vec<f32>,
+    pub tph_literal: Vec<f32>,
+    pub classes: Vec<u8>,
+    pub landuse: Vec<u8>,
+    pub landuse_area: Vec<f64>,
+    pub shrub_frac: Vec<f32>,
+    pub osm_scrub: Vec<f32>
+}
+
+priv fn veg_lc_share(a: f64, b: f64) -> f64 { if a <= 1.0e-9 { 0.0 } else { a / b } }
+
+priv fn veg_ring_area_centroid(ring: [f64]) -> (f64, f64, f64) {
+    let n = ring.len() / 2u64
+    if n < 3u64 { return (0.0, 0.0, 0.0) }
+    let mut_a2 = 0.0
+    let mut_cx = 0.0
+    let mut_cz = 0.0
+    let i = 0u64
+    while i < n {
+        let j = (i + 1u64) % n
+        let x0 = ring[i * 2u64]
+        let z0 = ring[i * 2u64 + 1u64]
+        let x1 = ring[j * 2u64]
+        let z1 = ring[j * 2u64 + 1u64]
+        let cr = x0 * z1 - x1 * z0
+        mut_a2 = mut_a2 + cr
+        mut_cx = mut_cx + (x0 + x1) * cr
+        mut_cz = mut_cz + (z0 + z1) * cr
+        i += 1u64
+    }
+    let area = std.f64.abs(mut_a2) * 0.5
+    if std.f64.abs(mut_a2) < 1.0e-9 { return (0.0, ring[0u64], ring[1u64]) }
+    (area, mut_cx / (3.0 * mut_a2), mut_cz / (3.0 * mut_a2))
+}
+
+/// Builds the soft tree density per veg cell: classifies each cell's
+/// built-context landuse from the building records' `landuse` (area-weighted
+/// centroid into the bundle-frame grid; `view_x/view_z` add back the runtime
+/// observer shift) and applies `flora.soft_trees_per_ha_gated` (plus the
+/// literal formula for comparison). Also carries `shrub_frac` and
+/// `osm_scrub` per cell for the dry scrub layer.
+pub fn soft_veg_cells(veg: sky.data.VegGrid, bldgs: [LocBldg], view_x: f64, view_z: f64) -> SoftVegCells {
+    let n = veg.cells.len()
+    let w = veg.nx.to_u64()
+    let area_res = Vec.with_capacity<f64>(n)
+    let area_ind = Vec.with_capacity<f64>(n)
+    let area_com = Vec.with_capacity<f64>(n)
+    let area_h = Vec.with_capacity<f64>(n)
+    let area_tot = Vec.with_capacity<f64>(n)
+    let k = 0u64
+    while k < n {
+        area_res.push(0.0)
+        area_ind.push(0.0)
+        area_com.push(0.0)
+        area_h.push(0.0)
+        area_tot.push(0.0)
+        k += 1u64
+    }
+    let cell_area = veg.cell_m * veg.cell_m
+    for b in bldgs {
+        let rc = veg_ring_area_centroid(b.ring.view_of())
+        let area = rc.0
+        if area <= 0.0 { continue }
+        let bx = rc.1 + view_x
+        let bz = rc.2 + view_z
+        let ixf = std.f64.floor((bx - veg.origin_x) / veg.cell_m)
+        let izf = std.f64.floor((bz - veg.origin_z) / veg.cell_m)
+        if ixf < 0.0 || izf < 0.0 { continue }
+        let ix = ixf.to_u64()
+        let iz = izf.to_u64()
+        if ix >= w || iz >= veg.nz.to_u64() { continue }
+        let cidx = iz * w + ix
+        if cidx >= n { continue }
+        let lu = match b.landuse {
+            .Some(s) => flora.landuse_class_of(s.clone()),
+            .None => flora.LANDUSE_NONE
+        }
+        let h = b.height_m ?? 0.0
+        area_tot[cidx] += area
+        area_h[cidx] += h * area
+        if lu == flora.LANDUSE_RESIDENTIAL { area_res[cidx] += area }
+        else if lu == flora.LANDUSE_INDUSTRIAL { area_ind[cidx] += area }
+        else if lu == flora.LANDUSE_MIXED { area_com[cidx] += area }
+    }
+    let tph = Vec.with_capacity<f32>(n)
+    let tph_lit = Vec.with_capacity<f32>(n)
+    let classes = Vec.with_capacity<u8>(n)
+    let landuse = Vec.with_capacity<u8>(n)
+    let landuse_area = Vec.with_capacity<f64>(n)
+    let shrub_f = Vec.with_capacity<f32>(n)
+    let osm_s = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let c = veg.cells[i]
+        let cls = veg_class_code(c.dominant_class.clone())
+        let tot = area_tot[i]
+        let cov = if tot > 0.0 { tot / cell_area } else { 0.0 }
+        let mean_h = if tot > 0.0 { area_h[i] / tot } else { 0.0 }
+        let res_sh = veg_lc_share(area_res[i], tot)
+        let ind_sh = veg_lc_share(area_ind[i], tot)
+        let com_sh = veg_lc_share(area_com[i], tot)
+        let mut_lu = flora.LANDUSE_NONE
+        if tot <= 0.0 {
+            mut_lu = flora.LANDUSE_NONE
+        } else if ind_sh >= 0.5 {
+            mut_lu = flora.LANDUSE_INDUSTRIAL
+        } else if res_sh >= 0.5 {
+            mut_lu = flora.LANDUSE_RESIDENTIAL
+        } else if com_sh >= 0.5 {
+            if cov >= 0.42 || mean_h >= 14.0 { mut_lu = flora.LANDUSE_CORE } else { mut_lu = flora.LANDUSE_MIXED }
+        } else {
+            mut_lu = flora.LANDUSE_MIXED
+        }
+        let sc = flora.SoftTreeCell {
+            trees_per_ha: c.trees_per_ha,
+            tree_frac: c.class_fracs.tree,
+            shrub_frac: c.class_fracs.shrub,
+            built_frac: c.class_fracs.built,
+            dominant_class: cls.to_u64(),
+            landuse_prior: mut_lu
+        }
+        let g = flora.soft_trees_per_ha_gated(sc)
+        let l = flora.soft_trees_per_ha_literal(sc)
+        tph.push(g.to_f32())
+        tph_lit.push(l.to_f32())
+        classes.push(cls)
+        landuse.push(mut_lu)
+        landuse_area.push(cov)
+        shrub_f.push(c.class_fracs.shrub.to_f32())
+        osm_s.push(c.osm_scrub.to_f32())
+        i += 1u64
+    }
+    SoftVegCells {
+        tph: tph, tph_literal: tph_lit, classes: classes, landuse: landuse,
+        landuse_area: landuse_area, shrub_frac: shrub_f, osm_scrub: osm_s
+    }
+}
+
+priv fn veg_bucket_edges(avoid: AvoidSet, cell: f64, clear: f64, origin_x: f64, origin_z: f64, nb: u64) -> Vec<Vec<u64>> {
+    let buck = Vec.with_capacity<Vec<u64>>(nb * nb)
+    let i0 = 0u64
+    while i0 < nb * nb { buck.push(Vec.new<u64>()); i0 += 1u64 }
+    let ev = avoid.edges.view_of()
+    let ei = 0u64
+    while ei < ev.len() {
+        let e = ev[ei]
+        let ix0 = clamp(std.f64.floor((std.f64.min(e.ax, e.bx) - clear - origin_x) / cell), 0.0, (nb - 1u64).to_f64()).to_u64()
+        let ix1 = clamp(std.f64.floor((std.f64.max(e.ax, e.bx) + clear - origin_x) / cell), 0.0, (nb - 1u64).to_f64()).to_u64()
+        let iz0 = clamp(std.f64.floor((std.f64.min(e.az, e.bz) - clear - origin_z) / cell), 0.0, (nb - 1u64).to_f64()).to_u64()
+        let iz1 = clamp(std.f64.floor((std.f64.max(e.az, e.bz) + clear - origin_z) / cell), 0.0, (nb - 1u64).to_f64()).to_u64()
+        let iz = iz0
+        while iz <= iz1 {
+            let ix = ix0
+            while ix <= ix1 { buck[iz * nb + ix].push(ei); ix += 1u64 }
+            iz += 1u64
+        }
+        ei += 1u64
+    }
+    buck
+}
+
+priv fn veg_bucket_rects(avoid: AvoidSet, cell: f64, clear: f64, origin_x: f64, origin_z: f64, nb: u64) -> Vec<Vec<u64>> {
+    let buck = Vec.with_capacity<Vec<u64>>(nb * nb)
+    let i0 = 0u64
+    while i0 < nb * nb { buck.push(Vec.new<u64>()); i0 += 1u64 }
+    let rv = avoid.rects.view_of()
+    let ri = 0u64
+    while ri < rv.len() {
+        let rc = rv[ri]
+        let ix0 = clamp(std.f64.floor((rc.x0 - clear - origin_x) / cell), 0.0, (nb - 1u64).to_f64()).to_u64()
+        let ix1 = clamp(std.f64.floor((rc.x1 + clear - origin_x) / cell), 0.0, (nb - 1u64).to_f64()).to_u64()
+        let iz0 = clamp(std.f64.floor((rc.z0 - clear - origin_z) / cell), 0.0, (nb - 1u64).to_f64()).to_u64()
+        let iz1 = clamp(std.f64.floor((rc.z1 + clear - origin_z) / cell), 0.0, (nb - 1u64).to_f64()).to_u64()
+        let iz = iz0
+        while iz <= iz1 {
+            let ix = ix0
+            while ix <= ix1 { buck[iz * nb + ix].push(ri); ix += 1u64 }
+            iz += 1u64
+        }
+        ri += 1u64
+    }
+    buck
+}
+
+priv fn veg_site_clear_rej(
+    avoid: AvoidSet,
+    sites: [TreeSite],
+    x: f64,
+    z: f64,
+    species: u64,
+    seed: u64,
+    scale: f64,
+    spacing: f64,
+    crowns: [f64],
+    ctx: Option<TerrainScatterCtx>,
+    ebuck: [Vec<u64>],
+    rbuck: [Vec<u64>],
+    bcell: f64,
+    borigin: f64,
+    bnb: u64,
+    mut rej: TreeRej
+) -> bool {
+    let r = std.f64.hypot(x, z)
+    if r > FLORA_SCATTER_RADIUS_M {
+        rej.radius += 1u64
+        return false
+    }
+    if r < FLORA_CAMERA_CLEAR_M {
+        rej.camera += 1u64
+        return false
+    }
+    let bix = clamp(std.f64.floor((x - borigin) / bcell), 0.0, (bnb - 1u64).to_f64()).to_u64()
+    let biz = clamp(std.f64.floor((z - borigin) / bcell), 0.0, (bnb - 1u64).to_f64()).to_u64()
+    let bkey = biz * bnb + bix
+    let k = 0u64
+    while k < ebuck[bkey].len() {
+        let e = avoid.edges[ebuck[bkey][k]]
+        if seg_dist(x, z, e) < FLORA_ROAD_CLEAR_M {
+            rej.road += 1u64
+            return false
+        }
+        k += 1u64
+    }
+    let bj = 0u64
+    while bj < rbuck[bkey].len() {
+        let rc = avoid.rects[rbuck[bkey][bj]]
+        if x > rc.x0 - FLORA_BUILDING_CLEAR_M && x < rc.x1 + FLORA_BUILDING_CLEAR_M
+            && z > rc.z0 - FLORA_BUILDING_CLEAR_M && z < rc.z1 + FLORA_BUILDING_CLEAR_M {
+            rej.building += 1u64
+            return false
+        }
+        bj += 1u64
+    }
+    match ctx {
+        .Some(c) => {
+            if terrain.slope_at(c.hf, x, z) > FLORA_MAX_SLOPE {
+                rej.slope += 1u64
+                return false
+            }
+            if !terrain.placement_ok(c.hf, x, z, c.rules) {
+                rej.slope += 1u64
+                return false
+            }
+        }
+        .None => ()
+    }
+    let cr = if species == flora.SPECIES_SHRUB { 0.0 } else { tree_crown_radius(species, seed, scale) }
+    let i = 0u64
+    while i < sites.len() {
+        let s = sites[i]
+        let d = std.f64.hypot(x - s.x, z - s.z)
+        if d < spacing {
+            rej.spacing += 1u64
+            return false
+        }
+        if species != flora.SPECIES_SHRUB && s.species != flora.SPECIES_SHRUB {
+            let cr_s = crowns[i]
+            if d < 0.72 * (cr + cr_s) {
+                rej.spacing += 1u64
+                return false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Soft-gated tree scatter (Wave 12 Phase 5a, Decision 7d): same algorithm as
+/// `build_flora_layout_density` but per-cell density comes from
+/// `soft.tph` (flora `soft_trees_per_ha_gated`) and built-dominant cells above
+/// `VEG_SOFT_BUILT_MIN_TPH` get a street tree mix (`flora.species_mix_for`
+/// tree class). Deterministic; counts per-filter rejections in `rej`.
+pub fn build_flora_layout_soft(
+    verts: [geom.Vec3],
+    tris: [osmgeo.Tri],
+    hf: terrain.Heightfield,
+    grid: view terrain.DensityGrid,
+    soft: view SoftVegCells,
+    cap: u64
+) -> SoftTreeLayout {
+    let avoid = build_avoid(verts, tris)
+    let sites = Vec.with_capacity<TreeSite>(256u64)
+    let hf_copy = terrain.Heightfield {
+        params: hf.params,
+        origin_x: hf.origin_x,
+        origin_z: hf.origin_z,
+        half_extent_m: hf.half_extent_m,
+        grid_n: hf.grid_n,
+        cell_m: hf.cell_m,
+        heights: hf.heights.clone(),
+        min_h: hf.min_h,
+        max_h: hf.max_h
+    }
+    let rules = terrain.PlacementRules.default()
+    rules.max_slope = FLORA_MAX_SLOPE
+    rules.road_buffer_m = FLORA_ROAD_CLEAR_M
+    rules.building_buffer_m = FLORA_BUILDING_CLEAR_M
+    rules.seed = VEG_GRID_SEED
+    for e in avoid.edges.view_of() {
+        let pl = Vec.with_capacity<f64>(4u64)
+        pl.push(e.ax)
+        pl.push(e.az)
+        pl.push(e.bx)
+        pl.push(e.bz)
+        terrain.rules_add_polyline(mut rules, pl.view_of())
+    }
+    for rc in avoid.rects.view_of() {
+        let pad = terrain.BuildingPad {
+            x: (rc.x0 + rc.x1) * 0.5,
+            z: (rc.z0 + rc.z1) * 0.5,
+            half_w: (rc.x1 - rc.x0) * 0.5,
+            half_d: (rc.z1 - rc.z0) * 0.5,
+            rotation_rad: 0.0
+        }
+        terrain.rules_add_pad(mut rules, pad)
+    }
+    let density = terrain.DensityParams.default()
+    density.max_slope = FLORA_MAX_SLOPE
+    density.road_buffer_m = FLORA_ROAD_CLEAR_M
+    density.pad_buffer_m = FLORA_BUILDING_CLEAR_M
+    density.seed = VEG_GRID_SEED
+    let ctx = TerrainScatterCtx { hf: hf_copy, rules: rules, density: density }
+    let ctx_opt: Option<TerrainScatterCtx> = .Some(ctx)
+    let total_cap = if cap == 0u64 { VEG_SOFT_TOTAL_CAP } else { cap }
+    // Spatial buckets: 25 m cells over ±375 m for edges / rects (exact same
+    // filtering as the full-list loops) + stored crown radii for spacing.
+    let bnb = 30u64
+    let ebuck = veg_bucket_edges(avoid, 25.0, FLORA_ROAD_CLEAR_M, -375.0, -375.0, bnb)
+    let rbuck = veg_bucket_rects(avoid, 25.0, FLORA_BUILDING_CLEAR_M, -375.0, -375.0, bnb)
+    let crowns = Vec.with_capacity<f64>(256u64)
+    let mut_rej = tree_rej_new()
+    let w = grid.w
+    let h = grid.h
+    let pass = 0u64
+    while pass < 2u64 {
+        let iz = 0u64
+        while iz < h {
+            let ix = 0u64
+            while ix < w {
+                let cidx = iz * w + ix
+                if cidx < grid.cells.len() && cidx < grid.classes.len() && cidx < soft.tph.len() && sites.len() < total_cap {
+                    let x0 = grid.origin_x + ix.to_f64() * grid.cell_m
+                    let z0 = grid.origin_z + iz.to_f64() * grid.cell_m
+                    let cx = x0 + grid.cell_m * 0.5
+                    let cz = z0 + grid.cell_m * 0.5
+                    let near = std.f64.hypot(cx, cz) <= 300.0
+                    let do_this = if pass == 0u64 { near } else { !near }
+                    let cls_u8 = grid.classes[cidx]
+                    let cls = cls_u8.to_u64()
+                    let tph = soft.tph[cidx].to_f64()
+                    let built_ok = cls == 4u64 && tph >= VEG_SOFT_BUILT_MIN_TPH
+                    if do_this && veg_cell_spans_radius(ix, iz, grid, FLORA_SCATTER_RADIUS_M) {
+                        if !(flora.veg_class_has_trees(cls) || built_ok) || tph < 1.0 {
+                            mut_rej.class += 1u64
+                        } else {
+                            let vf = clamp(tph / VEG_REF_TREES_PER_HA * 1.15, 0.05, 1.0)
+                            let mix_cls = if built_ok { flora.VEG_CLASS_TREE } else { cls }
+                            let mix = flora.species_mix_for(mix_cls, vf, tph, VEG_GRID_SEED ^ (cidx * 977u64 + 13u64))
+                            if mix.len() > 0u64 {
+                                let cell_cap = if cls == 2u64 { VEG_CELL_CAP_SCRUB } else { VEG_CELL_CAP_TREE }
+                                let n = flora.trees_for_cell(tph, grid.cell_m * grid.cell_m, cell_cap)
+                                let attempts = n * 12u64
+                                let a = 0u64
+                                while a < attempts {
+                                    if sites.len() >= total_cap {
+                                        mut_rej.cap += 1u64
+                                        break
+                                    } else {
+                                        let cs = flora.hash_u(VEG_GRID_SEED ^ 0x9E3779B9u64, cidx, a)
+                                        let ux = flora.hash_unit(cs, 0x11u64, 1u64)
+                                        let uz = flora.hash_unit(cs, 0x22u64, 2u64)
+                                        let x = x0 + ux * grid.cell_m
+                                        let z = z0 + uz * grid.cell_m
+                                        let rad = std.f64.hypot(x, z)
+                                        if rad > FLORA_SCATTER_RADIUS_M {
+                                            mut_rej.radius += 1u64
+                                        } else if rad < FLORA_CAMERA_CLEAR_M {
+                                            mut_rej.camera += 1u64
+                                        } else {
+                                            let pt_cls = terrain.class_at(grid, x, z).to_u64()
+                                            if pt_cls == cls && (flora.veg_class_has_trees(pt_cls) || (cls == 4u64 && built_ok)) {
+                                                let sp = veg_pick_species(mix.view_of(), flora.hash_unit(cs, 0x33u64, 3u64))
+                                                let sc = if cls == 2u64 {
+                                                    0.62 + 0.30 * flora.hash_unit(cs, 0x44u64, 4u64)
+                                                } else if cls == 4u64 {
+                                                    0.72 + 0.34 * flora.hash_unit(cs, 0x44u64, 4u64)
+                                                } else {
+                                                    0.80 + 0.45 * flora.hash_unit(cs, 0x44u64, 4u64)
+                                                }
+                                                let spacing = if sp == flora.SPECIES_SHRUB { FLORA_SHRUB_SPACING_M } else { FLORA_TREE_SPACING_M }
+                                                let seed_s = 70000u64 + cidx * 131u64 + a * 7u64
+                                                if veg_site_clear_rej(avoid, sites.view_of(), x, z, sp, seed_s, sc, spacing, crowns.view_of(), ctx_opt, ebuck.view_of(), rbuck.view_of(), 25.0, -375.0, bnb, mut mut_rej) {
+                                                    let lod = flora_lod_for(rad)
+                                                    let y = match ctx_opt {
+                                                        .Some(c) => terrain.height_at(c.hf, x, z),
+                                                        .None => 0.0
+                                                    }
+                                                    sites.push(TreeSite { x: x, z: z, y: y, species: sp, seed: seed_s, scale: sc, lod: lod })
+                                                    crowns.push(if sp == flora.SPECIES_SHRUB { 0.0 } else { tree_crown_radius(sp, seed_s, sc) })
+                                                } else {
+                                                    ()
+                                                }
+                                            } else {
+                                                mut_rej.class += 1u64
+                                            }
+                                        }
+                                    }
+                                    a += 1u64
+                                }
+                            }
+                        }
+                    }
+                }
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        pass += 1u64
+    }
+    let near_n = 0u64
+    let mid_n = 0u64
+    let far_n = 0u64
+    let shrub_n = 0u64
+    let street_n = 0u64
+    let veg_n = 0u64
+    for st in sites.view_of() {
+        if st.species == flora.SPECIES_SHRUB {
+            shrub_n += 1u64
+        } else if st.lod == flora.LOD_NEAR {
+            near_n += 1u64
+        } else if st.lod == flora.LOD_MID {
+            mid_n += 1u64
+        } else {
+            far_n += 1u64
+        }
+        if terrain.class_at(grid, st.x, st.z) == terrain.CLASS_BUILT { street_n += 1u64 } else { veg_n += 1u64 }
+    }
+    SoftTreeLayout { sites: sites, near: near_n, mid: mid_n, far: far_n, shrubs: shrub_n, street: street_n, kept_veg: veg_n, rej: mut_rej }
+}
+
+/// Dry scrub scatter result: sites (shrub species, mid < 18 m else far) plus
+/// counters for QA.
+pub struct ScrubResult {
+    pub sites: Vec<TreeSite>,
+    pub count: u64,
+    pub within_80: u64,
+    pub cells_eligible: u64,
+    pub cells_within80: u64,
+    pub mid: u64,
+    pub far: u64,
+    pub rej_road: u64,
+    pub rej_building: u64,
+    pub rej_slope: u64,
+    pub rej_camera: u64,
+    pub rej_spacing: u64
+}
+
+/// Wave 12 Phase 5a (Decision 7c): deterministic dry scrub scatter on cells
+/// with `flora.scrub_eligible(class_fracs.shrub, osm_fracs.scrub)`
+/// (Golden's OSM `natural=scrub` cells; WorldCover shrub is 0 on all
+/// fixtures). Count from `flora.shrubs_for_cell` (90/ha × scrub fraction,
+/// per-cell cap 480), jittered candidates, road/building/slope/camera/spacing
+/// clearance, shrub species LOD by radius (mid < 18 m else far), terrain
+/// seated. Scatter is limited to `radius_m` around `(cx, cz)` (world observer
+/// origin = 0, 0 after the site shift) so Golden's default view stays truthful
+/// (no scrub within 350 m) while a capture at the scrub field (cell 12,9)
+/// populates the 80 m disc.
+pub fn build_scrub_layout(
+    verts: [geom.Vec3],
+    tris: [osmgeo.Tri],
+    hf: terrain.Heightfield,
+    grid: view terrain.DensityGrid,
+    soft: view SoftVegCells,
+    radius_m: f64,
+    cx: f64,
+    cz: f64,
+    cap: u64
+) -> ScrubResult {
+    let avoid = build_avoid(verts, tris)
+    let sites = Vec.with_capacity<TreeSite>(512u64)
+    // Wave 12 Phase 5a perf: spatial hash over 2.4 m cells (1024 buckets) so
+    // the spacing test checks only nearby sites (exact distance filter kept;
+    // same result as the O(n) scan).
+    let sbuck = Vec.with_capacity<Vec<u64>>(1024u64)
+    let sbi = 0u64
+    while sbi < 1024u64 {
+        sbuck.push(Vec.new<u64>())
+        sbi += 1u64
+    }
+    let hf_copy = terrain.Heightfield {
+        params: hf.params,
+        origin_x: hf.origin_x,
+        origin_z: hf.origin_z,
+        half_extent_m: hf.half_extent_m,
+        grid_n: hf.grid_n,
+        cell_m: hf.cell_m,
+        heights: hf.heights.clone(),
+        min_h: hf.min_h,
+        max_h: hf.max_h
+    }
+    let rules = terrain.PlacementRules.default()
+    rules.max_slope = FLORA_MAX_SLOPE
+    rules.road_buffer_m = FLORA_ROAD_CLEAR_M
+    rules.building_buffer_m = FLORA_BUILDING_CLEAR_M
+    rules.seed = VEG_GRID_SEED
+    for e in avoid.edges.view_of() {
+        let pl = Vec.with_capacity<f64>(4u64)
+        pl.push(e.ax)
+        pl.push(e.az)
+        pl.push(e.bx)
+        pl.push(e.bz)
+        terrain.rules_add_polyline(mut rules, pl.view_of())
+    }
+    for rc in avoid.rects.view_of() {
+        let pad = terrain.BuildingPad {
+            x: (rc.x0 + rc.x1) * 0.5, z: (rc.z0 + rc.z1) * 0.5,
+            half_w: (rc.x1 - rc.x0) * 0.5, half_d: (rc.z1 - rc.z0) * 0.5, rotation_rad: 0.0
+        }
+        terrain.rules_add_pad(mut rules, pad)
+    }
+    let density = terrain.DensityParams.default()
+    density.max_slope = FLORA_MAX_SLOPE
+    density.road_buffer_m = FLORA_ROAD_CLEAR_M
+    density.pad_buffer_m = FLORA_BUILDING_CLEAR_M
+    density.seed = VEG_GRID_SEED
+    let ctx = TerrainScatterCtx { hf: hf_copy, rules: rules, density: density }
+    let ctx_opt: Option<TerrainScatterCtx> = .Some(ctx)
+    let total_cap = if cap == 0u64 { SCRUB_TOTAL_CAP } else { cap }
+    let w = grid.w
+    let h = grid.h
+    let mut_cells_eligible = 0u64
+    let mut_cells_within80 = 0u64
+    let ci = 0u64
+    while ci < soft.shrub_frac.len() && ci < w * h {
+        if flora.scrub_eligible(soft.shrub_frac[ci].to_f64(), soft.osm_scrub[ci].to_f64()) {
+            mut_cells_eligible += 1u64
+            let ix0 = ci % w
+            let iz0 = ci / w
+            let x0 = grid.origin_x + ix0.to_f64() * grid.cell_m
+            let z0 = grid.origin_z + iz0.to_f64() * grid.cell_m
+            let x1 = x0 + grid.cell_m
+            let z1 = z0 + grid.cell_m
+            let mx = if x0 > cx - 80.0 { x0 } else { cx - 80.0 }
+            let mxx = if x1 < cx + 80.0 { x1 } else { cx + 80.0 }
+            let mz = if z0 > cz - 80.0 { z0 } else { cz - 80.0 }
+            let mzz = if z1 < cz + 80.0 { z1 } else { cz + 80.0 }
+            if mx <= mxx && mz <= mzz { mut_cells_within80 += 1u64 }
+        }
+        ci += 1u64
+    }
+    let mut_rej_road = 0u64
+    let mut_rej_building = 0u64
+    let mut_rej_slope = 0u64
+    let mut_rej_camera = 0u64
+    let mut_rej_spacing = 0u64
+    // 25 m buckets over ±775 m around the scatter centre (exact same
+    // road/building filtering as the full edge/rect loops).
+    let sbnb = 63u64
+    let sorigin = cx - 787.5
+    let sorigin_z = cz - 787.5
+    let sebuck = veg_bucket_edges(avoid, 25.0, FLORA_ROAD_CLEAR_M, sorigin, sorigin_z, sbnb)
+    let srbuck = veg_bucket_rects(avoid, 25.0, FLORA_BUILDING_CLEAR_M, sorigin, sorigin_z, sbnb)
+    let pass = 0u64
+    while pass < 5u64 {
+        let iz = 0u64
+        while iz < h {
+            let ix = 0u64
+            while ix < w {
+                let cidx = iz * w + ix
+                if cidx < soft.shrub_frac.len() && cidx < soft.osm_scrub.len() && sites.len() < total_cap {
+                    let sf = flora.scrub_frac(soft.shrub_frac[cidx].to_f64(), soft.osm_scrub[cidx].to_f64())
+                    if flora.scrub_eligible(soft.shrub_frac[cidx].to_f64(), soft.osm_scrub[cidx].to_f64()) {
+                        let x0 = grid.origin_x + ix.to_f64() * grid.cell_m
+                        let z0 = grid.origin_z + iz.to_f64() * grid.cell_m
+                        let x1 = x0 + grid.cell_m
+                        let z1 = z0 + grid.cell_m
+                        let nx = if x0 > cx { x0 } else if x1 < cx { x1 } else { cx }
+                        let nz = if z0 > cz { z0 } else if z1 < cz { z1 } else { cz }
+                        let cd = std.f64.hypot(nx - cx, nz - cz)
+                        let mx = if x0 > cx - 80.0 { x0 } else { cx - 80.0 }
+                        let mxx = if x1 < cx + 80.0 { x1 } else { cx + 80.0 }
+                        let mz = if z0 > cz - 80.0 { z0 } else { cz - 80.0 }
+                        let mzz = if z1 < cz + 80.0 { z1 } else { cz + 80.0 }
+                        let in80 = mx <= mxx && mz <= mzz
+                        let do_this = if pass == 0u64 { in80 }
+                            else if pass == 1u64 { !in80 && cd <= 250.0 }
+                            else if pass == 2u64 { !in80 && cd > 250.0 && cd <= 500.0 }
+                            else if pass == 3u64 { !in80 && cd > 500.0 }
+                            else { false }
+                        if do_this && cd <= radius_m {
+                            let n_raw = SCRUB_SHRUBS_PER_HA * sf * grid.cell_m * grid.cell_m / 10000.0
+                            let n = if n_raw > SCRUB_CELL_CAP.to_f64() { SCRUB_CELL_CAP } else { n_raw.to_u64() }
+                            let attempts = n * 10u64
+                            let a = 0u64
+                            while a < attempts && sites.len() < total_cap {
+                                let cs = flora.hash_u(SCRUB_SEED ^ 0x9E3779B9u64, cidx, a)
+                                let x = x0 + flora.hash_unit(cs, 0x11u64, 1u64) * grid.cell_m
+                                let z = z0 + flora.hash_unit(cs, 0x22u64, 2u64) * grid.cell_m
+                                let rad = std.f64.hypot(x - cx, z - cz)
+                                if rad > radius_m {
+                                    ()
+                                } else if rad < FLORA_CAMERA_CLEAR_M {
+                                    mut_rej_camera += 1u64
+                                } else {
+                                    let sc = 0.55 + 0.45 * flora.hash_unit(cs, 0x44u64, 4u64)
+                                    let seed_s = 90000u64 + cidx * 131u64 + a * 7u64
+                                    let mut_bad = false
+                                    let qbix = clamp(std.f64.floor((x - sorigin) / 25.0), 0.0, (sbnb - 1u64).to_f64()).to_u64()
+                                    let qbiz = clamp(std.f64.floor((z - sorigin_z) / 25.0), 0.0, (sbnb - 1u64).to_f64()).to_u64()
+                                    let qbkey = qbiz * sbnb + qbix
+                                    let qk = 0u64
+                                    while qk < sebuck[qbkey].len() {
+                                        let e = avoid.edges[sebuck[qbkey][qk]]
+                                        if seg_dist(x, z, e) < FLORA_ROAD_CLEAR_M { mut_bad = true; mut_rej_road += 1u64 }
+                                        qk += 1u64
+                                    }
+                                    if !mut_bad {
+                                        let qj = 0u64
+                                        while qj < srbuck[qbkey].len() {
+                                            let rc = avoid.rects[srbuck[qbkey][qj]]
+                                            if x > rc.x0 - FLORA_BUILDING_CLEAR_M && x < rc.x1 + FLORA_BUILDING_CLEAR_M
+                                                && z > rc.z0 - FLORA_BUILDING_CLEAR_M && z < rc.z1 + FLORA_BUILDING_CLEAR_M {
+                                                mut_bad = true
+                                                mut_rej_building += 1u64
+                                            }
+                                            qj += 1u64
+                                        }
+                                    }
+                                    if !mut_bad {
+                                        if terrain.slope_at(hf, x, z) > FLORA_MAX_SLOPE { mut_bad = true; mut_rej_slope += 1u64 }
+                                    }
+                                    if !mut_bad {
+                                        let sbx = std.f64.floor((x - (cx - 750.0)) / SCRUB_SPACING_M).to_u64()
+                                        let sbz = std.f64.floor((z - (cz - 750.0)) / SCRUB_SPACING_M).to_u64()
+                                        let ddx = -1i64
+                                        while ddx <= 1i64 && !mut_bad {
+                                            let ddz = -1i64
+                                            while ddz <= 1i64 && !mut_bad {
+                                                let qx = (sbx.to_i64() + ddx)
+                                                let qz = (sbz.to_i64() + ddz)
+                                                if qx >= 0i64 && qz >= 0i64 {
+                                                    let hh = (((qx.to_u64() * 73856093u64) ^ (qz.to_u64() * 19349663u64)) & 1023u64)
+                                                    let bl = sbuck[hh].len()
+                                                    let bj = 0u64
+                                                    while bj < bl {
+                                                        let s = sites[sbuck[hh][bj]]
+                                                        if std.f64.hypot(x - s.x, z - s.z) < SCRUB_SPACING_M { mut_bad = true }
+                                                        bj += 1u64
+                                                    }
+                                                }
+                                                ddz += 1i64
+                                            }
+                                            ddx += 1i64
+                                        }
+                                        if mut_bad { mut_rej_spacing += 1u64 }
+                                    }
+                                    if !mut_bad {
+                                        let lod = if rad < 18.0 { flora.LOD_MID } else { flora.LOD_FAR }
+                                        let y = match ctx_opt {
+                                            .Some(c) => terrain.height_at(c.hf, x, z),
+                                            .None => 0.0
+                                        }
+                                        let sidx = sites.len()
+                                        sites.push(TreeSite { x: x, z: z, y: y, species: flora.SPECIES_SHRUB, seed: seed_s, scale: sc, lod: lod })
+                                        let sbx = std.f64.floor((x - (cx - 750.0)) / SCRUB_SPACING_M).to_u64()
+                                        let sbz = std.f64.floor((z - (cz - 750.0)) / SCRUB_SPACING_M).to_u64()
+                                        let hh = (((sbx * 73856093u64) ^ (sbz * 19349663u64)) & 1023u64)
+                                        sbuck[hh].push(sidx)
+                                    }
+                                }
+                                a += 1u64
+                            }
+                        }
+                    }
+                }
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        pass += 1u64
+    }
+    let mut_within = 0u64
+    let mut_mid = 0u64
+    let mut_far = 0u64
+    for st in sites.view_of() {
+        if std.f64.hypot(st.x - cx, st.z - cz) <= 80.0 { mut_within += 1u64 }
+        if st.lod == flora.LOD_MID { mut_mid += 1u64 } else { mut_far += 1u64 }
+    }
+    ScrubResult {
+        count: sites.len(), sites: sites, within_80: mut_within,
+        cells_eligible: mut_cells_eligible, cells_within80: mut_cells_within80,
+        mid: mut_mid, far: mut_far,
+        rej_road: mut_rej_road, rej_building: mut_rej_building, rej_slope: mut_rej_slope,
+        rej_camera: mut_rej_camera, rej_spacing: mut_rej_spacing
+    }
+}
+
+/// Instance records for dry shrubs (species SHRUB placements): same 20-float
+/// layout as `flora.export_instance_records` but with the record tint
+/// overwritten by `flora.dry_shrub_tint_for(seed)` (linear dry sage /
+/// rabbitbrush / olive / gold palette, R ≥ G ≥ B, saturation ≤ 0.35).
+pub fn dry_shrub_instance_records(sites: [TreeSite], lod: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(0u64)
+    for st in sites {
+        if st.species == flora.SPECIES_SHRUB && st.lod == lod {
+            let rec = flora.tree_instance_record(flora.SPECIES_SHRUB, st.seed, st.x, st.z, st.scale)
+            let tint = flora.dry_shrub_tint_for(st.seed)
+            out.push(rec[0u64]); out.push(rec[1u64]); out.push(rec[2u64]); out.push(rec[3u64])
+            out.push(rec[4u64]); out.push(rec[5u64]); out.push(rec[6u64]); out.push(rec[7u64])
+            out.push(rec[8u64]); out.push(rec[9u64]); out.push(rec[10u64]); out.push(rec[11u64])
+            out.push(rec[12u64]); out.push(rec[13u64]); out.push(rec[14u64]); out.push(rec[15u64])
+            out.push(tint[0]); out.push(tint[1]); out.push(tint[2]); out.push(rec[19u64])
+        }
+    }
+    out
 }

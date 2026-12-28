@@ -91,22 +91,23 @@ priv fn tt_load_matset() -> terrain.MatSet needs { std.sys.Host } fails { std.sy
     terrain.mat_set_from_tiles(tiles)
 }
 
-test "terrain tiles: committed 17 PNGs (5 rings × 3 maps + 2 detail normal) + manifest sha/size/dims, runtime v4 bake equality" {
+test "terrain tiles: committed 20 PNGs (5 rings × 3 maps + 3 ring4 hires 2048×512 + 2 detail normal) + manifest sha/size/dims, runtime v4 bake equality, KI-33 absolute hf, Grass004 probe" {
   provide { std.sys.Host, imaging.ImageIO } {
     let txt = std.sys.Fs.read_text("../data/assets/terrain_tiles/manifest.tsv")?
-    let names: [str; 17] = [
+    let names: [str; 20] = [
         "ring0_albedo.png", "ring0_normal.png", "ring0_orm.png",
         "ring1_albedo.png", "ring1_normal.png", "ring1_orm.png",
         "ring2_albedo.png", "ring2_normal.png", "ring2_orm.png",
         "ring3_albedo.png", "ring3_normal.png", "ring3_orm.png",
         "ring4_albedo.png", "ring4_normal.png", "ring4_orm.png",
+        "ring4_hires_albedo.png", "ring4_hires_normal.png", "ring4_hires_orm.png",
         "detail_ground.png", "detail_rock.png"
     ]
-    let w: [u64; 17] = [1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024]
-    let h: [u64; 17] = [1024, 1024, 1024, 1024, 1024, 1024, 512, 512, 512, 256, 256, 256, 256, 256, 256, 1024, 1024]
+    let w: [u64; 20] = [1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 2048, 2048, 2048, 1024, 1024]
+    let h: [u64; 20] = [1024, 1024, 1024, 1024, 1024, 1024, 512, 512, 512, 256, 256, 256, 256, 256, 256, 512, 512, 512, 1024, 1024]
     let total = 0u64
     let k = 0u64
-    while k < 17u64 {
+    while k < 20u64 {
         let p = std.path.join("../data/assets/terrain_tiles".clone(), names[k].clone())
         let bytes = std.sys.Fs.read(p)?
         let sha = tt_hex(bytes.view_of())
@@ -117,21 +118,44 @@ test "terrain tiles: committed 17 PNGs (5 rings × 3 maps + 2 detail normal) + m
         total += img.rgba.len()
         k += 1u64
     }
-    // 36.0 MiB chunk maps + 8.0 MiB detail normal tiles = 44.0 MiB base.
-    assert total == 46137344u64
+    // 36.0 MiB chunk maps + 12.0 MiB ring4 hires (2048×512 ×3) + 8.0 MiB detail normal tiles = 58,720,256 B base.
+    assert total == 58720256u64
     // Baked ring4 PNGs decode byte-identically to the app-side v4 terrain bake
-    // on the real Chicago DEM fixture (Decision 8; `tools/terrain_bake`).
+    // on the real Chicago DEM fixture (Decision 8; `tools/terrain_bake`); the
+    // material bake uses the ABSOLUTE heightfield (terrain v0.6.0 KI-33 —
+    // geometry stays on the origin-shifted hf).
     let center = geodesy.LatLon.new(41.8781, -87.6298)
     let .Some(dl) = sky.data.load_dem_grid_from_dir(center, "../tests/fixtures/dem/chicago".clone(), 14u32, 2500.0, 1024u64) else { assert false; return }
-    let hf = sky.gpu.app_terrain_heightfield_from_dem(dl.grid)
+    let hfs = sky.gpu.app_terrain_hfs_from_dem(dl.grid)
+    let hf = hfs.shifted
+    let abs_hf = hfs.abs
     let chunks = sky.gpu.app_terrain_chunks(hf)
     let mset = tt_load_matset()?
-    let sm = terrain.surface_maps(hf)
+    let sm = terrain.surface_maps(abs_hf)
     let params = sky.gpu.terrain_material_params_v4("chicago".clone())
     assert params.rock_slope == 0.16 && !params.snow_enabled
     let gparams = sky.gpu.terrain_material_params_v4("golden".clone())
     assert gparams.rock_slope == 0.08 && gparams.snow_enabled && gparams.snow_alt_m > 2100.0
-    let baked = sky.gpu.app_terrain_bake_v4(hf, chunks[4u64], mset, sm, params)
+    let baked = sky.gpu.app_terrain_bake_v4(abs_hf, chunks[4u64], mset, sm, params)
+    // KI-33 probes: (1) the DEM grid yields absolute-metre heights for the
+    // material bake (`abs_hf.min_h > 100`) and origin-shifted heights for
+    // geometry; (2) with the snowline placed at the DEM's base altitude the
+    // absolute bake carries snow pixels while the shifted bake does not.
+    assert abs_hf.min_h > 100.0 && abs_hf.max_h > abs_hf.min_h
+    assert hf.max_h < 100.0 && hf.min_h < 100.0
+    let params_hi = gparams
+    params_hi.snow_alt_m = abs_hf.min_h + 4.0
+    params_hi.snow_soft_m = 4.0
+    let baked_abs_hi = sky.gpu.app_terrain_bake_v4(abs_hf, chunks[4u64], mset, sm, params_hi)
+    let sm_shift = terrain.surface_maps(hf)
+    let baked_shift_hi = sky.gpu.app_terrain_bake_v4(hf, chunks[4u64], mset, sm_shift, params_hi)
+    let mut_sdiff = 0u64
+    let si = 0u64
+    while si < baked_shift_hi.albedo_rgba.len() && si < baked_abs_hi.albedo_rgba.len() {
+        if baked_shift_hi.albedo_rgba[si] != baked_abs_hi.albedo_rgba[si] { mut_sdiff += 1u64 }
+        si += 1u64
+    }
+    assert mut_sdiff > 0u64
     let alb = png.decode(std.sys.Fs.read("../data/assets/terrain_tiles/ring4_albedo.png")?)?
     let nrm = png.decode(std.sys.Fs.read("../data/assets/terrain_tiles/ring4_normal.png")?)?
     let orm = png.decode(std.sys.Fs.read("../data/assets/terrain_tiles/ring4_orm.png")?)?
@@ -264,15 +288,15 @@ test "phase15 terrain captures: hashes/sizes/NOTES/capture commands/QA script" {
         "../tests/fixtures/phase15/qa_terrain.script"
     ]
     let shas: [str; 7] = [
-            "1211ce2eb39e72eafc218ce80a756504fb05547d447f6fff33cd1bd7e1c89501",
-            "bd90b70642fa4bfcd61843d394db3511231d7ae82bba35ead94362039d435d7d",
-            "7927ee1f73fe54527d24a0fc7d77bb0bb3c0ab072b4f3efc28bac891154d2966",
-            "9989511f5a25b7278c63bf12d01b028a2978dcf082446c4fcb0c14ed94618c8b",
-            "d097eaab692dedb86e4e37d013714c26632bf45bff8eabbe44e0b26b9cb7b1bf",
-            "30941d193597aac89ccfeda9737b4e0667b5237eda93f1f5bb545ec72a9efdcd",
-            "41e535f35fecf9b58824634d8c980b7d04665a32f3ba3ef29bba9cd286ca5286"
+            "9d1eaa394815eacc0ea8cfa347c840046217330d5901279c2d5290270bb8fb9b",
+            "974b72bbf5e18dac146c2ea572d600257c29802e5b9058bc3111c52b36ed8b20",
+            "8c3bc86c59d99f21fa4b254f9f1ccd09dcd5b8f5d156c91240b5cecb85a33932",
+            "a79c8827a3c16576394a3cb851e3943ac20b76f7c59a73ee4630e2d3ef98e305",
+            "7943fb98f24968312ac20d05573453b97b98ce506874202e44966e1b1e17d072",
+            "db15a37d5235ccef4d5d6be58689e3250cb5a3a8228cca06dbc1535d5e26b07a",
+            "297edc742e728b8d196a6dd455c891d5a11795343e3e8428c1fd2e799cd0a829"
         ]
-    let sizes: [u64; 7] = [1417687, 1240965, 1458126, 1456938, 1056141, 1006900, 1773]
+    let sizes: [u64; 7] = [1905283, 1685894, 2007087, 2376290, 1133835, 1070303, 1773]
     let i = 0u64
     while i < 7u64 {
         let bytes = std.sys.Fs.read(files[i].clone())?

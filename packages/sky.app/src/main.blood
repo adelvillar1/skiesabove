@@ -386,7 +386,13 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     // SKY_CLOUDS=on/off overrides the cloud layer (Layers.clouds default OFF:
     // the analytic cloud canopy is an opt-in stylized layer).
     match std.sys.Env.var_non_empty("SKY_CLOUDS") {
-        .Some(v) => { st.layers.clouds = v != "off" },
+        .Some(v) => { st.layers.clouds = v != "off" }
+        .None => ()
+    }
+    // Wave 12 Phase 5a: `SKY_MILKY=off` disables the Milky Way layer for the
+    // frame-band probe A/B (same view/JD, band mask = frame − reference).
+    match std.sys.Env.var_non_empty("SKY_MILKY") {
+        .Some(v) => { st.layers = st.layers.with(.Milky, v != "off") }
         .None => ()
     }
     let terrain_dem_mode = match std.sys.Env.var_non_empty("SKY_TERRAIN_DEM") {
@@ -583,6 +589,22 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     app.ground_gpu.veg_grid_on = match std.sys.Env.var_non_empty("SKY_VEG") {
         .Some(v) => v != "off",
         .None => true
+    }
+    // Wave 12 Phase 5a switches: dry scrub layer (`SKY_SHRUBS=on|off`), soft
+    // tree gating (`SKY_SOFT_TREES=on|off`), far-ring 2048×512 bake
+    // (`SKY_FAR=hires|std`; default from `FAR_HIRES_DEFAULT_ON`).
+    app.ground_gpu.shrubs_on = match std.sys.Env.var_non_empty("SKY_SHRUBS") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.ground_gpu.shrub_dry_on = true
+    app.ground_gpu.soft_on = match std.sys.Env.var_non_empty("SKY_SOFT_TREES") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.ground_gpu.far_hires_on = match std.sys.Env.var_non_empty("SKY_FAR") {
+        .Some(v) => v == "hires",
+        .None => sky.gpu.FAR_HIRES_DEFAULT_ON
     }
     app.ground_gpu.detail_on = match std.sys.Env.var_non_empty("SKY_DETAIL") {
         .Some(v) => v != "off",

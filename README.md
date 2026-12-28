@@ -1,4 +1,58 @@
-# Skies Above — Blood app (v1.2.0 — Wave 12 Phase 4: gpu3d v0.15.0, facade v0.7.0, terrain v0.5.0, typology v0.1.0, flora v0.7.0, showcase v0.1.0, viewcard v0.1.1)
+# Skies Above — Blood app (Wave 12 Phase 5a: gpu3d v0.15.0, facade v0.7.0, terrain v0.6.0, flora v0.8.0, typology v0.1.0, showcase v0.1.0, viewcard v0.1.1)
+
+## Wave 12 Phase 5a — terrain v0.6.0 + flora v0.8.0, clustered roads, sward/dry scrub, Phase 4 follow-ups (2026-12-28)
+
+Pins bumped: **terrain v0.6.0** (`caa0ada`), **flora v0.8.0** (`2df6827`); no
+Plasma edits. Assets re-baked: flora **27 PNGs / 58,982,400 B** (adds
+`atlas_shrub_dry.png`, `ATLAS_SHRUB_DRY = 13`); terrain **20 PNGs /
+58,720,256 B** (adds Grass004 material tile + `ring4_hires_{albedo,normal,orm}`
+2048×512 via `ring_specs_far_hires`, +12.0 MiB; far hires **default OFF**,
+`SKY_FAR=hires|std`; base upload ≈ 258 MiB); `terrain_materials/` gains
+Grass004 + `detail_ground.png`; app tone kept R×0.88/G×1.02/B×0.94 (Grass004
+G−R +29.5 DN after tone; probe asserts ≥28). Fog 150–4000 m, Aerial 0.00008 /
+sun_hint 0.80, day haze 0.38/0.44/0.54, ring3 0.95/0.96/1.02, ring4
+0.90/0.91/0.96; material bakes use the **absolute** heightfield (KI-33);
+detail tile stays 32 m / 0.5 (KI-35); **KI-36** ring3/4 seam still visible at
+the new haze (thin pale streaks on far ridges) → hires default OFF.
+- Roads: `junction_polygons_clustered` + `Junction.node_ids`, kerb 0.24 m /
+  dropped zone 3.4 m / ramp 1.5 m + `kerb_chamfers`; junction/loop/arc counts
+  re-pinned (chicago_res 112 junctions in 9 clusters / 204 arcs / 33 loops /
+  48 chamfers; 0.0 junction-pair overlap on all four sites — KI-27 resolved).
+- Vegetation: soft tree gating (`soft_trees_per_ha_gated` + bundle landuse
+  prior) + **veg-grid observer-frame fix** (−view shift; ≈24 m chicago_res):
+  trees chicago_res 366 / golden 418 / chicago 51 / ind 105 (0V estimates
+  372/410/53/93 before frame fix). `build_tree_v8` crown C near, conifer
+  `crown_base_y`. Sward default (`SKY_GROUND_COVER=blades`): radial 16-tri
+  8-blade clumps (12/7/1.5 per m² ≤5/5–12/12–22 m, 5,161 candidates ≈ 5,162
+  / 82.6k tris helper; placed chicago_res 1,394 clumps / 22,304 tris after
+  road 3.2 m + building/slope/camera/trunk clearance, scale 1.2–1.8, tint
+  0.40–0.55, `blade_low_wind`). Dry scrub: `ATLAS_SHRUB_DRY` + dry tint,
+  `shrub_scatter_for_cell` on OSM scrub cells (Golden 106 eligible), 750 m
+  scatter radius: Golden default 900 shrubs (within80 0), reframed cell (12,9)
+  (view 625,−125) 308 within 80 m (`phase18/golden_scrub.png` +
+  `phase17/golden_scrub.png`). `SKY_SHRUBS=on|off`. Bundled buildings stop at
+  the ~350–450 m fixture radius (recorded KI).
+- Phase 4 follow-ups: **glass boost 4.5 → 2.8** (block ≥240 DN 5.17 % → 0.052 %,
+  hit 66.4 %, tower Sobel 2.07×, refl/albedo 3.75×, max 242, clip 0); golden
+  hour shadows: extent 180 → 280 m, softness cap 1.8 → 1.4, low-sun fills
+  trimmed + `SUN_LOW_SUN_GAIN_V12 1.4` (shadow band darkening res 21→31 %,
+  golden 16→24 %, loop 49→60 %; evening dome unchanged); **night captures** on
+  summer JDs (loop 2461216.667, res 2461199.667, golden 2461220.708) with the
+  Milky Way band in frame (frame-band probe Δp50 +17.6 / +13.8 / +6.9 DN, p10
+  ≥9.0, same-frame star coverage ±0.002 pp; `SKY_MILKY=off` A/B switch);
+  `SKY_CONTACT=on` cost re-check only (default OFF).
+- QA/tests: new QA verbs (`ground_shrub_*`, `ground_sward_*`, `ground_trees_soft`
+  / `_street` / `_kept_veg`, `ground_tree_rej_*`, `ground_junction_clusters`
+  / `_members`, `ground_kerb_chamfers`, `ground_far_hires*`);
+  `tests/wave12p5a_tests.blood` (6 tests) → **274 tests**; `qa_loc.script`
+  59/59, `qa_location.script` 39/39, `qa_light.script` 17/17 re-pinned; 98
+  fixture PNGs re-captured and hash/size tables re-pinned; matrix re-run 6/6
+  (6 baselines re-written, `report.json` unchanged sha `fa9081d8…`).
+- Bench (host **LOADED** load1 3.98–5.03, not a budget run): steady medians
+  day 5.3–8.8 / dusk 3.6–8.0 / night 5.0–10.3 ms, first-frame 648–1162 ms
+  (golden 1162 loaded; 2-run recheck 1047 pass); far-ring A/B adds +1.6–3.1 ms
+  loaded → standard stays default. Details in `tests/fixtures/phase17/NOTES.md`
+  + `phase18/NOTES.md` and the skill reference `references/wave12-p5a.md`.
 
 ## Wave 12 Phase 4 — light rig v12, Look, 256² env faces, SSR Add, facade v0.7 (2026-12-28)
 
@@ -150,11 +204,11 @@ unchanged.
 ### Captures (HUD off, same elevated camera eye 30 m / yaw 100 / pitch −6, 15:00 CDT)
 
 - `tests/fixtures/phase17/loc_switch_golden.png` 1,227,294 B sha256
-  `ea9c67ec3484c18a541afbb849c4c7991a9671ce346e2a783372a8b36e656b58`
+  `adf33f2450b118c565e71ea5bf9945de944d98ad9b26c7f40b141f923c28fafd`
   — golden: bundled buildings, hazy east ridge rising behind them (DEM base
   1729.54 m); vision: hillside visible, status `site: golden (bundled)`.
 - `tests/fixtures/phase17/loc_switch_res.png` 1,255,562 B sha256
-  `341a6848d9f4492d34d35fa68af388b5bd2e6ef030a5f9d9df3d57706fe37729`
+  `aa5f56652c389f643fe80eea510c44962f954f84d3ec9f6c3e2b285e2f7c5bef`
   — chicago_res: flat to the horizon, houses/trees/blades; vision honest
   verdict: flat city, no hills; status `site: chicago_res (bundled)`.
 

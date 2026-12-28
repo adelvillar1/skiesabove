@@ -245,17 +245,20 @@ pub fn load_dem_terrain(mut app: AppState, cfg: DataConfig, site: str, mode: str
     }
     match dl {
         .Some(d) => {
-            let hf = sky.gpu.app_terrain_heightfield_from_dem(d.grid)
+            let hfs = sky.gpu.app_terrain_hfs_from_dem(d.grid)
+            let hf = hfs.shifted
             app.terrain_dem_relief_m = hf.max_h - hf.min_h
             app.terrain_dem_base_m = d.base_elev_m
             app.terrain_dem_tiles = d.tiles_used
             app.terrain_dem_on = true
             app.ground_gpu.terrain_hf = .Some(hf)
+            app.ground_gpu.terrain_hf_abs = .Some(hfs.abs)
             app.status_terrain = "".clone()
         }
         .None => {
             app.terrain_dem_on = false
             app.ground_gpu.terrain_hf = .None
+            app.ground_gpu.terrain_hf_abs = .None
             app.status_terrain = TERRAIN_STATUS_PROCEDURAL.clone()
         }
     }
@@ -562,6 +565,11 @@ pub fn apply_loc_site(
                 }
                 app.state.look.pitch_deg = 3.0
             }
+            // Wave 12 Phase 5a: soft tree-gating density table (landuse prior
+            // from the bundle buildings, restored to the bundle grid frame by
+            // adding back the observer view offset).
+            app.ground_gpu.veg_soft = Vec.with_capacity<sky.gpu.SoftVegCells>(1u64)
+            app.ground_gpu.veg_soft.push(sky.gpu.soft_veg_cells(bundle.veg.clone(), bldgs.view_of(), vx, vz))
             let n = bldgs.len()
             let region_nm = sky.gpu.loc_region(loc_site.clone())
             let summary = sky.gpu.loc_summary_text(bldgs.view_of(), region_nm)
@@ -590,9 +598,16 @@ pub fn apply_loc_site(
             app.status_osm = app.loc_status.clone()
             // Wave 11 Phase 6: vegetation density grid from `veg_density.json`
             // (20×20 cells of 250 m → terrain.DensityGrid) for the real-site
-            // tree/blade scatter.
+            // tree/blade scatter. Wave 12 Phase 5a (veg-grid frame fix): the
+            // grid origin is shifted to the observer frame like buildings and
+            // roads (was off by the ~24 m view offset).
+            let vg = sky.gpu.density_grid_from_veg(bundle.veg)
+            let vg = terrain.DensityGrid {
+                w: vg.w, h: vg.h, origin_x: vg.origin_x - vx, origin_z: vg.origin_z - vz,
+                cell_m: vg.cell_m, cells: vg.cells, classes: vg.classes, ref_trees_per_ha: vg.ref_trees_per_ha
+            }
             app.ground_gpu.veg_grid = Vec.with_capacity<terrain.DensityGrid>(1u64)
-            app.ground_gpu.veg_grid.push(sky.gpu.density_grid_from_veg(bundle.veg))
+            app.ground_gpu.veg_grid.push(vg)
             app.osm_rev += 1u64
         }
         .Failed { error } => {
@@ -944,12 +959,14 @@ priv fn apply_dem_load(mut app: AppState, dl: Option<sky.data.DemLoad>, site_nam
     app.terrain_dem_site = site_name.clone()
     match dl {
         .Some(d) => {
-            let hf = sky.gpu.app_terrain_heightfield_from_dem(d.grid)
+            let hfs = sky.gpu.app_terrain_hfs_from_dem(d.grid)
+            let hf = hfs.shifted
             app.terrain_dem_relief_m = hf.max_h - hf.min_h
             app.terrain_dem_base_m = d.base_elev_m
             app.terrain_dem_tiles = d.tiles_used
             app.terrain_dem_on = true
             app.ground_gpu.terrain_hf = .Some(hf)
+            app.ground_gpu.terrain_hf_abs = .Some(hfs.abs)
             app.status_terrain = "".clone()
         }
         .None => {
@@ -958,6 +975,7 @@ priv fn apply_dem_load(mut app: AppState, dl: Option<sky.data.DemLoad>, site_nam
             app.terrain_dem_tiles = 0u64
             app.terrain_dem_relief_m = 0.0
             app.ground_gpu.terrain_hf = .None
+            app.ground_gpu.terrain_hf_abs = .None
             app.status_terrain = TERRAIN_STATUS_PROCEDURAL.clone()
         }
     }
@@ -1065,9 +1083,13 @@ pub fn rebuild_ground_for_site(mut app: AppState, cfg: DataConfig) -> bool needs
                             class: r.class.clone(), points_xz: pts, width_m: r.width_m, oneway: r.oneway
                         })
                     }
-                    let vg = sky.gpu.density_grid_from_veg(bundle.veg)
-                    vg.origin_x = vg.origin_x - sx
-                    vg.origin_z = vg.origin_z - sz
+                    let vg = sky.gpu.density_grid_from_veg(bundle.veg.clone())
+                    let vg = terrain.DensityGrid {
+                        w: vg.w, h: vg.h, origin_x: vg.origin_x - sx, origin_z: vg.origin_z - sz,
+                        cell_m: vg.cell_m, cells: vg.cells, classes: vg.classes, ref_trees_per_ha: vg.ref_trees_per_ha
+                    }
+                    app.ground_gpu.veg_soft = Vec.with_capacity<sky.gpu.SoftVegCells>(1u64)
+                    app.ground_gpu.veg_soft.push(sky.gpu.soft_veg_cells(bundle.veg, bldgs.view_of(), sx, sz))
                     app.loc_roads = roads
                     app.ground_gpu.loc_bldgs = bldgs
                     app.ground_gpu.loc_site = site.clone()

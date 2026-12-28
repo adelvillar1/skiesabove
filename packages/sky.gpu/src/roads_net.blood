@@ -31,9 +31,9 @@ pub const ROAD_UV_TILE_M: f64 = 8.0
 /// marking `surface_lift_m` match it (paint stays `ROAD_PAINT_LIFT_M` above
 /// the asphalt).
 pub const ROAD_LIFT_M: f64 = 0.08
-/// Kerb cross-section (terrain clamp ranges: width 0.15–0.30 m, height
-/// 0.02–0.50 m).
-pub const ROAD_KERB_WIDTH_M: f64 = 0.18
+/// Kerb cross-section (terrain v0.6.0 defaults: kerb 0.24 m, dropped-kerb
+/// zone half-length 3.4 m / ramp 1.5 m so dropped kerbs read ≥ 3 px).
+pub const ROAD_KERB_WIDTH_M: f64 = 0.24
 pub const ROAD_KERB_HEIGHT_M: f64 = 0.12
 /// Sidewalk band width (terrain clamps 1.7–2.2 m) and crown (m).
 pub const ROAD_SIDEWALK_WIDTH_M: f64 = 2.0
@@ -41,8 +41,8 @@ pub const ROAD_SIDEWALK_CROWN_M: f64 = 0.02
 /// Dropped-kerb zone: flattened kerb height above the base lift (m), linear
 /// ramp back to full height (m) and zone half-length along the kerb (m).
 pub const ROAD_DROPPED_HEIGHT_M: f64 = 0.02
-pub const ROAD_DROPPED_RAMP_M: f64 = 1.0
-pub const ROAD_KERB_ZONE_HALF_LEN_M: f64 = 2.2
+pub const ROAD_DROPPED_RAMP_M: f64 = 1.5
+pub const ROAD_KERB_ZONE_HALF_LEN_M: f64 = 3.4
 /// Zebra bars start this far beyond the junction seam (terrain
 /// `MarkingOpts.zebra_offset_m` default 2.0 m); the dropped-kerb zone centre
 /// sits mid-band: 4 bars at 0.5 m + 0.6 m gap starting at 2.0 m span
@@ -101,6 +101,11 @@ pub struct RoadNetStats {
     pub path_half_ways: u64
     /// Junction polygons built (one per node with a carriageway approach).
     pub junction_count: u64
+    /// Wave 12 Phase 5a (terrain v0.6.0 clustered junctions): junctions with
+    /// >1 member node (`Junction.node_ids.len() > 1`) and total member nodes.
+    pub junction_clusters: u64
+    pub junction_members: u64
+    pub kerb_chamfers: u64
     /// Carriageway quad strips kept (skipped when available length < 0.5 m).
     pub strips: u64
     pub strip_tris: u64
@@ -148,6 +153,9 @@ pub fn road_net_stats_new() -> RoadNetStats {
         half_ways: 0u64,
         path_half_ways: 0u64,
         junction_count: 0u64,
+        junction_clusters: 0u64,
+        junction_members: 0u64,
+        kerb_chamfers: 0u64,
         strips: 0u64,
         strip_tris: 0u64,
         junction_tris: 0u64,
@@ -743,8 +751,16 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
     mut_stats.half_ways = ns.half_ways
     mut_stats.path_half_ways = ns.path_half_ways
 
-    let junctions = terrain.junction_polygons(net, terrain.JunctionOpts.default())
+    let junctions = terrain.junction_polygons_clustered(net, terrain.JunctionOpts.default())
     mut_stats.junction_count = junctions.len()
+    let mut_clusters = 0u64
+    let mut_members = 0u64
+    for jj in junctions.view_of() {
+        if jj.node_ids.len() > 1u64 { mut_clusters += 1u64 }
+        mut_members += jj.node_ids.len()
+    }
+    mut_stats.junction_clusters = mut_clusters
+    mut_stats.junction_members = mut_members
 
     // 1. Trimmed carriageway strips (shared seam vertices with junction rings).
     let strip_opts = terrain.RoadStripOpts.default()
@@ -859,6 +875,7 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
     mut_stats.closed_loops = ks.closed_loops
     mut_stats.kerb_arcs = ks.corner_arcs
     mut_stats.dropped_kerbs = ks.dropped_kerbs
+    mut_stats.kerb_chamfers = ks.kerb_chamfers
 
     // 5. Overlap probe: strip ∩ junction (must be 0) and junction ∩ junction
     // (terrain KI-27 short half-way limit, reported separately).

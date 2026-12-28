@@ -76,6 +76,24 @@ priv fn load_mat_set(materials_dir: str) -> terrain.MatSet needs { std.sys.Fs } 
     terrain.mat_set_from_tiles(tiles)
 }
 
+priv fn snow_fraction(hf: terrain.Heightfield, params: terrain.MaterialParamsV4, sm: view terrain.SurfaceMaps) -> f64 {
+    let n = 64u64
+    let hits = 0u64
+    let iz = 0u64
+    while iz < n {
+        let ix = 0u64
+        while ix < n {
+            let x = -2400.0 + ix.to_f64() * (4800.0 / (n - 1u64).to_f64())
+            let z = -2400.0 + iz.to_f64() * (4800.0 / (n - 1u64).to_f64())
+            let w = terrain.splat_v4_at(hf, params, sm, x, z)
+            if w.snow > 0.5 { hits += 1u64 }
+            ix += 1u64
+        }
+        iz += 1u64
+    }
+    hits.to_f64() / (n * n).to_f64()
+}
+
 priv fn write_tiles(dir: str, materials_dir: str, site: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     std.sys.Fs.make_dir_all(dir.clone()) ?? return false
     let mut_ok = true
@@ -90,22 +108,38 @@ priv fn write_tiles(dir: str, materials_dir: str, site: str) -> bool needs { std
         geodesy.LatLon.new(41.8781, -87.6298)
     }
     let dem_dir = if site == "golden" { "tests/fixtures/dem/golden".clone() } else { "tests/fixtures/dem/chicago".clone() }
+    // Wave 12 Phase 5a (terrain v0.6.0 KI-33): material bake uses the
+    // ABSOLUTE heightfield (altitude rules read absolute metres; slope,
+    // curvature, flow and macro are shift-invariant); geometry stays on the
+    // origin-shifted heightfield (`height_at(0,0)=0`).
+    let mut_abs_hf: Option<terrain.Heightfield> = .None
     let hf = match sky.data.load_dem_grid_from_dir(center, dem_dir, 14u32, 2500.0, 1024u64) {
-        .Some(dl) => sky.gpu.app_terrain_heightfield_from_dem(dl.grid),
+        .Some(dl) => {
+            let abs = terrain.heightfield_from_dem_grid(dl.grid)
+            let shifted = sky.gpu.terrain_heightfield_shifted(sky.gpu.clone_heightfield(abs))
+            mut_abs_hf = .Some(abs)
+            shifted
+        }
         .None => sky.gpu.app_terrain_heightfield()
+    }
+    let bake_hf = match mut_abs_hf {
+        .Some(a) => a,
+        .None => sky.gpu.clone_heightfield(hf)
     }
     let chunks = sky.gpu.app_terrain_chunks(hf)
     let specs = sky.gpu.app_terrain_ring_specs()
     let n = chunks.len()
     let t0 = std.perf.now_ns()
-    let sm = terrain.surface_maps(hf)
+    let sm = terrain.surface_maps(bake_hf)
     let sm_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
     let params = sky.gpu.terrain_material_params_v4(site.clone())
+    let snow_abs = snow_fraction(bake_hf, params, sm)
+    let snow_shift = snow_fraction(hf, params, sm)
     let i = 0u64
     while i < n {
         let ch = chunks[i]
         let spec = specs[i]
-        let tex = sky.gpu.app_terrain_bake_v4(hf, ch, mset, sm, params)
+        let tex = sky.gpu.app_terrain_bake_v4(bake_hf, ch, mset, sm, params)
         let alb_img = terrain.chunk_albedo_png(tex)
         let alb_bytes = png.encode(alb_img)
         let fn_a = sky.gpu.terrain_tile_name(spec.ring_id, "albedo".clone())
@@ -124,6 +158,24 @@ priv fn write_tiles(dir: str, materials_dir: str, site: str) -> bool needs { std
         i += 1u64
     }
     let bake_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    // Wave 12 Phase 5a: far ring 4 at 2048×512 (`ring_specs_far_hires`,
+    // +9 MiB base) baked into `ring4_hires_{albedo,normal,orm}.png`.
+    let hspecs = sky.gpu.app_terrain_ring_specs_hires()
+    let hspec = hspecs[4u64]
+    let hch = terrain.chunk_mesh_ring(hf, hspec, 0.0, 0.0)
+    let htex = sky.gpu.app_terrain_bake_v4(bake_hf, hch, mset, sm, params)
+    let hkinds: [str; 3] = ["albedo", "normal", "orm"]
+    let hki = 0u64
+    while hki < 3u64 {
+        let hk = hkinds[hki]
+        let hb = if hk == "albedo" { png.encode(terrain.chunk_albedo_png(htex)) }
+            else if hk == "normal" { png.encode(terrain.chunk_normal_png(htex)) }
+            else { png.encode(terrain.chunk_orm_png(htex)) }
+        let hfn = sky.gpu.terrain_tile_name_hires(hk.clone())
+        if !save_bytes(std.path.join(dir.clone(), hfn.clone()), hb.clone()) { mut_ok = false }
+        mf.push_str("${hfn}\t${hk}\t4\t${htex.w}\t${htex.h}\t${hb.len()}\t${sha_hex(hb.view_of())}\t${f3(htex.mean_roughness.to_f64())}\n")
+        hki += 1u64
+    }
     // 2 × 1024² detail normal+height tiles rebuilt from the MatSet
     // (`detail_tile_from_materials` + `detail_normal_png`).
     let t_det = std.perf.now_ns()
@@ -156,14 +208,20 @@ priv fn write_tiles(dir: str, materials_dir: str, site: str) -> bool needs { std
     notes.push_str("(roughness in alpha) + ORM RGBA8 linear (R AO / G rough / B metal) = 15 PNGs,\n")
     notes.push_str("plus 2 × 1024² detail normal+height PNGs (`detail_ground.png` grass-soil,\n")
     notes.push_str("`detail_rock.png`; RGB normal, A height; gpu3d v0.14 slot 9 `detail_normal`\n")
-    notes.push_str("world-UV 32 m tile) = 17 PNGs. Upload albedo+normal+ORM 36.0 MiB + detail\n")
-    notes.push_str("8.0 MiB = 44.0 MiB base (46,137,344 B; +33 % mips). `manifest.tsv` pins ring,\n")
+    notes.push_str("world-UV 32 m tile) and the Wave 12 Phase 5a terrain v0.6.0 far-ring hires\n")
+    notes.push_str("bake (`ring4_hires_{albedo,normal,orm}.png` 2048×512, `ring_specs_far_hires`)\n")
+    notes.push_str("= 20 PNGs. Upload albedo+normal+ORM 36.0 MiB + ring4 hires 12.0 MiB + detail\n")
+    notes.push_str("8.0 MiB = 56.0 MiB base (58,720,256 B; +33 % mips). Material v6: Grass004\n")
+    notes.push_str("lawn tile (shas in `data/assets/terrain_materials/SOURCES.md`), material\n")
+    notes.push_str("bake on the ABSOLUTE heightfield (KI-33), detail tile stays 32 m / 0.5\n")
+    notes.push_str("(KI-35). `manifest.tsv` pins ring,\n")
     notes.push_str("dimensions, bytes, sha256 and mean roughness.\n")
     if !save_bytes(std.path.join(dir.clone(), "NOTES.md".clone()), std.bytes.of_str(notes.to_str() ?? "")) { mut_ok = false }
     let out = std.bytes.Bytes.new()
     out.push_str("terrain tiles written to ${dir} (site=${site})\n")
     out.push_str("mat_set_ms=${f3(set_ms)} surface_maps_ms=${f3(sm_ms)} bake_ms=${f3(bake_ms)} detail_ms=${f3(det_ms)} rings=${n}\n")
     out.push_str("mat_set_bytes=${terrain.mat_set_bytes(mset)}\n")
+    out.push_str("snow_frac_vs_abs_hf=${f3(snow_abs)} snow_frac_vs_shifted_hf=${f3(snow_shift)} abs_min=${f3(bake_hf.min_h)} abs_max=${f3(bake_hf.max_h)} shifted_min=${f3(hf.min_h)} shifted_max=${f3(hf.max_h)}\n")
     out.push_str("hf: min=${f3(hf.min_h)} max=${f3(hf.max_h)} origin=${f3(terrain.height_at(hf, 0.0, 0.0))} relief=${f3(hf.max_h - hf.min_h)}\n")
     let c = 0u64
     while c < n {

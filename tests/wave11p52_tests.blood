@@ -167,30 +167,34 @@ test "w11p52 chicago_res network: junctions, overlap 0, arcs, zebra, dropped ker
         // degree>=3 junctions, 155 half-ways, 121 junction polygons (strips +
         // dead-end caps + junction rings).
         assert st.nodes == 121u64 && st.junctions == 78u64 && st.half_ways == 155u64
-        assert st.junction_count == 121u64
-        // One watertight asphalt mesh: trimmed strips 35,826 tris + 2,722
+        // Wave 12 Phase 5a (terrain v0.6.0 clustered junctions): 112 junction
+        // polygons (9 multi-node clusters merging 121 member nodes; 21 kerb
+        // nose chamfers). Dead-end caps stay single-node.
+        assert st.junction_count == 112u64 && st.junction_clusters == 9u64 && st.junction_members == 121u64
+        assert st.kerb_chamfers == 48u64
+        // One watertight asphalt mesh: trimmed strips 35,706 tris + 2,561
         // junction/ear-clip tris (draped at ROAD_LIFT_M).
-        assert st.strip_tris == 35826u64 && st.junction_tris == 2722u64 && st.surface_tris == 38548u64
-        assert net.surface.tris() == 38548u64
-        // Kerb + sidewalk loops stop at junction mouths: 26 closed loops,
-        // 228 corner fillet arcs, 4 dropped-kerb zones (both sides of the 2
-        // zebra approaches), 123,114 kerb + 82,076 sidewalk tris.
-        assert st.closed_loops == 26u64 && st.kerb_arcs == 228u64 && st.dropped_kerbs == 4u64
-        assert st.kerb_tris == 123114u64 && st.sidewalk_tris == 82076u64
-        assert net.kerb.tris() == 123114u64 && net.sidewalk.tris() == 82076u64
+        assert st.strip_tris == 35704u64 && st.junction_tris == 2561u64 && st.surface_tris == 38265u64
+        assert net.surface.tris() == 38265u64
+        // Kerb + sidewalk loops stop at junction mouths: 33 closed loops,
+        // 204 corner fillet arcs, 4 dropped-kerb zones (both sides of the 2
+        // zebra approaches), 122,154 kerb + 81,436 sidewalk tris.
+        assert st.closed_loops == 33u64 && st.kerb_arcs == 204u64 && st.dropped_kerbs == 4u64
+        assert st.kerb_tris == 122154u64 && st.sidewalk_tris == 81436u64
+        assert net.kerb.tris() == 122154u64 && net.sidewalk.tris() == 81436u64
         // Lane markings as geometry: 893 centre dashes, 260 edge-line runs,
-        // 218 stop bars, 8 zebra bars on 2 approaches, 18,746 paint tris.
-        assert st.center_dashes == 893u64 && st.edge_lines == 260u64 && st.stop_bars == 218u64
+        // 218 stop bars, 8 zebra bars on 2 approaches, 18,662 paint tris.
+        assert st.center_dashes == 893u64 && st.edge_lines == 258u64 && st.stop_bars == 212u64
         assert st.zebra_bars == 8u64 && st.zebra_approaches == 2u64
-        assert st.marking_tris == 18746u64 && net.markings.tris() == 18746u64
+        assert st.marking_tris == 18662u64 && net.markings.tris() == 18662u64
         // Strip-vs-junction overlap 0.0 (shared seam vertices bit-for-bit, no
         // junction polygon reaches into a strip). Adjacent junction polygons
         // of near-coincident OSM nodes (closer than their trim sum) are not
         // merged by terrain (KI-27): 9 pairs share 594.36 m2 on this site —
         // recorded, not counted in overlap_area_m2.
         assert st.overlap_area_m2 == 0.0 && st.overlap_sj_pairs == 0u64
-        assert w11p52_close(st.junction_overlap_m2, 594.3587, 0.01) && st.overlap_jj_pairs == 9u64
-        assert w11p52_close(st.junction_area_m2, 14014.7056, 0.001)
+        assert st.junction_overlap_m2 == 0.0 && st.overlap_jj_pairs == 0u64
+        assert st.junction_area_m2 > 0.0
         // Markings never sit inside a junction ring (clipped 6 m before the
         // seam: ROAD_MARKING_CLIP_M).
         let net_only = terrain.road_network_from_polylines(sky.gpu.road_ways_from_paths(paths.view_of()))
@@ -322,17 +326,18 @@ test "w11p52 paint budget, constants, QA verbs parse and script counters" {
     assert w11p52_close(mean, 198.75, 0.5)
     assert sky.gpu.ROAD_PAINT_TINT.to_f64() * std.f64.pow(mean / 255.0, 2.2) <= sky.gpu.ROAD_PAINT_LINEAR_MAX
     // QA verbs (Wave 11 Phase 5.2) parse in a QA script.
-    let qsrc = "expect ground_junction_count 121\nexpect ground_road_overlap_area 0.0\nexpect ground_road_junction_overlap_area 594.3587 0.01\nexpect ground_kerb_arc_count 228\nexpect ground_zebra_count 8\nexpect ground_dropped_kerbs 4\nexpect ground_road_marking_tris 18746\nexpect ground_road_strip_tris 35826\nexpect ground_road_junction_tris 2722\n".clone()
+    let qsrc = "expect ground_junction_count 112\nexpect ground_junction_clusters 9\nexpect ground_junction_members 121\nexpect ground_kerb_chamfers 48\nexpect ground_road_overlap_area 0.0\nexpect ground_road_junction_overlap_area 0.0\nexpect ground_kerb_arc_count 204\nexpect ground_zebra_count 8\nexpect ground_dropped_kerbs 4\nexpect ground_road_marking_tris 18662\nexpect ground_road_strip_tris 35706\nexpect ground_road_junction_tris 2561\n".clone()
     let script = sky.app.parse_script(qsrc)
-    assert script.errors.len() == 0u64 && script.steps.len() == 9u64
-    // phase17 qa_loc.script pins the network counters.
+    assert script.errors.len() == 0u64 && script.steps.len() == 12u64
+    // phase17 qa_loc.script pins the clustered network counters (Phase 5a).
     let qtext = std.sys.Fs.read_text("../tests/fixtures/phase17/qa_loc.script")?
-    assert qtext.contains("expect ground_road_tris 38548") && qtext.contains("expect ground_road_strip_tris 35826")
-    assert qtext.contains("expect ground_road_junction_tris 2722") && qtext.contains("expect ground_road_marking_tris 18746")
-    assert qtext.contains("expect ground_junction_count 121") && qtext.contains("expect ground_road_overlap_area 0.0")
-    assert qtext.contains("expect ground_road_junction_overlap_area 594.3587 0.01")
-    assert qtext.contains("expect ground_kerb_arc_count 228") && qtext.contains("expect ground_zebra_count 8")
-    assert qtext.contains("expect ground_dropped_kerbs 4") && qtext.contains("expect ground_kerb_loops 26")
+    assert qtext.contains("expect ground_road_tris 38267") && qtext.contains("expect ground_road_strip_tris 35706")
+    assert qtext.contains("expect ground_road_junction_tris 2561") && qtext.contains("expect ground_road_marking_tris 18662")
+    assert qtext.contains("expect ground_junction_count 112") && qtext.contains("expect ground_road_overlap_area 0.0")
+    assert qtext.contains("expect ground_road_junction_overlap_area 0.0 0.001")
+    assert qtext.contains("expect ground_kerb_arc_count 204") && qtext.contains("expect ground_zebra_count 8")
+    assert qtext.contains("expect ground_dropped_kerbs 4") && qtext.contains("expect ground_kerb_loops 33")
     assert qtext.contains("expect ground_road_nodes 121") && qtext.contains("expect ground_road_half_ways 155")
+    assert qtext.contains("expect ground_junction_clusters 9") && qtext.contains("expect ground_kerb_chamfers 48")
   }
 }

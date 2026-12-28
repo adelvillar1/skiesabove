@@ -272,7 +272,193 @@ pub struct ClumpLayout {
     pub records: Vec<f32>,
     pub kinds: Vec<u64>,
     pub count: u64,
-    pub tris: u64
+    pub tris: u64,
+    pub candidates: u64,
+    pub rej_road: u64,
+    pub rej_building: u64,
+    pub rej_slope: u64,
+    pub rej_camera: u64,
+    pub rej_class: u64,
+    pub rej_tree: u64
+}
+
+/// Wave 12 Phase 5a radial sward (Decision 7b, spike 0V option (i) 16-tri):
+/// 8-blade 1-segment `flora.blade_clump_mesh16` clumps placed radially per
+/// `flora.sward_density_at` (12/m² ≤5 m, 7/m² 5–12 m, 1.5/m² 12–22 m ≈ 5,162
+/// clumps / 82.6 k tris at the site centre), clear of roads + sidewalk (3.2 m),
+/// buildings, tree trunks, steep slopes and the camera, terrain-seated,
+/// olive/dry tint 0.40–0.55, `blade_low_wind` base sway (no flutter),
+/// receive_shadow (no shadow casting). Deterministic hash-ordered placement.
+pub const SWARD_TINT_LO: f64 = 0.40;
+pub const SWARD_TINT_HI: f64 = 0.55;
+pub const SWARD_ROAD_CLEAR_M: f64 = 3.2;
+pub const SWARD_SEAT_M: f64 = 0.02;
+pub const SWARD_SCALE_MIN: f64 = 1.2;
+pub const SWARD_SCALE_MAX: f64 = 1.8;
+
+pub fn build_sward_radial(
+    verts: [geom.Vec3],
+    tris: [osmgeo.Tri],
+    sites: [TreeSite],
+    hf_opt: Option<terrain.Heightfield>,
+    grid: view terrain.DensityGrid,
+    has_grid: bool
+) -> ClumpLayout {
+    let avoid = build_avoid(verts, tris)
+    let out = Vec.with_capacity<f32>(0u64)
+    let kinds = Vec.with_capacity<u64>(0u64)
+    // Wave 12 Phase 5a perf: 2 m spatial buckets over the 44 m sward AOI so
+    // each candidate checks only the road edges / building rects near it
+    // (exact same result as the full-list test; first frame 1.1–1.2 s → ~0.7 s).
+    let bn = 22u64
+    let bs = 2.0
+    let bhalf = 22.0
+    let ebuck = Vec.with_capacity<Vec<u64>>(bn * bn)
+    let rbuck = Vec.with_capacity<Vec<u64>>(bn * bn)
+    let bi0 = 0u64
+    while bi0 < bn * bn {
+        ebuck.push(Vec.new<u64>())
+        rbuck.push(Vec.new<u64>())
+        bi0 += 1u64
+    }
+    let edges_v = avoid.edges.view_of()
+    let ei = 0u64
+    while ei < edges_v.len() {
+        let e = edges_v[ei]
+        let x0 = std.f64.min(e.ax, e.bx) - SWARD_ROAD_CLEAR_M
+        let x1 = std.f64.max(e.ax, e.bx) + SWARD_ROAD_CLEAR_M
+        let z0 = std.f64.min(e.az, e.bz) - SWARD_ROAD_CLEAR_M
+        let z1 = std.f64.max(e.az, e.bz) + SWARD_ROAD_CLEAR_M
+        let ix0 = clamp(std.f64.floor((x0 + bhalf) / bs), 0.0, (bn - 1u64).to_f64()).to_u64()
+        let ix1 = clamp(std.f64.floor((x1 + bhalf) / bs), 0.0, (bn - 1u64).to_f64()).to_u64()
+        let iz0 = clamp(std.f64.floor((z0 + bhalf) / bs), 0.0, (bn - 1u64).to_f64()).to_u64()
+        let iz1 = clamp(std.f64.floor((z1 + bhalf) / bs), 0.0, (bn - 1u64).to_f64()).to_u64()
+        let iz = iz0
+        while iz <= iz1 {
+            let ix = ix0
+            while ix <= ix1 {
+                ebuck[iz * bn + ix].push(ei)
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        ei += 1u64
+    }
+    let rects_v = avoid.rects.view_of()
+    let ri = 0u64
+    while ri < rects_v.len() {
+        let rc = rects_v[ri]
+        let ix0 = clamp(std.f64.floor((rc.x0 - COVER_BUILDING_CLEAR_M + bhalf) / bs), 0.0, (bn - 1u64).to_f64()).to_u64()
+        let ix1 = clamp(std.f64.floor((rc.x1 + COVER_BUILDING_CLEAR_M + bhalf) / bs), 0.0, (bn - 1u64).to_f64()).to_u64()
+        let iz0 = clamp(std.f64.floor((rc.z0 - COVER_BUILDING_CLEAR_M + bhalf) / bs), 0.0, (bn - 1u64).to_f64()).to_u64()
+        let iz1 = clamp(std.f64.floor((rc.z1 + COVER_BUILDING_CLEAR_M + bhalf) / bs), 0.0, (bn - 1u64).to_f64()).to_u64()
+        let iz = iz0
+        while iz <= iz1 {
+            let ix = ix0
+            while ix <= ix1 {
+                rbuck[iz * bn + ix].push(ri)
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        ri += 1u64
+    }
+    let mut_cand = 0u64
+    let mut_rej_road = 0u64
+    let mut_rej_building = 0u64
+    let mut_rej_slope = 0u64
+    let mut_rej_camera = 0u64
+    let mut_rej_class = 0u64
+    let mut_rej_tree = 0u64
+    let mut_kept = 0u64
+    let rings: [f64; 4] = [0.0, flora.SWARD_NEAR_RADIUS_M, flora.SWARD_MID_RADIUS_M, flora.SWARD_OUTER_RADIUS_M]
+    let ring_i = 0u64
+    while ring_i < 3u64 {
+        let r0 = rings[ring_i]
+        let r1 = rings[ring_i + 1u64]
+        let rmid = (r0 + r1) * 0.5
+        let dens = flora.sward_density_at(rmid)
+        let area = std.f64.PI * (r1 * r1 - r0 * r0)
+        let n = (dens * area).round().to_u64()
+        let idx = 0u64
+        while idx < n {
+            mut_cand += 1u64
+            let h = flora.hash_u(0x9C0E7A5E20261232u64, ring_i * 100003u64 + idx, 17u64)
+            let u = flora.hash_unit(h, 0x11u64, 1u64)
+            let v = flora.hash_unit(h, 0x22u64, 2u64)
+            let rr = std.f64.sqrt(r0 * r0 + (r1 * r1 - r0 * r0) * u)
+            let ang = v * flora.TAU
+            let x = rr * std.f64.cos(ang)
+            let z = rr * std.f64.sin(ang)
+            let bxi = clamp(std.f64.floor((x + bhalf) / bs), 0.0, (bn - 1u64).to_f64()).to_u64()
+            let bzi = clamp(std.f64.floor((z + bhalf) / bs), 0.0, (bn - 1u64).to_f64()).to_u64()
+            let bkey = bzi * bn + bxi
+            let mut_road = false
+            let mut_bi = 0u64
+            while mut_bi < ebuck[bkey].len() {
+                let e = edges_v[ebuck[bkey][mut_bi]]
+                if seg_dist(x, z, e) < SWARD_ROAD_CLEAR_M { mut_road = true }
+                mut_bi += 1u64
+            }
+            let mut_bld = false
+            let mut_bj = 0u64
+            while mut_bj < rbuck[bkey].len() {
+                let rc = rects_v[rbuck[bkey][mut_bj]]
+                if x > rc.x0 - COVER_BUILDING_CLEAR_M && x < rc.x1 + COVER_BUILDING_CLEAR_M
+                    && z > rc.z0 - COVER_BUILDING_CLEAR_M && z < rc.z1 + COVER_BUILDING_CLEAR_M {
+                    mut_bld = true
+                }
+                mut_bj += 1u64
+            }
+            if rr < COVER_CAMERA_CLEAR_M {
+                mut_rej_camera += 1u64
+            } else if mut_road {
+                mut_rej_road += 1u64
+            } else if mut_bld {
+                mut_rej_building += 1u64
+            } else if cover_slope(hf_opt, x, z) > COVER_MAX_SLOPE {
+                mut_rej_slope += 1u64
+            } else {
+                let mut_cls_ok = true
+                if has_grid {
+                    let cls = terrain.class_at(grid, x, z).to_u64()
+                    mut_cls_ok = cls == 1u64 || cls == 2u64 || cls == 3u64 || cls == 4u64
+                }
+                if !mut_cls_ok {
+                    mut_rej_class += 1u64
+                } else if cover_tree_hit(sites, x, z, 0.85) {
+                    mut_rej_tree += 1u64
+                } else {
+                    let u1 = flora.hash_unit(h, 0x33u64, 3u64)
+                    let u2 = flora.hash_unit(h, 0x44u64, 4u64)
+                    let u3 = flora.hash_unit(h, 0x55u64, 5u64)
+                    let yaw = flora.hash_unit(h, 0x66u64, 6u64) * flora.TAU
+                    let sc = SWARD_SCALE_MIN + (SWARD_SCALE_MAX - SWARD_SCALE_MIN) * flora.hash_unit(h, 0x77u64, 7u64)
+                    let dry = flora.hash_unit(h, 0x88u64, 8u64) < 0.20
+                    let mut_tr = SWARD_TINT_LO + (SWARD_TINT_HI - SWARD_TINT_LO) * u1
+                    let mut_tg = SWARD_TINT_LO + (SWARD_TINT_HI - SWARD_TINT_LO) * u2 + 0.03
+                    let mut_tb = SWARD_TINT_LO + (SWARD_TINT_HI - SWARD_TINT_LO) * u3 - 0.05
+                    if dry {
+                        mut_tr = mut_tr + 0.05
+                        mut_tg = mut_tg + 0.02
+                        mut_tb = mut_tb - 0.03
+                    }
+                    let wy = GROUND_Y + cover_y(hf_opt, x, z) - SWARD_SEAT_M
+                    cover_push(mut out, x, wy, z, yaw, sc, [mut_tr.to_f32(), mut_tg.to_f32(), mut_tb.to_f32()], (h & 1u64) == 1u64)
+                    kinds.push(0u64)
+                    mut_kept += 1u64
+                }
+            }
+            idx += 1u64
+        }
+        ring_i += 1u64
+    }
+    ClumpLayout {
+        records: out, kinds: kinds, count: mut_kept, tris: mut_kept * 16u64,
+        candidates: mut_cand, rej_road: mut_rej_road, rej_building: mut_rej_building,
+        rej_slope: mut_rej_slope, rej_camera: mut_rej_camera,
+        rej_class: mut_rej_class, rej_tree: mut_rej_tree
+    }
 }
 
 /// Builds the dense grass-clump scatter for the observer's near ground:
@@ -355,7 +541,7 @@ pub fn build_grass_clumps(
         }
         k += 1u64
     }
-    ClumpLayout { records: out, kinds: kinds, count: mut_kept, tris: mut_tris }
+    ClumpLayout { records: out, kinds: kinds, count: mut_kept, tris: mut_tris, candidates: raw.count, rej_road: 0u64, rej_building: 0u64, rej_slope: 0u64, rej_camera: 0u64, rej_class: 0u64, rej_tree: 0u64 }
 }
 
 /// Back-compatible builder with tufts enabled (the improved probe layout);

@@ -1,0 +1,251 @@
+// Wave 12 Phase 5a tests — terrain v0.6.0 (Grass004 lawn tile, absolute-hf
+// bake KI-33, far-ring 2048×512), flora v0.8.0 (soft tree gating, 16-tri
+// radial sward, dry scrub atlas/scatter), clustered road junctions + kerbs.
+
+priv fn w125_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "w12p5a terrain v0.6 pins: fog/aerial/haze constants, Grass004 lawn tile probe with app tone" {
+    provide { std.sys.Host } {
+        assert sky.gpu.TERRAIN_FOG_NEAR_M == 150.0f32 && sky.gpu.TERRAIN_FOG_FAR_M == 4000.0f32
+        assert sky.gpu.TERRAIN_AERIAL_DENSITY == 0.00008f32
+        assert sky.gpu.TERRAIN_AERIAL_SUN_HINT == 0.80f32
+        assert sky.gpu.TERRAIN_DETAIL_SCALE == 32.0f32 && sky.gpu.TERRAIN_DETAIL_STRENGTH == 0.5f32
+        assert sky.gpu.TERRAIN_DETAIL_TILE_PX == 1024u64
+        // Far ring hires spec 2048×512 vs default 1024×256, same geometry.
+        let std_s = sky.gpu.app_terrain_ring_specs()
+        let hi_s = sky.gpu.app_terrain_ring_specs_hires()
+        assert hi_s.len() == 5u64
+        assert std_s[4u64].tex_w == 1024u64 && std_s[4u64].tex_h == 256u64
+        assert hi_s[4u64].tex_w == 2048u64 && hi_s[4u64].tex_h == 512u64
+        assert w125_close(hi_s[4u64].r0, std_s[4u64].r0, 1e-9) && w125_close(hi_s[4u64].r1, std_s[4u64].r1, 1e-9)
+        assert hi_s[4u64].segments == std_s[4u64].segments && hi_s[4u64].rows == std_s[4u64].rows
+        assert sky.gpu.FAR_HIRES_DEFAULT_ON == false
+        assert sky.gpu.terrain_tile_name_hires("albedo".clone()) == "ring4_hires_albedo.png"
+        // Grass004 lawn tile with the app tone R×0.88 G×1.02 B×0.94:
+        // G−R ≥ 28 DN (v0.6.0 Grass004 luma 0.40, sat 0.42, R=0.86G, B=0.62G).
+        let img = png.decode(std.sys.Fs.read("../data/assets/terrain_materials/mat_grass_albedo.png")?)? 
+        let mut_sr = 0.0
+        let mut_sg = 0.0
+        let mut_n = 0u64
+        let y = 0u64
+        while y < img.h {
+            let x = 0u64
+            while x < img.w {
+                let o = (y * img.w + x) * 4u64
+                let px = sky.gpu.terrain_v4_tone_albedo([img.rgba[o], img.rgba[o + 1u64], img.rgba[o + 2u64], 255u8])
+                mut_sr += px[0u64].to_f64()
+                mut_sg += px[1u64].to_f64()
+                mut_n += 1u64
+                x += 1u64
+            }
+            y += 1u64
+        }
+        let mean_r = mut_sr / mut_n.to_f64()
+        let mean_g = mut_sg / mut_n.to_f64()
+        assert mut_n == 262144u64
+        assert mean_g - mean_r >= 28.0
+        // Detail normal tiles still 32 m / 0.5 (terrain v0.6 KI-35).
+        assert mean_g > 100.0 && mean_r > 70.0
+    }
+}
+
+test "w12p5a flora v0.8 helpers: sward radial counts/densities, 16-tri clump mesh, low wind, dry shrub atlas, crown C" {
+    // Radial sward helper constants (decision 7b): 12/7/1.5 per m² ≤5/5–12/12–22 m.
+    assert flora.SWARD_NEAR_RADIUS_M == 5.0
+    assert w125_close(flora.sward_density_at(2.5), 12.0, 1e-9)
+    assert w125_close(flora.sward_density_at(8.5), 7.0, 1e-9)
+    assert w125_close(flora.sward_density_at(17.0), 1.5, 1e-9)
+    assert w125_close(flora.sward_radial_clumps(22.0), 5161.637, 0.05)
+    assert flora.sward_radial_tris(22.0, 16u64) == 82586u64
+    // 16-tri / 32-vert 8-blade clump (1 segment) and low wind (base sway only).
+    assert flora.LOW_BLADE_COUNT == 8u64
+    assert flora.LOW_CLUMP_TRIS_1SEG == 16u64
+    let m16 = flora.blade_clump_mesh16(11u64)
+    assert m16.mesh.indices.len() / 3u64 == 16u64
+    assert m16.mesh.positions.len() / 3u64 == 32u64
+    let lw = flora.blade_low_wind()
+    assert w125_close(lw.amp.to_f64(), 0.085, 1e-6) && w125_close(lw.freq.to_f64(), 1.20, 1e-6) && w125_close(lw.height.to_f64(), 0.50, 1e-6)
+    // Dry scrub palette: ATLAS_SHRUB_DRY = 13 (512² 2×2), R ≥ G ≥ B tint.
+    assert flora.ATLAS_SHRUB_DRY == 13u64
+    let dsh = flora.dry_shrub_atlas()
+    assert dsh.w == 512u64 && dsh.h == 512u64
+    assert flora.SCRUB_MIN_FRAC == 0.15
+    assert flora.SCRUB_SPACING_M == 2.4
+    assert flora.SCRUB_CELL_CAP == 480u64
+    assert flora.scrub_eligible(0.0, 0.10) == false
+    assert flora.scrub_eligible(0.0, 0.18) == true
+    // Dry shrub instance tint: dry palette R ≥ G ≥ B, low saturation.
+    let ti = flora.dry_shrub_tint_for(42u64)
+    assert ti[0] >= ti[1] && ti[1] >= ti[2]
+    // Crown C (build_tree_v8): conifer crown base rises with height.
+    let p = flora.tree_params(flora.SPECIES_CONIFER, 7u64)
+    let cb = flora.crown_base_y(p)
+    assert cb > 0.0 && cb < 14.587
+    let cc = flora.crown_center_v8(flora.SPECIES_CONIFER, p)
+    let cc7 = flora.crown_center(flora.SPECIES_CONIFER, p)
+    assert cc.y < cc7.y
+    // Landuse prior + soft gating: residential 6 trees/ha, built gate 0.20–0.40.
+    assert flora.landuse_class_of("residential".clone()) == flora.LANDUSE_RESIDENTIAL
+    assert flora.landuse_class_of("commercial".clone()) == flora.LANDUSE_MIXED
+    assert flora.landuse_class_of("industrial".clone()) == flora.LANDUSE_INDUSTRIAL
+    assert flora.landuse_class_of("nonsense".clone()) == flora.LANDUSE_NONE
+}
+
+test "w12p5a soft gating per site: OSM scrub cell eligibility + gated vs literal tph" {
+    provide { std.sys.Host } {
+        let sites: [str; 4] = ["chicago_res".clone(), "chicago".clone(), "chicago_ind".clone(), "golden".clone()]
+        let exp_scrub: [u64; 4] = [0, 1, 0, 106]
+        let mut_i = 0u64
+        while mut_i < 4u64 {
+            let ld = sky.data.load_loc("../tests/fixtures/loc".clone(), sites[mut_i].clone())
+            let .Loaded { bundle: b } = ld else { assert false; return }
+            let bldgs = sky.gpu.loc_bldgs_from(b.buildings.view_of())
+            let vx = 0.0
+            let vz = 0.0
+            let soft = sky.gpu.soft_veg_cells(b.veg.clone(), bldgs.view_of(), vx, vz)
+            assert soft.tph.len() == b.veg.cells.len()
+            let mut_elig = 0u64
+            let mut_diff = 0u64
+            let mut_built_cells = 0u64
+            let mut_j = 0u64
+            while mut_j < soft.tph.len() {
+                if flora.scrub_eligible(soft.shrub_frac[mut_j].to_f64(), soft.osm_scrub[mut_j].to_f64()) {
+                    mut_elig += 1u64
+                }
+                if std.f64.abs(soft.tph[mut_j].to_f64() - soft.tph_literal[mut_j].to_f64()) > 1.0e-6 {
+                    mut_diff += 1u64
+                }
+                if soft.classes[mut_j] == 4u8 && soft.tph[mut_j].to_f64() >= sky.gpu.VEG_SOFT_BUILT_MIN_TPH {
+                    mut_built_cells += 1u64
+                }
+                mut_j += 1u64
+            }
+            assert mut_elig == exp_scrub[mut_i]
+            // Built-context soft gating changes tph on built-dominant cells.
+            assert mut_diff >= mut_built_cells && mut_diff > 0u64
+            assert mut_built_cells > 0u64
+            mut_i += 1u64
+        }
+    }
+}
+
+test "w12p5a radial sward builder: candidates 5,161, camera clear, 16 tris/clump, deterministic" {
+    let hf_none: Option<terrain.Heightfield> = .None
+    let grid = terrain.DensityGrid { w: 1u64, h: 1u64, origin_x: 0.0, origin_z: 0.0, cell_m: 1.0, cells: Vec.new<f32>(), classes: Vec.new<u8>(), ref_trees_per_ha: 100.0 }
+    let ev = Vec.new<geom.Vec3>()
+    let et = Vec.new<osmgeo.Tri>()
+    let sites = Vec.new<sky.gpu.TreeSite>()
+    let l1 = sky.gpu.build_sward_radial(ev.view_of(), et.view_of(), sites.view_of(), hf_none, grid, false)
+    let l2 = sky.gpu.build_sward_radial(ev.view_of(), et.view_of(), sites.view_of(), hf_none, grid, false)
+    // 942 + 2617 + 1602 = 5,161 candidates (sward_radial_clumps(22) = 5,161.6).
+    assert l1.candidates == 5161u64
+    assert l1.rej_camera == 259u64
+    assert l1.rej_road == 0u64 && l1.rej_building == 0u64 && l1.rej_slope == 0u64 && l1.rej_tree == 0u64
+    assert l1.count == 4902u64
+    assert l1.tris == 4902u64 * 16u64
+    assert l1.count == l2.count && l1.candidates == l2.candidates
+    assert l1.records.len() == l1.count * 20u64
+    // Every record sits inside 22 m and outside the 2.6 m camera clearance;
+    // tint channels stay in the olive/dry 0.35–0.60 band.
+    let k = 0u64
+    while k < l1.count {
+        let b = k * 20u64
+        let tx = l1.records[b + 12u64].to_f64()
+        let ty = l1.records[b + 13u64].to_f64()
+        let tz = l1.records[b + 14u64].to_f64()
+        let r = std.f64.hypot(tx, tz)
+        assert r >= sky.gpu.COVER_CAMERA_CLEAR_M && r <= 22.0
+        // Records hold world-y = GROUND_Y + cover_y - seat (GROUND_Y ~ -2).
+        assert ty > -5.0 && ty < 5.0
+        let tr = l1.records[b + 16u64].to_f64()
+        let tg = l1.records[b + 17u64].to_f64()
+        let tb = l1.records[b + 18u64].to_f64()
+        assert tr >= 0.34 && tr <= 0.62 && tg >= 0.34 && tg <= 0.64 && tb >= 0.30 && tb <= 0.58
+        k += 1u64
+    }
+}
+
+test "w12p5a dry scrub scatter on Golden OSM scrub cells: cell (12,9) reframe, 308 within 80 m, deterministic" {
+    provide { std.sys.Host } {
+        let ld = sky.data.load_loc("../tests/fixtures/loc".clone(), "golden".clone())
+        let .Loaded { bundle: b } = ld else { assert false; return }
+        let bldgs = sky.gpu.loc_bldgs_from(b.buildings.view_of())
+        let soft = sky.gpu.soft_veg_cells(b.veg.clone(), bldgs.view_of(), 0.0, 0.0)
+        let grid = sky.gpu.density_grid_from_veg(b.veg.clone())
+        let hf = sky.gpu.app_terrain_heightfield()
+        let ev = Vec.new<geom.Vec3>()
+        let et = Vec.new<osmgeo.Tri>()
+        // Default observer (0,0): no Golden scrub cell within 350 m → 0.
+        let r0 = sky.gpu.build_scrub_layout(ev.view_of(), et.view_of(), hf.clone(), grid, soft, 350.0, 0.0, 0.0, 0u64)
+        assert r0.cells_eligible == 106u64
+        assert r0.count == 0u64
+        // Reframed at cell (12,9) centre (625, -125) m: dense scrub field.
+        let r1 = sky.gpu.build_scrub_layout(ev.view_of(), et.view_of(), hf.clone(), grid, soft, sky.gpu.SCRUB_SCATTER_RADIUS_M, 625.0, -125.0, 0u64)
+        let r2 = sky.gpu.build_scrub_layout(ev.view_of(), et.view_of(), hf.clone(), grid, soft, sky.gpu.SCRUB_SCATTER_RADIUS_M, 625.0, -125.0, 0u64)
+        assert r1.count > 0u64 && r1.count <= sky.gpu.SCRUB_TOTAL_CAP
+        assert r1.within_80 >= 250u64 && r1.within_80 <= 360u64
+        assert r1.count == r2.count && r1.within_80 == r2.within_80
+        // LOD: mid < 18 m else far; all SHRUB species; terrain seated.
+        let k = 0u64
+        while k < r1.sites.len() {
+            let s = r1.sites[k]
+            assert s.species == flora.SPECIES_SHRUB
+            let rad = std.f64.hypot(s.x - 625.0, s.z + 125.0)
+            if rad < 18.0 { assert s.lod == flora.LOD_MID } else { assert s.lod == flora.LOD_FAR }
+            assert w125_close(s.y, terrain.height_at(hf, s.x, s.z), 1e-9)
+            assert rad <= sky.gpu.SCRUB_SCATTER_RADIUS_M
+            k += 1u64
+        }
+        // Dry shrub instance records carry the dry tint (R ≥ G ≥ B).
+        if r1.count > 0u64 {
+            let recs = sky.gpu.dry_shrub_instance_records(r1.sites.view_of(), flora.LOD_FAR)
+            assert recs.len() > 0u64 && recs.len() % 20u64 == 0u64
+            let j = 0u64
+            while j < recs.len() / 20u64 {
+                let b0 = j * 20u64
+                assert recs[b0 + 16u64] >= recs[b0 + 17u64] && recs[b0 + 17u64] >= recs[b0 + 18u64]
+                j += 1u64
+            }
+        }
+    }
+}
+
+test "w12p5a road constants and app ground-gpu defaults (clustered kerb 0.24/3.4/1.5, dry scrub, soft trees)" {
+    assert sky.gpu.ROAD_KERB_WIDTH_M == 0.24 && sky.gpu.ROAD_KERB_ZONE_HALF_LEN_M == 3.4
+    assert sky.gpu.ROAD_DROPPED_RAMP_M == 1.5 && sky.gpu.ROAD_SIDEWALK_WIDTH_M == 2.0
+    let g = sky.gpu.ground_gpu_new()
+    assert g.soft_on && g.shrubs_on && g.shrub_dry_on
+    assert g.far_hires_on == false && g.far_hires_bytes == 0u64
+    assert g.trees_soft == 0u64 && g.shrub_count == 0u64
+    assert g.road_junction_clusters == 0u64 && g.kerb_chamfers == 0u64
+    // Off-screen reference: look/graded defaults unaffected by Phase 5a.
+    // (glass env boost re-tuned 4.5 → 2.8: block ≥240 DN 5.17 % → 0.052 %.)
+    assert sky.gpu.FACADE_ENV_BOOST_GLASS == 2.8f32
+    assert sky.gpu.FLORA_ATLAS_SLOTS == 14u64
+    // Frame probes from the committed captures (phase18 NOTES): decode + size.
+    provide { std.sys.Host, imaging.ImageIO } {
+        let f1 = imaging.decode_any(std.sys.Fs.read("../tests/fixtures/phase18/loop_night.png")?.view_of())?
+        assert f1.w == 1280u64 && f1.h == 880u64
+        let f2 = imaging.decode_any(std.sys.Fs.read("../tests/fixtures/phase18/golden_scrub.png")?.view_of())?
+        assert f2.w == 1280u64 && f2.h == 880u64
+        let f3 = imaging.decode_any(std.sys.Fs.read("../tests/fixtures/phase17/trees_blades_closeup.png")?.view_of())?
+        assert f3.w == 1280u64 && f3.h == 880u64
+        let f4 = imaging.decode_any(std.sys.Fs.read("../tests/fixtures/phase18/glass_closeup.png")?.view_of())?
+        assert f4.w == 1280u64 && f4.h == 880u64
+        // Glass close-up: no colour channel ≥ 250 anywhere (Look shoulder 245).
+        let mut_mx = 0u64
+        let i = 0u64
+        while i + 2u64 < f4.rgba.len() {
+            let v = f4.rgba[i].to_u64()
+            let v2 = f4.rgba[i + 1u64].to_u64()
+            let v3 = f4.rgba[i + 2u64].to_u64()
+            if v > mut_mx { mut_mx = v }
+            if v2 > mut_mx { mut_mx = v2 }
+            if v3 > mut_mx { mut_mx = v3 }
+            i += 4u64
+        }
+        assert mut_mx <= 246u64
+    }
+}

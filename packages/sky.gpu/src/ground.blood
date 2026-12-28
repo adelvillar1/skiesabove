@@ -99,10 +99,11 @@ pub const AMBIENT_CLEAR_SCALE_V12: f64 = 0.60
 /// Low-sun diffuse sky fill boost: hemisphere fill ×(1 + 0.5·lowsun),
 /// ambient ×(1 + 1.0·lowsun) and a ground-only low-sun floor
 /// (`LOW_SUN_FLOOR` adds to `GroundLight.floor`, ground/road ambient only).
-pub const HEMI_LOW_SUN_BOOST: f64 = 0.5
-pub const AMBIENT_LOW_SUN_BOOST: f64 = 1.0
-pub const LOW_SUN_FLOOR: f64 = 0.70
+pub const HEMI_LOW_SUN_BOOST: f64 = 0.35
+pub const AMBIENT_LOW_SUN_BOOST: f64 = 0.65
+pub const LOW_SUN_FLOOR: f64 = 0.55
 pub const LOW_SUN_FLOOR_RGB: [f64; 3] = [1.0, 0.96, 0.90]
+pub const SUN_LOW_SUN_GAIN_V12: f64 = 1.4
 pub const RIG_V12_GATE_LO: f64 = 0.35
 pub const RIG_V12_GATE_HI: f64 = 0.50
 /// Site ground albedos for the one-bounce hemisphere ground fill (linear).
@@ -140,7 +141,7 @@ pub fn sun_colour_v12(alt_deg: f64) -> [f64; 3] {
 /// PCF Wide tap-spread by sun altitude: 1.0 at ≥30° → 1.8 at ≤5°.
 pub fn shadow_softness_for(alt_deg: f64) -> f32 {
     let w = clamp((30.0 - alt_deg) / 25.0, 0.0, 1.0)
-    (1.0 + 0.8 * w).to_f32()
+    (1.0 + 0.4 * w).to_f32()
 }
 /// Wave 12 exposure table by render sun altitude (spike 0L): 1.00 at low sun,
 /// 0.94 ≥15°, 0.87 ≥25°, 0.79 ≥40°. Per-site scale (golden ×0.85, ind ×0.92)
@@ -167,8 +168,9 @@ pub fn ground_lighting_v12(render_sun_alt_deg: f64, coverage: f64, ground_albedo
     let cov = clamp(coverage, 0.0, 1.0)
     let alt = clamp(render_sun_alt_deg, 0.5, 90.0)
     let sun_on = clamp(spec.day_amt * 1.6, 0.0, 1.0) * (1.0 - cov * 0.94)
-    let sun_bal = 1.0 + (SUN_CLEAR_GAIN_V12 - 1.0) * w
+    let sun_bal0 = 1.0 + (SUN_CLEAR_GAIN_V12 - 1.0) * w
     let lowsun = clamp((20.0 - alt) / 15.0, 0.0, 1.0)
+    let sun_bal = sun_bal0 * (1.0 + SUN_LOW_SUN_GAIN_V12 * lowsun)
     let hemi_bal = (1.0 + (HEMI_CLEAR_SCALE_V12 - 1.0) * w) * (1.0 + HEMI_LOW_SUN_BOOST * lowsun)
     let amb_bal = (1.0 + (AMBIENT_CLEAR_SCALE_V12 - 1.0) * w) * (1.0 + AMBIENT_LOW_SUN_BOOST * lowsun)
     let sun_k = SUN_INTENSITY * sun_on * LIGHT_INV_PI * sun_bal
@@ -264,7 +266,7 @@ pub const SHADOW_MIN_SUN_ALT_DEG: f64 = 0.5
 /// Web shadow camera (`viewer.ts`): orthographic ±450 m around the observer,
 /// eye 1000 m toward the Sun (the web directional light position), near 1,
 /// far 1600, 4096² map, bias −0.0004, normal bias 0.06.
-pub const SHADOW_HALF_EXTENT_M: f64 = 180.0
+pub const SHADOW_HALF_EXTENT_M: f64 = 280.0
 pub const SHADOW_NEAR_M: f64 = 1.0
 pub const SHADOW_FAR_M: f64 = 1600.0
 pub const SHADOW_LIGHT_DIST_M: f64 = 1000.0
@@ -1214,6 +1216,8 @@ pub fn flora_atlas_name(kind: u64) -> str {
     else if kind == flora.ATLAS_MAPLE_SPRING { "maple_spring" }
     else if kind == flora.ATLAS_GROUND { "ground" }
     else if kind == flora.ATLAS_GRASS_BLADES { "grass_blades" }
+    else if kind == flora.ATLAS_BLADE_GEO { "blade_geo" }
+    else if kind == flora.ATLAS_SHRUB_DRY { "shrub_dry" }
     else { "rock" }
 }
 
