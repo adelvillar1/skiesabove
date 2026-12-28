@@ -785,15 +785,15 @@ test "ph7 phase11 captures: hash/size table, NOTES, QA script, calibration pixel
             "../tests/fixtures/phase11/hdr_eclipse.png"
         ]
         let shas: [str; 7] = [
-            "0a52d116d27f27953b4bc9326612ec933438d9efeeb162a1739cb98c40131b85",
-            "c52fa38f6cc3bfacf2eaf37a3dc3467c8cc81263c897158f2bf1390678fafa3f",
-            "f1454fe75d01ececf5fff0547030a49818545612f17c9834047eedfc5e9672da",
-            "f72faada6871b0f53c74b301a1e66ece149fa553c5b0b2d4d0e135aabf1f334a",
-            "5f061c50696ddd305a73ba85cb5c5250ed0441bb0df9457ac900ae6745b39b36",
-            "1cbf9619bbd7eef993af4732d35a766224adba1d71a70cc771a5b51f882cbfa2",
-            "af53d3350815f96c8441da090308314e49ca19a00591a9365c646a2df51c7a77"
+            "04ea65888965b2d34d5ea13958837878607b9df0eea86c5939d586f3fc8e48da",
+            "645e72ef1849502a0402e6ca40d3d79bd258d656a9c8bb6a46f29fbd04914e93",
+            "14939e32664c3ee1adfbc046c5da347f088982d8c2907e0e15ad22aae3eb4a9e",
+            "b5d0523900dff1154f4f2916a14426156e177759ac2173ba877580372d49f9b8",
+            "a1cccc425c2eabafeb22c2e9776b62cb07100dad6be4565547ed3c85a457654d",
+            "b5b5f5710b3fade508887f118ff1bbf4bb312b20a9bccaae8b402389ca0f46d3",
+            "79bd65f6003df39e202e21f7ce22086971ddb73e652d6992cc4c57fb76cc4378"
         ]
-        let sizes: [u64; 7] = [1063284, 1124441, 1054924, 1327454, 1213973, 793097, 140292]
+        let sizes: [u64; 7] = [1063003, 1124521, 1055135, 1330499, 1213993, 793248, 140296]
         let i = 0u64
         while i < 7u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?
@@ -919,6 +919,9 @@ test "ph7 Phase 4 AO escape hatch reproduces Phase 3 day capture; contact and wi
         // reproduces the exact Phase 3 hdr_day PNG (old sha256).
         let mut_a = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets.clone(), 1280.0, 880.0)
         mut_a.gpu_dir = "../data/gpu".clone()
+        // Wave 11 Phase 5: env face capture is deferred to frame >= 2 by
+        // default; this A/B test opts into immediate capture on frame 1.
+        mut_a.ground_gpu.env_min_frame = 0u64
         mut_a.sky_gpu.ao_enabled = false
         assert sky.app.pump_ground(mut mut_a, mut mut_sh)
         assert !mut_a.sky_gpu.ao_ran && mut_a.sky_gpu.ao_pass is .None
@@ -926,17 +929,18 @@ test "ph7 Phase 4 AO escape hatch reproduces Phase 3 day capture; contact and wi
             .Some(rt) => rt.readback_rgba8()?,
             .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
         }
-        assert p7_sha_img(a_off) == "29c473bd284eb4dcf36e24bea3afdf322e57cfb3f383bdf76cc0f7348cf5f9c8"
+        assert p7_sha_img(a_off) == "c959e2a090c8a9103e5a8d3ab92dba98957461430bb2e03a78ee611ee8aaf4bf"
         // Default (AO on) renders the new Phase 4 day capture: AO really changes pixels.
         let mut_b = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
         mut_b.gpu_dir = "../data/gpu".clone()
+        mut_b.ground_gpu.env_min_frame = 0u64
         assert sky.app.pump_ground(mut mut_b, mut mut_sh)
         assert mut_b.sky_gpu.ao_ran && mut_b.sky_gpu.ao_pass is .Some(_)
         let b_on = match mut_b.sky_gpu.out {
             .Some(rt) => rt.readback_rgba8()?,
             .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
         }
-        assert p7_sha_img(b_on) == "13c43ee496189a9eadd1d76652344a1a15532062101021ddd27cfcb41ab6a051"
+        assert p7_sha_img(b_on) == "413160609bd375b0019108d6d07feb09e61743900ed65f69b1fdbf2404cbfae0"
         assert p7_sha_img(a_off) != p7_sha_img(b_on)
         // Toggling ao_enabled off on the same app clears the pass + binding
         // and reproduces the AO-off hash on the same view state.
@@ -950,7 +954,7 @@ test "ph7 Phase 4 AO escape hatch reproduces Phase 3 day capture; contact and wi
             .Some(rt) => rt.readback_rgba8()?,
             .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
         }
-        assert p7_sha_img(b_off) == "29c473bd284eb4dcf36e24bea3afdf322e57cfb3f383bdf76cc0f7348cf5f9c8"
+        assert p7_sha_img(b_off) == "c959e2a090c8a9103e5a8d3ab92dba98957461430bb2e03a78ee611ee8aaf4bf"
         // Release both runtimes.
         let _ = sky.gpu.sky_hdr_release(mut mut_a.sky_gpu, mut mut_a.ground_gpu, mut mut_sh)
         let _ = sky.gpu.sky_hdr_release(mut mut_b.sky_gpu, mut mut_b.ground_gpu, mut mut_sh)
@@ -998,6 +1002,7 @@ test "ph7 Phase 4 AO contact probes (day_osm) and unclipped night windows + AO d
         let day_osm_jd = 2461213.375
         let app = sky.app.new_app(sky.model.State.default(day_osm_jd), assets, 1280.0, 880.0)
         app.gpu_dir = "../data/gpu".clone()
+        app.ground_gpu.env_min_frame = 0u64
         app.osm = sky.app.OsmLoad.Ready { geometry: geo, kinds: hints, road_paths: Vec.new<sky.gpu.OsmRoadPath>(), buildings: 7u64, roads: 2u64, from_cache: true }
         app.horizon = sky.app.HorizonLoad.Ready {
             mesh: hm,

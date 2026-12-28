@@ -144,6 +144,11 @@ pub const SHADOW_SLOPE_BIAS: f32 = 0.00035
 /// Shadow pass is re-rendered when the Sun direction moved past this (web
 /// `shadowMap.needsUpdate` threshold 0.02°).
 pub const SHADOW_SUN_MOVE_DEG: f64 = 0.02
+/// Shadow-pass alpha-cutout sampler LOD clamp (gpu3d v0.14.0, Wave 11 Phase
+/// 5): 1.0 keeps crown dapple instead of eroding into blobs at coarse mips
+/// (spike 0a: footprint mean 140.39 → 153.89 DN). `-1.0` restores the
+/// v0.13.1 shipped sampler; `SKY_DAPPLE=off` flips it at runtime.
+pub const SHADOW_CUTOUT_LOD_MAX: f32 = 1.0
 
 /// Raw RGBA8 texture bytes (row-major, top-left origin) plus dimensions.
 pub struct TexRgba {
@@ -654,6 +659,12 @@ pub fn shadow_active(sun_alt_deg: f64, daylight: bool) -> bool {
 /// looking at the observer), near 1, far 1600, 4096² map, bias −0.0004,
 /// normal bias 0.06. `sun_dir` points toward the Sun.
 pub fn shadow_config(sun_dir: geom.Vec3) -> gpu3d.ShadowConfig {
+    shadow_config_lod(sun_dir, SHADOW_CUTOUT_LOD_MAX)
+}
+
+/// `shadow_config` with an explicit shadow-pass cutout LOD clamp
+/// (`cutout_lod_max < 0` disables the clamp: `SKY_DAPPLE=off`).
+pub fn shadow_config_lod(sun_dir: geom.Vec3, cutout_lod_max: f32) -> gpu3d.ShadowConfig {
     let eye = sun_dir.scale(SHADOW_LIGHT_DIST_M)
     let up = if std.f64.abs(sun_dir.y) > 0.99 {
         geom.Vec3.new(0.0, 0.0, -1.0)
@@ -671,7 +682,8 @@ pub fn shadow_config(sun_dir: geom.Vec3) -> gpu3d.ShadowConfig {
         slope_bias: SHADOW_SLOPE_BIAS,
         // Wave 10 Phase 5 (Decision 5): 5×5 PCF on all receivers (+0.3 ms GPU
         // day, no acne; spike 0e GO).
-        pcf: gpu3d.Pcf.Wide
+        pcf: gpu3d.Pcf.Wide,
+        cutout_lod_max: cutout_lod_max
     }
 }
 
@@ -2122,25 +2134,26 @@ priv fn city_mesh_groups(mut cm: facade.CityMesh, variant: u64) -> Vec<OsmFacade
 // ---------------------------------------------------------------- facade sets (Wave 9 Phase 3b)
 
 /// Per-(style, variant) building/triangle tally for the uploaded tile sets.
-/// Indexed by `facade_set_slot(style, variant)` (0..23; only the two uploaded
-/// pair variants per style are ever non-zero).
+/// Indexed by `facade_set_slot(style, variant)` (0..27; only the two uploaded
+/// pair variants per style are ever non-zero). Wave 11 Phase 5: facade
+/// v0.6.0 adds `STYLE_SIDING` (7 styles × 4 variants = 28).
 priv struct FacadeSetTally {
-    pub count: [u64; 24],
-    pub wall: [u64; 24],
-    pub roof: [u64; 24],
-    pub pitched: [u64; 24],
-    pub gable: [u64; 24],
-    pub extra: [u64; 24]
+    pub count: [u64; 28],
+    pub wall: [u64; 28],
+    pub roof: [u64; 28],
+    pub pitched: [u64; 28],
+    pub gable: [u64; 28],
+    pub extra: [u64; 28]
 }
 
-priv fn facade_set_tally_new() -> FacadeSetTally {
+pub fn facade_set_tally_new() -> FacadeSetTally {
     FacadeSetTally {
-        count: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
-        wall: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
-        roof: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
-        pitched: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
-        gable: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
-        extra: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        count: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        wall: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        roof: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        pitched: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        gable: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        extra: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     }
 }
 
@@ -2154,10 +2167,22 @@ priv fn facade_set_tally_add(mut t: FacadeSetTally, style: u64, variant: u64, st
     t.extra[slot] = t.extra[slot] + st.extra_tris
 }
 
+/// Wave 11 Phase 5: tally accumulation for polygon-footprint buildings
+/// (`facade.PolyStats` has the same triangle counters as `BuildingStats`).
+pub fn facade_set_tally_add_poly(mut t: FacadeSetTally, style: u64, variant: u64, st: facade.PolyStats) -> () {
+    let slot = facade_set_slot(style, variant)
+    t.count[slot] = t.count[slot] + 1u64
+    t.wall[slot] = t.wall[slot] + st.wall_tris
+    t.roof[slot] = t.roof[slot] + st.roof_tris
+    t.pitched[slot] = t.pitched[slot] + st.pitched_tris
+    t.gable[slot] = t.gable[slot] + st.gable_tris
+    t.extra[slot] = t.extra[slot] + st.extra_tris
+}
+
 /// Builds the ordered `OsmStyleInfo` list: one entry per used (style, variant)
 /// upload set, ordered by style then pair order (primary default variant
 /// first, then its pair partner).
-priv fn facade_set_tally_styles(t: FacadeSetTally) -> Vec<OsmStyleInfo> {
+pub fn facade_set_tally_styles(t: FacadeSetTally) -> Vec<OsmStyleInfo> {
     let out = Vec.with_capacity<OsmStyleInfo>(facade.STYLE_COUNT * FACADE_VARIANTS_PER_STYLE)
     let st = 0u64
     while st < facade.STYLE_COUNT {
@@ -2189,7 +2214,7 @@ priv fn facade_set_tally_styles(t: FacadeSetTally) -> Vec<OsmStyleInfo> {
 }
 
 /// Triangle totals by group kind over a merged group list.
-priv fn facade_group_totals(groups: [OsmFacadeGroup]) -> (u64, u64, u64, u64, u64) {
+pub fn facade_group_totals(groups: [OsmFacadeGroup]) -> (u64, u64, u64, u64, u64) {
     let wall = 0u64
     let roof = 0u64
     let pitched = 0u64
@@ -2214,7 +2239,7 @@ priv fn facade_group_totals(groups: [OsmFacadeGroup]) -> (u64, u64, u64, u64, u6
 /// texture upload.
 pub fn build_standin_ground() -> OsmGround {
     let list = standin_buildings()
-    let ordinals = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let ordinals = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let mut_tally = facade_set_tally_new()
     let groups = Vec.with_capacity<OsmFacadeGroup>(40u64)
     for b in list.view_of() {
@@ -2266,7 +2291,7 @@ pub fn build_standin_ground() -> OsmGround {
 /// from `facade` (bay/floor fit).
 pub fn build_osm_ground(g: osmgeo.Geometry, kinds: [OsmBuildingHint]) -> OsmGround {
     let recs = osm_building_records(g.verts.view_of(), g.tris.view_of())
-    let ordinals = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let ordinals = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let mut_tally = facade_set_tally_new()
     let groups = Vec.with_capacity<OsmFacadeGroup>(48u64)
     let spills = Vec.with_capacity<OsmSpill>(recs.len())
@@ -2412,7 +2437,7 @@ pub fn terrain_building_base(hf: terrain.Heightfield, x: f64, z: f64, w: f64, d:
 /// footprint from `base - fill` to `base` as an extras `facade.SLOT_PLINTH`
 /// group (tint-only; drawn with the other extras). World-space y includes
 /// `GROUND_Y`; no-op for `fill <= 0`.
-priv fn add_plinth_skirt(
+pub fn add_plinth_skirt(
     mut groups: Vec<OsmFacadeGroup>,
     x: f64,
     z: f64,
@@ -2754,7 +2779,7 @@ priv fn append_ground_mesh(mut dst: MeshBuf, src: MeshBuf, dy: f32) -> () {
 /// Appends one already-shifted ground group into the (style, variant, slot)
 /// grouped list (creates a new group when the `(kind, style, variant, slot)`
 /// key is new, else merges its mesh buffers and triangle count).
-priv fn append_osm_group(mut groups: Vec<OsmFacadeGroup>, src: OsmFacadeGroup) -> () {
+pub fn append_osm_group(mut groups: Vec<OsmFacadeGroup>, src: OsmFacadeGroup) -> () {
     let found = -1i64
     let i = 0u64
     while i < groups.len() {
@@ -2776,7 +2801,7 @@ priv fn append_osm_group(mut groups: Vec<OsmFacadeGroup>, src: OsmFacadeGroup) -
 
 /// `city_mesh_groups` variant translating every vertex by the absolute world
 /// offset `y_off` (GROUND_Y + terrain base) instead of a fixed GROUND_Y.
-priv fn city_mesh_groups_shifted(mut cm: facade.CityMesh, variant: u64, y_off: f32) -> Vec<OsmFacadeGroup> {
+pub fn city_mesh_groups_shifted(mut cm: facade.CityMesh, variant: u64, y_off: f32) -> Vec<OsmFacadeGroup> {
     let groups = Vec.with_capacity<OsmFacadeGroup>(40u64)
     let upper_vec = std.mem.replace(mut cm.upper, Vec.new<facade.MeshBuf>())
     let front_raw = std.mem.replace(mut cm.front, Vec.new<facade.MeshBuf>())
@@ -2863,7 +2888,7 @@ pub fn build_osm_ground_terrain(
     hf: terrain.Heightfield
 ) -> OsmGround {
     let recs = osm_building_records(g.verts.view_of(), g.tris.view_of())
-    let ordinals = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let ordinals = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let mut_tally = facade_set_tally_new()
     let groups = Vec.with_capacity<OsmFacadeGroup>(48u64)
     let spills = Vec.with_capacity<OsmSpill>(recs.len())
@@ -2923,7 +2948,7 @@ pub fn build_osm_ground_terrain(
 /// `build_standin_ground`.
 pub fn build_standin_ground_terrain(hf: terrain.Heightfield) -> OsmGround {
     let list = standin_buildings()
-    let ordinals = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let ordinals = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let mut_tally = facade_set_tally_new()
     let groups = Vec.with_capacity<OsmFacadeGroup>(40u64)
     for b in list.view_of() {

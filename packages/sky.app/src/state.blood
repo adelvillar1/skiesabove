@@ -172,7 +172,16 @@ pub struct AppState {
     /// disables the wind option entirely.
     pub wind_live_s: f64,
     pub wind_fixed: Option<f64>,
-    pub wind_on: bool
+    pub wind_on: bool,
+    /// Wave 11 Phase 5: real location-data city (`SKY_SITE=chicago|chicago_res|
+    /// chicago_ind|golden`, `SKY_DATA_SRC=fixture` default; `off` → seeded
+    /// fallback with `loc_status` = `no location data (seeded fallback)`).
+    pub loc_on: bool,
+    pub loc_site: str,
+    pub loc_status: str,
+    pub loc_buildings: u64,
+    /// Location-mode road polylines (from `roads.json`, footways skipped).
+    pub loc_roads: Vec<sky.gpu.OsmRoadPath>
 }
 
 /// Runtime data configuration (store/cache root, optional fixtures dir, and
@@ -307,7 +316,12 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         capture_eye_y: .None,
         wind_live_s: 0.0,
         wind_fixed: .None,
-        wind_on: true
+        wind_on: true,
+        loc_on: false,
+        loc_site: "".clone(),
+        loc_status: "".clone(),
+        loc_buildings: 0u64,
+        loc_roads: Vec.new<sky.gpu.OsmRoadPath>()
     }
 }
 
@@ -418,6 +432,13 @@ pub fn seed_fixtures(cfg: DataConfig, center: geodesy.LatLon) -> () needs { std.
 /// On success sets `OsmLoad.Ready` + ready copy; on any typed failure sets
 /// `OsmLoad.Failed` + the web unavailable copy. Never panics.
 pub fn load_osm_data(mut app: AppState, cfg: DataConfig) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    // Wave 11 Phase 5: location-data mode replaces the OSM cache/network load
+    // with the committed site bundle (no in-app network).
+    if app.loc_on {
+        app.status_osm = app.loc_status.clone()
+        app.osm_rev += 1u64
+        return
+    }
     let center = app.state.observer.lat_lon()
     let cache_root = sky.data.cache_dir(cfg.store_dir.clone())
     let opts = sky.data.OsmOptions.default()
@@ -447,6 +468,100 @@ pub fn load_osm_data(mut app: AppState, cfg: DataConfig) -> () needs { std.sys.F
         .Unavailable { failure } => {
             app.osm = OsmLoad.Failed { failure: failure }
             app.status_osm = OSM_STATUS_UNAVAILABLE.clone()
+        }
+    }
+}
+
+/// Wave 11 Phase 5: loads the committed location bundle for `site`
+/// (`tests/fixtures/loc/<site>`) when `SKY_SITE` names one of the four baked
+/// sites and `SKY_DATA_SRC` is not `off`. Sets the observer from `site.json`,
+/// resolves the bundle into flat-ring `sky.gpu.LocBldg` records on the ground
+/// pass and writes the status line (`loc: <n> buildings (<site>, fixture)` +
+/// `from_data` fraction + archetype/roof histograms). `synthetic` (or unset)
+/// keeps the existing phase13 path untouched; `off` leaves the seeded fallback
+/// with the `no location data (seeded fallback)` status line. Never panics.
+pub fn apply_loc_site(
+    mut app: AppState,
+    cfg: DataConfig,
+    site: str,
+    mode: sky.data.DataSrc,
+    lod_near_m: f64
+) -> () needs { std.sys.Fs, std.sys.Clock } {
+    let _ = cfg
+    let loc_site = match sky.data.parse_sky_site(site.clone()) {
+        .Some(s) => s,
+        .None => return
+    }
+    app.ground_gpu.loc_near_m = lod_near_m
+    app.ground_gpu.loc_mid_m = lod_near_m * (300.0 / 80.0)
+    if mode is sky.data.DataSrc.Off {
+        app.loc_on = false
+        app.loc_buildings = 0u64
+        app.loc_status = sky.data.loc_status_fallback()
+        app.status_osm = app.loc_status.clone()
+        return
+    }
+    let dir = "tests/fixtures/loc".clone()
+    match sky.data.load_loc(dir, loc_site.clone()) {
+        .Loaded { bundle } => {
+            let st = bundle.site.clone()
+            if st.lat != 0.0 || st.lon != 0.0 {
+                let zone = if loc_site == "golden" { "America/Denver".clone() } else { "America/Chicago".clone() }
+                let nm = if loc_site == "golden" {
+                    "Golden".clone()
+                } else if loc_site == "chicago_res" {
+                    "Chicago (residential)".clone()
+                } else if loc_site == "chicago_ind" {
+                    "Chicago (industrial)".clone()
+                } else {
+                    "Chicago".clone()
+                }
+                app.state.observer = sky.model.Observer { name: nm, lat_deg: st.lat, lon_deg: st.lon, zone: zone }
+            }
+            let bldgs = sky.gpu.loc_bldgs_from(bundle.buildings.view_of())
+            let vx = st.view_x
+            let vz = st.view_z
+            if st.has_view {
+                sky.gpu.loc_shift_bldgs(mut bldgs, vx, vz)
+                app.state.look.yaw_deg = st.view_yaw_deg
+                if app.state.look.pitch_deg < 1.0 {
+                    app.state.look.pitch_deg = 4.0
+                }
+            }
+            let n = bldgs.len()
+            let region_nm = sky.gpu.loc_region(loc_site.clone())
+            let summary = sky.gpu.loc_summary_text(bldgs.view_of(), region_nm)
+            let roads = Vec.with_capacity<sky.gpu.OsmRoadPath>(bundle.roads.len())
+            for r in bundle.roads.view_of() {
+                if r.class == "footway" { continue }
+                let pts = r.points_xz.clone()
+                if st.has_view {
+                    let i = 0u64
+                    while i < pts.len() / 2u64 {
+                        pts[i * 2u64] = pts[i * 2u64] - vx
+                        pts[i * 2u64 + 1u64] = pts[i * 2u64 + 1u64] - vz
+                        i += 1u64
+                    }
+                }
+                roads.push(sky.gpu.OsmRoadPath { class: r.class.clone(), points_xz: pts })
+            }
+            app.loc_roads = roads
+            app.ground_gpu.loc_bldgs = bldgs
+            app.ground_gpu.loc_site = loc_site.clone()
+            app.ground_gpu.loc_on = true
+            app.loc_on = true
+            app.loc_site = loc_site.clone()
+            app.loc_buildings = n
+            app.loc_status = "${sky.data.loc_status(n, bundle.veg.cells.len(), loc_site.clone(), mode)} · ${summary}"
+            app.status_osm = app.loc_status.clone()
+            app.osm_rev += 1u64
+        }
+        .Failed { error } => {
+            let _ = error
+            app.loc_on = false
+            app.loc_buildings = 0u64
+            app.loc_status = sky.data.loc_status_fallback()
+            app.status_osm = app.loc_status.clone()
         }
     }
 }
@@ -1697,7 +1812,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
         let daylight = app.state.layers.daylight
         let render_sun_alt = if daylight { sun_alt_deg } else { sky.app.SUN_OFF_ALT_DEG }
         let layers = app.state.layers
-        let osm_ready = match app.osm {
+        let osm_ready = app.loc_on || match app.osm {
             .Ready { .. } => true,
             _ => false
         }
@@ -1710,9 +1825,13 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
         let tree_key = if osm_ready { app.osm_rev } else { 0u64 }
         let need_tree_build = !app.ground_gpu.trees_built || app.ground_gpu.trees_key != tree_key
         let osm_avoid: Option<osmgeo.Geometry> = if need_tree_build && osm_ready {
-            match app.osm {
-                .Ready { geometry, .. } => .Some(geometry.clone()),
-                _ => .None
+            if app.loc_on {
+                .Some(sky.gpu.loc_avoid_geometry(app.ground_gpu.loc_bldgs.view_of()))
+            } else {
+                match app.osm {
+                    .Ready { geometry, .. } => .Some(geometry.clone()),
+                    _ => .None
+                }
             }
         } else {
             .None
@@ -1736,9 +1855,13 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
             Vec.new<sky.gpu.OsmBuildingHint>()
         }
         let osm_roads: Vec<sky.gpu.OsmRoadPath> = if need_osm {
-            match app.osm {
-                .Ready { road_paths, .. } => road_paths.clone(),
-                _ => Vec.new<sky.gpu.OsmRoadPath>()
+            if app.loc_on {
+                app.loc_roads.clone()
+            } else {
+                match app.osm {
+                    .Ready { road_paths, .. } => road_paths.clone(),
+                    _ => Vec.new<sky.gpu.OsmRoadPath>()
+                }
             }
         } else {
             Vec.new<sky.gpu.OsmRoadPath>()
@@ -1801,7 +1924,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
     let render_sun_alt = if daylight { sun_alt_deg } else { sky.app.SUN_OFF_ALT_DEG }
     let moon_dist_km = sky_st.moon.dist_km
     let layers = app.state.layers
-    let osm_ready = match app.osm {
+    let osm_ready = app.loc_on || match app.osm {
         .Ready { .. } => true,
         _ => false
     }
@@ -1814,9 +1937,13 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
     let tree_key = if osm_ready { app.osm_rev } else { 0u64 }
     let need_tree_build = !app.ground_gpu.trees_built || app.ground_gpu.trees_key != tree_key
     let osm_avoid: Option<osmgeo.Geometry> = if need_tree_build && osm_ready {
-        match app.osm {
-            .Ready { geometry, .. } => .Some(geometry.clone()),
-            _ => .None
+        if app.loc_on {
+            .Some(sky.gpu.loc_avoid_geometry(app.ground_gpu.loc_bldgs.view_of()))
+        } else {
+            match app.osm {
+                .Ready { geometry, .. } => .Some(geometry.clone()),
+                _ => .None
+            }
         }
     } else {
         .None
@@ -1840,9 +1967,13 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
         Vec.new<sky.gpu.OsmBuildingHint>()
     }
     let osm_roads: Vec<sky.gpu.OsmRoadPath> = if need_osm {
-        match app.osm {
-            .Ready { road_paths, .. } => road_paths.clone(),
-            _ => Vec.new<sky.gpu.OsmRoadPath>()
+        if app.loc_on {
+            app.loc_roads.clone()
+        } else {
+            match app.osm {
+                .Ready { road_paths, .. } => road_paths.clone(),
+                _ => Vec.new<sky.gpu.OsmRoadPath>()
+            }
         }
     } else {
         Vec.new<sky.gpu.OsmRoadPath>()

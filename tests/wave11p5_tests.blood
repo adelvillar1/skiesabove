@@ -1,0 +1,252 @@
+// Wave 11 Phase 5 tests — real-data city path + engine defaults.
+// Covers: site routing (`SKY_SITE` → sky.data.loc bundles), the Overpass road
+// extract parse (classes, width hints, viewpoints), typology v0.1.0 →
+// facade v0.6.0 `add_building_polygon` geometry (exact rings, LOD bands,
+// archetype/roof histograms, DF hip/saw-tooth/mansard, determinism, tri
+// budget), gpu3d v0.14 defaults (SSR 12 steps, parallax 0.06 / 8 steps,
+// shadow cutout LOD clamp 1.0, deferred env face capture at frame ≥ 2),
+// SSR-off identity on a receiver-free frame + active SSR on the Loop, the
+// phase17 captures/NOTES table and the qa_loc.script counters.
+
+priv fn w11p5_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn w11p5_hex(b: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+test "w11p5 site routing + loc bundles: four sites, road counts, viewpoints" {
+    provide { std.sys.Host } {
+        // SKY_SITE routing: `synthetic` (or unknown) is not a loc site.
+        assert sky.data.parse_sky_site("synthetic".clone()) is .None
+        assert sky.data.parse_sky_site("paris".clone()) is .None
+        assert sky.data.parse_sky_site("chicago".clone()) == .Some("chicago".clone())
+        assert sky.data.parse_sky_site("chicago_res".clone()) == .Some("chicago_res".clone())
+        assert sky.data.parse_sky_site("chicago_ind".clone()) == .Some("chicago_ind".clone())
+        assert sky.data.parse_sky_site("golden".clone()) == .Some("golden".clone())
+        // chicago (Loop): 192 buildings, 777 roads (557 footway, 100 service).
+        let lc = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago".clone())
+        let .Loaded { bundle: c } = lc else { assert false; return }
+        assert c.buildings.len() == 192u64 && c.roads.len() == 777u64
+        assert c.site.has_view && w11p5_close(c.site.view_x, 2.39, 1e-6) && w11p5_close(c.site.view_z, -0.11, 1e-6)
+        assert w11p5_close(c.site.view_yaw_deg, 178.9, 1e-6)
+        // chicago_res: 493 buildings, 303 roads; the centre is inside a
+        // building, the viewpoint is on N Hermitage Ave (24.45, 0.65).
+        let lr = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_res".clone())
+        let .Loaded { bundle: r } = lr else { assert false; return }
+        assert r.buildings.len() == 493u64 && r.roads.len() == 303u64
+        assert r.site.has_view && w11p5_close(r.site.view_x, 24.45, 1e-6) && w11p5_close(r.site.view_z, 0.65, 1e-6)
+        assert w11p5_close(r.site.view_yaw_deg, 178.6, 1e-6)
+        assert r.roads[0u64].id == "way/4388625".clone() && r.roads[0u64].class == "residential".clone()
+        assert r.roads[0u64].name == "North Hermitage Avenue".clone()
+        assert w11p5_close(r.roads[0u64].width_m, 7.0, 1e-9)
+        assert r.roads[0u64].points_xz.len() == 28u64
+        // chicago_ind: 70 buildings, 51 roads; golden: 233 buildings, 448 roads.
+        let li = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_ind".clone())
+        let .Loaded { bundle: ind } = li else { assert false; return }
+        assert ind.buildings.len() == 70u64 && ind.roads.len() == 51u64
+        assert w11p5_close(ind.site.view_x, -56.23, 1e-6) && w11p5_close(ind.site.view_z, -0.56, 1e-6)
+        let lg = sky.data.load_loc("../tests/fixtures/loc".clone(), "golden".clone())
+        let .Loaded { bundle: g } = lg else { assert false; return }
+        assert g.buildings.len() == 233u64 && g.roads.len() == 448u64
+        assert g.roads[0u64].id == "way/17069234".clone() && g.roads[0u64].class == "residential".clone()
+        assert w11p5_close(g.roads[0u64].width_m, 7.0, 1e-9)
+        // LocBldg conversion keeps ring/class/height/osm tags.
+        let lb = sky.gpu.loc_bldg_from(r.buildings[0u64].clone())
+        assert lb.ring.len() == r.buildings[0u64].footprint.len() * 2u64
+        assert lb.id == r.buildings[0u64].id.clone()
+    }
+}
+
+test "w11p5 typology → facade polygon geometry: chicago_res counts, LOD bands, tris, determinism" {
+    provide { std.sys.Host } {
+        // LOD band boundaries: near <= 80 m, mid <= 300 m, far beyond.
+        assert facade.lod_band_for(10.0, 80.0, 300.0) == facade.LOD_NEAR
+        assert facade.lod_band_for(80.0, 80.0, 300.0) == facade.LOD_NEAR
+        assert facade.lod_band_for(80.01, 80.0, 300.0) == facade.LOD_MID
+        assert facade.lod_band_for(300.0, 80.0, 300.0) == facade.LOD_MID
+        assert facade.lod_band_for(300.01, 80.0, 300.0) == facade.LOD_FAR
+        let lr = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_res".clone())
+        let .Loaded { bundle: r } = lr else { assert false; return }
+        let bldgs = sky.gpu.loc_bldgs_from(r.buildings.view_of())
+        // Observer viewpoint = bundle view (24.45, 0.65) subtracted.
+        sky.gpu.loc_shift_bldgs(mut bldgs, r.site.view_x, r.site.view_z)
+        let region_nm = "chicago".clone()
+        // Pure resolve pass: archetype/roof/style histograms + LOD bands.
+        let specs = sky.gpu.loc_resolve_all(bldgs.view_of(), region_nm.clone(), 0.0, 0.0, 80.0, 300.0)
+        assert specs.len() == 493u64
+        let arch = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let roof = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let lod = [0u64, 0u64, 0u64]
+        let mut_fd = 0u64
+        for s in specs.view_of() {
+            arch[s.archetype] += 1u64
+            roof[s.roof] += 1u64
+            lod[s.lod] += 1u64
+            if s.from_data { mut_fd += 1u64 }
+        }
+        assert arch[0u64] == 290u64 && arch[1u64] == 3u64 && arch[2u64] == 119u64 && arch[3u64] == 49u64
+        assert arch[4u64] == 1u64 && arch[5u64] == 8u64 && arch[6u64] == 10u64 && arch[7u64] == 13u64
+        assert arch[8u64] == 0u64 && arch[9u64] == 0u64
+        assert roof[0u64] == 176u64 && roof[1u64] == 153u64 && roof[2u64] == 109u64
+        assert roof[3u64] == 0u64 && roof[4u64] == 7u64 && roof[5u64] == 48u64
+        assert lod[0u64] == 12u64 && lod[1u64] == 323u64 && lod[2u64] == 158u64
+        assert mut_fd == 491u64
+        // Full polygon build (no roads, flat synthetic heightfield): exact
+        // rings, LOD bands, houses vs apartment facades, DF hip/saw/mansard.
+        let no_roads: Vec<sky.gpu.OsmRoadPath> = Vec.new<sky.gpu.OsmRoadPath>()
+        let (og, st) = sky.gpu.build_loc_ground(bldgs.view_of(), region_nm.clone(), 0.0, 0.0, 80.0, 300.0, no_roads.view_of(), .None)
+        assert st.buildings == 493u64 && st.from_data == 491u64
+        assert st.lod_hist[0u64] == 12u64 && st.lod_hist[1u64] == 323u64 && st.lod_hist[2u64] == 158u64
+        assert st.archetype_hist[0u64] == 290u64 && st.roof_hist[5u64] == 48u64
+        assert st.tris == 17522u64 && og.building_count == 493u64
+        assert st.tris <= 250000u64
+        // Actual roof forms used (PolyStats.roof_used): flat/gable/hip/DF hip.
+        assert st.roof_used_hist[0u64] + st.roof_used_hist[1u64] + st.roof_used_hist[2u64] + st.roof_used_hist[5u64] > 0u64
+        // QA histogram text helpers.
+        assert sky.gpu.loc_lod_text(st) == "near 12, mid 323, far 158".clone()
+        assert sky.gpu.loc_archetypes_text(st) == "house 290, semi 3, apt 119, midrise 49, tower 1, shed 8, civic 10, outbldg 13, parking 0, unknown 0".clone()
+        assert sky.gpu.loc_roofs_text(st) == "flat 176, gable 153, hip 109, saw 0, mansard 7, df_hip 48".clone()
+        // Determinism: second build identical counters.
+        let (og2, st2) = sky.gpu.build_loc_ground(bldgs.view_of(), region_nm.clone(), 0.0, 0.0, 80.0, 300.0, no_roads.view_of(), .None)
+        assert og2.groups.len() == og.groups.len() && og2.extra_tris == og.extra_tris
+        assert st2.tris == st.tris && st2.lod_hist[1u64] == st.lod_hist[1u64]
+        assert st2.style_hist[0u64] == st.style_hist[0u64] && st2.style_hist[1u64] == st.style_hist[1u64]
+        // Avoid geometry: one 2-tri Roof quad per building.
+        let av = sky.gpu.loc_avoid_geometry(bldgs.view_of())
+        assert av.tris.len() == 493u64 * 2u64 && av.verts.len() == 493u64 * 4u64
+    }
+}
+
+test "w11p5 golden + chicago_ind + chicago bundles build deterministically" {
+    provide { std.sys.Host } {
+        let no_roads: Vec<sky.gpu.OsmRoadPath> = Vec.new<sky.gpu.OsmRoadPath>()
+        for site in ["golden".clone(), "chicago_ind".clone(), "chicago".clone()] {
+            let ld = sky.data.load_loc("../tests/fixtures/loc".clone(), site.clone())
+            let .Loaded { bundle: b } = ld else { assert false; return }
+            let bldgs = sky.gpu.loc_bldgs_from(b.buildings.view_of())
+            assert bldgs.len() == b.buildings.len()
+            let region_nm = sky.gpu.loc_region(site.clone())
+            let (og, st) = sky.gpu.build_loc_ground(bldgs.view_of(), region_nm.clone(), 0.0, 0.0, 80.0, 300.0, no_roads.view_of(), .None)
+            // Degenerate/sliver rings (total_tris == 0) are skipped by the
+            // builder; every remaining building is counted.
+            assert st.buildings > 0u64 && st.buildings <= bldgs.len()
+            assert st.tris > 1000u64 && og.building_count == st.buildings
+            assert st.lod_hist[0u64] + st.lod_hist[1u64] + st.lod_hist[2u64] == st.buildings
+            let (og2, st2) = sky.gpu.build_loc_ground(bldgs.view_of(), region_nm.clone(), 0.0, 0.0, 80.0, 300.0, no_roads.view_of(), .None)
+            assert st2.tris == st.tris && og2.groups.len() == og.groups.len()
+        }
+        // Region priors: golden → "golden", everything else → "chicago".
+        assert sky.gpu.loc_region("golden".clone()) == "golden".clone()
+        assert sky.gpu.loc_region("chicago_res".clone()) == "chicago".clone()
+        assert sky.gpu.loc_region("chicago".clone()) == "chicago".clone()
+    }
+}
+
+test "w11p5 engine defaults: SSR/parallax/dapple/LOD constants + shadow cutout clamp" {
+    provide { std.sys.Host } {
+        let g = sky.gpu.ground_gpu_new()
+        // Location-data defaults (synthetic path untouched).
+        assert !g.loc_on && g.loc_bldgs.len() == 0u64 && g.loc_near_m == 80.0 && g.loc_mid_m == 300.0
+        assert g.loc_stats.buildings == 0u64
+        // SSR (gpu3d v0.14): on by default, 12 steps, 30 m / 0.5 m / 0.8.
+        assert g.ssr_on && g.ssr_steps == 12u64
+        assert sky.gpu.SSR_STEPS_DEFAULT == 12u64 && sky.gpu.SSR_STRENGTH == 0.8f32
+        assert sky.gpu.SSR_MAX_DISTANCE_M == 30.0f32 && sky.gpu.SSR_THICKNESS_M == 0.5f32
+        // Parallax: 0.06 UV, 8 taps, on by default (mesh-UV facade walls).
+        assert g.parallax_on && sky.gpu.FACADE_PARALLAX == 0.06f32 && sky.gpu.FACADE_PARALLAX_STEPS == 8u64
+        // Dapple clamp: cutout_lod_max 1.0 default, -1.0 = v0.13.1 sampler.
+        assert g.cutout_lod_max == 1.0f32 && sky.gpu.SHADOW_CUTOUT_LOD_MAX == 1.0f32
+        let sd = geom.Vec3.new(0.0, 0.7, 0.7)
+        let sc = sky.gpu.shadow_config(sd)
+        assert sc.cutout_lod_max == 1.0f32 && sc.map_size == 4096u64
+        let sc_off = sky.gpu.shadow_config_lod(sd, -1.0f32)
+        assert sc_off.cutout_lod_max == -1.0f32
+        // Deferred env face capture: frames_pumped threshold 2.
+        assert g.env_min_frame == 2u64 && g.frames_pumped == 0u64
+        assert sky.gpu.ENV_CAPTURE_MIN_FRAME == 2u64 && sky.gpu.ENV_FACE_PX == 128u64
+        assert g.env_mode == 2u8 && g.env_faces_captures == 0u64
+    }
+}
+
+test "w11p5 deferred env capture: first frame analytic, face capture from frame 2" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let sh = ui.Window.open(320.0, 220.0, "w11p5 env", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        let mut_sh = sh
+        let mut_app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 320.0, 220.0)
+        let mut_app = mut_app
+        mut_app.ground_gpu.facade_tiles_dir = "../data/assets/facade_tiles".clone()
+        mut_app.ground_gpu.terrain_tiles_dir = "../data/assets/terrain_tiles".clone()
+        mut_app.ground_gpu.flora_tiles_dir = "../data/assets/flora_tiles".clone()
+        mut_app.ground_gpu.env_mode = 2u8
+        // Frame 1: analytic EnvSky only, no face capture yet.
+        assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+        assert mut_app.ground_gpu.frames_pumped == 1u64
+        assert mut_app.ground_gpu.env_faces is .None && mut_app.ground_gpu.env_faces_captures == 0u64
+        // Frame 2 (new view key): capture runs now (captures == 1).
+        mut_app.state = sky.model.reduce(mut_app.state, sky.model.Action.LookAt(0.5, 20.0))
+        assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+        assert mut_app.ground_gpu.frames_pumped == 2u64
+        assert mut_app.ground_gpu.env_faces is .Some(_) && mut_app.ground_gpu.env_faces_captures >= 1u64
+        assert mut_app.ground_gpu.env_faces_bucket == 14i64
+        let _ = sky.gpu.sky_hdr_release(mut mut_app.sky_gpu, mut mut_app.ground_gpu, mut mut_sh)
+    }
+}
+
+test "w11p5 phase17 captures: hashes/sizes/NOTES, SSR A/B identity + active, qa_loc script" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("fixtures/phase17/NOTES.md")?
+        assert notes.contains("Overture Buildings release **2026-12-16.0**")
+        assert notes.contains("ODbL 1.0")
+        assert notes.contains("qa_loc.script") && notes.contains("15/15 passed")
+        let files: [str; 7] = [
+            "fixtures/phase17/loop_day.png",
+            "fixtures/phase17/res_dev_day.png",
+            "fixtures/phase17/ind_day.png",
+            "fixtures/phase17/golden_day.png",
+            "fixtures/phase17/loop_dusk.png",
+            "fixtures/phase17/loop_ssr_off.png",
+            "fixtures/phase17/res_dev_ssr_off.png"
+        ]
+        let shas: [str; 7] = [
+            "341392dd4324d42bcd31d02583fa8c63ffc2db729d5260d08595721f354bd953",
+            "21802f92b3020e34e9276a4ccf76f6f852e5def9cad12fc94efb78cc746da8c9",
+            "debba0fef03b53bd4072e49cc3be61c7bb8ab974f682c7972b125d47e21c18c9",
+            "7157b1eac7929d7a2ca6ed97533cedef0d1b8c207d7d3b34760300a3c7b8df4c",
+            "841932c3083ecd96927e56559976b578aa38c795d022822cc7804c6641cb3781",
+            "d9a4330b99df6b8827fa937e6c8b79647474f8b707ac97676dfb8badc84d7849",
+            "21802f92b3020e34e9276a4ccf76f6f852e5def9cad12fc94efb78cc746da8c9"
+        ]
+        let sizes: [u64; 7] = [1654220, 776983, 1224728, 909920, 1789147, 1532889, 776983]
+        let i = 0u64
+        while i < 7u64 {
+            let bytes = std.sys.Fs.read(files[i].clone())?
+            assert bytes.len() == sizes[i]
+            let sha = w11p5_hex(bytes.view_of())
+            assert sha == shas[i] && notes.contains(shas[i])
+            let img = png.decode(bytes)?;
+            assert img.w == 1280u64 && img.h == 880u64 && img.rgba.len() == 1280u64 * 880u64 * 4u64
+            i += 1u64
+        }
+        // SSR identity on a receiver-free frame: res_dev_day == res_dev_ssr_off
+        // (byte-identical, 0 px); active SSR on the Loop glass towers:
+        // loop_day != loop_ssr_off (57.76 % changed pixels — see NOTES).
+        assert shas[1u64] == shas[6u64]
+        assert shas[0u64] != shas[5u64]
+        assert shas[0u64] != shas[4u64]
+        // qa_loc.script parses with no errors and pins the Wave 11 Phase 5 verbs.
+        let qtext = std.sys.Fs.read_text("fixtures/phase17/qa_loc.script")?
+        let qscript = sky.app.parse_script(qtext)
+        assert qscript.errors.len() == 0u64
+        assert qtext.contains("expect loc_loaded on") && qtext.contains("expect loc_buildings 493")
+        assert qtext.contains("expect loc_from_data 0.996")
+        assert qtext.contains("expect loc_archetypes house 290, semi 3, apt 119, midrise 49, tower 1, shed 8, civic 10, outbldg 13, parking 0, unknown 0")
+        assert qtext.contains("expect loc_roofs flat 176, gable 153, hip 109, saw 0, mansard 7, df_hip 48")
+        assert qtext.contains("expect loc_lod_counts near 12, mid 323, far 158")
+        assert qtext.contains("expect loc_tris 17522") && qtext.contains("expect ground_buildings 493")
+        assert qtext.contains("expect ground_road_tris 85360") && qtext.contains("expect ground_kerb_tris 120126")
+        assert qtext.contains("expect ground_sidewalk_tris 80144") && qtext.contains("expect ssr_ran on")
+    }
+}

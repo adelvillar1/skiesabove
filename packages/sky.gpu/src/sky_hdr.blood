@@ -116,6 +116,11 @@ pub struct SkyGpu {
     pub ao_ran: bool
     pub ao_gpu_ms: f64
     pub ao_prepass_gpu_ms: f64
+    /// Wave 11 Phase 5: SSR scene-post pass (gpu3d v0.14 `SsrPass`, 12-step
+    /// default; `SKY_SSR=off` A/B). Reads the depth-readable Rgba16f target.
+    pub ssr_pass: Option<gpu3d.SsrPass>
+    pub ssr_ran: bool
+    pub ssr_gpu_ms: f64
     pub tex_loaded: bool
     pub tex_ms: f64
     // last frame counts/metrics
@@ -198,6 +203,9 @@ pub fn sky_gpu_new() -> SkyGpu {
         ao_ran: false,
         ao_gpu_ms: 0.0,
         ao_prepass_gpu_ms: 0.0,
+        ssr_pass: .None,
+        ssr_ran: false,
+        ssr_gpu_ms: 0.0,
         clouds_on: true,
         cloud_time: 30.0,
         cloud_coverage: 0.38,
@@ -452,6 +460,7 @@ pub fn sky_hdr_pump(
 ) -> bool needs {
     gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO
 } {
+    ground.frames_pumped += 1u64
     let tw = view.width.to_u64()
     let th = view.height.to_u64()
     if tw == 0u64 || th == 0u64 {
@@ -1004,15 +1013,60 @@ pub fn sky_hdr_pump(
     }
     let scene_gpu = hdr.gpu_ms_last()
 
+    // ---- Wave 11 Phase 5: SSR scene-post pass (gpu3d v0.14 `SsrPass`)
+    // Runs after the scene frame is committed, reads the resolved depth of the
+    // Rgba16f target and writes the blurred reflection delta that
+    // `PostChain.process_ssr` adds pre-exposure/ACES. `ground.ssr_on` false
+    // (`SKY_SSR=off`) keeps the plain `PostChain.process` path byte-identical.
+    let mut_ssr_ran = false
+    let mut_ssr_ms = 0.0
+    let mut_ssr_used: Option<gpu3d.SsrPass> = .None
+    if ground.ssr_on {
+        if g.ssr_pass is .None {
+            let made_ssr: Option<gpu3d.SsrPass> = try { .Some(ctx.ssr_pass()?) } catch { _ => .None }
+            match made_ssr {
+                .Some(p) => g.ssr_pass = .Some(p),
+                .None => ()
+            }
+        }
+        match g.ssr_pass {
+            .Some(sp) => {
+                let ok_ssr = try {
+                    sp.compute(hdr, cam, gpu3d.Ssr.new(
+                        ground.ssr_steps, SSR_MAX_DISTANCE_M, SSR_THICKNESS_M, SSR_STRENGTH
+                    ))?;
+                    true
+                } catch { _ => false }
+                if ok_ssr {
+                    mut_ssr_ran = true
+                    mut_ssr_ms = sp.gpu_ms_last(ctx)
+                    mut_ssr_used = .Some(sp)
+                }
+            }
+            .None => ()
+        }
+    }
+
     // ---- post: UnrealBloom web defaults + exposure 1.0 + ACES -> Srgba8
     let post_ok = try {
         let ps = gpu3d.PostSettings.web_defaults()
         if !g.bloom_enabled {
             ps.bloom_enabled = false
         }
-        chain.process(hdr, out_rt, ps)?
+        if mut_ssr_ran {
+            match mut_ssr_used {
+                .Some(sp) => {
+                    chain.process_ssr(hdr, out_rt, ps, sp)?
+                }
+                .None => chain.process(hdr, out_rt, ps)?
+            }
+        } else {
+            chain.process(hdr, out_rt, ps)?
+        }
         true
     } catch { _ => false }
+    g.ssr_ran = mut_ssr_ran
+    g.ssr_gpu_ms = mut_ssr_ms
     if !post_ok {
         g.failed = true
         g.image_ready = false

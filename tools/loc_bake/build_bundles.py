@@ -469,6 +469,84 @@ def osm_tags_block(t):
     }
 
 
+def pick_view(records, roads, clearance_min=6.0, max_dist=120.0):
+    """Deterministic observer viewpoint for a site (Wave 11 Phase 5).
+
+    The fixtures are baked around each site centre, but two of the four
+    centres (chicago_res, chicago_ind) fall *inside* a building footprint, so
+    a camera at the local origin would sit inside walls. Rule: sample every
+    drivable road (footways skipped) every 5 m within `max_dist` of the
+    centre, keep samples with >= `clearance_min` m to every building edge,
+    and pick the minimum of `distance_from_centre + class_penalty`. The
+    returned `yaw_deg` is the road heading through that point (0 = north =
+    -z, positive = east = +x) so street captures look down the street.
+    """
+    import math
+
+    def pip(x, z, ring):
+        inside = False
+        n = len(ring)
+        j = n - 1
+        for i in range(n):
+            xi, zi = ring[i]
+            xj, zj = ring[j]
+            if ((zi > z) != (zj > z)) and (x < (xj - xi) * (z - zi) / (zj - zi + 1e-30) + xi):
+                inside = not inside
+            j = i
+        return inside
+
+    def seg_closest(px, pz, ax, az, bx, bz):
+        dx, dz = bx - ax, bz - az
+        L = dx * dx + dz * dz
+        t = 0.0 if L == 0 else max(0.0, min(1.0, ((px - ax) * dx + (pz - az) * dz) / L))
+        qx, qz = ax + t * dx, az + t * dz
+        return math.hypot(px - qx, pz - qz), qx, qz
+
+    rings = [r["rings"][0] for r in records if r.get("rings")]
+    penalty = {"living_street": 0, "residential": 0, "tertiary": 0, "unclassified": 10,
+               "secondary": 20, "service": 40, "primary": 60}
+    best = None
+    for r in roads or []:
+        cls = r.get("class")
+        if cls not in penalty:
+            continue
+        pts = r["points_xz"]
+        for i in range(0, len(pts) - 2, 2):
+            ax, az, bx, bz = pts[i], pts[i + 1], pts[i + 2], pts[i + 3]
+            L = math.hypot(bx - ax, bz - az)
+            steps = max(1, int(L // 5))
+            for k in range(steps + 1):
+                t = k / steps
+                qx, qz = ax + (bx - ax) * t, az + (bz - az) * t
+                d0 = math.hypot(qx, qz)
+                if d0 > max_dist:
+                    continue
+                if any(pip(qx, qz, rg) for rg in rings):
+                    continue
+                cl = 1e9
+                for rg in rings:
+                    n = len(rg)
+                    for j in range(n):
+                        dd = seg_closest(qx, qz, rg[j][0], rg[j][1], rg[(j + 1) % n][0], rg[(j + 1) % n][1])[0]
+                        if dd < cl:
+                            cl = dd
+                if cl < clearance_min:
+                    continue
+                key = (round(d0 + penalty[cls], 3), round(d0, 3), r["id"], round(qx, 2), round(qz, 2))
+                if best is None or key < best[0]:
+                    yaw = math.degrees(math.atan2(bx - ax, -(bz - az)))
+                    best = (key, {"x": round(qx, 2), "z": round(qz, 2), "yaw_deg": round(yaw, 1),
+                                  "road_class": cls, "road_id": r["id"], "clearance_m": round(cl, 2),
+                                  "rule": "nearest drivable road sample (>=%.0f m clearance, <=%.0f m)" % (clearance_min, max_dist)})
+    if best is None:
+        return {"x": 0.0, "z": 0.0, "yaw_deg": 0.0, "road_class": "", "road_id": "", "clearance_m": 0.0,
+                "origin_in_building": any(pip(0.0, 0.0, rg) for rg in rings),
+                "rule": "no road sample with clearance; origin fallback"}
+    v = best[1]
+    v["origin_in_building"] = any(pip(0.0, 0.0, rg) for rg in rings)
+    return v
+
+
 def coverage_stats(records):
     def present(key, pred=None):
         n = 0
@@ -832,6 +910,7 @@ Baked {ran_at} by `tools/loc_bake` (`{tool}`). Regenerate with `tools/loc_bake/R
 |---|---|---|---|---|
 | Overture Maps Buildings | release `{release}`, `theme=buildings/type=building` (+ `building_part`), bbox {bbox} | **{ov_license}** (as published in the STAC collection for this release; Overture's other themes are CDLA-Permissive-2.0) | "Contains data from Overture Maps Foundation, Buildings theme, release {release} ({ov_license}). © Overture Maps Foundation, 2025." | {n_ov} buildings (overture), {n_parts} part rows |
 | OpenStreetMap (Overpass) | `overpass-api.de`, `out tags geom`, osm_base {osm_ts} | ODbL 1.0 | "© OpenStreetMap contributors, ODbL 1.0 — https://www.openstreetmap.org/copyright" | {n_osm} buildings, {n_trees} trees, {n_veg} veg polygons |
+| OpenStreetMap roads (Overpass) | `way["highway"~(residential|tertiary|secondary|primary|service|unclassified|footway|living_street)](around:350)`, `out tags geom`, osm_base {roads_ts} | ODbL 1.0 | same OSM attribution | {n_roads} roads {road_classes} |
 | ESA WorldCover 10 m v100 (2020) | `{esa_tile}` (CC BY 4.0) | CC BY 4.0 | "ESA WorldCover 10 m 2020 v100 © ESA WorldCover project 2020 / Contains modified Copernicus Sentinel data (2020) processed by ESA WorldCover consortium" | {n_cells} cells (class fractions) |
 | Mapzen terrarium DEM (zoom 14) | elevation-tiles-prod, tiles `{n_dem}` at `tests/fixtures/dem/{site}/` (committed) | Mapzen/OpenStreetMap attribution | "Elevation tiles: Mapzen Terrarium, https://registry.opendata.aws/terrain-tiles/" | {n_dem} tiles / {dem_bytes:,} B |
 
@@ -845,7 +924,7 @@ licence, so this derived bundle stays ODbL and is attributed in NOTICE.
 **Layers actually in the fixture.**
 `buildings.json` (Overture `building` rows + `building_part` rows + OSM fill-in): Overture fields `class, subtype, height, num_floors (JSON key levels), min_height, roof_shape, has_parts`, the footprint `rings`/`holes`, `parts` (kind/rings/height/min_height/num_floors), the containing OSM `landuse` tag, and the linked OSM tags (`osm`: building, levels, height, roof_shape, material, roof_material, name); `source` = `overture|overture+osm|osm`; `osm_id` kept for traceability. Not present in the data: Overture `roof_shape` and `min_height` are null on every building at all four sites (measured, spike 0c), `has_parts` is true on the Loop only.
 `veg_density.json` (OSM polygons/points + ESA WorldCover class fractions): `{{cell_m, origin_x, origin_z, nx, nz, index, rules, cells[], tree_points[], tree_rows[], hedge_m, hedges[]}}`; each cell `{{trees_per_ha, veg_fraction, dominant_class, mean_crown_m, class_fracs: {{tree, shrub, grass, water, built, bare}}, source, points_per_ha, cover_per_ha, wc_tree_frac, osm_veg_cover, osm_fracs, osm_points, osm_tree_row_m, osm_hedge_m, crown_source}}`. OSM tree tags are near-empty (`crown_diameter` 0 %, `species` 0 %, `height` 0.07 %) so `mean_crown_m` is a class prior (tree 6.5 m, shrub 2.0 m) on nearly every cell. `tree_points` rows are `[x, z, crown_m, height_m, species, leaf_type?]` — the first five are the contract tuple; the 6th (`leaf_type`) is an **optional** element kept for the species-mix resolver (present on ~10 % of Chicago trees, absent elsewhere; `null` when untagged).
-`site.json`: `{{name, lat, lon, radius_m, dem_zoom, frame, bake: {{tool, overture_release, overpass_server, overpass_timestamp, esa_layer, ran_at}}, counts}}`. DEM tiles ship separately under `tests/fixtures/dem/{site}/` (`<z>_<x>_<y>.png`).
+`site.json`: `{{name, lat, lon, radius_m, dem_zoom, frame, bake: {{tool, overture_release, overpass_server, overpass_timestamp, esa_layer, ran_at}}, counts}}`. `roads.json` (Wave 11 Phase 5, `extract_roads.py`): `{{site, radius_m, frame, class_order, width_hint_m, counts, overpass, roads[]}}`; each road `{{id ("way/<osm id>"), class (highway tag), name, width_m (class hint), points_xz (flat [x0,z0,...] local metres, ways sorted by OSM id)}}. DEM tiles ship separately under `tests/fixtures/dem/{site}/` (`<z>_<x>_<y>.png`).
 
 **Not included (validation only, never in this bundle):** GlobalBuildingAtlas
 `GBA.LoD1` / `GBA.Height` (CC BY-NC 4.0) — `gba_validate.py` / `gba_compare.py` are
@@ -880,6 +959,27 @@ def main():
         dem_raw = json.load(open(os.path.join(sites.RAW, site, "dem_tiles.json")))
         ov_raw = json.load(open(os.path.join(sites.RAW, site, "overture_buildings.json")))
         ov_parts = json.load(open(os.path.join(sites.RAW, site, "overture_parts.json")))
+        # Wave 11 Phase 5: roads extracted by extract_roads.py (raw/<site>/roads.json).
+        roads_bundle = None
+        roads_counts = {"roads": 0, "by_class": {}, "points": 0}
+        roads_meta = {}
+        roads_raw_p = os.path.join(sites.RAW, site, "roads.json")
+        if os.path.exists(roads_raw_p):
+            rd = json.load(open(roads_raw_p))
+            import extract_roads as _er
+            roads = _er.build_roads(site, rd["data"])
+            roads_counts = {"roads": len(roads), "by_class": _er.class_counts(roads),
+                            "points": sum(len(r["points_xz"]) // 2 for r in roads)}
+            roads_meta = rd.get("meta") or {}
+            roads_bundle = {
+                "site": site, "radius_m": sites.RADIUS_M,
+                "frame": "osmgeo local metres (x east, z south)",
+                "class_order": _er.CLASS_ORDER, "width_hint_m": _er.WIDTH_HINT,
+                "counts": roads_counts,
+                "overpass": {"endpoint": roads_meta.get("endpoint"),
+                             "timestamp_osm_base": ((rd["data"].get("osm3s") or {}).get("timestamp_osm_base"))},
+                "roads": roads,
+            }
 
         t0 = time.time()
         records, bstats = build_buildings(site, osm, osm_meta)
@@ -904,6 +1004,10 @@ def main():
 
         json.dump(records, open(bpath, "w"), separators=(",", ":"))
         json.dump(veg, open(vpath, "w"), separators=(",", ":"))
+        rpath = os.path.join(outdir, "roads.json")
+        if roads_bundle is not None:
+            json.dump(roads_bundle, open(rpath, "w"), separators=(",", ":"))
+        view = pick_view(records, roads_bundle["roads"] if roads_bundle is not None else [])
         site_json = {
             "name": site, "lat": c["lat"], "lon": c["lon"], "radius_m": sites.RADIUS_M,
             "dem_zoom": sites.DEM_ZOOM, "frame": "osmgeo",
@@ -926,7 +1030,10 @@ def main():
                 "veg_cells": vstats["cells"],
                 "hedge_m": vstats["hedge_m"],
                 "dem_tiles": dem_raw["count"],
+                "roads": roads_counts["roads"],
+                "road_classes": roads_counts["by_class"],
             },
+            "view": view,
         }
         json.dump(site_json, open(opath, "w"), indent=1)
         s, w, n, e = sites.site_bbox_lonlat(site, sites.RADIUS_M)
@@ -939,12 +1046,15 @@ def main():
             osm_ts=(osm_meta.get("osm3s") or {}).get("timestamp_osm_base"),
             n_osm=bstats["osm_buildings_in_disc_by_centroid"], n_trees=vstats["osm_trees"],
             n_veg=vstats["osm_veg_polygons"], esa_tile=wc_raw["tile"], n_cells=vstats["cells"],
-            n_dem=dem_raw["count"], dem_bytes=dem_raw["bytes"]))
+            n_dem=dem_raw["count"], dem_bytes=dem_raw["bytes"],
+            n_roads=roads_counts["roads"], road_classes=roads_counts["by_class"],
+            roads_ts=((roads_bundle or {}).get("overpass") or {}).get("timestamp_osm_base")))
 
         raw_sha = {}
-        for fn in ("overture_buildings.json", "overture_parts.json", "osm.json", "worldcover_cells.json", "dem_tiles.json"):
+        for fn in ("overture_buildings.json", "overture_parts.json", "osm.json", "worldcover_cells.json", "dem_tiles.json", "roads.json"):
             p = os.path.join(sites.RAW, site, fn)
-            raw_sha[fn] = {"sha256": sha256_file(p), "bytes": os.path.getsize(p)}
+            if os.path.exists(p):
+                raw_sha[fn] = {"sha256": sha256_file(p), "bytes": os.path.getsize(p)}
 
         manifest["sites"][site] = {
             "lat": c["lat"], "lon": c["lon"],
@@ -969,9 +1079,11 @@ def main():
                           "x_range": dem_raw["x_range"], "y_range": dem_raw["y_range"]},
             "raw_sha256": raw_sha,
             "bundle_sha256": {"buildings.json": sha256_file(bpath), "veg_density.json": sha256_file(vpath),
-                              "site.json": sha256_file(opath)},
+                              "site.json": sha256_file(opath),
+                              **({"roads.json": sha256_file(rpath)} if roads_bundle is not None else {})},
             "bundle_bytes": {"buildings.json": os.path.getsize(bpath), "veg_density.json": os.path.getsize(vpath),
-                             "site.json": os.path.getsize(opath), "SOURCES.md": os.path.getsize(spath)},
+                             "site.json": os.path.getsize(opath), "SOURCES.md": os.path.getsize(spath),
+                             **({"roads.json": os.path.getsize(rpath)} if roads_bundle is not None else {})},
             "build_seconds": {"buildings": round(t_bld, 2), "veg": round(t_veg, 2)},
         }
         report["sites"][site] = {
@@ -990,9 +1102,9 @@ def main():
     # ---- totals (measured, not estimated) ---------------------------------
     tot = {"overture_extract_s": 0.0, "overpass_s": 0.0, "worldcover_s": 0.0,
            "dem_census_s": 0.0, "build_s": 0.0, "gba_validation_s": 0.0,
-           "bundle_bytes": {"buildings.json": 0, "veg_density.json": 0, "site.json": 0, "SOURCES.md": 0},
+           "bundle_bytes": {"buildings.json": 0, "veg_density.json": 0, "site.json": 0, "SOURCES.md": 0, "roads.json": 0},
            "raw_extract_bytes": {"osm.json": 0, "overture_buildings.json": 0, "overture_parts.json": 0,
-                                 "worldcover_cells.json": 0, "dem_tiles.json": 0}}
+                                 "worldcover_cells.json": 0, "dem_tiles.json": 0, "roads.json": 0}}
     for site, m in manifest["sites"].items():
         tot["overture_extract_s"] += sum(m["overture_scan_seconds"])
         tot["overpass_s"] += m["overpass_seconds"] or 0.0

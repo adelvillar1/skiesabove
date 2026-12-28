@@ -361,7 +361,8 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     let st = st0
     // Wave 10 Phase 5: `SKY_SITE=golden` minimal location override hook
     // (Golden CO, the hilly real-DEM fixture location for Phase 6 captures).
-    let site = match std.sys.Env.var_non_empty("SKY_SITE") {
+    let site_env = std.sys.Env.var_non_empty("SKY_SITE")
+    let site = match site_env.clone() {
         .Some(v) => v,
         .None => "chicago".clone()
     }
@@ -442,6 +443,39 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     app.wind_on = match std.sys.Env.var_non_empty("SKY_WIND") {
         .Some(v) => v != "off",
         .None => true
+    }
+    // Wave 11 Phase 5: real location-data city path (`SKY_SITE=chicago|
+    // chicago_res|chicago_ind|golden`; `synthetic`/unset = existing phase13
+    // path byte-identical). `SKY_DATA_SRC=fixture|off` (live = same bundle in
+    // the app-support store; not baked here). Observer comes from site.json.
+    let data_src = match std.sys.Env.var_non_empty("SKY_DATA_SRC") {
+        .Some(v) => sky.data.parse_data_src(v) ?? sky.data.default_data_src(),
+        .None => sky.data.default_data_src()
+    }
+    let lod_near_m = parse_f64_or(env_or("SKY_LOD_NEAR", "80.0"), 80.0)
+    let loc_site_arg = match site_env {
+        .Some(v) => v,
+        .None => "synthetic".clone()
+    }
+    apply_loc_site(mut app, cfg.clone(), loc_site_arg, data_src, lod_near_m)
+    // Wave 11 Phase 5 engine switches: SSR on glass/storefronts (12-step
+    // default, `SKY_SSR=off` A/B, `SKY_SSR_STEPS=24|48`), facade wall detail
+    // parallax (`SKY_PARALLAX=off` A/B), shadow-pass cutout LOD clamp
+    // (`SKY_DAPPLE=off` restores the v0.13.1 sampler).
+    app.ground_gpu.ssr_on = match std.sys.Env.var_non_empty("SKY_SSR") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    if std.sys.Env.var_non_empty("SKY_SSR_STEPS") is .Some(_) {
+        app.ground_gpu.ssr_steps = parse_u64_or(env_or("SKY_SSR_STEPS", "12"), 12u64)
+    }
+    app.ground_gpu.parallax_on = match std.sys.Env.var_non_empty("SKY_PARALLAX") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.ground_gpu.cutout_lod_max = match std.sys.Env.var_non_empty("SKY_DAPPLE") {
+        .Some(v) => if v == "off" { -1.0f32 } else { 1.0f32 },
+        .None => 1.0f32
     }
     // Wave 10 Phase 5 DEM terrain (Decision 16): fixture (committed z14
     // terrarium tiles), live (cache/network) or off (procedural fallback +
@@ -901,7 +935,7 @@ priv fn run_hdr_bench(assets: sky.data.Assets, cfg: DataConfig) -> u8 needs {
             print_out("hdr bench ${label}: first pump failed\n")
             return 1u8
         }
-        print_out("hdr bench ${label} first: total_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} tex_ms=${sky.gpu.fixed1(app.sky_gpu.tex_ms)} ground_build_ms=${sky.gpu.fixed1(app.ground_gpu.build_ms)} shadow_ms=${sky.gpu.fixed1(app.ground_gpu.shadow_gpu_ms)} prepass_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_prepass_gpu_ms)} ao_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_gpu_ms)} scene_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.sky_gpu_ms)} post_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.post_gpu_ms)} points=${app.sky_gpu.last_points} lines=${app.sky_gpu.last_lines} glare=${sky.gpu.fixed1(app.sky_gpu.last_glare)} tris=${app.ground_gpu.tris_last} shadow=${if app.ground_gpu.shadow_enabled { "on" } else { "off" }} ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}\n")
+        print_out("hdr bench ${label} first: total_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} tex_ms=${sky.gpu.fixed1(app.sky_gpu.tex_ms)} ground_build_ms=${sky.gpu.fixed1(app.ground_gpu.build_ms)} shadow_ms=${sky.gpu.fixed1(app.ground_gpu.shadow_gpu_ms)} prepass_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_prepass_gpu_ms)} ao_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_gpu_ms)} scene_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.sky_gpu_ms)} post_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.post_gpu_ms)} points=${app.sky_gpu.last_points} lines=${app.sky_gpu.last_lines} glare=${sky.gpu.fixed1(app.sky_gpu.last_glare)} tris=${app.ground_gpu.tris_last} ssr=${if app.sky_gpu.ssr_ran { "on" } else { "off" }} ssr_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ssr_gpu_ms)} env_capt=${app.ground_gpu.env_faces_captures} shadow=${if app.ground_gpu.shadow_enabled { "on" } else { "off" }} ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}\n")
         let n = 30u64
         let walls = Vec.with_capacity<u64>(n)
         let gpus = Vec.with_capacity<u64>(n)
@@ -934,7 +968,7 @@ priv fn run_hdr_bench(assets: sky.data.Assets, cfg: DataConfig) -> u8 needs {
         let ao_ms = median_f64_ms(aos)
         let ground_ms = median_f64_ms(grounds)
         let fps = if wall_ms > 0.0 { 1000.0 / wall_ms } else { 0.0 }
-        print_out("hdr bench ${label} steady: frames=${walls.len()} median_wall_ms=${sky.gpu.fixed1(wall_ms)} median_gpu_ms=${sky.gpu.fixed1(gpu_ms)} scene_gpu_ms=${sky.gpu.fixed1(scene_ms)} post_gpu_ms=${sky.gpu.fixed1(post_ms)} ao_gpu_ms=${sky.gpu.fixed1(ao_ms)} prepass_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_prepass_gpu_ms)} ground_wall_ms=${sky.gpu.fixed1(ground_ms)} build_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.build_cpu_ms)} scene_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.scene_cpu_ms)} fps=${sky.gpu.fixed1(fps)} points=${app.sky_gpu.last_points} lines=${app.sky_gpu.last_lines} tris=${app.ground_gpu.tris_last} ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}\n")
+        print_out("hdr bench ${label} steady: frames=${walls.len()} median_wall_ms=${sky.gpu.fixed1(wall_ms)} median_gpu_ms=${sky.gpu.fixed1(gpu_ms)} scene_gpu_ms=${sky.gpu.fixed1(scene_ms)} post_gpu_ms=${sky.gpu.fixed1(post_ms)} ao_gpu_ms=${sky.gpu.fixed1(ao_ms)} prepass_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_prepass_gpu_ms)} ground_wall_ms=${sky.gpu.fixed1(ground_ms)} build_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.build_cpu_ms)} scene_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.scene_cpu_ms)} fps=${sky.gpu.fixed1(fps)} points=${app.sky_gpu.last_points} lines=${app.sky_gpu.last_lines} tris=${app.ground_gpu.tris_last} ssr=${if app.sky_gpu.ssr_ran { "on" } else { "off" }} ssr_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ssr_gpu_ms)} env_capt=${app.ground_gpu.env_faces_captures} env_ms=${sky.gpu.fixed1(app.ground_gpu.env_faces_ms)} ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}\n")
         ci += 1u64
     }
     0u8

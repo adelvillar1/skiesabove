@@ -1,4 +1,106 @@
-# Skies Above — Blood app (v1.1.0 — Wave 10 complete: gpu3d v0.13.1, facade v0.5.0, terrain v0.3.0, flora v0.6.0, showcase v0.1.0, viewcard v0.1.1; streetscape out of scope)
+# Skies Above — Blood app (v1.1.0 — Wave 11 Phase 5: gpu3d v0.14.0, facade v0.6.0, terrain v0.4.0, typology v0.1.0, flora v0.6.0 (v0.7.0 in Phase 6), showcase v0.1.0, viewcard v0.1.1)
+
+## Wave 11 Phase 5 — real-data city path, facade v0.6 tiles, SSR, deferred env capture (2026-12-27)
+
+**Pins:** gpu3d **v0.14.0** (`f1d685e`), facade **v0.6.0** (`445c2af`), terrain
+**v0.4.0** (`b762894`), new **typology v0.1.0** (`974d9d3`, `plasma/typology`
+submodule, `Dep { name: "typology" }` in `sky.gpu`); flora v0.6.0 unchanged
+(v0.7.0 stays for Phase 6), showcase v0.1.0, viewcard v0.1.1. Full record +
+probes: `tests/fixtures/phase17/NOTES.md`.
+
+- **Real-data city path (`SKY_SITE=chicago|chicago_res|chicago_ind|golden`):**
+  `sky.data.loc` bundles (`tests/fixtures/loc/<site>/` — site.json,
+  buildings.json, veg_density.json, new **roads.json**; Overture Buildings
+  2026-12-16.0 ODbL-1.0 + OpenStreetMap Overpass ODbL-1.0) →
+  `sky.gpu.loc_city.blood` (`LocBldg`, `loc_bldgs_from`, `loc_resolve_all`,
+  `build_loc_ground`, `loc_avoid_geometry`, QA histogram text) →
+  `typology.resolve(TypologyInput) -> TypologySpec` → `facade.BuildingSpec` →
+  `facade.add_building_polygon` on the exact footprint rings (metric UV,
+  siding style, OBB gable/hip, DF hip, saw-tooth, mansard, house vs apartment
+  facades, LOD bands near ≤ 80 m / mid ≤ 300 m / far, `SKY_LOD_NEAR` override).
+  Default `SKY_SITE` unset/`synthetic` keeps the existing phase13 path
+  byte-identical; `SKY_DATA_SRC=off` falls back to the seeded scatter with
+  the `no location data (seeded fallback)` status line. Status line:
+  `loc: 493 buildings, 400 cells (chicago_res, fixture) · from_data 99.5% ·
+  archetypes house 290, semi 3, apt 119, midrise 49, tower 1, shed 8, civic 10,
+  outbldg 13, parking 0, unknown 0 · roofs flat 176, gable 153, hip 109,
+  saw 0, mansard 7, df_hip 48` (`from_data` fraction + full histograms).
+  Bundle viewpoints (`site.json` `view`): nearest drivable-road sample ≥ 6 m
+  clear of every footprint ≤ 120 m from the centre (two of the four centres
+  fall inside a building); the app subtracts the view offset so the observer
+  stands on the road looking along it. chicago_res: 493 buildings, 17,522
+  loc tris, LOD 12/323/158, roads 85,360 + kerb 120,126 + sidewalk 80,144;
+  chicago_ind 70 buildings; chicago (Loop) 192; golden 233.
+- **Roads (`tools/loc_bake/extract_roads.py`):** Overpass
+  `way["highway"~(residential|tertiary|secondary|primary|service|unclassified|
+  footway|living_street)](around:350)` `out tags geom`, projected to local
+  metres per site (`sites.project`, same osmgeo frame), class + name + width
+  hint → `roads.json` per site (counts chicago 777, chicago_res 303,
+  chicago_ind 51, golden 448; ways sorted by OSM id for determinism).
+  `build_bundles.py` re-bakes the bundles (buildings.json / veg_density.json
+  unchanged byte-for-byte; site.json gains `view` + `roads` counts; manifest
+  and SOURCES.md record roads.json sha256/bytes). The app drapes the drivable
+  classes (`footway` kept in data, not drawn) with `terrain.drape_road`
+  ribbons + lane marks + kerb/sidewalk ribbons. Known limit: `pick_view` /
+  roads extract need the Overpass/GitHub network (already baked into the
+  repo); the 4 bundles re-bake offline from `tools/loc_bake/raw/`.
+- **Facade assets v0.6 (`tools/facade_bake`):** 7 styles × 2 variants = 14 sets
+  × 12 components → **168 PNGs** + **7 detail tiles** (1024² RGBA normal RGB +
+  height alpha) in `data/assets/facade_tiles`; upload set **155,975,680 B =
+  148.75 MiB** (14 × 8.625 + 7 × 4.0 MiB; PNG payload 40,066,119 B). The
+  existing 132 non-detail PNGs are byte-identical to v0.5.0. App upload:
+  detail tile linear RGBA (slot 9 + height alpha), per-style
+  `facade.detail_scale_for` / `detail_strength_for` on mesh UV
+  (`detail_world_uv = false`), `detail_parallax = 0.06` 8 steps.
+- **SSR (`MeshOpts.ssr`, gpu3d v0.14 `SsrPass`):** glass upper walls + every
+  storefront strip, `Ssr{steps 12, max_distance_m 30, thickness_m 0.5,
+  strength 0.8}`, `PostChain.process_ssr` on the depth-readable Rgba16f HDR
+  target; `SKY_SSR=off` A/B, `SKY_SSR_STEPS=24|48` probe. Loop A/B 650,595 px
+  changed (57.76 %), max 172, mean 12.62; res street frame byte-identical
+  (no receiver in view); local glass block variance 1.10–1.12× (the spike's
+  50.9× single-pane figure not reproduced at frame level); SSR GPU 0.1–0.2 ms
+  steady / 0.5 ms first, day wall 5.6 vs 5.0 ms off. Glass not blown (day
+  clip 0; `env_reflect` unchanged 2.8× / glass boost 4.0).
+- **Parallax (`SKY_PARALLAX=off` A/B):** **224,218 px changed (19.91 %), max
+  134, mean 5.50** on the chicago_res street frame at `detail_parallax = 0.06`
+  8 taps. Root cause of the facade harness's pixel-identical result: it used
+  `detail_world_uv = true`, which disables the parallax branch
+  (`xflags & 4`); the app sets `detail_world_uv = false` (mesh-UV walls,
+  required by the metric UV detail constants), after which parallax works.
+- **Shadows (`SKY_DAPPLE=off`):** `ShadowConfig.cutout_lod_max = 1.0` default
+  (v0.13.1 sampler = −1.0 via `SKY_DAPPLE=off`); trees framing A/B 13,059 px
+  changed (1.16 %), max 89, mean 7.14. `Ao.full_res` stays opt-in
+  `SKY_CONTACT=on`.
+- **Env capture off the first frame:** `ENV_CAPTURE_MIN_FRAME = 2` —
+  `frames_pumped` < 2 binds the analytic `EnvSky`; the 6-face capture runs on
+  the first pump at frame ≥ 2 (bench: first frame `env_capt=0`, steady
+  `env_capt=1`; `env_ms = 57.2–58.3 ms` once per 5° bucket, never on frame 1).
+  **Not done (documented limit):** the 6-face capture still renders the
+  analytic dome only — scene geometry in the reflection capture (6 × LOD'd
+  scene at 128² per bucket) is deferred to Phase 6.
+- **QA/tests/fixtures:** `tests/fixtures/phase17/` (`loop_day.png`,
+  `res_dev_day.png`, `ind_day.png`, `golden_day.png`, `loop_dusk.png`,
+  `loop_ssr_off.png`, `res_dev_ssr_off.png`, `qa_loc.script` 15/15,
+  `NOTES.md`); `tests/wave11p5_tests.blood` (6 tests: routing/bundles/roads,
+  typology→polygon counts/LOD/tris/determinism, three-site builds, engine
+  defaults, deferred env capture, phase17 captures/SSR A/B/qa_loc);
+  `sky.gpu` QA verbs `loc_loaded`, `loc_buildings`, `loc_from_data`,
+  `loc_archetypes`, `loc_roofs`, `loc_lod_counts`, `loc_tris`, `loc_summary`,
+  `ssr_ran`, `env_captures`, `env_ms`. Existing captures regenerated (61 PNGs
+  phase2–phase16 + matrix re-pinned 6/6: day frames moved 0.21 % of pixels,
+  dusk/night < 0.01 %; hashes/sizes updated in NOTES + tests).
+- **Bench (1280×880 release, 3 runs, `bench_quiet.sh`; host annotated LOADED
+  — load1 2.73–3.00 due to a running packaged `SkiesAbove-bin`, gate < 2.0):**
+  synthetic day 4.8/2.1 ms, dusk 5.5/3.9, night 6.4/4.6 (wall/GPU), first frame
+  399/410 ms; `SKY_SITE=chicago` 5.5/2.3, 3.8/2.1, 7.1/4.6, first 566/571 ms,
+  384,502 tris; `SKY_SITE=chicago_res` 4.9/2.1, 3.6/1.9, 6.5/4.5, first
+  602/609 ms, 471,622 tris. All within targets (day ≤ 8.0, dusk ≤ 15,
+  night ≤ 13, first frame ≤ 0.9/1.1 s). Table in `tests/fixtures/phase17/NOTES.md`.
+- **Known limits:** scene geometry is not in the env face capture yet; trees
+  at real sites are still the synthetic scatter (15 trees at chicago_res,
+  Phase 6 density grid); `chicago` (Loop) has a few small house archetypes
+  among towers; parallax at frame level is subtle (5.5 DN mean over changed
+  pixels); SSR step probe 24/48 differs 17–23 % px (12 steps is default).
 
 ## Wave 10 Phase 7 — closeout: About card, version 1.1.0, DMG (2026-12-27)
 
@@ -1534,7 +1636,13 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 | `SKY_CLOUDS=on` | Wave 10 Phase 6.1: analytic cloud layer opt-in (default OFF, `Layers.clouds: false`; drawer CLOUDS toggle kept; `sky_clouds.png` showcase captured with it on) |
 | `SKY_WIND=off` | Wave 10 Phase 6 switch: disable flora `MeshOpts.wind` (flora v0.6.0) |
 | `SKY_WIND_T=<s>` | Wave 10 Phase 6 wind clock freeze (captures/bench default 0; live ticks advance `app.wind_live_s`) |
-| `SKY_SITE=chicago\|golden` | Wave 10 Phase 5/6 site: Chicago or Golden CO DEM (`tests/fixtures/dem/golden`, z14 16 tiles); `phase16` fixtures use `SKY_SITE=golden SKY_DATA_FIXTURES=tests/fixtures/phase16` |
+| `SKY_SITE=synthetic\|chicago\|chicago_res\|chicago_ind\|golden` | Wave 11 Phase 5 site routing: unset/`synthetic` = existing phase13 synthetic path (byte-identical); a loc site loads `tests/fixtures/loc/<site>/` (site.json, buildings.json, veg_density.json, roads.json) via `sky.data.loc` → `typology.resolve` → `facade.add_building_polygon`, sets the observer from site.json (+ its `view` road viewpoint, yaw) and the DEM dir; `golden` also selects the Golden CO DEM (`tests/fixtures/dem/golden`, z14 16 tiles). `phase16` fixtures use `SKY_SITE=golden SKY_DATA_FIXTURES=tests/fixtures/phase16` |
+| `SKY_DATA_SRC=fixture\|live\|off` | Wave 11 Phase 5: loc-bundle source; `fixture` (default) reads the committed bundle, `off` disables the loc city and shows the `no location data (seeded fallback)` status line, `live` = same bundle from the app-support store |
+| `SKY_SSR=off` | Wave 11 Phase 5 SSR escape hatch (default ON): skip the gpu3d v0.14 `SsrPass` + `PostChain.process_ssr` (glass/storefront reflections off; loop A/B 57.76 % px, res frame byte-identical) |
+| `SKY_SSR_STEPS=24\|48` | Wave 11 Phase 5 SSR step probe (default 12); 24 vs 12 changes 17.4 % px, 48 vs 12 23.3 % px |
+| `SKY_PARALLAX=off` | Wave 11 Phase 5 facade-wall detail parallax probe (default ON, 0.06 UV / 8 taps; chicago_res A/B 19.91 % px) |
+| `SKY_DAPPLE=off` | Wave 11 Phase 5 shadow-pass cutout LOD clamp probe: `cutout_lod_max = -1.0` (v0.13.1 sampler) instead of the 1.0 default (tree-crown dapple A/B 1.16 % px) |
+| `SKY_LOD_NEAR=<m>` | Wave 11 Phase 5 loc-building LOD near radius (default 80; mid = near × 300/80) |
 | `SKY_CAPTURE_EYE_Y=<m>` | Wave 9 Phase 2b.1 capture-only camera eye height (e.g. `2.5`/`3.0`/`8.0`); `SKY_CAPTURE_PITCH` honoured on its own since Wave 8 Phase 3b |
 | `SKY_ART_BENCH=1` | Wave 5c ART bench: first-frame lazy decode/upload, 30 cached frames, same-key no-op and 8-azimuth sweep (`BENCH-VIEWS.md`) |
 | `SKY_VIEW_BENCH=1` | Wave 5a/5b per-view bench (galaxy m31/m51/ngc1300, Milky Way 4 presets, Solar overview/Earth/comets + bake breakdown): build, median wall/GPU ms and fps at 1098×828 (`BENCH-VIEWS.md`) |

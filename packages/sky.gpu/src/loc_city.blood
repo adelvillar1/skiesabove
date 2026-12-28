@@ -1,0 +1,499 @@
+/// Wave 11 Phase 5: real location data → polygon buildings.
+///
+/// Converts the `sky.data.loc` site bundle records into `typology.TypologyInput`,
+/// resolves them (`typology.resolve`) and builds `facade.add_building_polygon`
+/// geometry with real footprint rings, resolved archetype style/roof/LOD bands
+/// and the geometry families (near 80 m / mid 300 m default, `SKY_LOD_NEAR`).
+/// Pure conversion + mesh building: no GPU calls here (`ground.blood` /
+/// `ground_gpu.blood` own the draw path).
+namespace sky.gpu
+
+/// One location building in flat-ring form (metres, x east / z south — the
+/// `osmgeo` frame), the minimal field set `typology` needs.
+pub struct LocBldg {
+    pub id: str,
+    /// Flat outer ring `[x0, z0, x1, z1, ...]`.
+    pub ring: Vec<f64>,
+    pub class: Option<str>,
+    pub subtype: Option<str>,
+    pub osm_building: Option<str>,
+    pub levels: Option<u32>,
+    pub height_m: Option<f64>,
+    pub num_floors: Option<u32>,
+    pub roof_shape: Option<str>,
+    pub landuse: Option<str>,
+    pub has_parts: bool,
+    pub min_height_m: Option<f64>
+}
+
+/// Converts a loaded `sky.data.LocBuilding` into the flat-ring `LocBldg`.
+pub fn loc_bldg_from(b: sky.data.LocBuilding) -> LocBldg {
+    let ring = Vec.with_capacity<f64>(b.footprint.len() * 2u64)
+    for p in b.footprint.view_of() {
+        ring.push(p.x)
+        ring.push(p.z)
+    }
+    let osm_building: Option<str> = .None
+    let osm_levels: Option<u32> = .None
+    let osm_height: Option<f64> = .None
+    let osm_roof: Option<str> = .None
+    match b.osm {
+        .Some(o) => {
+            osm_building = o.building.clone()
+            osm_levels = o.levels
+            osm_height = o.height
+            osm_roof = o.roof_shape.clone()
+        }
+        .None => ()
+    }
+    let roof: Option<str> = match b.roof_shape {
+        .Some(r) => Option.Some(r.clone()),
+        .None => match osm_roof {
+            .Some(r) => Option.Some(r.clone()),
+            .None => .None
+        }
+    }
+    let height: Option<f64> = match b.height_m {
+        .Some(h) => Option.Some(h),
+        .None => osm_height
+    }
+    let levels = osm_levels
+    let num_floors = match b.floors {
+        .Some(n) => Option.Some(n),
+        .None => b.levels
+    }
+    LocBldg {
+        id: b.id.clone(),
+        ring: ring,
+        class: b.class.clone(),
+        subtype: b.subtype.clone(),
+        osm_building: osm_building,
+        levels: levels,
+        height_m: height,
+        num_floors: num_floors,
+        roof_shape: roof,
+        landuse: b.landuse.clone(),
+        has_parts: b.has_parts,
+        min_height_m: b.min_height_m
+    }
+}
+
+/// Converts a whole bundle building list into flat-ring `LocBldg` records
+/// (same order → deterministic).
+pub fn loc_bldgs_from(b: [sky.data.LocBuilding]) -> Vec<LocBldg> {
+    let out = Vec.with_capacity<LocBldg>(b.len())
+    for bb in b {
+        out.push(loc_bldg_from(bb.clone()))
+    }
+    out
+}
+
+/// Wave 11 Phase 5: re-centres flat-ring building records on the observer
+/// viewpoint (`site.json` `view`): subtracts `(vx, vz)` from every ring
+/// coordinate in place.
+pub fn loc_shift_bldgs(mut bldgs: Vec<LocBldg>, vx: f64, vz: f64) -> () {
+    for b in mut bldgs {
+        let i = 0u64
+        while i < b.ring.len() / 2u64 {
+            b.ring[i * 2u64] = b.ring[i * 2u64] - vx
+            b.ring[i * 2u64 + 1u64] = b.ring[i * 2u64 + 1u64] - vz
+            i += 1u64
+        }
+    }
+}
+
+/// Region name for the typology style priors (`golden` for Golden CO, else
+/// `chicago`).
+pub fn loc_region(site: str) -> str {
+    if site == "golden" { "golden".clone() } else { "chicago".clone() }
+}
+
+/// Resolved per-building record ready for `facade.add_building_polygon`.
+pub struct LocBldgSpec {
+    pub id: str,
+    pub ring: Vec<f64>,
+    pub style: u64,
+    pub variant: u64,
+    pub seed: u64,
+    pub roof: u64,
+    pub lod: u64,
+    pub house: bool,
+    pub height_m: f64,
+    pub storeys: u32,
+    pub archetype: u64,
+    pub from_data: bool,
+    pub cx: f64,
+    pub cz: f64,
+    pub w: f64,
+    pub d: f64,
+    pub area: f64,
+    pub fill: f64,
+    pub dist_m: f64
+}
+
+/// Aggregate QA statistics for one built location city.
+@derive(Copy, Eq)
+pub struct LocCityStats {
+    pub buildings: u64,
+    pub from_data: u64,
+    pub archetype_hist: [u64; 10],
+    pub roof_hist: [u64; 6],
+    pub style_hist: [u64; 7],
+    /// Resolved roof form counts from `PolyStats.roof_used` (index
+    /// `facade.ROOF_*` 0..5).
+    pub roof_used_hist: [u64; 6],
+    pub lod_hist: [u64; 3],
+    pub fallback: u64,
+    pub tris: u64,
+    pub wall_tris: u64,
+    pub roof_tris: u64,
+    pub pitched_tris: u64,
+    pub gable_tris: u64,
+    pub extra_tris: u64
+}
+
+pub fn loc_city_stats_new() -> LocCityStats {
+    LocCityStats {
+        buildings: 0u64,
+        from_data: 0u64,
+        archetype_hist: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        roof_hist: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        style_hist: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        roof_used_hist: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64],
+        lod_hist: [0u64, 0u64, 0u64],
+        fallback: 0u64,
+        tris: 0u64,
+        wall_tris: 0u64,
+        roof_tris: 0u64,
+        pitched_tris: 0u64,
+        gable_tris: 0u64,
+        extra_tris: 0u64
+    }
+}
+
+/// Builds the `typology.TypologyInput` for one location building (footprint
+/// area + OBB fill computed from the ring via `typology` helpers).
+pub fn loc_typology_input(lb: LocBldg, region_name: str) -> typology.TypologyInput {
+    let n = lb.ring.len() / 2u64
+    let pts = Vec.with_capacity<typology.FootPt>(n)
+    let i = 0u64
+    while i < n {
+        pts.push(typology.FootPt.new(lb.ring[i * 2u64], lb.ring[i * 2u64 + 1u64]))
+        i += 1u64
+    }
+    let area = typology.ring_area(pts.view_of())
+    let fill = typology.rect_fill(pts.view_of())
+    typology.TypologyInput {
+        id: lb.id.clone(),
+        class: lb.class.clone(),
+        subtype: lb.subtype.clone(),
+        osm_building: lb.osm_building.clone(),
+        levels: lb.levels,
+        height_m: lb.height_m,
+        num_floors: lb.num_floors,
+        roof_shape: lb.roof_shape.clone(),
+        landuse: lb.landuse.clone(),
+        footprint_area: area,
+        obb_fill: fill,
+        storeys_context: .None,
+        has_parts: lb.has_parts,
+        min_height_m: lb.min_height_m,
+        region_name: region_name.clone()
+    }
+}
+
+/// Resolves every building of a site into `LocBldgSpec` records (LOD bands by
+/// distance from the observer at `(obs_x, obs_z)` in the same local metres
+/// frame; default near 80 m, mid 300 m). Skips degenerate rings (< 3 points).
+pub fn loc_resolve_all(
+    bldgs: [LocBldg],
+    region_name: str,
+    obs_x: f64,
+    obs_z: f64,
+    lod_near: f64,
+    lod_mid: f64
+) -> Vec<LocBldgSpec> {
+    let out = Vec.with_capacity<LocBldgSpec>(bldgs.len())
+    let ordinals = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    for lb in bldgs {
+        let n = lb.ring.len() / 2u64
+        if n < 3u64 {
+            continue
+        }
+        let inp = loc_typology_input(lb.clone(), region_name.clone())
+        let area = inp.footprint_area
+        let fill = inp.obb_fill
+        let spec = typology.resolve(inp.clone())
+        let style = typology.style_index(spec.style)
+        let su = if style < facade.STYLE_COUNT { style } else { facade.STYLE_BRICK }
+        let idx = ordinals[su]
+        ordinals[su] = idx + 1u64
+        let seed = typology.hash_str(lb.id.clone())
+        let variant = facade_building_variant(su, seed, idx)
+        let roof = typology.roof_index(spec.roof_form)
+        let arch = typology.archetype_index(spec.archetype)
+        let house = arch == 0u64 || arch == 1u64
+        // Ring centre + bounds (world local metres).
+        let pts = Vec.with_capacity<typology.FootPt>(n)
+        let mut_sx = 0.0
+        let mut_sz = 0.0
+        let mut_min_x = lb.ring[0u64]
+        let mut_max_x = lb.ring[0u64]
+        let mut_min_z = lb.ring[1u64]
+        let mut_max_z = lb.ring[1u64]
+        let i = 0u64
+        while i < n {
+            let x = lb.ring[i * 2u64]
+            let z = lb.ring[i * 2u64 + 1u64]
+            pts.push(typology.FootPt.new(x, z))
+            mut_sx += x
+            mut_sz += z
+            if x < mut_min_x { mut_min_x = x }
+            if x > mut_max_x { mut_max_x = x }
+            if z < mut_min_z { mut_min_z = z }
+            if z > mut_max_z { mut_max_z = z }
+            i += 1u64
+        }
+        let cx = mut_sx / n.to_f64()
+        let cz = mut_sz / n.to_f64()
+        let dist = std.f64.sqrt((cx - obs_x) * (cx - obs_x) + (cz - obs_z) * (cz - obs_z))
+        let lod = facade.lod_band_for(dist, lod_near, lod_mid)
+        out.push(LocBldgSpec {
+            id: lb.id.clone(),
+            ring: lb.ring.clone(),
+            style: su,
+            variant: variant,
+            seed: seed,
+            roof: roof,
+            lod: lod,
+            house: house,
+            height_m: spec.height_m,
+            storeys: spec.storeys,
+            archetype: arch,
+            from_data: spec.from_data,
+            cx: cx,
+            cz: cz,
+            w: std.f64.max(mut_max_x - mut_min_x, 1.0),
+            d: std.f64.max(mut_max_z - mut_min_z, 1.0),
+            area: area,
+            fill: fill,
+            dist_m: dist
+        })
+    }
+    out
+}
+
+/// Builds facade polygon groups for one resolved building: returns the
+/// `PolyStats` plus the `BuildingSpec` it used (mutates `cm`, which stays
+/// owned by the caller).
+pub fn loc_build_one(mut cm: facade.CityMesh, s: LocBldgSpec) -> (facade.PolyStats, facade.BuildingSpec) {
+    let spec0 = facade.building_spec(s.cx, s.cz, s.w, s.d, s.height_m, s.style, s.variant, s.seed)
+    let spec = facade.BuildingSpec {
+        x: spec0.x,
+        z: spec0.z,
+        w: spec0.w,
+        d: spec0.d,
+        h: spec0.h,
+        yaw: spec0.yaw,
+        style: spec0.style,
+        variant: spec0.variant,
+        seed: spec0.seed,
+        pitched: spec0.pitched,
+        balconies: false,
+        awning: false,
+        roof: s.roof,
+        lod: s.lod,
+        house: s.house
+    }
+    let n = s.ring.len() / 2u64
+    let ring = Vec.with_capacity<facade.P2>(n)
+    let i = 0u64
+    while i < n {
+        ring.push(facade.P2.new(s.ring[i * 2u64], s.ring[i * 2u64 + 1u64]))
+        i += 1u64
+    }
+    let rings = Vec.with_capacity<Vec<facade.P2>>(1u64)
+    rings.push(ring)
+    let st = facade.add_building_polygon(mut cm, rings.view_of(), spec.clone())
+    (st, spec)
+}
+
+/// Zero-height 4×4 heightfield used when no DEM is loaded (`SKY_TERRAIN_DEM=off`):
+/// seating base 0, flush road ribbons on the ground plane.
+priv fn flat_heightfield() -> terrain.Heightfield {
+    let hs = Vec.with_capacity<f32>(16u64)
+    let k = 0u64
+    while k < 16u64 {
+        hs.push(0.0f32)
+        k += 1u64
+    }
+    terrain.Heightfield {
+        params: terrain.HeightParams.default(),
+        origin_x: 0.0,
+        origin_z: 0.0,
+        half_extent_m: 3000.0,
+        grid_n: 4u64,
+        cell_m: 2000.0,
+        heights: hs,
+        min_h: 0.0,
+        max_h: 0.0
+    }
+}
+
+/// Builds the complete ground-pass geometry for a location site: exact-ring
+/// polygon facade buildings (resolved typology style/roof/LOD/house), terrain
+/// seating, plinths, storefront spills, roads (draped on the DEM heightfield
+/// when present) and building aprons. Returns the `OsmGround` plus aggregate
+/// `LocCityStats` for QA.
+pub fn build_loc_ground(
+    bldgs: [LocBldg],
+    region_name: str,
+    obs_x: f64,
+    obs_z: f64,
+    lod_near: f64,
+    lod_mid: f64,
+    road_paths: [OsmRoadPath],
+    hf_opt: Option<terrain.Heightfield>
+) -> (OsmGround, LocCityStats) {
+    let resolved = loc_resolve_all(bldgs, region_name, obs_x, obs_z, lod_near, lod_mid)
+    let hf = match hf_opt {
+        .Some(h) => h,
+        .None => flat_heightfield()
+    }
+    let mut_tally = facade_set_tally_new()
+    let mut_stats = loc_city_stats_new()
+    let groups = Vec.with_capacity<OsmFacadeGroup>(64u64)
+    let spills = Vec.with_capacity<OsmSpill>(resolved.len())
+    let recs = Vec.with_capacity<OsmBuildingRec>(resolved.len())
+    for s in resolved.view_of() {
+        let cm = facade.city_mesh_new()
+        let (st, _spec) = loc_build_one(mut cm, s.clone())
+        if st.total_tris == 0u64 {
+            continue
+        }
+        let (base, fill) = terrain_building_base(hf, s.cx, s.cz, s.w, s.d)
+        for bg in city_mesh_groups_shifted(mut cm, s.variant, (GROUND_Y + base).to_f32()) {
+            append_osm_group(mut groups, bg)
+        }
+        add_plinth_skirt(mut groups, s.cx, s.cz, s.w, s.d, base, fill)
+        facade_set_tally_add_poly(mut mut_tally, s.style, s.variant, st)
+        spills.push(OsmSpill {
+            x: s.cx,
+            z_front: s.cz + s.d * 0.5,
+            half_w: s.w * 0.5 + SPILL_HALF_W_MARGIN_M,
+            depth: SPILL_DEPTH_M
+        })
+        recs.push(OsmBuildingRec { id: 0i64, x: s.cx, z: s.cz, w: s.w, d: s.d, h: s.height_m, seed: s.seed })
+        mut_stats.buildings += 1u64
+        if s.from_data { mut_stats.from_data += 1u64 }
+        if s.archetype < 10u64 { mut_stats.archetype_hist[s.archetype] += 1u64 }
+        if s.roof < 6u64 { mut_stats.roof_hist[s.roof] += 1u64 }
+        if s.style < 7u64 { mut_stats.style_hist[s.style] += 1u64 }
+        if s.lod < 3u64 { mut_stats.lod_hist[s.lod] += 1u64 }
+        if st.fallback { mut_stats.fallback += 1u64 }
+        if st.roof_used < 6u64 { mut_stats.roof_used_hist[st.roof_used] += 1u64 }
+        mut_stats.tris += st.total_tris
+    }
+    let styles = facade_set_tally_styles(mut_tally)
+    let (total_wall, total_roof, total_pitched, total_gable, total_extra) = facade_group_totals(groups.view_of())
+    mut_stats.wall_tris = total_wall
+    mut_stats.roof_tris = total_roof
+    mut_stats.pitched_tris = total_pitched
+    mut_stats.gable_tris = total_gable
+    mut_stats.extra_tris = total_extra
+    let roads = build_road_mesh(hf, road_paths)
+    let road_tris = roads.indices.len() / 3u64
+    let pavement = build_aprons(recs.view_of(), .Some(clone_heightfield(hf)))
+    let pavement_tris = pavement.indices.len() / 3u64
+    (OsmGround {
+        groups: groups,
+        styles: styles,
+        roads: roads,
+        spills: spills,
+        pavement: pavement,
+        pavement_tris: pavement_tris,
+        building_count: mut_stats.buildings,
+        wall_tris: total_wall,
+        roof_tris: total_roof,
+        pitched_tris: total_pitched,
+        gable_tris: total_gable,
+        extra_tris: total_extra,
+        road_tris: road_tris
+    }, mut_stats)
+}
+
+/// Minimal avoidance geometry for tree/road clearance in location mode: one
+/// axis-aligned `Roof` quad (2 tris, building_id = ordinal + 1) per building
+/// ring bounds so `build_flora_layout_terrain` keeps trees out of footprints.
+pub fn loc_avoid_geometry(bldgs: [LocBldg]) -> osmgeo.Geometry {
+    let verts = Vec.with_capacity<geom.Vec3>(bldgs.len() * 4u64)
+    let tris = Vec.with_capacity<osmgeo.Tri>(bldgs.len() * 2u64)
+    let bi = 0u64
+    for lb in bldgs {
+        let n = lb.ring.len() / 2u64
+        if n < 3u64 { continue }
+        let mut_min_x = lb.ring[0u64]
+        let mut_max_x = lb.ring[0u64]
+        let mut_min_z = lb.ring[1u64]
+        let mut_max_z = lb.ring[1u64]
+        let i = 0u64
+        while i < n {
+            let x = lb.ring[i * 2u64]
+            let z = lb.ring[i * 2u64 + 1u64]
+            if x < mut_min_x { mut_min_x = x }
+            if x > mut_max_x { mut_max_x = x }
+            if z < mut_min_z { mut_min_z = z }
+            if z > mut_max_z { mut_max_z = z }
+            i += 1u64
+        }
+        let base = verts.len().to_u32()
+        verts.push(geom.Vec3.new(mut_min_x, 0.0, mut_min_z))
+        verts.push(geom.Vec3.new(mut_max_x, 0.0, mut_min_z))
+        verts.push(geom.Vec3.new(mut_max_x, 0.0, mut_max_z))
+        verts.push(geom.Vec3.new(mut_min_x, 0.0, mut_max_z))
+        let id = (bi + 1u64).to_i64()
+        tris.push(osmgeo.Tri { a: base, b: base + 1u32, c: base + 2u32, tint: 0u32, surface: osmgeo.Surface.Roof, building_id: id })
+        tris.push(osmgeo.Tri { a: base, b: base + 2u32, c: base + 3u32, tint: 0u32, surface: osmgeo.Surface.Roof, building_id: id })
+        bi += 1u64
+    }
+    osmgeo.Geometry { verts: verts, tris: tris }
+}
+
+/// One-line location-data summary for the status line / QA: resolution
+/// `from_data` fraction and archetype / roof-form histograms over the bundle
+/// (same rule path as `build_loc_ground`; deterministic).
+pub fn loc_summary_text(bldgs: [LocBldg], region_name: str) -> str {
+    let arch = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let roof = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let n = 0u64
+    let fd = 0u64
+    for lb in bldgs {
+        let npts = lb.ring.len() / 2u64
+        if npts < 3u64 { continue }
+        let inp = loc_typology_input(lb.clone(), region_name.clone())
+        let sp = typology.resolve(inp)
+        n += 1u64
+        if sp.from_data { fd += 1u64 }
+        let a = typology.archetype_index(sp.archetype)
+        if a < 10u64 { arch[a] += 1u64 }
+        let r = typology.roof_index(sp.roof_form)
+        if r < 6u64 { roof[r] += 1u64 }
+    }
+    let p100 = if n > 0u64 { (fd.to_f64() * 1000.0 / n.to_f64()).to_u64() } else { 0u64 }
+    "from_data ${p100 / 10u64}.${p100 % 10u64}% · archetypes house ${arch[0]}, semi ${arch[1]}, apt ${arch[2]}, midrise ${arch[3]}, tower ${arch[4]}, shed ${arch[5]}, civic ${arch[6]}, outbldg ${arch[7]}, parking ${arch[8]}, unknown ${arch[9]} · roofs flat ${roof[0]}, gable ${roof[1]}, hip ${roof[2]}, saw ${roof[3]}, mansard ${roof[4]}, df_hip ${roof[5]}"
+}
+
+/// QA text: resolved archetype histogram (`house … unknown`).
+pub fn loc_archetypes_text(s: LocCityStats) -> str {
+    "house ${s.archetype_hist[0]}, semi ${s.archetype_hist[1]}, apt ${s.archetype_hist[2]}, midrise ${s.archetype_hist[3]}, tower ${s.archetype_hist[4]}, shed ${s.archetype_hist[5]}, civic ${s.archetype_hist[6]}, outbldg ${s.archetype_hist[7]}, parking ${s.archetype_hist[8]}, unknown ${s.archetype_hist[9]}"
+}
+
+/// QA text: resolved roof-form histogram (`flat … df_hip`).
+pub fn loc_roofs_text(s: LocCityStats) -> str {
+    "flat ${s.roof_hist[0]}, gable ${s.roof_hist[1]}, hip ${s.roof_hist[2]}, saw ${s.roof_hist[3]}, mansard ${s.roof_hist[4]}, df_hip ${s.roof_hist[5]}"
+}
+
+/// QA text: LOD band histogram (`near … far`).
+pub fn loc_lod_text(s: LocCityStats) -> str {
+    "near ${s.lod_hist[0]}, mid ${s.lod_hist[1]}, far ${s.lod_hist[2]}"
+}

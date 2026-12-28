@@ -170,14 +170,36 @@ pub struct LocSite {
     pub bake_tool: str
     pub overture_release: str
     pub ran_at: str
+    /// Wave 11 Phase 5 observer viewpoint (site.json `view`): local metres of
+    /// the nearest drivable-road sample clear of every footprint and the road
+    /// heading. `has_view` false → the app keeps the local origin.
+    pub view_x: f64
+    pub view_z: f64
+    pub view_yaw_deg: f64
+    pub has_view: bool
 }
 
-/// One site bundle: `site.json` + `buildings.json` + `veg_density.json`.
+/// One road way from `roads.json` (Wave 11 Phase 5 Overpass extract): id
+/// (`way/<osm id>`), highway class, optional name, width hint (m) and a flat
+/// polyline `[x0, z0, x1, z1, ...]` in local metres (same frame as
+/// `LocBuilding.footprint`).
+@derive(Eq)
+pub struct LocRoad {
+    pub id: str,
+    pub class: str,
+    pub name: str,
+    pub width_m: f64,
+    pub points_xz: Vec<f64>
+}
+
+/// One site bundle: `site.json` + `buildings.json` + `veg_density.json` (+
+/// optional `roads.json`; empty `roads` when the file is absent).
 @derive(Eq)
 pub struct LocBundle {
     pub site: LocSite
     pub buildings: Vec<LocBuilding>
     pub veg: VegGrid
+    pub roads: Vec<LocRoad>
 }
 
 /// Clean failure reasons for a missing/invalid bundle directory.
@@ -250,6 +272,16 @@ pub fn parse_loc_site_json(text: str) -> LocSite fails { std.json.Bad } {
         ran_at = s_or(b, "ran_at", "")?
     }
     let zoom = u32_or_none(root, "dem_zoom")? ?? 14u32
+    let mut_vx = 0.0
+    let mut_vz = 0.0
+    let mut_vyaw = 0.0
+    let mut_hv = false
+    let view_opt = root.opt_field("view")?
+    if view_opt is .Some(vw) {
+        match vw.opt_f64("x")? { .Some(x) => { mut_vx = x; mut_hv = true }, .None => () }
+        match vw.opt_f64("z")? { .Some(z) => mut_vz = z, .None => () }
+        match vw.opt_f64("yaw_deg")? { .Some(y) => mut_vyaw = y, .None => () }
+    }
     LocSite {
         name: s_or(root, "name", "")?,
         lat: root.opt_f64("lat")? ?? 0.0,
@@ -264,7 +296,11 @@ pub fn parse_loc_site_json(text: str) -> LocSite fails { std.json.Bad } {
         dem_tiles: dem,
         bake_tool: tool,
         overture_release: release,
-        ran_at: ran_at
+        ran_at: ran_at,
+        view_x: mut_vx,
+        view_z: mut_vz,
+        view_yaw_deg: mut_vyaw,
+        has_view: mut_hv
     }
 }
 
@@ -440,6 +476,45 @@ pub fn parse_loc_veg_json(text: str) -> VegGrid fails { std.json.Bad } {
     VegGrid { cell_m: cell_m, origin_x: origin_x, origin_z: origin_z, nx: nx, nz: nz, cells: cells }
 }
 
+/// Parses `roads.json` (`roads[]` entries; `site`/`counts`/`overpass` skipped).
+pub fn parse_loc_roads_json(text: str) -> Vec<LocRoad> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let out = Vec.with_capacity<LocRoad>(32u64)
+    let roads_opt = root.opt_field("roads")?
+    if roads_opt is .Some(cur) {
+        let more = true
+        while more {
+            let nr = cur.next_elem()?
+            if nr is .Some(r) {
+                let pts = Vec.with_capacity<f64>(16u64)
+                let pts_opt = r.opt_field("points_xz")?
+                if pts_opt is .Some(pc) {
+                    let more_p = true
+                    while more_p {
+                        let np = pc.next_elem()?
+                        if np is .Some(v) {
+                            pts.push(v.as_f64()?)
+                        } else {
+                            more_p = false
+                        }
+                    }
+                }
+                out.push(LocRoad {
+                    id: s_or(r, "id", "")?,
+                    class: s_or(r, "class", "")?,
+                    name: s_or(r, "name", "")?,
+                    width_m: r.opt_f64("width_m")? ?? 7.0,
+                    points_xz: pts
+                })
+            } else {
+                more = false
+            }
+        }
+    }
+    out
+}
+
 /// Loads one site bundle from `<fixtures_dir>/<site>/`: reads `site.json`,
 /// `buildings.json` and `veg_density.json`, parses them and returns the
 /// `LocBundle`. Missing directory/file and malformed JSON come back as a typed
@@ -479,7 +554,20 @@ pub fn load_loc_dir(dir: str) -> LocLoad needs { std.sys.Fs } {
     let veg = try { parse_loc_veg_json(v_text)? } catch {
         std.json.Bad { .. } => return LocLoad.Failed { error: LocError.BadJson { path: vp.clone() } }
     }
-    LocLoad.Loaded { bundle: LocBundle { site: site, buildings: buildings, veg: veg } }
+    let roads: Vec<LocRoad> = {
+        let rp = std.path.join(dir.clone(), "roads.json".clone())
+        let re = std.sys.Fs.exists(rp.clone()) ?? false
+        if re {
+            let r_text = try { std.sys.Fs.read_text(rp.clone())? } catch {
+                std.sys.IoError { .. } => "{}".clone(),
+                std.Malformed { .. } => "{}".clone()
+            }
+            try { parse_loc_roads_json(r_text)? } catch { std.json.Bad { .. } => Vec.new<LocRoad>() }
+        } else {
+            Vec.new<LocRoad>()
+        }
+    }
+    LocLoad.Loaded { bundle: LocBundle { site: site, buildings: buildings, veg: veg, roads: roads } }
 }
 
 /// Loads the committed fixture bundle for `site` from `<fixtures_dir>/<site>`.
@@ -512,7 +600,7 @@ pub fn seed_loc_fixtures(store_dir: str, fixtures_dir: str) -> LocSeed needs { s
             continue
         }
         let site_files = 0u64
-        for name in ["site.json", "buildings.json", "veg_density.json", "SOURCES.md"] {
+        for name in ["site.json", "buildings.json", "veg_density.json", "roads.json", "SOURCES.md"] {
             let src = std.path.join(src_dir.clone(), name.clone())
             let ok = std.sys.Fs.exists(src.clone()) ?? false
             if !ok {
