@@ -246,6 +246,12 @@ pub struct HudData {
     /// runs and with `SKY_HUD_ABOUT=1`; false by default so earlier HUD
     /// baseline captures stay byte-identical.
     pub about_ready: bool
+    /// Wave 12 Phase 6: SITE selector state — the chosen code (`auto`,
+    /// `synthetic`, `chicago`, `chicago_res`, `chicago_ind`, `golden`) and
+    /// the effective site name the ground resolved to (`chicago`, ...,
+    /// `synthetic`).
+    pub site_choice: str
+    pub site_effective: str
 }
 
 // ---------------------------------------------------------------- small pieces
@@ -483,6 +489,44 @@ priv fn draw_time_dock(mut v: ui.View<Msg>, data: HudData) {
 
 // ---------------------------------------------------------------- sky state panel
 
+/// Effective-site line under the SITE chips: `effective: <site> (auto)` when
+/// the choice is `auto`, else `effective: <site>`.
+pub fn site_effective_text(choice: str, effective: str) -> str {
+    let eff = if effective.len() > 0u64 { effective.clone() } else { "synthetic".clone() }
+    if choice == "auto" {
+        "effective: ${eff} (auto)"
+    } else {
+        "effective: ${eff}"
+    }
+}
+
+priv fn site_chip(mut v: ui.View<Msg>, key: str, label: str, code: str, choice: str) {
+    let on = choice == code
+    let st = style_btn(mut v, on)
+    v.button_box(key, label, .Fill, .Hug, st, Msg.SetSite(code.clone()))
+}
+
+/// Wave 12 Phase 6 SITE selector: section header, two chip rows
+/// (`AUTO · SYN · LOOP` / `RES · IND · GOLDEN`) and the effective-site line.
+/// Publishes ids `site_row0/site_auto|site_syn|site_loop`,
+/// `site_row1/site_res|site_ind|site_golden`, `site_eff` under the caller's
+/// current container (the real path is `right_col > sky_panel`).
+pub fn draw_site_panel(mut v: ui.View<Msg>, choice: str, effective: str) {
+    let eff_st = style_text(mut v, 9.0, ui.FACE_MONO, c_dim())
+    section(mut v, "s_site", "SITE")
+    v.row("site_row0", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        site_chip(mut v, "site_auto", "AUTO", "auto", choice.clone())
+        site_chip(mut v, "site_syn", "SYN", "synthetic", choice.clone())
+        site_chip(mut v, "site_loop", "LOOP", "chicago", choice.clone())
+    }
+    v.row("site_row1", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        site_chip(mut v, "site_res", "RES", "chicago_res", choice.clone())
+        site_chip(mut v, "site_ind", "IND", "chicago_ind", choice.clone())
+        site_chip(mut v, "site_golden", "GOLDEN", "golden", choice.clone())
+    }
+    v.text_box("site_eff", site_effective_text(choice, effective), .Fill, .Hug, eff_st)
+}
+
 priv fn draw_sky_panel(mut v: ui.View<Msg>, data: HudData) {
     let panel_st = style_panel(mut v)
     let sec_st = style_text(mut v, 10.0, ui.FACE_MONO, c_gold())
@@ -498,6 +542,7 @@ priv fn draw_sky_panel(mut v: ui.View<Msg>, data: HudData) {
         if r.eclipse_badge.len() > 0u64 {
             v.text("badge", r.eclipse_badge.clone(), badge_st)
         }
+        draw_site_panel(mut v, data.site_choice.clone(), data.site_effective.clone())
         section(mut v, "s_sun", "SUN")
         kv_row(mut v, "sun_alt", "Altitude", r.sun_alt_text.clone())
         kv_row(mut v, "sun_az", "Azimuth", r.sun_az_text.clone())

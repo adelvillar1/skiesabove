@@ -295,7 +295,9 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
                 picker_ready: s.picker_ready,
                 card: s.card.clone(),
                 about: s.about.clone(),
-                about_ready: s.about_ready
+                about_ready: s.about_ready,
+                site_choice: s.site_choice.clone(),
+                site_effective: s.site_effective.clone()
             }
             sky.hud.draw_hud(mut v, hud_data, vp.w, vp.h)
             if s.views.open {
@@ -313,7 +315,7 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
 
 /// Update function: HUD messages and app interactions (`sky.app.on_msg`).
 pub fn on_app(mut s: AppState, move m: sky.hud.Msg, mut cmds: ui.Cmds<sky.hud.Msg>) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     on_msg(mut s, move m, cmds)
 }
@@ -374,13 +376,61 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
 } {
     let st0 = sky.model.State.default(jd)
     let st = st0
-    // Wave 10 Phase 5: `SKY_SITE=golden` minimal location override hook
-    // (Golden CO, the hilly real-DEM fixture location for Phase 6 captures).
+    // Wave 10 Phase 5 `SKY_SITE=golden` hook + Wave 12 Phase 6 SITE selector
+    // default: `SKY_SITE` env wins; unset → `auto` only when the bundle carries
+    // `data/sites` (packaged app), else `synthetic` (repo mode — committed
+    // captures/tests stay byte-identical). `auto` resolves the nearest bundled
+    // site within 50 km of the observer (`sky.model.resolve_site`).
     let site_env = std.sys.Env.var_non_empty("SKY_SITE")
-    let site = match site_env.clone() {
+    let default_choice = if sites_bundled() { "auto".clone() } else { "synthetic".clone() }
+    let choice_raw = match site_env.clone() {
+        .Some(v) => v,
+        .None => default_choice.clone()
+    }
+    let mut_choice = choice_raw.clone()
+    let mut_effective = "synthetic".clone()
+    let mut_site_arg = "synthetic".clone()
+    let mut_dem_site = match site_env.clone() {
         .Some(v) => v,
         .None => "chicago".clone()
     }
+    match sky.model.parse_site_choice(choice_raw.clone()) {
+        .Some(.Auto) => {
+            let eff = sky.model.resolve_site(.Auto, st.observer.lat_deg, st.observer.lon_deg)
+            match eff {
+                .Synthetic => {
+                    mut_effective = "synthetic".clone()
+                    mut_site_arg = "synthetic".clone()
+                    mut_dem_site = "chicago".clone()
+                },
+                c => {
+                    let nm = c.name()
+                    mut_effective = nm.clone()
+                    mut_site_arg = nm.clone()
+                    mut_dem_site = nm
+                }
+            }
+        },
+        .Some(.Synthetic) => {
+            mut_effective = "synthetic".clone()
+            if site_env.is_none() {
+                mut_dem_site = "chicago".clone()
+            } else {
+                mut_dem_site = "synthetic".clone()
+            }
+        },
+        .Some(c) => {
+            let nm = c.name()
+            mut_effective = nm.clone()
+            mut_site_arg = nm.clone()
+            mut_dem_site = nm
+        },
+        .None => {
+            mut_choice = choice_raw.clone()
+            mut_effective = "synthetic".clone()
+        }
+    }
+    let site = mut_dem_site.clone()
     if site == "golden" {
         st.observer = sky.model.Observer { name: "Golden".clone(), lat_deg: 39.7555, lon_deg: -105.2211, zone: "America/Denver".clone() }
     }
@@ -516,11 +566,13 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(s) => { mut_ov_z = parse_f64_or(s, 0.0) }
         .None => { mut_ov_on = false }
     }
-    let loc_site_arg = match site_env {
-        .Some(v) => v,
-        .None => "synthetic".clone()
-    }
+    let loc_site_arg = mut_site_arg.clone()
     apply_loc_site(mut app, cfg.clone(), loc_site_arg, data_src, lod_near_m, lod_mid_m, mut_ov_x, mut_ov_z, mut_ov_on)
+    // Wave 12 Phase 6: selector state (chosen code + effective resolved site)
+    // and the DEM mode kept for the SYN selector reset.
+    app.site_choice = mut_choice.clone()
+    app.site_effective = mut_effective.clone()
+    app.terrain_dem_mode = terrain_dem_mode.clone()
     // Wave 11 Phase 5.1 street-level clamp for the real-data city path: the
     // Loop canyon's narrow bright sky wedge bloomed into a white veil over the
     // whole vanishing point (web bloom strength 0.55 / threshold 0.85 smears
@@ -804,7 +856,7 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
 /// capture PNG pixels), renders one frame through the standard Scene/Window
 /// path, and saves it with `golden.capture_png`.
 priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
-    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Stdio, std.sys.Fs, imaging.ImageIO
+    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Stdio, std.sys.Fs, std.sys.Env, imaging.ImageIO
 } {
     if app.status_osm.len() > 0u64 {
         print_out("sky.app: status_osm=${app.status_osm}\n")
@@ -866,7 +918,7 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
 /// window (called each interactive turn; returns true when anything changed
 /// so the caller can invalidate and redraw).
 priv fn flush_runner(mut state: AppState, mut runner: ui.app.Runner<ui.app.Main, sky.hud.Msg>) -> bool needs {
-    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO
+    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Fs, std.sys.Env, imaging.ImageIO
 } {
     match runner.find_slot(ui.app.MAIN) {
         .Some(ix) => {
@@ -889,7 +941,7 @@ priv fn flush_runner(mut state: AppState, mut runner: ui.app.Runner<ui.app.Main,
 }
 
 priv fn run_interactive(move app: AppState) -> u8 needs {
-    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
+    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let runner = ui.app.Runner.open<ui.app.Main, sky.hud.Msg>()
     defer runner.close()
@@ -1020,7 +1072,7 @@ priv fn ground_bench_case(
     label: str,
     jd: f64,
     first_frame: bool
-) -> u8 needs { std.sys.Stdio, std.sys.Fs, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
     let obs = app.state.observer
     let sky_st = astro.sky_state(astro.Observer { lat_deg: obs.lat_deg, lon_deg: obs.lon_deg }, jd)
     let sun_alt = sky_st.sun.alt_rad / astro.DEG
@@ -1470,6 +1522,12 @@ priv fn qa_resolve_fixtures() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     match std.sys.Env.var_non_empty("SKY_DATA_FIXTURES") {
         .Some(d) => .Some(d),
         .None => {
+            // Wave 12 Phase 6: the bundle ships the phase3 runtime subset under
+            // `data/fixtures/phase3` (overpass JSON + terrain tiles, no capture
+            // PNG/NOTES) — prefer it over repo fixtures.
+            if dir_exists("data/fixtures/phase3") {
+                return .Some("data/fixtures/phase3".clone())
+            }
             if dir_exists("tests/fixtures/phase3") {
                 return .Some("tests/fixtures/phase3".clone())
             }

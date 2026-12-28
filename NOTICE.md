@@ -143,7 +143,28 @@ and terrain from local data and committed fixtures:
   `rocks_ground_03`, `rock_face_03`, `rock_ground`, `snow_02`
   (`plasma/terrain/scripts/material_sources.json` pins URL + sha256 per map;
   `data/assets/terrain_materials/SOURCES.md` records the derivation). No
-  attribution is required by CC0.
+  attribution is required by CC0. Ground material ambientCG Grass004 (CC0):
+  see the "Ground materials" bullet below.
+- **Ground materials — ambientCG Grass004, CC0 1.0.** The lawn/sward ground
+  texture (Wave 12 Phase 5a terrain v0.6.0) uses ambientCG **Grass004**
+  (<https://ambientcg.com/view?id=Grass004>), licensed **CC0 1.0 Universal**
+  (public domain; credit given for provenance). The 1K source zip sha256 and
+  derived tile hash are recorded in `plasma/terrain/scripts/material_sources.json`.
+- **Weather — NOAA/NWS AWC METAR (public domain), Open-Meteo (CC BY 4.0).**
+  The data-driven cloud layer (Wave 12 Phase 5b/6) draws real observed
+  conditions when available: METAR reports from the **NOAA/NWS Aviation Weather Center** data API
+  (<https://aviationweather.gov/api/data/metar>, public domain — U.S.
+  Government work) and forecast cloud layers/visibility from **Open-Meteo**
+  (<https://open-meteo.com/>, **CC BY 4.0**
+  <https://creativecommons.org/licenses/by/4.0/>; attribution shown in the
+  About card and the `clouds:` status line). Five recorded fixture pairs
+  (verbatim METAR `rawOb` line + Open-Meteo response) ship at
+  `tests/fixtures/weather/` and are bundled into the app at
+  `Contents/Resources/data/weather/` (`SOURCES.md` + `raw/` record the exact
+  request URLs, fetch timestamps and sha256 for every file). No credentials
+  are used; no live weather data is bundled — only these recorded samples.
+  The 256² terrain/ground detail tiles and the recorded fixtures are the only
+  weather-adjacent assets shipped.
 - **GlobalBuildingAtlas (GBA), NC data, and licensed imagery — none shipped.**
   No GlobalBuildingAtlas data is shipped in the app, the DMG or the test
   fixtures. GBA.Height and GBA.LoD1 are licensed **CC BY-NC 4.0

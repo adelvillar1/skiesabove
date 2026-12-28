@@ -1,0 +1,187 @@
+// Wave 12 Phase 6 click-routing regression for the SITE selector chips in the
+// Sky-state panel (real pointer Move/Down/Up through `ui.Scene`, not an
+// Msg-level call): all six chips under `right_col > sky_panel > site_row{0,1}`
+// emit exactly `Msg.SetSite(<code>)`, the effective line sits inside the panel,
+// `hud_obstacles` covers the grown panel, an empty header click emits no
+// SetSite, and the source-grep wiring pins the chip table + obstacle height.
+namespace sky.tests
+
+pub struct SiteHarness {
+    pub data: sky.hud.HudData,
+    pub last: str = "",
+    pub seq: str = "",
+    pub checked: u64 = 0u64
+}
+
+fn p6_hud_data(choice: str, eff: str) -> sky.hud.HudData {
+    let st = sky.model.State.default(2461213.25)
+    let ro = sky.hud.readout(st.clone(), 0u64, .None)
+    let mut_hui = sky.hud.HudUi.new(st.observer.clone())
+    mut_hui.sky_open = true
+    mut_hui.layers_open = false
+    let hui = mut_hui
+    sky.hud.HudData {
+        ui: hui,
+        model: st,
+        readout: ro,
+        status_osm: "".clone(),
+        status_horizon: "".clone(),
+        status_clouds: "".clone(),
+        horizon_real: false,
+        drag_target: 0u8,
+        picker: sky.hud.PickerState.closed(),
+        picker_ready: false,
+        card: sky.hud.CardState.closed(),
+        about: sky.hud.AboutState.closed(),
+        about_ready: false,
+        site_choice: choice.clone(),
+        site_effective: eff.clone()
+    }
+}
+
+pub fn site_harness(choice: str, eff: str) -> SiteHarness {
+    SiteHarness {
+        data: p6_hud_data(choice, eff),
+        last: "".clone(),
+        seq: "".clone(),
+        checked: 0u64
+    }
+}
+
+priv fn p6_msg_text(move m: sky.hud.Msg) -> str {
+    match move m {
+        .SetSite(c) => "SetSite(${c})".clone(),
+        .ToggleSky => "ToggleSky".clone(),
+        .ToggleLayers => "ToggleLayers".clone(),
+        .SkyDown(a, b, t) => "SkyDown(${a},${b},${t})".clone(),
+        .SkyUp(a, b, t) => "SkyUp(${a},${b},${t})".clone(),
+        .SkyMove(a, b) => "SkyMove".clone(),
+        .Wheel(d) => "Wheel".clone(),
+        _ => "other-msg".clone()
+    }
+}
+
+pub fn p6_on(mut h: SiteHarness, move m: sky.hud.Msg, move cmds: ui.Cmds<sky.hud.Msg>) -> ui.Cmds<sky.hud.Msg> {
+    let t = p6_msg_text(move m)
+    h.last = t.clone()
+    h.seq = if h.seq.len() == 0u64 { t } else { "${h.seq}|${t}" }
+    cmds
+}
+
+pub fn draw_site_scene(h: SiteHarness, mut v: ui.View<sky.hud.Msg>) {
+    let bg = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    let st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.zero() })
+    v.col("hud_root", ui.Box { style: st, w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+        v.stack("hud_layer", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+            sky.hud.draw_hud(mut v, h.data.clone(), 1280.0, 880.0)
+        }
+    }
+}
+
+priv fn click_site_at(mut w: ui.Scene<sky.hud.Msg>, mut h: SiteHarness, x: f32, y: f32) -> str {
+    h.last = "".clone()
+    h.seq = "".clone()
+    let _ = w.input_with(mut h, .Move { x: x, y: y }, draw_site_scene, p6_on)
+    let _ = w.input_with(mut h, .Down { x: x, y: y }, draw_site_scene, p6_on)
+    let _ = w.input_with(mut h, .Up { x: x, y: y }, draw_site_scene, p6_on)
+    if h.seq.len() == 0u64 { "(none)".clone() } else { h.seq.clone() }
+}
+
+test "w12p6 SITE chips click routing, effective text, panel coverage + wiring lint" {
+    provide { std.sys.Host } {
+        // Effective-line copy helper (auto shows the resolved site).
+        assert sky.hud.site_effective_text("auto".clone(), "chicago".clone()) == "effective: chicago (auto)".clone()
+        assert sky.hud.site_effective_text("auto".clone(), "synthetic".clone()) == "effective: synthetic (auto)".clone()
+        assert sky.hud.site_effective_text("golden".clone(), "golden".clone()) == "effective: golden".clone()
+        assert sky.hud.site_effective_text("chicago_res".clone(), "chicago_res".clone()) == "effective: chicago_res".clone()
+        assert sky.hud.site_effective_text("".clone(), "".clone()) == "effective: synthetic".clone()
+
+        let h0 = site_harness("auto".clone(), "chicago".clone())
+        let w = ui.Scene.open<sky.hud.Msg>(64u64, 1280.0, 880.0)
+        w.prefer(ui.MotionPref.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(h0.clone(), mut sh, ui.OutlineText {}, draw_site_scene)
+        let h = h0.clone()
+        let panel = ui.Id.root().child("hud_root").child("hud_layer").child("right_col").child("sky_panel")
+        let chips: [str; 6] = ["site_auto", "site_syn", "site_loop", "site_res", "site_ind", "site_golden"]
+        let codes: [str; 6] = ["auto", "synthetic", "chicago", "chicago_res", "chicago_ind", "golden"]
+        let rows: [str; 6] = ["site_row0", "site_row0", "site_row0", "site_row1", "site_row1", "site_row1"]
+        let i = 0u64
+        while i < 6u64 {
+            let id = panel.child(rows[i].clone()).child(chips[i].clone())
+            let want = "SetSite(${codes[i]})"
+            match w.rect_of(id) {
+                .Some(r) => {
+                    let seq_c = click_site_at(mut w, mut h, r.x + r.w * 0.5, r.y + r.h * 0.5)
+                    assert seq_c == want.clone()
+                    let seq_k = click_site_at(mut w, mut h, r.x + r.w * 0.15, r.y + r.h * 0.25)
+                    assert seq_k == want.clone()
+                    assert !seq_k.starts_with("SkyDown(") && !seq_k.contains("|SkyUp")
+                    h.checked += 2u64
+                },
+                .None => assert false
+            }
+            i += 1u64
+        }
+        assert h.checked == 12u64
+
+        // Highlighted chip (choice chicago_res) routes the same SetSite.
+        let h1 = site_harness("chicago_res".clone(), "chicago_res".clone())
+        let w1 = ui.Scene.open<sky.hud.Msg>(64u64, 1280.0, 880.0)
+        w1.prefer(ui.MotionPref.Instant)
+        let sh1 = ui.FakeShell {}
+        let _ = w1.step_with(h1.clone(), mut sh1, ui.OutlineText {}, draw_site_scene)
+        let hh = h1.clone()
+        let res_id = panel.child("site_row1").child("site_res")
+        let res_ok = match w1.rect_of(res_id) {
+            .Some(r) => click_site_at(mut w1, mut hh, r.x + r.w * 0.5, r.y + r.h * 0.5) == "SetSite(chicago_res)".clone(),
+            .None => false
+        }
+        assert res_ok
+
+        // Effective line sits inside the panel; hud_obstacles covers the grown
+        // Sky-state panel (424 px budget).
+        let panel_r = match w.rect_of(panel) {
+            .Some(r) => r,
+            .None => { assert false; ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+        }
+        let eff_r = match w.rect_of(panel.child("site_eff")) {
+            .Some(r) => r,
+            .None => { assert false; ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+        }
+        assert eff_r.y >= panel_r.y && eff_r.y + eff_r.h <= panel_r.y + panel_r.h + 1.0
+        let hui = sky.hud.HudUi.new(sky.model.State.default(2461213.25).observer)
+        hui.sky_open = true
+        hui.layers_open = false
+        let obs = sky.hud.hud_obstacles(hui, 1280.0, 880.0)
+        assert obs[4].x <= panel_r.x.to_f64()
+        assert obs[4].y + obs[4].h >= panel_r.y.to_f64() + panel_r.h.to_f64()
+        let hui2 = sky.hud.HudUi.new(sky.model.State.default(2461213.25).observer)
+        hui2.sky_open = true
+        hui2.layers_open = true
+        let obs2 = sky.hud.hud_obstacles(hui2, 1280.0, 880.0)
+        assert obs2[4].h == 44.0 + 424.0 + 331.0
+
+        // Empty header area of the panel does not emit SetSite.
+        match w.rect_of(panel.child("hdr")) {
+            .Some(hr) => {
+                let seq = click_site_at(mut w, mut h, hr.x + 8.0, hr.y + hr.h * 0.5)
+                assert !seq.starts_with("SetSite(") && !seq.contains("|SetSite(")
+            },
+            .None => assert false
+        }
+
+        // Source-grep wiring lint (chip table + call site + obstacle height).
+        let src = std.sys.Fs.read_text("../packages/sky.hud/src/draw.blood")?
+        assert src.contains("draw_site_panel(mut v, data.site_choice.clone(), data.site_effective.clone())")
+        assert src.contains("\"site_auto\", \"AUTO\", \"auto\"")
+        assert src.contains("\"site_syn\", \"SYN\", \"synthetic\"")
+        assert src.contains("\"site_loop\", \"LOOP\", \"chicago\"")
+        assert src.contains("\"site_res\", \"RES\", \"chicago_res\"")
+        assert src.contains("\"site_ind\", \"IND\", \"chicago_ind\"")
+        assert src.contains("\"site_golden\", \"GOLDEN\", \"golden\"")
+        assert src.contains("Msg.SetSite(code.clone())")
+        let hud_src = std.sys.Fs.read_text("../packages/sky.hud/src/sky.hud.blood")?
+        assert hud_src.contains("SetSite(str)") && hud_src.contains("if ui.sky_open { right_h += 424.0 }")
+    }
+}

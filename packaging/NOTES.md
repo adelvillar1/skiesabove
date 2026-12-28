@@ -118,3 +118,92 @@
   (`tests/fixtures/loc/`) are also dev fixtures, not bundled — the packaged
   app runs the synthetic path (`SKY_SITE` unset). `SKY_QA=selftest` needs the
   repo fixtures (dev harness, not a shipping path).
+
+## Release artifact — 1.3.0 (Wave 12 Phase 6, 2026-12-28)
+
+- **Build command:** `scripts/package_dmg.sh 1.3.0` (default VERSION is now
+  1.3.0; `sky.hud.APP_VERSION = "1.3.0"` mirrors it and feeds the About card).
+  No Plasma pin changes this phase (weather stays v0.1.0 `cd638b1`; Phase 5c
+  pins v0.1.1 and re-captures clouds).
+- **Artifact:** `dist/SkiesAbove-1.3.0.dmg` — **134,338,006 bytes** (128.1 MiB;
+  ceiling ≤ 150 MB), sha256
+  `368e0a8a05e009821e2bb76d3e9c083d8a998d7eb8a985d40c30e4c839d1b3e0`
+  (1.2.0 was 118,039,017 B; delta +16,298,989 B). `dist/` is gitignored;
+  rebuild from the closeout commit.
+- **Bundle:** `SkiesAbove.app` 135,604 KiB (data/ 128,128 KiB; binary
+  `Contents/MacOS/SkiesAbove-bin` **5,976,544 bytes**, sha256
+  `b55d83aa3a350a92db49ec2d61de61f5dd183c69de16e4c6c5adc1220ac6ca99`,
+  arm64 Mach-O release, Blood 0.0.19). Data now carries the real data:
+  `data/sites/{chicago,chicago_res,chicago_ind,golden}/` 20 files /
+  2,394,651 B (`site.json`, `buildings.json`, `roads.json`, `veg_density.json`,
+  `SOURCES.md`); `data/dem/{same 4}/` 56 z14 tiles / 3,495,135 B (chicago 12,
+  res 16, ind 12, golden 16); `data/weather/` 21 files / 655,065 B (5 fixture
+  pairs + `SOURCES.md` + `raw/` provenance); `data/fixtures/phase3/` 10 files
+  / 15,683 B (`overpass_chicago.json` + 9 `terrain/` tiles — runtime only, the
+  1.1 MB capture PNG and NOTES are NOT bundled). **Raw data added:
+  6,560,534 B (6.26 MiB), 107 files.** `Contents/Resources/NOTICE.md`
+  is bundled (now with ambientCG Grass004 CC0, Open-Meteo CC BY 4.0, AWC
+  METAR public domain + weather fixture provenance); README is not bundled.
+- **DMG verify:** `hdiutil verify` → checksum VALID (CRC32 `0566E683`);
+  `hdiutil attach -nobrowse -readonly` → mounted at a scratch mountpoint
+  (volume `Skies Above 1.3.0`, `Applications` symlink + `SkiesAbove.app`);
+  `hdiutil detach` clean (`disk4 ejected`, 0 leftover 1.3.0 volumes).
+- **Mounted bundle verification** (from the mounted image, then copied out to
+  a scratch dir):
+  - `plutil -lint Contents/Info.plist` → OK; `CFBundleIdentifier =
+    com.alejandrodelvillar.skiesabove`, `CFBundleShortVersionString = 1.3.0`,
+    `CFBundleVersion = 1.3.0`, `CFBundleExecutable = SkiesAbove`,
+    `CFBundleIconFile = AppIcon`.
+  - `Contents/Resources/AppIcon.icns` sha256
+    `75a6610013619d85b6b3871fd0fb0eadb8c1469ed824bea68f6a0b727e6df683` —
+    byte-identical to `packaging/AppIcon.icns`.
+  - `codesign -dv --verbose=2` → `Identifier=com.alejandrodelvillar.skiesabove`,
+    `Format=app bundle with generic`, `Signature=adhoc`, `TeamIdentifier=not
+    set`; `codesign --verify --deep --strict` passed at build.
+  - Copied-out binary byte-identical to the build tree (5,976,544 B, same
+    sha256).
+- **Copied-out bundle runs** (cwd `…/Copied/SkiesAbove.app/Contents/Resources`,
+  `SKY_OFFLINE=1`, scratch store):
+  - **Default boot, no `SKY_SITE`** → `auto` resolves bundled `chicago`:
+    `qa_bundle_site.script` **41/41** (`site_choice=auto`,
+    `site_effective=chicago`, `ground_site_kind=bundled`, `loc_buildings=192`,
+    `ground_dem_base_m=181.2906`, `status_site=site: chicago (bundled)`,
+    `status_buildings=buildings: 192 (chicago)`, `status_terrain` empty, no
+    `procedural terrain (no DEM)`); chips from the bundle: `chicago_res` 493
+    buildings / base 182.7127, `golden` 233 / 1729.54, `synthetic`, `auto`,
+    Boulder → `golden`, New York → `synthetic` fallback with
+    `site: 40.7128,-74.0060 (no bundled site; offline)`.
+  - **Day capture** (`SKY_HUD=1 SKY_CAPTURE_JD=2461213.25`): 1280×880 PNG
+    **1,121,304 B**, sha256
+    `82c5eba31d57fcf8a9b139ea02543980d85ae95e69410209b2032a6a37f0b6a0`;
+    `status_osm=loc: 192 buildings, 400 cells (chicago, fixture)`, no
+    `procedural terrain (no DEM)`; vision: observer **Chicago**, status
+    `loc: 192 buildings, 400 cells (chicago, fixture)`, no procedural line.
+  - **GOLDEN chip click** (scratch script `msg set_jd 2461213.25`, `msg
+    set_site golden`, `SKY_HUD_PANELS=sky`): 3/3 steps; capture 1280×880
+    **1,257,405 B**, sha256
+    `50679dd73587716a9c390c70fb942d2e4f8dd2ba260b297cf20cb23ddcf9554f`;
+    vision: SITE section `AUTO SYN LOOP` / `RES IND GOLDEN` with **GOLDEN**
+    highlighted, `effective: golden`, status
+    `loc: 233 buildings, 400 cells (golden, fixture) · from_data 97.4 %`, no
+    clipping in the panel.
+  - **Weather fixture from the bundle** (`SKY_WEATHER=fixture:sct_kmdw_281153Z
+    SKY_SITE=chicago_res`): `qa_bundle_weather.script` **9/9** —
+    `weather_state_kind=obs`,
+    `weather_status_line=clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW
+    281153Z)`, `clouds_cover_pct=50`, `clouds_layers=2`, `clouds_occ=0.3125`,
+    `clouds_draw=on`, `clouds_occlude_on=on`, `layer_weather=on` (deck bound
+    from `data/weather/sct_kmdw_281153Z.*`).
+  - **About-on capture** (`SKY_HUD=1 SKY_HUD_ABOUT=1 SKY_ABOUT=1
+    SKY_CAPTURE_JD=2461213.25`): 1280×880 **1,011,324 B**, sha256
+    `cb7cd4a77d10fd16415012397e0c2ae0719e9e4478f316940c23122195a551a8`;
+    vision read: **`Version 1.3.0`** + all 7 attribution lines (OSM, Overture,
+    Mapzen, Poly Haven, ambientCG Grass004, NOAA/NWS AWC METAR + Open-Meteo,
+    Built with Plasma), none clipped/overlapping.
+- **Repo-mode pitfalls:** `SKY_QA=selftest` / matrix / capture fixtures still
+  need the repo fixtures (dev harness, not a shipping path); repo mode (no
+  `data/sites`) keeps `SKY_SITE` default `synthetic`, so the committed
+  captures and the golden matrix are unaffected apart from the HUD re-captures
+  (see README §Wave 12 Phase 6).
+- **Not included:** README (not bundled); phase3 capture PNG/NOTES (excluded);
+  no credentials, no GBA data, no live weather fetch in tests.

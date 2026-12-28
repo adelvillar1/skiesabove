@@ -50,7 +50,8 @@ priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
     if a >= b { a - b } else { b - a }
 }
 
-priv fn dir_has_weather_fixtures(dir: str) -> bool needs { std.sys.Fs } {
+/// True when `dir` holds the shipped weather fixtures (the `sct` pair).
+pub fn dir_has_weather_fixtures(dir: str) -> bool needs { std.sys.Fs } {
     let p = std.path.join(dir.clone(), "sct_kmdw_281153Z.metar.txt".clone())
     match read_opt(p) {
         .Some(s) => s.len() > 0u64,
@@ -58,9 +59,19 @@ priv fn dir_has_weather_fixtures(dir: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Resolves the committed fixture directory: `../tests/fixtures/weather`
-/// (tests member cwd) else `tests/fixtures/weather` (repo root cwd).
+/// Resolves the weather fixture directory on the `assets_dir()` pattern
+/// (Wave 12 Phase 6 D15): bundled `data/weather` (packaged app cwd =
+/// `Contents/Resources`), else `../data/weather`, else `../tests/fixtures/weather`
+/// (tests member cwd) else `tests/fixtures/weather` (repo root cwd). Pure Fs:
+/// `SKY_WEATHER_DIR` lives in `sky.app.weather_dir()` which passes the
+/// directory explicitly through the `_in` variants.
 pub fn weather_fixtures_dir() -> str needs { std.sys.Fs } {
+    if dir_has_weather_fixtures("data/weather".clone()) {
+        return "data/weather".clone()
+    }
+    if dir_has_weather_fixtures("../data/weather".clone()) {
+        return "../data/weather".clone()
+    }
     if dir_has_weather_fixtures(WEATHER_FIXTURES_DIR.clone()) {
         return WEATHER_FIXTURES_DIR.clone()
     }
@@ -230,9 +241,9 @@ priv fn fixture_match(
     chain: Vec<str>,
     site: weather.SiteInfo,
     obs_jd: f64,
-    now_s: u64
+    now_s: u64,
+    fdir: str
 ) -> weather.WeatherNow needs { std.sys.Fs } {
-    let fdir = weather_fixtures_dir()
     let window_s = (weather.FORECAST_HORIZON_H * 3600.0).to_u64()
     for station in chain.view_of() {
         let mut_have = false
@@ -297,11 +308,17 @@ pub const WEATHER_CACHE_TTL_S: u64 = 3600u64
 /// Open-Meteo body's time stamp (the fixture files carry no year in the raw
 /// line). `.None` site / unreadable fixture → `clouds: none (no weather data)`.
 pub fn resolve_weather_fixture(name: str, site: str) -> weather.WeatherNow needs { std.sys.Fs } {
+    resolve_weather_fixture_in(name, site, weather_fixtures_dir())
+}
+
+/// `resolve_weather_fixture` against an explicit fixture directory
+/// (`sky.app.weather_dir()` — bundle `data/weather` vs repo `tests/fixtures/weather`).
+pub fn resolve_weather_fixture_in(name: str, site: str, fdir: str) -> weather.WeatherNow needs { std.sys.Fs } {
     let si = match weather.site_info(site.clone()) {
         .Some(x) => x,
         .None => return weather.view_none()
     }
-    let fx = load_weather_fixture(name.clone())
+    let fx = load_weather_fixture_from(fdir.clone(), name.clone())
     if !fx.has_metar && !fx.has_forecast { return weather.view_none() }
     let fc_opt: Option<weather.WeatherForecast> = if fx.has_forecast {
         let parsed: Option<weather.WeatherForecast> = try {
@@ -360,6 +377,18 @@ pub fn weather_for_obs(
     cache_dir: str,
     offline: bool
 ) -> weather.WeatherNow needs { std.sys.Fs } {
+    weather_for_obs_in(obs_jd, site, cache_dir, offline, weather_fixtures_dir())
+}
+
+/// `weather_for_obs` against an explicit fixture directory
+/// (`sky.app.weather_dir()`).
+pub fn weather_for_obs_in(
+    obs_jd: f64,
+    site: str,
+    cache_dir: str,
+    offline: bool,
+    fdir: str
+) -> weather.WeatherNow needs { std.sys.Fs } {
     if offline { return weather.view_offline() }
     let si = match weather.site_info(site.clone()) {
         .Some(x) => x,
@@ -376,5 +405,5 @@ pub fn weather_for_obs(
             return weather.resolve(obs_opt, fc_opt, now_s, obs_jd, obs_jd)
         }
     }
-    fixture_match(chain, si, obs_jd, now_s)
+    fixture_match(chain, si, obs_jd, now_s, fdir)
 }

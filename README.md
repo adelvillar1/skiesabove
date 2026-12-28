@@ -1,4 +1,127 @@
-# Skies Above — Blood app (Wave 12 Phase 5b: data-driven clouds look path A, weather wiring, cloud occlusion, lit-disc planets, WEATHER/VEGETATION toggles; pins unchanged: gpu3d v0.15.0, facade v0.7.0, terrain v0.6.0, flora v0.8.0, weather v0.1.0, typology v0.1.0)
+# Skies Above — Blood app (Wave 12 Phase 6: real data bundled in the app, bundle/repo data discovery, SKY_SITE auto default + SITE selector chips, version 1.3.0 + DMG 1.3.0; pins unchanged: gpu3d v0.15.0, facade v0.7.0, terrain v0.6.0, flora v0.8.0, weather v0.1.0, typology v0.1.0)
+
+## Wave 12 Phase 6 — packaged real data, discovery paths, SITE selector, version 1.3.0 + DMG 1.3.0 (2026-12-28)
+
+No Plasma edits, no pin changes (weather stays **v0.1.0** `cd638b1`; Phase 5c
+pins v0.1.1 and re-captures the clouds, after which the bundled weather
+fixtures are re-checked). Repo default behaviour is unchanged: with no
+`data/sites` next to the binary the selector still defaults to **synthetic**
+(so committed captures and the golden matrix stay byte-identical apart from
+the HUD changes listed below).
+
+- **Bundle layout (`Contents/Resources/data/`)** — `scripts/package_dmg.sh`
+  now stages real data alongside `assets/`, `gpu/`, `art/`:
+
+  | Group | Files | Bytes | Contents |
+  | --- | ---: | ---: | --- |
+  | `sites/{chicago,chicago_res,chicago_ind,golden}/` | 20 | 2,394,651 | `site.json`, `buildings.json`, `roads.json`, `veg_density.json`, `SOURCES.md` |
+  | `dem/{chicago,chicago_res,chicago_ind,golden}/` | 56 | 3,495,135 | z14 terrarium PNG tiles (chicago 12, res 16, ind 12, golden 16) |
+  | `weather/` | 21 | 655,065 | 5 fixture pairs (`*.metar.txt` + `*.openmeteo.json`), `SOURCES.md`, `raw/` provenance |
+  | `fixtures/phase3/` | 10 | 15,683 | `overpass_chicago.json` + 9 `terrain/` PNG tiles (runtime only — NOT the 1.1 MB capture PNG / NOTES) |
+
+  **Raw data added: 6,560,534 B (6.26 MiB), 107 files.** `NOTICE.md` is
+  bundled at `Contents/Resources/NOTICE.md`; `README.md` is not bundled.
+  App bundle `build/package/SkiesAbove.app` ≈ 135,604 KiB (data/ 128,128 KiB,
+  binary 5,976,544 B, sha256 `b55d83aa…`).
+- **Discovery paths (bundle vs repo, one binary):** `sky.app.sites_dir()`,
+  `dem_dir()`, `weather_dir()` pick `SKY_SITES_DIR`/`SKY_DEM_DIR`/
+  `SKY_WEATHER_DIR` if set, else `pick_data_dir("", "data/<kind>",
+  "tests/fixtures/<fixture>")`: `data/<kind>` → `../data/<kind>` (packaged
+  launcher cwds into `Contents/Resources`) → `tests/fixtures/…` →
+  `../tests/fixtures/…` (repo root). DEM loads, site bundles and weather
+  fixtures all go through these (`weather_fixtures_dir()` probes the same
+  order; new `weather_for_obs_in` / `resolve_weather_fixture_in` keep
+  `sky.data` pure-`Fs`). Tests cover both a fake `<tmp>/Contents/Resources/data`
+  tree (493-building bundle, 16-tile DEM grid base 182.71 m, SCT weather
+  fixture pair) and repo mode (`../tests/fixtures/...`).
+- **`SKY_SITE` default = `auto` when bundled:** `sites_bundled()` →
+  `data/sites` or `../data/sites` exists → boot site `auto`, else `synthetic`
+  (repo). `SKY_SITE=<code>` always wins. `auto` = nearest bundled site within
+  **50 km** of the observer (haversine; `resolve_site`), touching the
+  `apply_observer`/`rebuild_ground_for_site` Phase 4.5 path; > 50 km →
+  synthetic fallback (Phase 4.5). Resolution table (unit-tested):
+  Chicago Loop 41.8781,−87.6298 → `chicago`; Chicago res 41.968,−87.675 →
+  `chicago_res`; chicago_ind 41.8307,−87.71857 → `chicago_ind`; Boulder
+  40.015,−105.2705 → `golden` (29.16 km); Denver-airport 39.8561,−104.6737 →
+  `golden` (48.08 km); Naperville 41.7508,−88.1535 → `chicago_ind` (37.14 km);
+  Joliet 41.525,−88.0817 → `chicago_ind` (45.44 km); Milwaukee / New York /
+  London → `synthetic`; 49.9 km vs 50.02 km north of res crosses the boundary.
+  Manual chips never auto-switch; moving the observer while a manual choice is
+  active re-resolves the site and switches the selector back to `auto`
+  (Phase 4.5 behaviour).
+- **SITE selector chips** in the Sky-state panel (`draw.blood`
+  `draw_site_panel`): two rows `AUTO · SYN · LOOP` / `RES · IND · GOLDEN`
+  (ids `site_row0/site_row1` + `site_auto|site_syn|site_loop|site_res|
+  site_ind|site_golden`), `Msg.SetSite(str)` → `apply_site_choice`, an
+  `effective: <site>` (or `effective: <site> (auto)`) line (`site_eff`;
+  `sky.hud.site_effective_text`), active chip highlighted (`Choice` style;
+  AUTO shows the effective resolved site in the line). Panel grew +72 px,
+  `hud_obstacles` right-column height now 44 + **424** (Sky) + 331 (LAYERS).
+  Click-routing regression in `tests/wave12p6_site_click_tests.blood` (12
+  chip clicks + highlighted chip + header no-op + obstacle coverage + source
+  lint).
+- **Version 1.3.0:** `sky.hud.APP_VERSION = "1.3.0"`, `package_dmg.sh`
+  default VERSION 1.3.0. About card keeps the five existing lines and adds
+  `Ground materials: ambientCG Grass004 (CC0)` and `Weather: NOAA/NWS AWC
+  METAR (public domain), Open-Meteo (CC BY 4.0)` (7 lines, card fits; capture
+  `tests/fixtures/phase16/about_hud.png` re-captured; `qa_about.script`
+  asserts `about_version Version 1.3.0`).
+- **DMG 1.3.0:** `scripts/package_dmg.sh 1.3.0` →
+  `dist/SkiesAbove-1.3.0.dmg` **134,338,006 bytes** (128.1 MiB, ceiling ≤ 150
+  MB), sha256
+  `368e0a8a05e009821e2bb76d3e9c083d8a998d7eb8a985d40c30e4c839d1b3e0`
+  (1.2.0 was 118,039,017 B; +16,298,989 B = +6.56 MB data + larger 1.3.0
+  assets). `hdiutil verify` VALID; mounted `-nobrowse -readonly` (volume
+  `Skies Above 1.3.0`, Applications symlink); `plutil -lint` OK,
+  `CFBundleIdentifier` = `com.alejandrodelvillar.skiesabove`,
+  `CFBundleShortVersionString` = `CFBundleVersion` = 1.3.0; `AppIcon.icns`
+  sha256 == `packaging/AppIcon.icns` (`75a66100…`); codesign adhoc; binary
+  sha256 `b55d83aa…`. Copied-out bundle runs: default boot (no `SKY_SITE`)
+  → `auto` → `chicago` bundled, `loc: 192 buildings, 400 cells (chicago,
+  fixture)`, base 181.29 m, no `procedural terrain (no DEM)`
+  (`qa_bundle_site.script` 41/41; captures `bundle_auto_day.png`,
+  `bundle_chip_golden.png` — GOLDEN chip, `site: golden (bundled)`, 233
+  buildings, base 1729.54 m — and `bundle_about.png`, Version 1.3.0 + all 7
+  lines unclipped); weather fixture from the bundle
+  (`SKY_WEATHER=fixture:sct_kmdw_281153Z`, `SKY_SITE=chicago_res`):
+  `qa_bundle_weather.script` 9/9, deck bound (`clouds_draw on`), status
+  `clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)`, occ 0.3125.
+  Full lines in `packaging/NOTES.md` §"Release artifact — 1.3.0".
+- **Pure-sky mode:** WEATHER + VEGETATION off (add TERRAIN + OSM BUILDINGS
+  off for an empty horizon) still gives the pure-sky view; bundled real data
+  only changes what loads when those layers are on.
+- **QA / tests / captures / docs:** `tests/fixtures/phase18/qa_site.script` (repo
+  mode chips + auto: 84/84), `qa_bundle_site.script` (bundle mode: 41/41),
+  `qa_bundle_weather.script` (bundle weather fixture: 9/9); new
+  `tests/wave12p6_tests.blood` (3 tests: model/discovery/selector),
+  `tests/wave12p6_site_click_tests.blood` (1), `tests/wave12p6_capture_tests.blood`
+  (2) → **289 tests** (283 + 6);
+  selftest **97/97** (x2; + `site choice` check). HUD captures re-captured
+  for the +72 px Sky panel: matrix 6 frames, `phase4/hud_day.png`,
+  `hud_night.png`, `phase5/picker_open.png`, `phase6/located.png`,
+  `phase16/about_hud.png`; hash/size pins updated; new
+  `phase18/site_chips.png`. Golden sky/ground captures elsewhere unchanged.
+  The **golden matrix** was re-pinned once for the HUD-only change (second
+  run 6/6 byte-identical, `report.json` unchanged `fa9081d8…`) — see
+  `phase4/matrix/NOTES.md`.
+- **Bench (bundled copied-out app, quiet-host protocol):** host **LOADED**
+  (load1 5.35–5.48, gate < 2.0) → annotated, not a budget run. Bundled
+  `auto`→`chicago` 1280×880 OSM+horizon, 3 runs: first frame day 982 / 1670 /
+  1818 ms, dusk 1879 / 1748 / 1026, night 1917 / 1409 / 1160; steady medians
+  wall day 7.3 / 18.0 / 10.8, dusk 17.7 / 5.6 / 5.9, night 15.8 / 16.7 /
+  9.4 ms; GPU day 2.5 / 5.8 / 4.3, dusk 6.4 / 2.1 / 2.9, night 9.2 / 9.1 /
+  5.1; tris 340,753. Bundle read cost is the fixture bytes (6.56 MB raw) on
+  the same per-run load path (fresh store each run); no clean repo-vs-bundle
+  A/B could be taken on this loaded host — a quiet-host A/B is owed.
+- **Final Plasma pins (unchanged this phase):** gpu3d **v0.15.0** `fd6e480`,
+  facade **v0.7.0** `0df7e32`, terrain **v0.6.0** `caa0ada`, flora
+  **v0.8.0** `2df6827`, weather **v0.1.0** `cd638b1`, typology **v0.1.0**
+  `974d9d3`, showcase v0.1.0 `70d2814`, viewcard v0.1.1 `47e127f`.
+- **Limits:** weather pin v0.1.1 + cloud re-capture are Phase 5c; the SCT
+  deck look is still 2.5/5; live weather fetch remains untested (no network
+  in tests); bundle first-frame bench is loaded-host only; the packaged
+  `Contents/Resources/data/fixtures/phase3` runtime subset excludes the
+  1.1 MB phase3 capture PNG on purpose; README is not bundled (NOTICE.md is).
 
 ## Wave 12 Phase 5b — data-driven clouds (look path A), weather wiring, cloud occlusion + light coupling, lit-disc planets, WEATHER / VEGETATION toggles (2026-12-28)
 

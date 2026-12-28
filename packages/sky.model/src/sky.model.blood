@@ -362,6 +362,117 @@ pub fn jd_label(jd: f64) -> str {
     "JD ${fixed4(jd)} · ${utc_hhmm(jd)} UTC"
 }
 
+// ---------------------------------------------------------------- site choice (Wave 12 Phase 6)
+
+/// Auto site radius in km: nearest bundled site within 50 km of the observer
+/// resolves to that site, otherwise `Synthetic`.
+pub const SITE_AUTO_KM: f64 = 50.0
+/// Earth radius for the haversine site distance (km, IUGG mean radius).
+pub const EARTH_RADIUS_KM: f64 = 6371.0088
+/// Bundled site centre coordinates (pinned to the four `site.json` fixtures
+/// by `tests/wave12p6_tests.blood`; the table lives here so the pure model
+/// never touches the filesystem).
+pub const SITE_CHICAGO_LAT: f64 = 41.8781
+pub const SITE_CHICAGO_LON: f64 = -87.6298
+pub const SITE_CHICAGO_RES_LAT: f64 = 41.968
+pub const SITE_CHICAGO_RES_LON: f64 = -87.675
+pub const SITE_CHICAGO_IND_LAT: f64 = 41.8307
+pub const SITE_CHICAGO_IND_LON: f64 = -87.71857
+pub const SITE_GOLDEN_LAT: f64 = 39.7555
+pub const SITE_GOLDEN_LON: f64 = -105.2211
+
+/// SITE selector choice: `Auto` resolves from the observer, `Synthetic` is
+/// the no-location-bundle baseline, the four named values pin a bundled site.
+@derive(Copy, Eq)
+pub enum SiteChoice {
+    Auto,
+    Synthetic,
+    Chicago,
+    ChicagoRes,
+    ChicagoInd,
+    Golden
+}
+
+/// Wire/code name of a site choice (`auto`, `synthetic`, `chicago`, ...).
+pub fn SiteChoice.name(c: SiteChoice) -> str {
+    match c {
+        .Auto => "auto".clone(),
+        .Synthetic => "synthetic".clone(),
+        .Chicago => "chicago".clone(),
+        .ChicagoRes => "chicago_res".clone(),
+        .ChicagoInd => "chicago_ind".clone(),
+        .Golden => "golden".clone()
+    }
+}
+
+/// Parses a site choice code; `.None` for anything unrecognised.
+pub fn parse_site_choice(raw: str) -> Option<SiteChoice> {
+    if raw == "auto" { return .Some(.Auto) }
+    if raw == "synthetic" { return .Some(.Synthetic) }
+    if raw == "chicago" { return .Some(.Chicago) }
+    if raw == "chicago_res" { return .Some(.ChicagoRes) }
+    if raw == "chicago_ind" { return .Some(.ChicagoInd) }
+    if raw == "golden" { return .Some(.Golden) }
+    .None
+}
+
+/// Great-circle distance in km between two WGS84 points (haversine).
+pub fn haversine_km(lat0: f64, lon0: f64, lat1: f64, lon1: f64) -> f64 {
+    let p = 0.017453292519943295
+    let dlat = (lat1 - lat0) * p
+    let dlon = (lon1 - lon0) * p
+    let s1 = std.f64.sin(dlat * 0.5)
+    let s2 = std.f64.sin(dlon * 0.5)
+    let a = s1 * s1 + std.f64.cos(lat0 * p) * std.f64.cos(lat1 * p) * s2 * s2
+    2.0 * EARTH_RADIUS_KM * std.f64.asin(std.f64.sqrt(a))
+}
+
+/// Resolves a site choice for an observer position: `Auto` → the nearest
+/// bundled site when it lies within `SITE_AUTO_KM` (50 km), else `Synthetic`;
+/// any manual choice is returned unchanged (never auto-switches).
+pub fn resolve_site(choice: SiteChoice, lat: f64, lon: f64) -> SiteChoice {
+    match choice {
+        .Auto => {
+            let best = SiteChoice.Synthetic
+            let best_km = SITE_AUTO_KM + 1.0
+            let d_loop = haversine_km(lat, lon, SITE_CHICAGO_LAT, SITE_CHICAGO_LON)
+            if d_loop <= SITE_AUTO_KM && d_loop < best_km {
+                best = .Chicago
+                best_km = d_loop
+            }
+            let d_res = haversine_km(lat, lon, SITE_CHICAGO_RES_LAT, SITE_CHICAGO_RES_LON)
+            if d_res <= SITE_AUTO_KM && d_res < best_km {
+                best = .ChicagoRes
+                best_km = d_res
+            }
+            let d_ind = haversine_km(lat, lon, SITE_CHICAGO_IND_LAT, SITE_CHICAGO_IND_LON)
+            if d_ind <= SITE_AUTO_KM && d_ind < best_km {
+                best = .ChicagoInd
+                best_km = d_ind
+            }
+            let d_gold = haversine_km(lat, lon, SITE_GOLDEN_LAT, SITE_GOLDEN_LON)
+            if d_gold <= SITE_AUTO_KM && d_gold < best_km {
+                best = .Golden
+                best_km = d_gold
+            }
+            best
+        },
+        c => c
+    }
+}
+
+/// Observer seeded for a bundled site (name, centre, IANA zone); `.None` for
+/// `Auto`/`Synthetic`.
+pub fn site_choice_observer(c: SiteChoice) -> Option<Observer> {
+    match c {
+        .Chicago => .Some(Observer { name: "Chicago".clone(), lat_deg: SITE_CHICAGO_LAT, lon_deg: SITE_CHICAGO_LON, zone: "America/Chicago".clone() }),
+        .ChicagoRes => .Some(Observer { name: "Chicago (residential)".clone(), lat_deg: SITE_CHICAGO_RES_LAT, lon_deg: SITE_CHICAGO_RES_LON, zone: "America/Chicago".clone() }),
+        .ChicagoInd => .Some(Observer { name: "Chicago (industrial)".clone(), lat_deg: SITE_CHICAGO_IND_LAT, lon_deg: SITE_CHICAGO_IND_LON, zone: "America/Chicago".clone() }),
+        .Golden => .Some(Observer { name: "Golden".clone(), lat_deg: SITE_GOLDEN_LAT, lon_deg: SITE_GOLDEN_LON, zone: "America/Denver".clone() }),
+        _ => .None
+    }
+}
+
 // ---------------------------------------------------------------- state
 
 /// Application state: observer, look, time and draw layers.

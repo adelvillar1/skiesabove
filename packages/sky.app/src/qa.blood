@@ -163,7 +163,11 @@ pub enum QaTextField {
     // Wave 12 Phase 4.5 switch status lines
     StatusSite,
     StatusBuildings,
-    StatusTerrainLine
+    StatusTerrainLine,
+    // Wave 12 Phase 6 SITE selector + About version
+    SiteChoice,
+    SiteEffective,
+    AboutVersion
 }
 
 /// One scripted assertion.
@@ -590,6 +594,11 @@ priv fn parse_msg(ws: [str]) -> Option<QaAction> {
     if verb == "locate" {
         if ws.len() != 2u64 { return .None }
         return .Some(QaAction.Msg(sky.hud.Msg.UseMyLocation))
+    }
+    // Wave 12 Phase 6 SITE selector chip (`auto|synthetic|chicago|chicago_res|chicago_ind|golden`):
+    if verb == "set_site" {
+        if ws.len() != 3u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.SetSite(ws[2u64].clone())))
     }
     if verb == "toggle_playing" {
         if ws.len() != 2u64 { return .None }
@@ -1580,6 +1589,9 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     if f == "status_site" { return .Some(QaExpect.Text(.StatusSite, expected.clone())) }
     if f == "status_buildings" { return .Some(QaExpect.Text(.StatusBuildings, expected.clone())) }
     if f == "status_terrain_line" { return .Some(QaExpect.Text(.StatusTerrainLine, expected.clone())) }
+    if f == "site_choice" { return .Some(QaExpect.Text(.SiteChoice, expected.clone())) }
+    if f == "site_effective" { return .Some(QaExpect.Text(.SiteEffective, expected.clone())) }
+    if f == "about_version" { return .Some(QaExpect.Text(.AboutVersion, expected.clone())) }
     if f == "ssr_ran" {
         let b = parse_bool(ws[2u64]) ?? return .None
         return .Some(QaExpect.SsrRan(b))
@@ -2166,13 +2178,16 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
                 .LocLodCounts => text_result(line, "loc_lod_counts", sky.gpu.loc_lod_text(r.app.ground_gpu.loc_stats), want),
                 .StatusSite => text_result(line, "status_site", r.app.status_site.clone(), want),
                 .StatusBuildings => text_result(line, "status_buildings", r.app.status_buildings.clone(), want),
-                .StatusTerrainLine => text_result(line, "status_terrain_line", r.app.status_terrain_line.clone(), want)
+                .StatusTerrainLine => text_result(line, "status_terrain_line", r.app.status_terrain_line.clone(), want),
+                .SiteChoice => text_result(line, "site_choice", r.app.site_choice.clone(), want),
+                .SiteEffective => text_result(line, "site_effective", r.app.site_effective.clone(), want),
+                .AboutVersion => text_result(line, "about_version", sky.hud.about_version_text(), want)
             }
         }
     }
 }
 
-priv fn apply_action(mut r: QaRunner, move a: QaAction) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO } {
+priv fn apply_action(mut r: QaRunner, move a: QaAction) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, imaging.ImageIO } {
     match move a {
         .Msg(m) => on_msg(mut r.app, move m, ui.Cmds.new<sky.hud.Msg>()),
         .SetJd(jd) => {
@@ -2254,7 +2269,7 @@ priv fn record(mut r: QaRunner, res: QaResult) {
 /// `.Done`; capture steps return `.Capture` so the host can render/capture
 /// with a headless window and then call `qa_record_capture`.
 pub fn qa_apply(mut r: QaRunner, step: QaStep) -> QaApply needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let line = step.line
     match step.kind {

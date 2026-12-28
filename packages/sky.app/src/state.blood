@@ -180,6 +180,14 @@ pub struct AppState {
     pub loc_site: str,
     pub loc_status: str,
     pub loc_buildings: u64,
+    /// Wave 12 Phase 6: SITE selector state — chosen code (`auto` |
+    /// `synthetic` | site name) and effective site name (`chicago` |
+    /// `chicago_res` | `chicago_ind` | `golden` | `synthetic`).
+    pub site_choice: str,
+    pub site_effective: str,
+    /// DEM load mode from `SKY_TERRAIN_DEM` (`fixture` | `live` | `off`),
+    /// kept so the SYN selector can restore the boot baseline.
+    pub terrain_dem_mode: str,
     /// Location-mode road polylines (from `roads.json`, footways skipped).
     pub loc_roads: Vec<sky.gpu.OsmRoadPath>
     /// Wave 12 Phase 4.5: ground site rebuild state for observer switches —
@@ -240,7 +248,7 @@ pub const TERRAIN_STATUS_PROCEDURAL: str = "procedural terrain (no DEM)"
 /// real-DEM heightfield (shifted to origin 0) and records base/tile/relief
 /// stats; otherwise leaves the procedural path and sets the visible
 /// `procedural terrain (no DEM)` status line.
-pub fn load_dem_terrain(mut app: AppState, cfg: DataConfig, site: str, mode: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn load_dem_terrain(mut app: AppState, cfg: DataConfig, site: str, mode: str) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     app.terrain_dem_site = site.clone()
     let center = app.state.observer.lat_lon()
     let zoom = sky.gpu.TERRAIN_DEM_ZOOM
@@ -249,14 +257,14 @@ pub fn load_dem_terrain(mut app: AppState, cfg: DataConfig, site: str, mode: str
         .None
     } else if mode == "live" {
         let cache_root = sky.data.cache_dir(cfg.store_dir.clone())
-        let fixture_dir = std.path.join("tests/fixtures/dem", site.clone())
+        let fixture_dir = std.path.join(dem_dir(), site.clone())
         let _ = sky.data.seed_dem_tiles_from_dir(cache_root.clone(), fixture_dir, sky.data.terrarium_source())
         sky.data.load_dem_grid(
             center, cache_root, sky.data.terrarium_source(),
             zoom, half, sky.gpu.TERRAIN_GRID_N, sky.gpu.TERRAIN_DEM_MAX_TILES, cfg.allow_network
         )
     } else {
-        let dir = std.path.join("tests/fixtures/dem", site.clone())
+        let dir = std.path.join(dem_dir(), site.clone())
         sky.data.load_dem_grid_from_dir(center, dir, zoom, half, sky.gpu.TERRAIN_GRID_N)
     }
     match dl {
@@ -353,6 +361,9 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         loc_site: "".clone(),
         loc_status: "".clone(),
         loc_buildings: 0u64,
+        site_choice: "synthetic".clone(),
+        site_effective: "synthetic".clone(),
+        terrain_dem_mode: "fixture".clone(),
         loc_roads: Vec.new<sky.gpu.OsmRoadPath>(),
         ground_site_kind: "synthetic".clone(),
         ground_site_key: "synthetic".clone(),
@@ -474,21 +485,21 @@ pub fn weather_resolve(
     allow_network: bool,
     offline: bool,
     now_s: u64
-) -> weather.WeatherNow needs { std.sys.Fs, std.sys.Process } {
+) -> weather.WeatherNow needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if mode == "off" { return weather.view_off() }
     if mode == "fixture" && fixture.len() > 0u64 {
-        return sky.data.resolve_weather_fixture(fixture.clone(), site)
+        return sky.data.resolve_weather_fixture_in(fixture.clone(), site, weather_dir())
     }
     if mode == "live" {
         return sky.data.fetch_weather_live(jd, site, cache_dir, allow_network, offline, now_s)
     }
-    sky.data.weather_for_obs(jd, site, cache_dir, offline)
+    sky.data.weather_for_obs_in(jd, site, cache_dir, offline, weather_dir())
 }
 
 /// Fs-only re-resolve when the observer JD changes (no network): fixtures keep
 /// their recorded state; off stays off; everything else re-reads cache /
 /// recorded-fixture match through `weather_for_obs`.
-pub fn weather_refresh_for_jd(mut app: AppState, jd: f64, site: str) needs { std.sys.Fs } {
+pub fn weather_refresh_for_jd(mut app: AppState, jd: f64, site: str) needs { std.sys.Fs, std.sys.Env } {
     if app.weather_jd == jd && app.weather_site == site { return }
     app.weather_jd = jd
     app.weather_site = site.clone()
@@ -498,7 +509,7 @@ pub fn weather_refresh_for_jd(mut app: AppState, jd: f64, site: str) needs { std
     }
     if app.weather_mode == "fixture" && app.weather_fixture.len() > 0u64 { return }
     let cache_dir = sky.data.cache_dir(app.cfg.store_dir.clone())
-    app.weather_now = sky.data.weather_for_obs(jd, site, cache_dir, app.weather_offline)
+    app.weather_now = sky.data.weather_for_obs_in(jd, site, cache_dir, app.weather_offline, weather_dir())
 }
 
 /// OSM ready copy: `OSM: N buildings · M roads within R m` or
@@ -613,7 +624,7 @@ pub fn apply_loc_site(
     ov_x: f64,
     ov_z: f64,
     ov_on: bool
-) -> () needs { std.sys.Fs, std.sys.Clock } {
+) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let _ = cfg
     let loc_site = match sky.data.parse_sky_site(site.clone()) {
         .Some(s) => s,
@@ -628,7 +639,7 @@ pub fn apply_loc_site(
         app.status_osm = app.loc_status.clone()
         return
     }
-    let dir = "tests/fixtures/loc".clone()
+    let dir = sites_dir()
     match sky.data.load_loc(dir, loc_site.clone()) {
         .Loaded { bundle } => {
             let st = bundle.site.clone()
@@ -923,7 +934,7 @@ pub fn locate_error_text(e: geocode.Error) -> str {
 /// reloading ON layers), selects the matched preset or the located name, and
 /// stores the ok copy; provider `ok == false` sets a warn copy with the
 /// provider message and leaves the observer unchanged.
-pub fn apply_ip_location(mut app: AppState, loc: geocode.IpLocation, device_zone: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn apply_ip_location(mut app: AppState, loc: geocode.IpLocation, device_zone: Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if !loc.ok {
         let detail = match loc.message.clone() {
             .Some(m) if m.len() > 0u64 => m,
@@ -956,7 +967,7 @@ pub fn apply_ip_location(mut app: AppState, loc: geocode.IpLocation, device_zone
 /// Provider `timezone.id` is used when present; the device zone via Plasma
 /// `tz.device_zone` is consulted only when the provider omits it. Blocking
 /// single request on the UI thread (same policy as picker search/reverse).
-pub fn locate_app(mut app: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn locate_app(mut app: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     match app.ip_loc_fixture.clone() {
         .Some(path) => {
             let text_opt: Option<str> = try {
@@ -1128,13 +1139,13 @@ priv fn apply_site_look(mut app: AppState, bundled: bool) {
 /// `status_buildings`) and prints them. Synchronous; never fetches when
 /// `cfg.allow_network` is false. Returns true when a rebuild ran.
 pub fn rebuild_ground_for_site(mut app: AppState, cfg: DataConfig) -> bool needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process
 } {
     let t0 = std.perf.now_ns()
     let obs = app.state.observer
     let center = obs.lat_lon()
     let offline = !cfg.allow_network
-    let loc_root = test_asset_path("tests/fixtures/loc".clone())
+    let loc_root = sites_dir()
     let cache_root = if cfg.store_dir.len() > 0u64 { sky.data.cache_dir(cfg.store_dir.clone()) } else { "".clone() }
     let res = sky.data.resolve_site(center.lat_deg, center.lon_deg, offline, loc_root.clone(), cache_root.clone())
     let coord = sky.data.site_coord_label(center.lat_deg, center.lon_deg)
@@ -1150,7 +1161,7 @@ pub fn rebuild_ground_for_site(mut app: AppState, cfg: DataConfig) -> bool needs
             key = "bundled:${site}"
             site_line = "site: ${site} (bundled)"
             // Bundled DEM fixture tiles, centred on the observer.
-            let dem_dir = test_asset_path("tests/fixtures/dem/${site}")
+            let dem_dir = std.path.join(dem_dir(), site.clone())
             let dl = sky.data.load_dem_grid_from_dir(
                 center, dem_dir, sky.gpu.TERRAIN_DEM_ZOOM,
                 sky.gpu.TERRAIN_DEM_HALF_EXTENT_M, sky.gpu.TERRAIN_GRID_N
@@ -1304,6 +1315,9 @@ pub fn rebuild_ground_for_site(mut app: AppState, cfg: DataConfig) -> bool needs
     }
     app.ground_site_kind = kind.clone()
     app.ground_site_key = key.clone()
+    // Wave 12 Phase 6: the resolved site is the effective selection whenever a
+    // bundled bundle is active; live/fallback ground reads `synthetic`.
+    app.site_effective = if app.loc_on { app.loc_site.clone() } else { "synthetic".clone() }
     app.status_site = site_line.clone()
     app.status_buildings = buildings_line.clone()
     app.status_terrain_line = terrain_line.clone()
@@ -1335,7 +1349,7 @@ pub fn site_status_text(app: AppState) -> str {
 /// layer for the new place (OFF→on-demand semantics preserved: only ON layers
 /// load).
 pub fn apply_observer(mut app: AppState, move obs: sky.model.Observer) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process
 } {
     let cfg = app.cfg.clone()
     let o = obs.clone()
@@ -1353,12 +1367,124 @@ pub fn apply_observer(mut app: AppState, move obs: sky.model.Observer) needs {
     if !same {
         let _ = rebuild_ground_for_site(mut app, cfg.clone())
     }
+    // Wave 12 Phase 6: the SITE selector tracks the observer. When the ground
+    // resolved to a different effective site than the selected choice, the
+    // selector becomes `auto` so the highlight matches what is on screen.
+    if app.site_choice != "auto".clone() && app.site_effective != app.site_choice {
+        app.site_choice = "auto".clone()
+    }
     let layers = app.state.layers
     if layers.horizon {
         app.horizon = HorizonLoad.Idle
         app.status_horizon = "".clone()
         load_horizon_data(mut app, cfg.clone())
     }
+}
+
+/// Wave 12 Phase 6: SYN selector baseline — restores the synthetic boot state
+/// (Chicago preset observer, chicago DEM fixture terrain, no location bundle,
+/// empty switch status lines), bumps the ground revisions and counts the
+/// rebuild.
+pub fn apply_synthetic_baseline(mut app: AppState, cfg: DataConfig) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let t0 = std.perf.now_ns()
+    let o = sky.model.State.default(app.state.time.jd).observer
+    app.state.observer = o.clone()
+    app.hud.lat_draft = o.lat_deg
+    app.hud.lon_draft = o.lon_deg
+    app.hud.preset_open = false
+    app.loc_on = false
+    app.loc_site = "".clone()
+    app.loc_buildings = 0u64
+    app.loc_status = "".clone()
+    app.loc_roads = Vec.new<sky.gpu.OsmRoadPath>()
+    app.osm = OsmLoad.Idle
+    app.status_osm = "".clone()
+    app.ground_gpu.loc_on = false
+    app.ground_gpu.loc_bldgs = Vec.new<sky.gpu.LocBldg>()
+    app.ground_gpu.veg_grid = Vec.new<terrain.DensityGrid>()
+    app.ground_gpu.veg_soft = Vec.new<sky.gpu.SoftVegCells>()
+    apply_site_look(mut app, false)
+    let mode = app.terrain_dem_mode.clone()
+    load_dem_terrain(mut app, cfg, "chicago".clone(), mode)
+    app.ground_site_kind = "synthetic".clone()
+    app.ground_site_key = "synthetic".clone()
+    app.site_effective = "synthetic".clone()
+    app.status_site = "".clone()
+    app.status_buildings = "".clone()
+    app.status_terrain_line = "".clone()
+    app.ground_last_lat = o.lat_deg
+    app.ground_last_lon = o.lon_deg
+    app.ground_gpu.site_rev += 1u64
+    app.osm_rev += 1u64
+    app.horizon_rev += 1u64
+    app.ground_rebuild_count += 1u64
+    app.ground_rebuild_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+}
+
+/// Wave 12 Phase 6: SITE selector (`Msg.SetSite`) — sets the choice and
+/// applies it through the Phase 4.5 observer-resolve path:
+///   - `auto`: nearest bundled site within 50 km of the current observer
+///     (`sky.model.resolve_site`, haversine) else `synthetic`; rebuilds the
+///     ground only when the effective selection changes;
+///   - `synthetic`: restores the synthetic boot baseline (Chicago preset,
+///     chicago DEM fixture, no location bundle);
+///   - a bundled site name: moves the observer to the site centre
+///     (`sky.model.site_choice_observer`) and rebuilds via
+///     `rebuild_ground_for_site` (bundle + DEM + status lines).
+/// Returns false for an unknown code.
+pub fn apply_site_choice(mut app: AppState, cfg: DataConfig, code: str) -> bool needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process
+} {
+    let choice = match sky.model.parse_site_choice(code.clone()) {
+        .Some(c) => c,
+        .None => return false
+    }
+    match choice {
+        .Auto => {
+            let lat = app.state.observer.lat_deg
+            let lon = app.state.observer.lon_deg
+            let eff = sky.model.resolve_site(choice, lat, lon)
+            app.site_choice = "auto".clone()
+            match eff {
+                .Auto => app.site_effective = "synthetic".clone(),
+                .Synthetic => {
+                    app.site_effective = "synthetic".clone()
+                    if !(app.ground_site_kind == "fallback".clone() && !app.loc_on) {
+                        let _ = rebuild_ground_for_site(mut app, cfg.clone())
+                        app.site_effective = "synthetic".clone()
+                    }
+                },
+                c => {
+                    let nm = c.name()
+                    app.site_effective = nm.clone()
+                    if !(app.ground_site_kind == "bundled".clone() && app.loc_site == nm) {
+                        let _ = rebuild_ground_for_site(mut app, cfg.clone())
+                        app.site_effective = nm
+                    }
+                }
+            }
+        },
+        .Synthetic => {
+            app.site_choice = "synthetic".clone()
+            apply_synthetic_baseline(mut app, cfg)
+        },
+        c => {
+            let nm = c.name()
+            app.site_choice = nm.clone()
+            match sky.model.site_choice_observer(c) {
+                .Some(obs) => {
+                    app.state.observer = obs.clone()
+                    app.hud.lat_draft = obs.lat_deg
+                    app.hud.lon_draft = obs.lon_deg
+                    app.hud.preset_open = false
+                },
+                .None => ()
+            }
+            let _ = rebuild_ground_for_site(mut app, cfg)
+            app.site_effective = nm
+        }
+    }
+    true
 }
 
 /// Layer toggle routed through `set_layer` (on-demand OSM/horizon loads).
@@ -1668,7 +1794,7 @@ pub fn picker_save_place(mut app: AppState) needs { std.sys.Fs } {
 /// USE THIS LOCATION: apply the pending point as the observer (name from the
 /// picker point, fallback `picked location`, no timezone), close the modal,
 /// and reload any ON data layers for the new place via `apply_observer`.
-pub fn picker_apply(mut app: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+pub fn picker_apply(mut app: AppState) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let pend = app.picker.pending.clone()
     match pend {
         .Some(pt) => {
@@ -1998,6 +2124,67 @@ pub fn assets_dir() -> str needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+// ---------------------------------------------------------------- Wave 12 Phase 6 data discovery
+
+priv fn join_base(base: str, rel: str) -> str {
+    if base.len() == 0u64 { rel } else { std.path.join(base.clone(), rel.clone()) }
+}
+
+/// Resolves a runtime data directory on the `assets_dir()` pattern: relative
+/// to `base` (empty = cwd, the normal app call) try `<primary>` → `<../primary>`
+/// (packaged `Contents/Resources/data/...` or a sibling checkout) → `<fixture>`
+/// → `<../fixture>` (repo mode single source `tests/fixtures/...`), else
+/// `<fixture>`. `base` lets tests exercise a fake bundle layout without
+/// changing the process cwd.
+pub fn pick_data_dir(base: str, primary: str, fixture: str) -> str needs { std.sys.Fs } {
+    let p1 = join_base(base.clone(), primary.clone())
+    if std.sys.Fs.exists(p1.clone()) ?? false { return p1 }
+    let p2 = join_base(base.clone(), "../${primary}")
+    if std.sys.Fs.exists(p2.clone()) ?? false { return p2 }
+    let f1 = join_base(base.clone(), fixture.clone())
+    if std.sys.Fs.exists(f1.clone()) ?? false { return f1 }
+    let f2 = join_base(base.clone(), "../${fixture}")
+    if std.sys.Fs.exists(f2.clone()) ?? false { return f2 }
+    fixture.clone()
+}
+
+/// True when the process runs from a bundle carrying `data/sites`
+/// (`Contents/Resources/data/sites`, the launcher's cwd) — the packaged-app
+/// signal that flips the default `SKY_SITE` from `synthetic` to `auto`.
+pub fn sites_bundled() -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.exists("data/sites".clone()) ?? false)
+        || (std.sys.Fs.exists("../data/sites".clone()) ?? false)
+}
+
+/// Location bundle root: `SKY_SITES_DIR` override, else `data/sites` /
+/// `../data/sites` (bundle), else `tests/fixtures/loc` / `../tests/fixtures/loc`
+/// (repo mode single source).
+pub fn sites_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var_non_empty("SKY_SITES_DIR") {
+        .Some(d) => d,
+        .None => pick_data_dir("".clone(), "data/sites".clone(), "tests/fixtures/loc".clone())
+    }
+}
+
+/// DEM fixture tiles root: `SKY_DEM_DIR` override, else `data/dem` /
+/// `../data/dem` (bundle), else `tests/fixtures/dem` / `../tests/fixtures/dem`.
+pub fn dem_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var_non_empty("SKY_DEM_DIR") {
+        .Some(d) => d,
+        .None => pick_data_dir("".clone(), "data/dem".clone(), "tests/fixtures/dem".clone())
+    }
+}
+
+/// Weather fixture root: `SKY_WEATHER_DIR` override, else `data/weather` /
+/// `../data/weather` (bundle), else `tests/fixtures/weather` /
+/// `../tests/fixtures/weather`.
+pub fn weather_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var_non_empty("SKY_WEATHER_DIR") {
+        .Some(d) => d,
+        .None => pick_data_dir("".clone(), "data/weather".clone(), "tests/fixtures/weather".clone())
+    }
+}
+
 priv fn read_gpu_text(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
     let path = std.path.join(dir, name.clone())
     let raw: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
@@ -2230,7 +2417,7 @@ pub fn app_view(app: AppState, width: f64, height: f64) -> sky.scene.View {
 /// target → PostChain → Srgba8 presented on slot 3); `SKY_SKY=legacy`
 /// (`app.sky_legacy`) keeps the old micro3d sky + RGBA8 gpu3d ground pass.
 pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
-    gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO
+    gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, std.sys.Env, imaging.ImageIO
 } {
     // Wave 10 Phase 6 wind clock: fixed `SKY_WIND_T` or the live tick clock.
     let wind_t = match app.wind_fixed {
@@ -2556,7 +2743,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
 /// synchronous data loads (services `Fs`, `Clock`, `Process`) and the clock
 /// reads for NOW/Tick.
 pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>) needs {
-    std.sys.Fs, std.sys.Clock, std.sys.Process, imaging.ImageIO
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
     let _ = cmds
     match m {
@@ -2732,6 +2919,10 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
         .CloseCard => close_card(mut app)
         .ToggleAbout => toggle_about(mut app)
         .CloseAbout => close_about(mut app)
+        .SetSite(code) => {
+            let cfg = app.cfg.clone()
+            let _ = apply_site_choice(mut app, cfg, code)
+        }
         .OpenGalaxyAtlas => open_galaxy_view(mut app, "m31".clone())
         .ViewGalaxy(id) => {
             if app.views.open && app.views.is_galaxy() && app.views.cat is .Some(_) {

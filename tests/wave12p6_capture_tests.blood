@@ -1,0 +1,88 @@
+// Wave 12 Phase 6 capture + docs pin tests: phase18 site_chips.png decode and
+// hash, new QA scripts, package_dmg.sh bundling lines, README/DMG facts, and
+// the phase16 About 1.3.0 re-capture.
+namespace sky.tests
+
+priv fn w12p6_hex(b: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+test "w12p6 phase18 site_chips capture + QA scripts + package_dmg/README facts" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        // Capture: 1280x880, 814,228 B, sha in NOTES.
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase18/NOTES.md")?
+        let bytes = std.sys.Fs.read("../tests/fixtures/phase18/site_chips.png")?
+        let sha = w12p6_hex(bytes.view_of())
+        assert bytes.len() == 814228u64
+        assert sha == "58c5a0ba2e66df0ca49167cd1938ab0575657f7e8af809fe9a56fc544736a33f".clone()
+        assert notes.contains(sha)
+        let img = png.decode(bytes)?
+        assert img.w == 1280u64 && img.h == 880u64
+        assert notes.contains("qa_site.script") && notes.contains("qa_bundle_site.script")
+        assert notes.contains("qa_bundle_weather.script")
+        assert notes.contains("SKY_HUD_PANELS=sky")
+        assert notes.contains("Wave 12 Phase 6")
+        assert notes.contains("84/84") && notes.contains("41/41") && notes.contains("9/9")
+        assert notes.contains("6,560,534")
+        assert notes.contains("134,338,006")
+
+        // Repo-mode SITE script.
+        let qs = std.sys.Fs.read_text("../tests/fixtures/phase18/qa_site.script")?
+        assert qs.contains("expect site_choice synthetic")
+        assert qs.contains("msg set_site chicago_res") && qs.contains("msg set_site golden")
+        assert qs.contains("msg set_site chicago_ind") && qs.contains("msg set_site chicago")
+        assert qs.contains("msg set_site auto") && qs.contains("msg set_site synthetic")
+        assert qs.contains("expect status_site site: chicago_res (bundled)")
+        assert qs.contains("expect ground_dem_base_m 179.62 0.05")
+        assert qs.contains("expect ground_rebuild_count 9")
+        assert qs.contains("capture tests/fixtures/phase18/site_chips.png")
+        // Bundle-mode SITE + weather scripts.
+        let qb = std.sys.Fs.read_text("../tests/fixtures/phase18/qa_bundle_site.script")?
+        assert qb.contains("expect site_choice auto") && qb.contains("expect site_effective chicago")
+        assert qb.contains("expect ground_site_kind bundled")
+        assert qb.contains("expect ground_dem_base_m 181.29 0.05")
+        assert qb.contains("expect status_site site: golden (bundled)")
+        assert qb.contains("expect ground_site_kind fallback")
+        let qw = std.sys.Fs.read_text("../tests/fixtures/phase18/qa_bundle_weather.script")?
+        assert qw.contains("clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)")
+        assert qw.contains("expect clouds_occ 0.3125") && qw.contains("expect clouds_draw on")
+
+        // Packaging script bundles the real data + NOTICE.md, default 1.3.0.
+        let sh = std.sys.Fs.read_text("../scripts/package_dmg.sh")?
+        assert sh.contains(":-1.3.0}")
+        assert sh.contains("data/sites") && sh.contains("data/dem") && sh.contains("data/weather")
+        assert sh.contains("data/fixtures/phase3")
+        assert sh.contains("NOTICE.md")
+        assert sh.contains("veg_density.json") && sh.contains("SOURCES.md")
+        // README Phase 6 section carries the DMG/shape facts.
+        let readme = std.sys.Fs.read_text("../README.md")?
+        assert readme.contains("## Wave 12 Phase 6")
+        assert readme.contains("dist/SkiesAbove-1.3.0.dmg")
+        assert readme.contains("134,338,006")
+        assert readme.contains("368e0a8a05e009821e2bb76d3e9c083d8a998d7eb8a985d40c30e4c839d1b3e0")
+        assert readme.contains("6,560,534")
+        assert readme.contains("SKY_SITE") && readme.contains("SITE selector chips")
+        // packaging/NOTES.md 1.3.0 section.
+        let pn = std.sys.Fs.read_text("../packaging/NOTES.md")?
+        assert pn.contains("Release artifact — 1.3.0")
+        assert pn.contains("134,338,006")
+        assert pn.contains("qa_bundle_site.script") && pn.contains("qa_bundle_weather.script")
+    }
+}
+
+test "w12p6 About re-capture 1.3.0 + qa_about assertion" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase16/NOTES.md")?
+        let bytes = std.sys.Fs.read("../tests/fixtures/phase16/about_hud.png")?
+        let sha = w12p6_hex(bytes.view_of())
+        assert bytes.len() == 820571u64
+        assert sha == "1c141ac53852f851bb0517527433845738dca4039cbfaf74d0ab099f16ca3288".clone()
+        assert notes.contains(sha)
+        let img = png.decode(bytes)?
+        assert img.w == 1280u64 && img.h == 880u64
+        assert notes.contains("Wave 12 Phase 6")
+        assert notes.contains("1.3.0") && notes.contains("ambientCG")
+        let script = std.sys.Fs.read_text("../tests/fixtures/phase16/qa_about.script")?
+        assert script.contains("expect about_version Version 1.3.0")
+    }
+}

@@ -1,0 +1,314 @@
+// Wave 12 Phase 6 tests — SITE selector model, data discovery paths, bundled
+// site application + auto resolution.
+//
+// Covers: `sky.model.SiteChoice` parse/name roundtrip + coord table pinned to
+// the four `site.json` fixtures; haversine distances; auto resolution table
+// (Chicago → chicago Loop, Boulder/Denver airport → golden, Naperville/Joliet →
+// chicago_ind, Milwaukee/New York/London → synthetic) + 50 km boundary +
+// manual choices never auto-switching; `sky.app.sites_dir/dem_dir/weather_dir`
+// in repo mode (`tests/fixtures` single source) and in a fake packaged
+// `Contents/Resources/data/...` layout (site bundle, DEM tiles, weather pair
+// resolve from it); `apply_site_choice` (chips) and observer-driven auto
+// re-resolution through the Phase 4.5 rebuild path.
+
+priv fn w12p6_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn w12p6_obs(lat: f64, lon: f64) -> sky.model.Observer {
+    sky.model.Observer { name: "Custom".clone(), lat_deg: lat, lon_deg: lon, zone: "".clone() }
+}
+
+test "w12p6 site choice model: parse/name, coords == site.json, haversine, auto table, 50 km boundary, manual" {
+    provide { std.sys.Host } {
+        // Parse/name roundtrip for all six codes + unknown rejected.
+        let names = ["auto", "synthetic", "chicago", "chicago_res", "chicago_ind", "golden"]
+        let i = 0u64
+        while i < 6u64 {
+            match sky.model.parse_site_choice(names[i].clone()) {
+                .Some(c) => assert c.name() == names[i].clone(),
+                .None => assert false
+            }
+            i += 1u64
+        }
+        assert sky.model.parse_site_choice("bogus".clone()) is .None
+        assert sky.model.parse_site_choice("".clone()) is .None
+        assert sky.model.SITE_AUTO_KM == 50.0
+
+        // Compiled coord table == the four committed site.json centres.
+        let ld_loop = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago".clone())
+        match ld_loop {
+            .Loaded { bundle } => {
+                assert bundle.site.lat == sky.model.SITE_CHICAGO_LAT && bundle.site.lon == sky.model.SITE_CHICAGO_LON
+            },
+            .Failed { .. } => assert false
+        }
+        let ld_res = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_res".clone())
+        match ld_res {
+            .Loaded { bundle } => {
+                assert bundle.site.lat == sky.model.SITE_CHICAGO_RES_LAT && bundle.site.lon == sky.model.SITE_CHICAGO_RES_LON
+            },
+            .Failed { .. } => assert false
+        }
+        let ld_ind = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_ind".clone())
+        match ld_ind {
+            .Loaded { bundle } => {
+                assert bundle.site.lat == sky.model.SITE_CHICAGO_IND_LAT && bundle.site.lon == sky.model.SITE_CHICAGO_IND_LON
+            },
+            .Failed { .. } => assert false
+        }
+        let ld_gold = sky.data.load_loc("../tests/fixtures/loc".clone(), "golden".clone())
+        match ld_gold {
+            .Loaded { bundle } => {
+                assert bundle.site.lat == sky.model.SITE_GOLDEN_LAT && bundle.site.lon == sky.model.SITE_GOLDEN_LON
+            },
+            .Failed { .. } => assert false
+        }
+        // Site observers seed the same centres + zones.
+        match sky.model.site_choice_observer(.ChicagoRes) {
+            .Some(o) => assert o.lat_deg == sky.model.SITE_CHICAGO_RES_LAT && o.zone == "America/Chicago".clone(),
+            .None => assert false
+        }
+        match sky.model.site_choice_observer(.Golden) {
+            .Some(o) => assert o.zone == "America/Denver".clone(),
+            .None => assert false
+        }
+        assert sky.model.site_choice_observer(.Auto) is .None
+        assert sky.model.site_choice_observer(.Synthetic) is .None
+
+        // Haversine distances (spike 0P table, km).
+        assert w12p6_close(sky.model.haversine_km(41.8781, -87.6298, 41.968, -87.675), 10.67, 0.05)
+        assert w12p6_close(sky.model.haversine_km(41.8781, -87.6298, 41.8307, -87.71857), 9.05, 0.05)
+        assert w12p6_close(sky.model.haversine_km(41.968, -87.675, 41.8307, -87.71857), 15.69, 0.05)
+        assert w12p6_close(sky.model.haversine_km(41.8781, -87.6298, 39.7555, -105.2211), 1496.32, 1.5)
+        assert sky.model.haversine_km(41.8781, -87.6298, 41.8781, -87.6298) == 0.0
+
+        // Auto resolution table.
+        let r0 = sky.model.resolve_site(.Auto, 41.8781, -87.6298)
+        assert r0.name() == "chicago".clone()
+        assert sky.model.resolve_site(.Auto, 41.968, -87.675).name() == "chicago_res".clone()
+        assert sky.model.resolve_site(.Auto, 41.8307, -87.71857).name() == "chicago_ind".clone()
+        assert sky.model.resolve_site(.Auto, 39.7555, -105.2211).name() == "golden".clone()
+        // Boulder 40.015,-105.2705 → golden (29.16 km).
+        assert sky.model.resolve_site(.Auto, 40.015, -105.2705).name() == "golden".clone()
+        // Denver airport 39.8561,-104.6737 → golden (48.08 km).
+        assert sky.model.resolve_site(.Auto, 39.8561, -104.6737).name() == "golden".clone()
+        // Naperville 41.7508,-88.1535 → chicago_ind (37.14 km).
+        assert sky.model.resolve_site(.Auto, 41.7508, -88.1535).name() == "chicago_ind".clone()
+        // Joliet 41.525,-88.0817 → chicago_ind (45.44 km).
+        assert sky.model.resolve_site(.Auto, 41.525, -88.0817).name() == "chicago_ind".clone()
+        // Milwaukee / New York / London > 50 km from every bundle → synthetic.
+        assert sky.model.resolve_site(.Auto, 43.0389, -87.9065).name() == "synthetic".clone()
+        assert sky.model.resolve_site(.Auto, 40.7128, -74.006).name() == "synthetic".clone()
+        assert sky.model.resolve_site(.Auto, 51.5074, -0.1278).name() == "synthetic".clone()
+
+        // 50 km boundary north of chicago_res (nearest bundle there): 49.9 km
+        // resolves to chicago_res, 50.02 km to synthetic.
+        let near_lat = 41.968 + 49.9 / 111.195
+        let far_lat = 41.968 + 50.02 / 111.195
+        assert sky.model.resolve_site(.Auto, near_lat, -87.675).name() == "chicago_res".clone()
+        assert sky.model.resolve_site(.Auto, far_lat, -87.675).name() == "synthetic".clone()
+
+        // Manual choices never auto-switch.
+        assert sky.model.resolve_site(.Golden, 41.8781, -87.6298).name() == "golden".clone()
+        assert sky.model.resolve_site(.Chicago, 39.7555, -105.2211).name() == "chicago".clone()
+        assert sky.model.resolve_site(.Synthetic, 41.8781, -87.6298).name() == "synthetic".clone()
+        assert sky.model.resolve_site(.ChicagoInd, 51.5074, -0.1278).name() == "chicago_ind".clone()
+    }
+}
+
+test "w12p6 discovery paths: repo single source + packaged Contents/Resources/data layout" {
+    provide { std.sys.Host } {
+        // Repo mode (tests/ cwd): no data/sites|dem|weather → tests/fixtures.
+        assert sky.app.sites_dir() == "../tests/fixtures/loc".clone()
+        assert sky.app.dem_dir() == "../tests/fixtures/dem".clone()
+        assert sky.app.weather_dir() == "../tests/fixtures/weather".clone()
+        assert !sky.app.sites_bundled()
+        assert sky.data.weather_fixtures_dir() == "../tests/fixtures/weather".clone()
+        // Pure pick order: primary → ../primary → fixture → ../fixture.
+        assert sky.app.pick_data_dir("".clone(), "data/sites".clone(), "tests/fixtures/loc".clone()) == "../tests/fixtures/loc".clone()
+
+        // Fake packaged layout: <td>/Contents/Resources/data/{sites,dem,weather}.
+        let td = std.r#test.TempDir.with_prefix("w12p6bundle")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let res = "${td.path().clone()}/Contents/Resources"
+        let sites = "${res}/data/sites/chicago_res"
+        let dem = "${res}/data/dem/chicago_res"
+        let wx = "${res}/data/weather"
+        std.sys.Fs.make_dir_all(sites.clone())?
+        std.sys.Fs.make_dir_all(dem.clone())?
+        std.sys.Fs.make_dir_all(wx.clone())?
+        for f in ["site.json", "buildings.json", "roads.json", "veg_density.json"] {
+            let b = std.sys.Fs.read("../tests/fixtures/loc/chicago_res/${f}".clone())?
+            std.sys.Fs.write_atomic("${sites}/${f}".clone(), b.view_of())?
+        }
+        // 16 DEM tiles (~711 KB) copied from the chicago_res fixture dir.
+        let tile_names = [
+            "14_4200_6082.png", "14_4200_6083.png", "14_4200_6084.png", "14_4200_6085.png",
+            "14_4201_6082.png", "14_4201_6083.png", "14_4201_6084.png", "14_4201_6085.png",
+            "14_4202_6082.png", "14_4202_6083.png", "14_4202_6084.png", "14_4202_6085.png",
+            "14_4203_6082.png", "14_4203_6083.png", "14_4203_6084.png", "14_4203_6085.png"
+        ]
+        let copied = 0u64
+        let fi = 0u64
+        while fi < 16u64 {
+            let nm = tile_names[fi].clone()
+            let src = "../tests/fixtures/dem/chicago_res/${nm}".clone()
+            let exists = std.sys.Fs.exists(src.clone()) ?? false
+            if exists {
+                let b = std.sys.Fs.read(src)?
+                std.sys.Fs.write_atomic("${dem}/${nm}".clone(), b.view_of())?
+                copied += 1u64
+            }
+            fi += 1u64
+        }
+        assert copied == 16u64
+        for f in ["sct_kmdw_281153Z.metar.txt", "sct_kmdw_281153Z.openmeteo.json"] {
+            let b = std.sys.Fs.read("../tests/fixtures/weather/${f}".clone())?
+            std.sys.Fs.write_atomic("${wx}/${f}".clone(), b.view_of())?
+        }
+        let sites_pick = sky.app.pick_data_dir(res.clone(), "data/sites".clone(), "tests/fixtures/loc".clone())
+        let dem_pick = sky.app.pick_data_dir(res.clone(), "data/dem".clone(), "tests/fixtures/dem".clone())
+        let wx_pick = sky.app.pick_data_dir(res.clone(), "data/weather".clone(), "tests/fixtures/weather".clone())
+        assert sites_pick == "${res}/data/sites".clone()
+        assert dem_pick == "${res}/data/dem".clone()
+        assert wx_pick == "${res}/data/weather".clone()
+
+        // The packaged layout resolves: site bundle (493 buildings), demod
+        // grid and weather fixture pair all load from data/*.
+        match sky.data.load_loc(sites_pick.clone(), "chicago_res".clone()) {
+            .Loaded { bundle } => {
+                assert bundle.buildings.len() == 493u64
+                assert bundle.site.name == "chicago_res".clone()
+            },
+            .Failed { .. } => assert false
+        }
+        let dl = sky.data.load_dem_grid_from_dir(
+            geodesy.LatLon.new(41.968, -87.675), "${dem_pick}/chicago_res".clone(),
+            sky.gpu.TERRAIN_DEM_ZOOM, sky.gpu.TERRAIN_DEM_HALF_EXTENT_M, sky.gpu.TERRAIN_GRID_N
+        )
+        match dl {
+            .Some(d) => {
+                assert d.tiles_used == 16u64
+                assert w12p6_close(d.base_elev_m, 182.71, 0.05)
+            },
+            .None => assert false
+        }
+        let w = sky.data.resolve_weather_fixture_in("sct_kmdw_281153Z".clone(), "chicago_res".clone(), wx_pick.clone())
+        assert w.status == "clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)"
+        let w2 = sky.data.weather_for_obs_in(2461402.99514, "chicago_res".clone(), "".clone(), false, wx_pick.clone())
+        assert w2.status == "clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)"
+    }
+}
+
+test "w12p6 SITE selector applies bundled sites + auto via the observer rebuild path" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let td = std.r#test.TempDir.with_prefix("w12p6sel")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = sky.app.DataConfig { store_dir: td.path().clone(), fixtures_dir: .None, allow_network: false }
+        let app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
+        app.cfg = cfg.clone()
+        assert app.site_choice == "synthetic".clone() && app.site_effective == "synthetic".clone()
+        assert app.ground_rebuild_count == 0u64
+
+        // Invalid code rejected without touching state.
+        assert !sky.app.apply_site_choice(mut app, cfg.clone(), "bogus".clone())
+        assert app.site_choice == "synthetic".clone() && app.ground_rebuild_count == 0u64
+
+        // RES chip: relocates the observer to the site centre + rebuilds via
+        // the Phase 4.5 path (bundle + DEM + status lines).
+        assert sky.app.apply_site_choice(mut app, cfg.clone(), "chicago_res".clone())
+        assert app.site_choice == "chicago_res".clone() && app.site_effective == "chicago_res".clone()
+        assert app.state.observer.lat_deg == sky.model.SITE_CHICAGO_RES_LAT
+        assert app.state.observer.name == "Chicago (residential)".clone()
+        assert app.ground_site_kind == "bundled".clone()
+        assert app.terrain_dem_on && w12p6_close(app.terrain_dem_base_m, 182.71, 0.05)
+        assert app.terrain_dem_tiles == 16u64
+        assert app.loc_on && app.loc_buildings == 493u64 && app.ground_gpu.loc_bldgs.len() == 493u64
+        assert app.status_site == "site: chicago_res (bundled)".clone()
+        assert app.status_buildings == "buildings: 493 (chicago_res)".clone()
+        assert app.status_terrain_line.len() == 0u64
+        assert app.ground_rebuild_count == 1u64
+
+        // GOLDEN chip.
+        assert sky.app.apply_site_choice(mut app, cfg.clone(), "golden".clone())
+        assert app.site_effective == "golden".clone()
+        assert app.state.observer.zone == "America/Denver".clone()
+        assert w12p6_close(app.terrain_dem_base_m, 1729.54, 0.05)
+        assert app.loc_buildings == 233u64
+        assert app.status_site == "site: golden (bundled)".clone()
+        assert app.ground_rebuild_count == 2u64
+
+        // IND chip.
+        assert sky.app.apply_site_choice(mut app, cfg.clone(), "chicago_ind".clone())
+        assert app.site_effective == "chicago_ind".clone()
+        assert w12p6_close(app.terrain_dem_base_m, 179.62, 0.05)
+        assert app.loc_buildings == 70u64
+        assert app.status_buildings == "buildings: 70 (chicago_ind)".clone()
+        assert app.ground_rebuild_count == 3u64
+
+        // LOOP chip.
+        assert sky.app.apply_site_choice(mut app, cfg.clone(), "chicago".clone())
+        assert app.site_effective == "chicago".clone()
+        assert w12p6_close(app.terrain_dem_base_m, 181.29, 0.05)
+        assert app.loc_buildings == 192u64
+        assert app.ground_rebuild_count == 4u64
+
+        // SYN chip: synthetic baseline (Chicago preset, chicago DEM fixture,
+        // no location bundle, empty switch status lines).
+        assert sky.app.apply_site_choice(mut app, cfg.clone(), "synthetic".clone())
+        assert app.site_choice == "synthetic".clone() && app.site_effective == "synthetic".clone()
+        assert app.ground_site_kind == "synthetic".clone()
+        assert !app.loc_on && app.loc_buildings == 0u64 && app.ground_gpu.loc_bldgs.len() == 0u64
+        assert app.state.observer.name == "Chicago".clone()
+        assert app.state.observer.lat_deg == 41.8781 && app.state.observer.lon_deg == -87.6298
+        assert app.terrain_dem_on
+        assert app.status_site.len() == 0u64 && app.status_buildings.len() == 0u64
+        assert app.status_terrain_line.len() == 0u64
+        assert app.ground_rebuild_count == 5u64
+
+        // AUTO chip at the Chicago preset → chicago (192 buildings).
+        assert sky.app.apply_site_choice(mut app, cfg.clone(), "auto".clone())
+        assert app.site_choice == "auto".clone() && app.site_effective == "chicago".clone()
+        assert app.ground_site_kind == "bundled".clone()
+        assert app.loc_buildings == 192u64
+        assert app.status_site == "site: chicago (bundled)".clone()
+        assert app.ground_rebuild_count == 6u64
+
+        // AUTO tracks the observer: chicago_res coords → chicago_res.
+        sky.app.apply_observer(mut app, w12p6_obs(41.968, -87.675))
+        assert app.site_choice == "auto".clone() && app.site_effective == "chicago_res".clone()
+        assert app.loc_buildings == 493u64
+        assert app.ground_rebuild_count == 7u64
+
+        // Boulder (29 km from Golden) → golden.
+        sky.app.apply_observer(mut app, w12p6_obs(40.015, -105.2705))
+        assert app.site_choice == "auto".clone() && app.site_effective == "golden".clone()
+        assert app.ground_site_kind == "bundled".clone()
+        assert app.loc_buildings == 233u64
+        assert app.status_site == "site: golden (bundled)".clone()
+        assert app.ground_rebuild_count == 8u64
+
+        // London (> 50 km) offline → synthetic effective, Phase 4.5 fallback.
+        sky.app.apply_observer(mut app, w12p6_obs(51.5074, -0.1278))
+        assert app.site_choice == "auto".clone() && app.site_effective == "synthetic".clone()
+        assert app.ground_site_kind == "fallback".clone()
+        assert !app.loc_on && app.loc_buildings == 0u64
+        assert app.ground_rebuild_count == 9u64
+
+        // AUTO again at the far observer: no rebuild.
+        assert sky.app.apply_site_choice(mut app, cfg.clone(), "auto".clone())
+        assert app.site_effective == "synthetic".clone() && app.ground_rebuild_count == 9u64
+
+        // Manual chip then an observer move to another site: the ground
+        // follows the observer and the selector switches to auto.
+        assert sky.app.apply_site_choice(mut app, cfg.clone(), "golden".clone())
+        assert app.site_choice == "golden".clone() && app.ground_rebuild_count == 10u64
+        sky.app.apply_observer(mut app, w12p6_obs(41.8781, -87.6298))
+        assert app.site_choice == "auto".clone()
+        assert app.site_effective == "chicago".clone()
+        assert app.loc_buildings == 192u64
+        assert app.ground_rebuild_count == 11u64
+    }
+}

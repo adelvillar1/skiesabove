@@ -2,13 +2,22 @@
 # Package Skies Above (Blood native macOS app) as SkiesAbove.app + SkiesAbove-<ver>.dmg
 #
 # Usage: scripts/package_dmg.sh [version]
-#   version defaults to 1.2.0
+#   version defaults to 1.3.0
+#
+# Wave 12 Phase 6 (D15): bundles the real data under Contents/Resources/data:
+#   data/sites/{chicago,chicago_res,chicago_ind,golden}/ (site.json,
+#     buildings.json, roads.json, veg_density.json, SOURCES.md)
+#   data/dem/{chicago,chicago_res,chicago_ind,golden}/ (z14 terrarium tiles)
+#   data/weather/ (the 5 recorded fixture pairs + SOURCES.md + raw/)
+#   data/fixtures/phase3/ (overpass_chicago.json + terrain/ runtime only —
+#     not the 1.1 MB capture PNG or NOTES)
+# plus data/assets, data/gpu, data/art and NOTICE.md (README is not bundled).
 #
 # Outputs: build/package/SkiesAbove.app, dist/SkiesAbove-<version>.dmg
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-1.2.0}"
+VERSION="${1:-1.3.0}"
 BUILD="$ROOT/build/package"
 APP="$BUILD/SkiesAbove.app"
 DIST="$ROOT/dist"
@@ -45,6 +54,27 @@ mkdir -p "$APP/Contents/Resources/data"
 cp -R "$ROOT/data/assets" "$APP/Contents/Resources/data/assets"
 cp -R "$ROOT/data/gpu" "$APP/Contents/Resources/data/gpu"
 cp -R "$ROOT/data/art" "$APP/Contents/Resources/data/art"
+
+# Wave 12 Phase 6: real-data sites, DEM tiles, weather fixtures, phase3 runtime
+echo "== bundling real data (sites, dem, weather, fixtures/phase3)"
+mkdir -p "$APP/Contents/Resources/data/sites" "$APP/Contents/Resources/data/dem" \
+         "$APP/Contents/Resources/data/weather" "$APP/Contents/Resources/data/fixtures/phase3/terrain"
+for site in chicago chicago_res chicago_ind golden; do
+  mkdir -p "$APP/Contents/Resources/data/sites/$site" "$APP/Contents/Resources/data/dem/$site"
+  for f in site.json buildings.json roads.json veg_density.json SOURCES.md; do
+    cp "$ROOT/tests/fixtures/loc/$site/$f" "$APP/Contents/Resources/data/sites/$site/$f"
+  done
+  cp "$ROOT/tests/fixtures/dem/$site/"*.png "$APP/Contents/Resources/data/dem/$site/"
+done
+for name in sct_kmdw_281153Z ovc_kord_271351Z clear_kord_280251Z golden_clear_kbjc_281215Z golden_bkn_kbjc_252150Z; do
+  cp "$ROOT/tests/fixtures/weather/$name.metar.txt" "$APP/Contents/Resources/data/weather/"
+  cp "$ROOT/tests/fixtures/weather/$name.openmeteo.json" "$APP/Contents/Resources/data/weather/"
+done
+cp "$ROOT/tests/fixtures/weather/SOURCES.md" "$APP/Contents/Resources/data/weather/SOURCES.md"
+cp -R "$ROOT/tests/fixtures/weather/raw" "$APP/Contents/Resources/data/weather/raw"
+cp "$ROOT/tests/fixtures/phase3/overpass_chicago.json" "$APP/Contents/Resources/data/fixtures/phase3/"
+cp "$ROOT/tests/fixtures/phase3/terrain/"*.png "$APP/Contents/Resources/data/fixtures/phase3/terrain/"
+
 cp "$ROOT/NOTICE.md" "$APP/Contents/Resources/NOTICE.md" 2>/dev/null || true
 
 # Info.plist
