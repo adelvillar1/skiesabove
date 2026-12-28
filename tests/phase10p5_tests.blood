@@ -126,9 +126,10 @@ test "p10p5 config: ORM/detail-normal recipe constants, cloud dome uniforms, env
     assert sky.gpu.ENV_BUCKET_DEG == 5.0 && sky.gpu.ENV_FACE_PX == 128u64
     assert sky.gpu.env_bucket(71.49) == 14i64 && sky.gpu.env_bucket(69.0) == 13i64
     assert sky.gpu.env_bucket(-4.0) == -1i64 && sky.gpu.env_bucket(4.99) == 0i64
-    // Layers.clouds default ON + status line fallback copy.
+    // Layers.clouds default OFF (Phase 6.1: opt-in stylized layer) + status
+    // line fallback copy.
     let lay = sky.model.Layers.default()
-    assert lay.clouds && lay.is_on(.Clouds) && lay.with(.Clouds, false).is_on(.Clouds) == false
+    assert !lay.clouds && !lay.is_on(.Clouds) && lay.with(.Clouds, true).is_on(.Clouds)
     assert sky.app.TERRAIN_STATUS_PROCEDURAL == "procedural terrain (no DEM)"
 }
 
@@ -142,7 +143,7 @@ test "p10p5 GPU: env face-set capture active, ORM/detail/clouds upload flags, cl
         mut_app.ground_gpu.facade_tiles_dir = "../data/assets/facade_tiles".clone()
         mut_app.ground_gpu.terrain_tiles_dir = "../data/assets/terrain_tiles".clone()
         mut_app.ground_gpu.env_mode = 2u8
-        mut_app.sky_gpu.clouds_on = true
+        mut_app.state.layers = mut_app.state.layers.with(.Clouds, true)
         assert sky.app.pump_ground(mut mut_app, mut mut_sh)
         // Env face-set (Decision 2): captured sharp+rough atlases bound, bucket tracked.
         assert mut_app.ground_gpu.env_mode == 2u8 && mut_app.ground_gpu.env_faces is .Some(_)
@@ -205,7 +206,8 @@ test "p10p5 GPU: env face-set capture active, ORM/detail/clouds upload flags, cl
         let jds: [f64; 2] = [2461213.576388889, 2461395.75]
         for jd in jds {
             mut_app.state = sky.model.State.default(jd)
-            assert mut_app.state.layers.clouds
+            assert !mut_app.state.layers.clouds
+            mut_app.state.layers = mut_app.state.layers.with(.Clouds, true)
             assert sky.app.pump_ground(mut mut_app, mut mut_sh)
             let a = match mut_app.sky_gpu.out {
                 .Some(rt) => p10_5_hex((rt.readback_rgba8()?).rgba.view_of()),

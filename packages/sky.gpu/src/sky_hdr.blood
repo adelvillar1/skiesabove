@@ -168,6 +168,12 @@ pub struct SkyGpu {
     pub r_cloud_density: f64
     pub r_wind_time: f32
     pub r_wind_on: bool
+    // Wave 10 Phase 6.1: ground cover rebuild state (grass clumps opt-in flag
+    // + build flag/key) is part of the dirty key so toggling clumps off
+    // re-renders the frame without the clump draws.
+    pub r_cover_built: bool
+    pub r_cover_grass_on: bool
+    pub r_cover_key: u64
 }
 
 /// Empty HDR runtime: no context, no targets, no GPU work.
@@ -275,7 +281,10 @@ pub fn sky_gpu_new() -> SkyGpu {
         r_cloud_coverage: 0.0,
         r_cloud_density: 0.0,
         r_wind_time: 0.0f32,
-        r_wind_on: false
+        r_wind_on: false,
+        r_cover_built: false,
+        r_cover_grass_on: false,
+        r_cover_key: 0u64
     }
 }
 
@@ -465,6 +474,8 @@ pub fn sky_hdr_pump(
         && g.r_clouds_on == g.clouds_on && g.r_cloud_time == g.cloud_time
         && g.r_cloud_coverage == g.cloud_coverage && g.r_cloud_density == g.cloud_density
         && g.r_wind_time == g.wind_time && g.r_wind_on == g.wind_on
+        && g.r_cover_built == ground.cover_built && g.r_cover_grass_on == ground.cover_grass_on
+        && g.r_cover_key == ground.cover_key
     if key_same {
         return false
     }
@@ -674,7 +685,20 @@ pub fn sky_hdr_pump(
         let star_n = stars.len()
         let milky_n = milky.len()
         let body_n = body_b.points.count
-        let sun_b = build_sun_points(body_b.sun, coverage, eclipse_total, body_b.moon.radius_px)
+        // Wave 10 Phase 6.1 fix: the Phase 5 scene cache builds the body records
+        // with `hdr_full_sky_view()` (fov 179°, height 1000 → focal ≈ 4.4 px),
+        // so the Sun/Moon disc radii carried into `build_body_points` were
+        // ~0.02 px: the HDR sun additive cloud (disc/glow sized from
+        // `sun.radius_px`) drew sub-pixel points and the Sun was invisible in
+        // clear daylight (it only read as "glare" while the cloud layer hid
+        // it). Re-derive both radii from the real view's focal length.
+        let focal_px = (view.height * 0.5) / std.f64.tan(view.fov_y_deg * sky.scene.DEG * 0.5)
+        let sun_r = focal_px * (sky.scene.SUN_DISC_DIAMETER_WORLD * 0.5) / (sky.scene.SKY_RADIUS * sky.scene.SUN_SPHERE_FACTOR)
+        let moon_tan = std.f64.tan(std.f64.asin(geom.clamp(astro.R_MOON / moon_dist_km, -1.0, 1.0)))
+        let moon_r = focal_px * moon_tan
+        let body_sun = SunInfo { visible: body_b.sun.visible, alt_deg: body_b.sun.alt_deg, az_deg: body_b.sun.az_deg, radius_px: sun_r }
+        let body_moon = MoonInfo { visible: body_b.moon.visible, alt_deg: body_b.moon.alt_deg, az_deg: body_b.moon.az_deg, radius_px: moon_r }
+        let sun_b = build_sun_points(body_sun, coverage, eclipse_total, moon_r)
         let sun_n = sun_b.cloud.count
         merge_sky_cloud(mut sky_c, body_b.points)
         let points_n = sky_c.count
@@ -689,9 +713,9 @@ pub fn sky_hdr_pump(
         }
         let line_tris = mut_line_tris
         let line_segs = line_tris / 2u64
-        let moon_visible = sky.gpu.moon_render_visible(body_b.moon.visible, body_b.moon.radius_px, render_sun_alt_deg, coverage)
-        let moon_info = body_b.moon
-        let sun_info = body_b.sun
+        let moon_visible = sky.gpu.moon_render_visible(body_moon.visible, moon_r, render_sun_alt_deg, coverage)
+        let moon_info = body_moon
+        let sun_info = body_sun
         let line_col = line_colour_hdr_linear(line_alpha)
         let line_dim = line_hdr_dim(render_sun_alt_deg)
         let _ = line_col
@@ -1049,6 +1073,9 @@ pub fn sky_hdr_pump(
     g.r_cloud_density = g.cloud_density
     g.r_wind_time = g.wind_time
     g.r_wind_on = g.wind_on
+    g.r_cover_built = ground.cover_built
+    g.r_cover_grass_on = ground.cover_grass_on
+    g.r_cover_key = ground.cover_key
     g.image_ready = true
     g.failed = false
     true

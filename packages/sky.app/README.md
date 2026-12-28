@@ -1297,9 +1297,12 @@ phase13/14 NOTES for the A/B rationale and residual limits.
 - `SKY_SITE=chicago|golden` (default chicago): Golden CO (39.7555, −105.2211,
   America/Denver) uses `tests/fixtures/dem/golden` (16 tiles, ~546 m relief)
   for Phase 6 hilly captures.
-- `SKY_CLOUDS=off|on`, `SKY_CLOUD_T` (30), `SKY_CLOUD_COVER` (0.45),
+- `SKY_CLOUDS=off|on`, `SKY_CLOUD_T` (30), `SKY_CLOUD_COVER` (0.38),
   `SKY_CLOUD_DENSITY` (1.0): analytic dome cloud canopy (`Layers.clouds`,
-  default ON in the layers drawer as `CLOUDS`).
+  **default OFF** since Wave 10 Phase 6.1 — opt-in `SKY_CLOUDS=on` or the
+  drawer `CLOUDS` toggle; stylised layer, `sky_clouds.png` showcase).
+  `SKY_GROUND_COVER=grass` opt-in grass clumps (default OFF); streetscape
+  removed (no `SKY_STREETSCAPE`).
 - `SKY_ENV=faces|analytic|off` (default `faces`): captured 2D env face-set
   (`gpu3d.capture_env_faces`, 5° sun-altitude buckets) vs analytic `EnvSky`.
 - `SKY_CONTACT=on`: opt-in `Ao.full_res` contact shadows (day only; default

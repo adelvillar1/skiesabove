@@ -5,12 +5,21 @@ and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
 Way and Solar System view cards, the Wave 5c on-sky constellation ART
 overlay, or the Wave 6b enhanced ground pass.
 
-Status: **v0.11.0** (Wave 10 Phase 6: flora v0.6.0 v6 trees + wind +
-`backlight_floor` + grass clumps, streetscape v0.1.0 props/cars/crossings +
-lamp lens/glow/spill + tail lights, terrain v0.3.0 kerb/sidewalk ribbons on
-both OSM road sides, Golden CO DEM site fixture, cloud tuning + glass env
-boost `FACADE_ENV_BOOST_GLASS 4.0`; record in `tests/fixtures/phase16/NOTES.md`
-and root README; Wave 9 realism leap complete: Wave 9 Phase 5 closeout
+Status: **v0.11.0** (Wave 10 Phase 6.1: **streetscape removed** — no
+`streetscape` dep, `street.blood` deleted, streetscape draw/glow/spill/car/
+crossing code + `SKY_STREETSCAPE` gone; grass clumps opt-in
+(`SKY_GROUND_COVER=grass`, darker/smaller 0.70–1.15, seat 0.04 m, tint
+0.34–0.44); clouds opt-in (`Layers.clouds: false`, `SKY_CLOUDS=on` showcase);
+storefront band on the +Z front face only (`fold_side_storefronts` — side
+walls are solid brick/wall with a ground-floor window row); HDR Sun/Moon
+disc radii re-derived from the real view focal (they were ~0.02 px under the
+full-sky scene cache — the Sun was invisible in clear daylight); kerb +
+sidewalk ribbons in `src/ribbon.blood`; `sky_hdr` dirty key includes ground
+cover rebuild state. Wave 10 Phase 6: flora v0.6.0 v6 trees + wind +
+`backlight_floor`, terrain v0.3.0 kerb/sidewalk ribbons, Golden CO DEM site
+fixture, cloud tuning + glass env boost `FACADE_ENV_BOOST_GLASS 4.0`; record
+in `tests/fixtures/phase16/NOTES.md` and root README; Wave 9 realism leap
+complete: Wave 9 Phase 5 closeout
 star/line altitude gate + upper-window texel clamp; Phase 4b flora v0.5.1
 instanced growth-model trees, ground cover, aprons; Phase 3b `facade` v0.4.1
 per-building variant pairs within a 2-variant-per-style cap, material v2 per
@@ -1163,8 +1172,8 @@ tris 442,798), `phase11/gen_reference.py` (sun 1.95 → `reference.json`
 - **Analytic clouds (Decision 6)**: `DOME_MSL` 24 → 32 floats
   (`dome_uniforms_clouds`): `U[5].y` cloudsOn, `U[6]` (time, coverage, density,
   scale); day gate `smoothstep(0.05, 0.30, sunAltRad)` → byte-identical at
-  dusk/night. `Layers.clouds` default ON; `SKY_CLOUDS=off|on`,
-  `SKY_CLOUD_T/COVER/DENSITY`.
+  dusk/night. `Layers.clouds` default **OFF** (Phase 6.1; opt-in `SKY_CLOUDS=on`
+  / drawer CLOUDS toggle; stylised analytic layer — KI), `SKY_CLOUD_T/COVER/DENSITY`.
 - **Dusk trim (0e)**: sky cloud/line build + uploaded handles cached in `SkyGpu`
   keyed on everything except look direction (`c_*`, camera-only moves reuse);
   Milky Way ×155/×320 halo sprites skipped below gate 0.6.

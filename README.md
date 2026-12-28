@@ -1,115 +1,109 @@
-# Skies Above — Blood app (Wave 10 Phase 6 complete: gpu3d v0.13.1, facade v0.5.0, terrain v0.3.0, flora v0.6.0, streetscape v0.1.0)
+# Skies Above — Blood app (Wave 10 Phase 6.1 done: gpu3d v0.13.1, facade v0.5.0, terrain v0.3.0, flora v0.6.0; streetscape removed)
 
-## Wave 10 Phase 6 — flora v0.6.0 + streetscape v0.1.0 + Golden hills (2026-12-27)
+## Wave 10 Phase 6.1 — fix round (2026-12-27; scope change: streetscape OUT)
 
-**Pins:** `plasma/flora` **v0.6.0** (`4062d00`), new `plasma/streetscape`
-**v0.1.0** (`88267f1`), terrain v0.3.0, gpu3d v0.13.1, facade v0.5.0
-(`Dep { name: "streetscape" }` in `sky.gpu`). Full probe/bench/hash record:
-`tests/fixtures/phase16/NOTES.md`.
+**Scope change (user, authoritative):** streetscapes / street furniture are
+out of scope and were **removed from the app** this round (the library stays
+in the Plasma CATALOG for a future city-simulation project). Pins unchanged
+(gpu3d v0.13.1, facade v0.5.0, terrain v0.3.0, flora v0.6.0); full record
+`tests/fixtures/phase16/NOTES.md` §"Wave 10 Phase 6.1".
 
-- **Assets:** `data/assets/flora_tiles` rebaked (flora v0.6.0): **23 PNGs**
-  (9 leaf/ground atlases + 512² 2×2 grass-blade atlas + rock + 6 bark albedo
-  + 6 bark normal), **48,496,640 B decoded** (was 47,448,064), manifest/NOTES
-  updated; `data/assets/streetscape_tiles/atlas_streetscape.png` 1,143,833 B
-  (+ NOTES; 1024² 4×4 atlas, sRGB mip Aniso8).
-- **Trees v0.6.0 + wind + backlight:** `build_tree` v6 (near branch
-  scaffolds, raised crown base); instancing kept — phase13 103 trees
-  (12/72/19 + 24 shrubs) in 68 draws / 20 batches / 300,888 tris, 20 flora
-  PNGs (42,205,184 B); `flora_material.backlight_floor` 0.35 leafy / 0.30
-  conifer·pine; bark normals; `MeshOpts.wind = flora.flora_wind(species)` via
-  `GpuContext.set_time(t)` once per frame; live ticks advance
-  `app.wind_live_s`; captures/bench fixed **`SKY_WIND_T`** (default 0);
-  **`SKY_WIND=off`**. Determinism: same t identical, t=1.5 differs.
-- **Grass clumps default ON** (`SKY_GROUND_COVER=grass|tufts|off`):
-  `flora.ground_cover_batch_clump` ≤ 400 (cut reserve 150 unused) — phase13
-  **221 clumps / 5,476 tris** (phase3 224 / 5,552), clumped patches with
-  gaps, obstacle/slope gated, terrain `height_at`, olive tint clamped
-  0.40–0.55, `grass_clump_wind`, receive shadows on + cast on; rocks 12/11,
-  cover tris 6,796 / 6,762.
-- **Kerb + sidewalk ribbons + crossings:** both sides of every OSM road via
-  `terrain.offset_polyline` + `kerb_ribbon_mesh` (0.20 m × 0.12 m) +
-  `sidewalk_ribbon_mesh` (1.80 m, lift 0.12, crown 0.02) draped on
-  `height_at`; **painted kerb/sidewalk band removed from the road texture**
-  (asphalt shoulder + darker gutter + lane lines only). Phase13 kerb 7,860 /
-  sidewalk 5,240 tris (phase3 10,344 / 6,896); flush test: kerb top = lift +
-  0.12, sidewalk = lift + crown (0.02 m tol). Zebra crossings via
-  `streetscape.zebra_crossing_mesh` at up to 2 OSM road approaches (2 in both
-  fixtures). Setback probe ≥ 3.4 m behind sidewalk edge: **Golden fixture 0
-  violations** (worst +0.6 m); legacy phase3 1 violation, phase13 10
-  violations (fixture buildings predate ribbons — recorded limit).
-- **Streetscape scatter + night glow/spill:** `streetscape.scatter_street`
-  (lamps 35 m alternating sides tall/short; 1 bollard + signpost per crossing
-  corner; seeded benches/bins/hydrants/hedges/fences with halved
-  probabilities; parked cars in 11 m bays 2.4–2.6 m offset, 55 % gaps / 40 %
-  fill): phase13 **186 props (38 lamps, 32 cars, 2 crossings, 10 kinds) /
-  41,368 tris / 44 draws**; phase3 263 props (50 lamps, 53 cars) / 60,874
-  tris / 44 draws. Atlas material roughness 0.70 / spec 0.05 / env 0.04;
-  `SKY_STREETSCAPE=off` removes street props/draws/glow while kerbs +
-  sidewalks stay. Night/dusk: lamp lens emissive (`STREET_LENS_GAIN` 0.88),
-  tail lights (`STREET_TAIL_GAIN` 0.68), additive lamp core+halo sprites
-  (`STREET_GLOW_GAIN` 0.72, `lamp_glow_list`), Screen spill quads (0.55 ×
-  lit, 14 m `spill_quad`). Clip probe: dusk/night max R ≤ 249 (was 255);
-  only 2 blue-white window glints at B = 250 per frame (0 px ≥ 251), day 0,
-  closeup 1 — street layer contributes no clipped pixels.
-- **Golden CO real-DEM site (`SKY_SITE=golden`):** `tests/fixtures/phase16/
-  golden_osm.json` (6,020 B, 8 buildings + 2 roads, synthetic layout on the
-  real Golden CO z14 DEM `tests/fixtures/dem/golden`; `gen_golden.py`
-  deterministic stdlib). `sky.data.seed_osm_fixture` falls back to
-  `golden_osm.json`; app heightfield vs fixture grid **< 0.01 m**; capture
-  `phase16/terrain_dem_hills.png` (yaw 100°, pitch −4°, FOV 80°, eye 80 m,
-  day 09:00 CDT) frames the > 500 m DEM relief with the town on `pad_fit`
-  plinths.
-- **Cloud + glass tuning:** `DOME_MSL` clouds coverage default 0.45 → 0.38,
-  5-octave axis-aligned FBM + billow, stronger sun-offset shading, core
-  darkening + lit rim, wider plane flattening; dusk/night on/off byte-
-  identical, day differs. **Vision still 2/5 (stylised patches → REVIEW)**;
-  kept default ON (not switched default-off), recorded limit. Glass:
-  `FACADE_ENV_BOOST_GLASS = 4.0` → glass upper `env_reflect` 3.40 (was 2.38);
-  env A/B city_day faces vs analytic mean diff 0.028/255, 3 px > 8, clip 0.
-- **Reframes + new fixtures:** `city_day` yaw −28° / pitch 7° / FOV 58° /
-  eye 2.2 m (tree out of frame, kerb/sidewalk/furniture/street visible);
-  `city_signs` yaw −27° / pitch 1.5° / FOV 40° / eye 1.7 m; `trees_day` yaw
-  −140° / pitch 6° / FOV 62° / eye 1.6 m (hero fully framed, no shop
-  overlap). New `tests/fixtures/phase16/`: `streetscape_day.png`,
-  `streetscape_dusk.png`, `city_walk.png`, `trees_closeup.png`,
-  `sky_clouds.png`, `terrain_dem_hills.png`, `qa_streetscape.script` +
-  `NOTES.md`; all affected captures regenerated; **matrix re-pinned once**
-  (6/6 byte-identical, `report.json` `fa9081d8…`).
-- **QA / tests / bench:** `qa_streetscape.script` **50/50**, `qa_city` 58/58,
-  `qa_ground` 48/48, `qa_hdr` 20/20, `qa_terrain` 32/32; tests **231/231**
-  (`p10p6_tests.blood` 5 new tests); selftest 94/94 ×2; matrix 6/6. HDR
-  bench 1280×880 release phase3 + `osm,horizon`, 2 final runs (load avg
-  3.2–4.2, GUI app running): first frame day 623.3–728.5 / dusk 595.4–610.7
-  / night 567.2–569.6 ms; steady **day 9.0–11.4 ms wall / 4.8–6.0 GPU**,
-  **dusk 8.1–8.8 / 5.5–7.5**, **night 8.5–8.9 / 6.9–7.1** (tris 547,854
-  day / 547,896 dusk·night). Dusk/night targets (≤15/≤13) and 16 ms gate
-  pass; **day wall 9.0–11.4 exceeds the 8.0 target on the loaded host** (GPU
-  4.8–6.0, recorded honestly; paired `SKY_STREETSCAPE=off` 9.1 vs on 8.9 —
-  street cost is within noise). Ground bench: first 585.0 ms (build 475.6,
-  osm 126.9, flora 111.7, cover 10.7), steady day 4.8/4.0, night 2.9/2.1.
-- **Changed hashes (prefix):** `phase13/city_day 8890d113` (1,809,660 B),
-  `city_dusk 14daa68d`, `city_night 5e69e1a8`, `city_closeup 68cc148e`,
-  `city_signs d80ec274`; `phase14/trees_day 83c07bbd`, `trees_dusk 4efed0a6`;
-  `phase15/terrain_day 2ac76393`, `terrain_dusk 10356b4c`, `terrain_horizon
-  338fb834`, `terrain_map 0c8f99a3`; `phase11/hdr_day 0c28c833`, `hdr_dusk
-  f72aa0b7`, `hdr_night e01e4eb9`, `hdr_day_osm 3e97e70f`, `hdr_night_osm
-  b8c3add5`; `phase10/enhanced_day_osm 3e97e70f`, `enhanced_dusk_osm
-  43f146e1`, `enhanced_night_osm b8c3add5`, `enhanced_shadows_osm 95a0c866`;
-  `phase16/streetscape_day 30836d69`, `streetscape_dusk ca83130a`,
-  `city_walk cc987f06`, `trees_closeup 1ef70a40`, `sky_clouds f5bfeb96`,
-  `terrain_dem_hills 799e54c6`. QA-bundled captures regenerated by their QA
-  scripts on the new sky/ground: `phase4/qa/qa_script_capture`,
-  `phase5/picker_open`, `phase6/located`, `phase7` 6 galaxy/milky frames,
-  `phase8` 5 solar frames, `phase9` 5 ART frames, `phase12` 3 animation
-  frames (hashes/sizes in their NOTES.md). Full sha256/size tables in each
-  NOTES.md.
-- **Remaining limits:** clouds vision 2/5 REVIEW; day wall above 8 ms target
-  on loaded host; legacy phase3/phase13 fixtures violate the 3.4 m setback
-  (1/10 buildings — rects predate ribbons; Golden obeys); 2 blue-white window
-  glint pixels at B = 250 (0 ≥ 251); grass clumps read as low-poly clumped
-  cards (no uniform carpet); street-level framings look across a vacant
-  corner from the origin observer; first frame 567–729 ms; `SKY_BENCH` CPU
-  bench and phase7–12 fixtures untouched.
+- **Streetscape removed:** `plasma/streetscape` submodule deinitialised and
+  deleted, `.gitmodules` entry dropped, `Dep { name: "streetscape" }` removed
+  from `sky.gpu` (v0.11.0), `street.blood` deleted, all street draw/instancing/
+  glow/spill/car/crossing code + `SKY_STREETSCAPE` switch + QA `GroundStreet*`
+  verbs removed, `data/assets/streetscape_tiles/` deleted, fixtures
+  `streetscape_day.png` / `streetscape_dusk.png` / `city_walk.png` /
+  `qa_streetscape.script` deleted, streetscape assertions removed from
+  `tests/phase10p6_tests.blood`. Kerb + sidewalk ribbons stay (roads) in
+  `packages/sky.gpu/src/ribbon.blood` (same geometry; phase13 7,860 / 5,240
+  tris).
+- **Grass clumps default OFF** (`cover_grass_on: false`; `SKY_GROUND_COVER=
+  grass` opt-in only; `tufts` legacy off; rocks/shrubs/pavers stay): the
+  Phase 6 default-ON clumps read as bright lime rectangular cards in
+  `trees_closeup`, `city_day` and the streetscape captures. Look fix kept
+  behind the flag: scale 0.70–1.15 (was 0.85–1.50), seat 0.04 m (was 0.02),
+  tint 0.34–0.44 olive (was 0.40–0.55). Default counts: clumps **0**, clump
+  tris 0, cover tris = rocks only (phase13 1,320, phase3 1,210), flora PNGs
+  19, `ground_tree_bytes` 41,156,608.
+- **Clouds default OFF** (`Layers.clouds: false`; `SKY_CLOUDS=on` + drawer
+  CLOUDS toggle kept): two tuning passes still read as smeared 2D FBM with
+  weak sun shading → day default captures are clear sky again; `sky_clouds.png`
+  (captured with `SKY_CLOUDS=on`) stays as the documented clouds-on showcase.
+  **KI recorded:** the analytic cloud layer is an opt-in stylised layer, not
+  realism-grade. Night/dusk unchanged by clouds.
+- **Shopfront side-face fix** (city_signs / city_closeup / city_dusk): the
+  facade library draws the storefront band on all four wall faces, so side
+  walls repeated BAKERY/GARAGE/FLORIST and read as a ghosted/duplicated
+  shopfront. `ground.blood` now keeps the storefront band on the +Z front
+  face only and folds the side/back ground-floor quads into the upper wall
+  mesh with v remapped to the first floor row of the wall tile → side walls
+  read as solid brick/wall with a ground-floor window row; wall tris
+  unchanged (400 phase13). Vision re-read: solid side wall, signs only on
+  the front.
+- **HDR Sun/Moon radius fix (defect found while validating the clear day
+  sky):** the Phase 5 scene cache builds bodies with `hdr_full_sky_view()`
+  (fov 179°, height 1000 → focal ≈ 4.4 px), so `sun.radius_px` /
+  `moon.radius_px` were ~0.02 px and the HDR sun additive cloud drew
+  sub-pixel points — **the Sun was invisible in clear daylight** (old
+  `hdr_sun_glare` "glare" and eclipse "crescent" probes were white cloud
+  pixels; clouds ON masked it). `sky_hdr.blood` re-derives both radii from
+  the real view's focal length. `hdr_sun_glare.png` now shows the saturated
+  Sun disc + soft glow at centre (626 px luma > 235, centre 254/254/254);
+  `hdr_eclipse.png` shows the dark Moon disc (60,61,60) with the bright
+  crescent upper-left (252,252,252 at 636,431).
+- **terrain_dem_hills reframe:** yaw **15°**, pitch **−8°**, FOV **74°**, eye
+  **30 m** (was yaw 100° / pitch −4° / FOV 80° / eye 80 m): all 8 buildings
+  with `pad_fit` plinths visible, road shoulders readable, Golden DEM ridge
+  across the horizon, road recedes to a small distant stub (no dominating
+  squared-off stub). DEM height check unchanged (< 0.01 m).
+- **QA / tests:** `qa_city` **48/48** (539,490 day / 421,980 OSM-off),
+  `qa_ground` **48/48** (501,780 / 434,899), `qa_terrain` **32/32**
+  (501,780), `qa_hdr` **20/20** (`ground_tris 329723`), plus unchanged 50/50,
+  16/16, 18/18 ×2, 60/60, 54/54, 34/34, 30/30; tests **231/231** (`--release`,
+  `BLOOD_NO_VERDICT_CACHE=1`); selftest 94/94 ×2; matrix **6/6** byte-identical
+  (`report.json` `fa9081d8…` unchanged; baselines re-pinned for clouds/clumps
+  off).
+- **Bench (loaded host, load avg 32.9 — not comparable to Phase 6's quiet
+  run):** steady day wall 13.5–17.0 ms (GPU 4.9–5.1), dusk 11.2–14.2 (GPU
+  8.4–11.3), night 9.4–13.1 (GPU 7.5–8.3), first frame 1,238–2,082 ms (ground
+  build CPU-starved); tris 501,780. The day ≤ 8.0 ms target could not be
+  confirmed under this load — GPU day is unchanged from Phase 6 (4.8–6.0).
+- **Changed hashes (prefix; full tables in each NOTES.md):**
+  `phase13/city_day a0d7e9da`, `city_dusk 24052f97`, `city_night 0509682a`,
+  `city_closeup 105e6c75`, `city_signs 9fdd6535`; `phase14/trees_day
+  d266db33`, `trees_dusk 3e152cb5`; `phase15/terrain_day c7130fdb`,
+  `terrain_dusk 932e69c7`, `terrain_horizon 1636e462`, `terrain_map c2b2ef9e`;
+  `phase11/hdr_day 0a52d116`, `hdr_dusk c52fa38f`, `hdr_night f1454fe7`,
+  `hdr_day_osm f72faada`, `hdr_night_osm 5f061c50`, `hdr_sun_glare 1cbf9619`,
+  `hdr_eclipse af53d335`; `phase10/enhanced_day 0a52d116`, `enhanced_night
+  f1454fe7`, `enhanced_day_osm f72faada`, `enhanced_night_osm 5f061c50`,
+  `enhanced_dusk_osm 877cc9b5`, `enhanced_shadows_osm d3363411`;
+  `phase16/trees_closeup 532ed416`, `sky_clouds 07d48535`, `terrain_dem_hills
+  a1b81326`; `phase2/chicago_day 0a52d116`, `chicago_night f1454fe7`;
+  `phase3/chicago_osm_horizon f72faada`; `phase4/hud_day d78aebd0`,
+  `hud_night 082a6793`, `qa_script_capture 6bed2f57`; matrix `day_1280
+  d78aebd0`, `dusk_1280 7aa41a2d`, `night_1280 082a6793`, `day_1024 7caa9e3e`,
+  `dusk_1024 80507b99`, `night_1024 4b414059`; `phase5/picker_open d98ea108`;
+  `phase6/constellation_card 48048d90`, `located 7fe9fa98`; `phase7` six
+  (`e81725cc`, `832bd2a0`, `c1c13876`, `271dad6b`, `8d86bda3`, `eab28e22`);
+  `phase8` five (`d09569b9`, `483d4a68`, `5d8e1d1f`, `b120477d`, `3b631d79`);
+  `phase9` five (`71517148`, `501b3ab9`, `7ee6e059`, `eef8e452`, `1abcd057`);
+  `phase12` three (`150ad100`, `063a63dc`, `d04c8991`).
+- **Remaining limits:** analytic clouds are opt-in stylised (2/5 vision) —
+  KI; grass clumps opt-in, low-poly clumped cards; day wall bench blocked by
+  host load (GPU unchanged); legacy phase3/phase13 fixtures violate the 3.4 m
+  setback (1/10 buildings — rects predate ribbons; Golden obeys); 2 blue-white
+  window glint pixels at B = 250; terrain_dem_hills ridge faint through haze;
+  street-level framings look across a vacant corner from the origin observer;
+  `SKY_BENCH` CPU bench and phase7–12 fixtures unchanged.
+
+## Wave 10 Phase 6 — flora v0.6.0 + streetscape v0.1.0 + Golden hills (historical; streetscape since removed)
+
+Phase 6 shipped flora v0.6.0 (wind/backlight/branch scaffolds/clumps),
+streetscape v0.1.0 (since removed — see Phase 6.1), kerb/sidewalk ribbons and
+the Golden CO real-DEM site; the full Phase 6 record lives in
+`tests/fixtures/phase16/NOTES.md` §"Wave 10 Phase 6 (historical record)".
 
 ## Wave 9 Phase 5 — closeout: dusk star gate + hot-window clamp (2026-12-27)
 
@@ -1411,8 +1405,8 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 | `SKY_FLORA_TILES=off` | Wave 9 Phase 4b probe: skip `data/assets/flora_tiles` PNGs and run the runtime `flora` generators |
 | `SKY_FLORA=legacy4` | Wave 9 Phase 4b A/B: frozen `flora.build_tree_v4` per-tree merged trees (pre-v0.5.1 look) |
 | `SKY_FOLIAGE_SHADOW=off` | Wave 9 Phase 4b KI-16 probe: drop shadow reception on leaf cards (translucency A/B; no visible gain → shadows stay on) |
-| `SKY_GROUND_COVER=grass\|tufts\|off` | Wave 10 Phase 6: **default `grass`** builds dense grass clumps via `flora.ground_cover_batch_clump` (≤ 400; 221/224 in phase13/phase3 fixtures) + boulders/shrubs/aprons; `tufts`: legacy 228-clump probe; `off`: disable all ground cover |
-| `SKY_STREETSCAPE=off` | Wave 10 Phase 6 switch: skip streetscape v0.1.0 scatter/draws/glow (props, cars, crossings, lamp sprites/spills); kerbs + sidewalks stay |
+| `SKY_GROUND_COVER=grass\|tufts\|off` | Wave 10 Phase 6.1: **default OFF** (boulders/shrubs/aprons only; 0 grass clumps). `grass`: opt-in dense clumps via `flora.ground_cover_batch_clump` (≤ 400; darker/smaller 0.70–1.15, seat 0.04 m, tint 0.34–0.44); `tufts`: legacy probe; `off`: disable all ground cover |
+| `SKY_CLOUDS=on` | Wave 10 Phase 6.1: analytic cloud layer opt-in (default OFF, `Layers.clouds: false`; drawer CLOUDS toggle kept; `sky_clouds.png` showcase captured with it on) |
 | `SKY_WIND=off` | Wave 10 Phase 6 switch: disable flora `MeshOpts.wind` (flora v0.6.0) |
 | `SKY_WIND_T=<s>` | Wave 10 Phase 6 wind clock freeze (captures/bench default 0; live ticks advance `app.wind_live_s`) |
 | `SKY_SITE=chicago\|golden` | Wave 10 Phase 5/6 site: Chicago or Golden CO DEM (`tests/fixtures/dem/golden`, z14 16 tiles); `phase16` fixtures use `SKY_SITE=golden SKY_DATA_FIXTURES=tests/fixtures/phase16` |

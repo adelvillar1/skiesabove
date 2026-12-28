@@ -466,3 +466,30 @@ Phase 5 was 5.4–5.7 wall / 2.1 GPU on a quieter host). A paired
 (186 props / 41,368 tris / 44 draws phase13; 263 / 60,874 / 44 phase3).
 Recorded honestly; no further cut-order step (grass 400→150) was applied
 because it would not recover the ~1–3 ms host-load delta.
+
+## Wave 10 Phase 6.1 — bench after streetscape removal + grass/clouds default OFF (measured 2026-12-27, release build)
+
+Same command/env as Phase 6 (phase3 fixture + `osm,horizon`, 1280×880
+headless). **Host load average 32.9** (two other sessions active while this
+run was taken), so wall/first-frame numbers are CPU-starved and **not
+comparable** to the Phase 6 row above; GPU medians are less affected:
+
+| Measurement | Day | Dusk | Night |
+| --- | ---: | ---: | ---: |
+| First frame total ms (run 1 / run 2) | 2,082.4 / 1,345.7 | 1,344.8 / 1,238.5 | 1,644.9 / 1,273.9 |
+| — ground_build_ms | 1,119.1 / 1,037.5 | 1,078.9 / 1,000.5 | 1,401.4 / 1,026.6 |
+| Steady wall ms (30 frames) | 17.0 / 13.5 | 11.2 / 14.2 | 13.1 / 9.4 |
+| Steady combined GPU ms | 4.9 / 5.1 | 8.4 / 11.3 | 8.3 / 7.5 |
+| — scene GPU ms | 3.6 / 4.1 | 6.8 / 7.1 | 7.1 / 5.9 |
+| — post GPU ms | 0.8 / 0.6 | 0.6 / 0.8 | 0.5 / 0.6 |
+| — AO GPU ms (day) | 0.5 / 0.4 | 0 | 0 |
+| Steady fps | 58.9 / 74.1 | 88.9 / 70.5 | 76.2 / 106.3 |
+| Points / lines / tris | 10 / 258 / 501,780 | 20,689 / 187 / 501,780 | 29,455 / 258 / 501,780 |
+
+Tris 501,780 day/dusk/night (was 547,854 / 547,896 / 547,896: −41,368 street
+props and −5,476 grass-clump tris, −64 street glow tris at dusk/night; the
+folded side-storefront quads stay inside wall tris at 400 phase13). The day
+≤ 8.0 ms wall target **could not be confirmed** under this host load; GPU day
+(4.9–5.1) is statistically unchanged from Phase 6 (4.8–6.0), so removing the
+three clump draws and the street layer is a small GPU saving. Re-measure on a
+quiet host before citing day wall again.

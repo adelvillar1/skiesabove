@@ -1966,6 +1966,94 @@ pub fn shift_storefront_bays(mut fm: facade.MeshBuf) -> () {
     }
 }
 
+/// Wave 10 Phase 6.1: the facade library puts a storefront band on all four
+/// wall faces, so side walls repeat the front shop signs and read as a
+/// ghosted/duplicated storefront at grazing angles. Keep the storefront band
+/// on the +Z front face only; fold the three side/back ground-floor quads into
+/// the upper wall mesh with their v remapped from the storefront band (1 at
+/// pavement .. 0 at storefront top) to the first floor row of the wall tile
+/// (0 .. +1/TILE_ROWS, continuing the upper quad's v=0 at the storefront top)
+/// so side walls read as solid wall with a ground-floor window row. Returns
+/// the new front mesh (front face quads only).
+priv fn fold_side_storefronts(mut upper: facade.MeshBuf, front: facade.MeshBuf) -> facade.MeshBuf {
+    let out = facade.mesh_new()
+    let nv = front.positions.len() / 3u64
+    let nq = nv / 6u64
+    let row = 1.0 / facade.TILE_ROWS.to_f64()
+    let q = 0u64
+    while q < nq {
+        let b = q * 6u64
+        let mut_nz = 0.0
+        let k = 0u64
+        while k < 6u64 {
+            mut_nz += front.normals[(b + k) * 3u64 + 2u64].to_f64()
+            k += 1u64
+        }
+        if mut_nz > 3.0 {
+            let base = (out.positions.len() / 3u64).to_u32()
+            let v = 0u64
+            while v < 6u64 {
+                let vi = b + v
+                out.positions.push(front.positions[vi * 3u64])
+                out.positions.push(front.positions[vi * 3u64 + 1u64])
+                out.positions.push(front.positions[vi * 3u64 + 2u64])
+                out.normals.push(front.normals[vi * 3u64])
+                out.normals.push(front.normals[vi * 3u64 + 1u64])
+                out.normals.push(front.normals[vi * 3u64 + 2u64])
+                out.uvs.push(front.uvs[vi * 2u64])
+                out.uvs.push(front.uvs[vi * 2u64 + 1u64])
+                v += 1u64
+            }
+            let ii = 0u64
+            while ii < 6u64 {
+                out.indices.push(base + ii.to_u32())
+                ii += 1u64
+            }
+        } else {
+            let base = (upper.positions.len() / 3u64).to_u32()
+            let v = 0u64
+            while v < 6u64 {
+                let vi = b + v
+                upper.positions.push(front.positions[vi * 3u64])
+                upper.positions.push(front.positions[vi * 3u64 + 1u64])
+                upper.positions.push(front.positions[vi * 3u64 + 2u64])
+                upper.normals.push(front.normals[vi * 3u64])
+                upper.normals.push(front.normals[vi * 3u64 + 1u64])
+                upper.normals.push(front.normals[vi * 3u64 + 2u64])
+                upper.uvs.push(front.uvs[vi * 2u64])
+                let sv = front.uvs[vi * 2u64 + 1u64].to_f64()
+                upper.uvs.push(((1.0 - sv) * row).to_f32())
+                v += 1u64
+            }
+            let ii = 0u64
+            while ii < 6u64 {
+                upper.indices.push(base + ii.to_u32())
+                ii += 1u64
+            }
+        }
+        q += 1u64
+    }
+    out
+}
+
+/// Folds the side/back storefront quads of every style pair into the upper
+/// wall meshes (in place) and returns the front meshes with only the +Z face.
+priv fn fold_all_side_storefronts(mut upper: Vec<facade.MeshBuf>, move front: Vec<facade.MeshBuf>) -> Vec<facade.MeshBuf> {
+    // `upper` is mutated in place (mut borrow); `front` is consumed and
+    // returned with only the +Z face quads.
+    let n = if upper.len() < front.len() { upper.len() } else { front.len() }
+    let i = 0u64
+    while i < n {
+        let up = std.mem.replace(mut upper[i], facade.mesh_new())
+        let fr = std.mem.replace(mut front[i], facade.mesh_new())
+        let kept = fold_side_storefronts(mut up, fr)
+        upper[i] = up
+        front[i] = kept
+        i += 1u64
+    }
+    front
+}
+
 /// Converts one `facade.CityMesh` into ground-pass draw groups (upper/front/
 /// roof/pitched/gable per style + extras slots), translating every mesh down
 /// to `GROUND_Y`. Shared by the OSM building path and the static stand-in
@@ -1973,6 +2061,8 @@ pub fn shift_storefront_bays(mut fm: facade.MeshBuf) -> () {
 priv fn city_mesh_groups(mut cm: facade.CityMesh, variant: u64) -> Vec<OsmFacadeGroup> {
     let groups = Vec.with_capacity<OsmFacadeGroup>(40u64)
     let upper_vec = std.mem.replace(mut cm.upper, Vec.new<facade.MeshBuf>())
+    let front_raw = std.mem.replace(mut cm.front, Vec.new<facade.MeshBuf>())
+    let front_vec = fold_all_side_storefronts(mut upper_vec, move front_raw)
     let sg = 0u64
     for fm in upper_vec {
         let nt = fm.indices.len() / 3u64
@@ -1981,7 +2071,6 @@ priv fn city_mesh_groups(mut cm: facade.CityMesh, variant: u64) -> Vec<OsmFacade
         }
         sg += 1u64
     }
-    let front_vec = std.mem.replace(mut cm.front, Vec.new<facade.MeshBuf>())
     let sf = 0u64
     for fm in mut front_vec {
         let nt = fm.indices.len() / 3u64
@@ -2690,6 +2779,8 @@ priv fn append_osm_group(mut groups: Vec<OsmFacadeGroup>, src: OsmFacadeGroup) -
 priv fn city_mesh_groups_shifted(mut cm: facade.CityMesh, variant: u64, y_off: f32) -> Vec<OsmFacadeGroup> {
     let groups = Vec.with_capacity<OsmFacadeGroup>(40u64)
     let upper_vec = std.mem.replace(mut cm.upper, Vec.new<facade.MeshBuf>())
+    let front_raw = std.mem.replace(mut cm.front, Vec.new<facade.MeshBuf>())
+    let front_vec = fold_all_side_storefronts(mut upper_vec, move front_raw)
     let sg = 0u64
     for fm in upper_vec {
         let nt = fm.indices.len() / 3u64
@@ -2700,7 +2791,6 @@ priv fn city_mesh_groups_shifted(mut cm: facade.CityMesh, variant: u64, y_off: f
         }
         sg += 1u64
     }
-    let front_vec = std.mem.replace(mut cm.front, Vec.new<facade.MeshBuf>())
     let sf = 0u64
     for fm in mut front_vec {
         let nt = fm.indices.len() / 3u64
