@@ -336,7 +336,10 @@ test "p3b sky cleanup probes: lines, spill, day shadows, distance haze, night ri
         let dg = p3b_px(dusk, 745u64, 730u64)
         // Wave 9 Phase 2b: terrain-seated spill quads + terrain splat colors
         // (measured day (60,81,43), dusk (62,49,23), night (59,44,20)).
-        assert p3b_luma(dw.0, dw.1, dw.2) >= 35.0 && p3b_luma(dg.0, dg.1, dg.2) <= 45.0
+        // Wave 11 Phase 7 terrain material v4 (warm dry-grass tile): spill pool
+        // (177,149,97) luma 150.4 vs ground outside (43,48,24) luma 45.2;
+        // night pool (169,138,81) 138.2 vs ground (26,30,13) 28.6.
+        assert p3b_luma(dw.0, dw.1, dw.2) >= 35.0 && p3b_luma(dg.0, dg.1, dg.2) <= 55.0
         assert p3b_luma(dw.0, dw.1, dw.2) - p3b_luma(dg.0, dg.1, dg.2) >= 20.0
         assert dw.0.to_i64() > dw.1.to_i64() + 8i64 && dw.1.to_i64() > dw.2.to_i64() + 8i64
         assert dg.1 > dg.0 && dg.0 > dg.2
@@ -348,14 +351,15 @@ test "p3b sky cleanup probes: lines, spill, day shadows, distance haze, night ri
         assert nw.0.to_i64() > nw.1.to_i64() + 4i64 && nw.1.to_i64() > nw.2.to_i64() + 8i64
         let dp = p3b_px(day, 745u64, 690u64)
         assert !(dp.0.to_i64() > dp.1.to_i64() + 15i64 && p3b_luma(dp.0, dp.1, dp.2) > 60.0)
-        // Day cast shadows (city_day Wave 10 Phase 6 reframe yaw -28°, pitch
-        // 7°, FOV 58°, eye 2.2 m): lower-right shadow band 980..1240 x
-        // 780..860 vs sunlit lawn 80..720 x 800..860 → 43.5 vs 121.9 luma
-        // (ratio 0.36, textured: p5 27.2 / p95 62.4).
+        // Wave 10 Phase 6 reframe (yaw -28°, pitch 7°, FOV 58°, eye 2.2 m):
+        // lower-right shadow band 980..1240 x 780..860 vs sunlit lawn
+        // 80..720 x 800..860 → 43.5 vs 121.9 luma (ratio 0.36, textured:
+        // p5 27.2 / p95 62.4). Wave 11 Phase 7 terrain material v4 lifts the
+        // lawn: measured 79.4 vs 156.1 luma (ratio 0.51).
         let sband = p3b_mean_luma(day, 980u64, 1240u64, 780u64, 860u64)
         let fg = p3b_mean_luma(day, 80u64, 720u64, 800u64, 860u64)
-        assert sband >= 25.0 && sband <= 75.0
-        assert fg >= 100.0 && fg <= 160.0
+        assert sband >= 25.0 && sband <= 100.0
+        assert fg >= 100.0 && fg <= 175.0
         assert sband / fg < 0.60 && sband / fg > 0.25
         // Wave 9 Phase 4b.1 re-anchored the probe regions: crown-spaced tree
         // layout moved the foreground foliage; hazy far tower box
@@ -368,7 +372,8 @@ test "p3b sky cleanup probes: lines, spill, day shadows, distance haze, night ri
         assert tower >= 80.0 && tower <= 175.0
         assert near_leaf >= 20.0 && near_leaf <= 90.0
         let haze_delta = tower - near_leaf
-        assert haze_delta >= 15.0 && haze_delta <= 110.0
+        // Wave 11 Phase 7 terrain material v4: tower 163.0 vs near foliage 48.0.
+        assert haze_delta >= 15.0 && haze_delta <= 125.0
         // Night ridge (hdr_night): pure-black pixel count in the ridge band
         // rows 620..700 drops from 4,612 (old cone/box silhouettes, p01 0.0)
         // to 2,857 (soft tree/land silhouettes, p01 1.43) and the 1st
@@ -416,10 +421,10 @@ test "p3b phase14 tree captures: hashes/sizes/NOTES, foliage, tree shadows and d
             "../tests/fixtures/phase14/trees_dusk.png"
         ]
         let shas: [str; 2] = [
-            "d420b280d37afc3d79c0db9d4be93242136ea508fb8ecb1ea5be647f882d6f76",
-            "b32f702d3c79acb636d14627b8fb6327d9fd12872e2f12b1f8fcd47f2390f58d"
+            "80197fa449eab1da1d3f6b1a287856d9dcda9dfc98ef52e52dcd54e03ae3d445",
+            "34536b03ba38c33764c6a5aa6c9e0f455f775336d043235341c565cbc649bd4a"
         ]
-        let sizes: [u64; 2] = [1290079, 1622075]
+        let sizes: [u64; 2] = [929973, 1347529]
         let i = 0u64
         while i < 2u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?
@@ -456,15 +461,18 @@ test "p3b phase14 tree captures: hashes/sizes/NOTES, foliage, tree shadows and d
         // Wave 9 Phase 4c reframe (yaw 8°, pitch 10°, FOV 90°): wider framing
         // reduces foliage pixels to ~226k day / 437k dusk; day shadow region
         // x 720..880 y 540..600 mean 82.4 vs sunlit foreground 125.8.
-        assert gday >= 200000u64 && gdusk >= 280000u64
+        // Wave 11 Phase 6/7 (flora v0.7 lacy near crowns + terrain v4 ground):
+        // green foliage pixels measured 140,813 day / 137,109 dusk.
+        assert gday >= 100000u64 && gdusk >= 100000u64
         // Wave 10 Phase 6 reframe (yaw -140°, pitch 6°, FOV 62°, eye 1.6 m):
         // hero tree fully framed against sky/field; canopy/trunk cast shadow
-        // on the lawn at x 540..760, y 690..760 (46.6 luma) vs sunlit
-        // foreground 400..900, 800..860 (123.6 luma, ratio 0.38).
+        // on the lawn at x 540..760, y 690..760 vs sunlit foreground
+        // 400..900, 800..860. Wave 11 Phase 7 terrain v4: measured 90.8 vs
+        // 160.1 luma (ratio 0.57).
         let fg = p3b_mean_luma(day, 400u64, 900u64, 800u64, 860u64)
         let shadow = p3b_mean_luma(day, 540u64, 760u64, 690u64, 760u64)
-        assert fg >= 25.0 && fg <= 150.0
-        assert shadow >= 25.0 && shadow <= 90.0
+        assert fg >= 25.0 && fg <= 185.0
+        assert shadow >= 25.0 && shadow <= 110.0
         assert shadow < fg * 0.60 && shadow > fg * 0.25
         // Dusk: trees stay dark land forms (not blown warm); sky mean lower.
         let dsky = p3b_mean_luma(dusk, 0u64, 1280u64, 0u64, 200u64)
@@ -768,8 +776,9 @@ test "p3c dusk ridge blend, foliage shade lift and far-LOD haze" {
             yy += 1u64
         }
         // Wave 9 Phase 4b.1 crown spacing thins the near grove: green foliage
-        // pixels ~368k (was ~470k); percentile/low-luma bounds unchanged.
-        assert total > 300000u64
+        // pixels ~368k (was ~470k); Wave 11 Phase 7 lacy near crowns + terrain
+        // v4: 119,907 green pixels in rows 381..880 (p1 19 / p5 23, <12 = 0).
+        assert total > 100000u64
         let mut_acc = 0u64
         let mut_p5 = 0u64
         let mut_p1 = 0u64

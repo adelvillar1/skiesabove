@@ -1,4 +1,233 @@
-# Skies Above — Blood app (v1.1.0 — Wave 11 Phase 6: gpu3d v0.14.0, facade v0.6.0, terrain v0.5.0, typology v0.1.0, flora v0.7.0, showcase v0.1.0, viewcard v0.1.1)
+# Skies Above — Blood app (v1.2.0 — Wave 11 closeout: gpu3d v0.14.0, facade v0.6.0, terrain v0.5.0, typology v0.1.0, flora v0.7.0, showcase v0.1.0, viewcard v0.1.1)
+
+## Wave 11 Phase 7 — closeout: version 1.2.0, DMG, fixture consistency (2026-12-28)
+
+**Version 1.2.0.** `sky.hud.APP_VERSION = "1.2.0"`
+(`packages/sky.hud/src/about.blood`); `scripts/package_dmg.sh` default
+`VERSION` = 1.2.0 (comment line 5). The About card now carries **five**
+attribution lines — existing `Map data © OpenStreetMap contributors (ODbL)`,
+`Elevation: Mapzen terrarium (SRTM et al.)`, `Built with Plasma (gpu3d,
+terrain, facade, flora)` plus new **`Building data: Overture Maps contributors
+(ODbL)`** and **`Terrain materials: Poly Haven (CC0)`** — verified by capture
+(`tests/fixtures/phase16/about_hud.png`, 692,546 B, `32cb67f9…`) and vision
+read: `Version 1.2.0` + all five lines legible, card unclipped, no overlap
+with icon/close button. `qa_about.script` 5/5 (no line-count assertion).
+
+**DMG 1.2.0:** `scripts/package_dmg.sh 1.2.0` →
+`dist/SkiesAbove-1.2.0.dmg` **118,039,017 bytes** (113M), sha256
+`e5a3e1fb31022cb4c488b57d3374c619ca8f71ed34675d49e3a04df9b629ee42`
+(`dist/` gitignored). Verification: `hdiutil verify` VALID (CRC32 `0A7E0D52`);
+mounted `-nobrowse -readonly` (volume `Skies Above 1.2.0`, Applications
+symlink + app), `plutil -lint` OK (`com.alejandrodelvillar.skiesabove`,
+`CFBundleShortVersionString`/`CFBundleVersion` = 1.2.0), `AppIcon.icns`
+sha256 `75a66100…` == `packaging/AppIcon.icns`, `codesign -dv` → adhoc
+`Identifier=com.alejandrodelvillar.skiesabove`, binary 5,679,136 B sha256
+`842cb48a…` matches the build tree; copied-out bundle headless capture
+(`SKY_CAPTURE_JD=2461395.75`) 829,635 B `3798f067…` and About-on capture
+(`SKY_HUD=1 SKY_HUD_ABOUT=1 SKY_ABOUT=1`) 856,009 B `3ef9c603…` (vision:
+icon, `Version 1.2.0`, five attribution lines); detached clean, 0 leftover
+volumes. Full lines in `packaging/NOTES.md` §"Release artifact — 1.2.0".
+Known packaging default: bundled app has no DEM tiles/loc bundles → prints
+`procedural terrain (no DEM)` and runs the synthetic path.
+
+### Final Plasma pins (Wave 11 closeout)
+
+| Library | Tag | Commit | Notes |
+|---|---|---|---|
+| gpu3d | **v0.14.0** | `f1d685e` | SSR 12-step, detail B slot 8 + parallax 8 taps, ORM-alpha leaf transmission, `Wind.flutter_amp/freq`, `ShadowConfig.cutout_lod_max`, uniform 168 floats |
+| facade | **v0.6.0** | `445c2af` | polygon footprints, 9 archetypes, OBB gable/hip + distance-field hip (fill < 0.90), siding, saw-tooth/mansard, LOD bands, metric UV, day-interior layering, 14 sets × 12 comps + 7 detail tiles (168 + 7 PNGs, 148.75 MiB upload) |
+| terrain | **v0.5.0** | `f14611c` | contains v0.4.0 (`b762894`) material v4 + DensityGrid + 1024² detail normal/height; v0.5.0 road-network helpers (junctions, trimmed strips, kerb arcs, markings) — do **not** downgrade to bare v0.4.0 (no `roads_network.blood`) |
+| flora | **v0.7.0** | `60bf88b` | lacy near broadleaf/maple crowns, leaf ORM transmission (2 × 1024²), 16-blade clump mesh + grass blades, species mix, flutter wind (26 PNGs, 55.25 MiB) |
+| typology | **v0.1.0** | `974d9d3` | rule resolver: archetypes, storeys/height, roof forms (DfHip), style/material, parts, from_data 97–100 % |
+| showcase / viewcard | v0.1.0 / v0.1.1 | `70d2814` / `47e127f` | unchanged |
+| plasma root | — | `c8126a7` | CATALOG + `_smoke` |
+
+Base runtime texture upload ≈ **248 MiB** (facade 148.75 + flora 55.25 +
+terrain 44.0) vs 500 MiB ceiling; `data/assets/terrain_materials/` (21 CC0
+Poly Haven 512² tiles + SOURCES) is build-time only.
+
+### Wave 11 delivered (what the wave shipped)
+
+- **Real-data city path (4 sites):** `tools/loc_bake/` bakes Overture Maps
+  Buildings (release 2026-12-16.0, **ODbL-1.0**) + OSM Overpass + ESA
+  WorldCover 10 m class fractions + Mapzen terrarium DEM into committed
+  bundles `tests/fixtures/loc/{chicago,chicago_res,chicago_ind,golden}/`
+  (`site.json`, `buildings.json`, `veg_density.json`, `roads.json`,
+  `SOURCES.md`, `bake_manifest.json`) — 192 / 493 / 70 / 233 buildings, 400
+  veg cells each, 777 / 303 / 51 / 448 roads (schema v2 class/lane_class/
+  oneway/width); DEM z14 tiles for the two new Chicago sites. Runtime:
+  `sky.data.loc` → **typology v0.1.0** rule resolver → **facade v0.6.0**
+  `add_building_polygon` (exact rings, OBB gable/hip, **DF hip** for complex
+  footprints, saw-tooth/mansard, residential/industrial families, LOD bands
+  130/400 m, metric detail UV) with 0 structural roof fails across all 4
+  sites (roof audit `loc_roof_audit_site`).
+- **Road network (terrain v0.5.0 + `sky.gpu/roads_net.blood`):** one asphalt
+  mesh per site = trimmed carriageway strips + draped junction polygons; kerb/
+  sidewalk loops stop at junction mouths with fillet arcs + dropped kerbs;
+  lane markings as geometry (clipped 6 m before zebra); way chaining stitches
+  OSM splits (chicago_res strip∩junction 0.0 m²); road-corridor avoid quads
+  keep trees off carriageways; per-site junction close-up captures.
+- **Engine (gpu3d v0.14.0):** SSR scene-post pass (12 steps default; loop
+  dusk A/B 0.40–0.70 % px, GPU +0.1–0.2 ms), facade-wall detail parallax
+  (0.06 / 8 taps; res 19.91 % px A/B), shadow cutout LOD clamp 1.0 (dapple
+  1.16 % px A/B), ORM-alpha foliage transmission, wind normal shear + flutter,
+  deferred **6-face scene env capture** (one face/frame from frame ≥ 2,
+  buildings/terrain/trees in the faces; captures pump to completion).
+- **Structures look:** facade v0.6.0 tiles (7 styles × 2 variants, 168 PNGs
+  + 7 × 1024² detail normal+height), day-interior layering, per-building
+  variants, loc street exposure clamp (bloom ×0.45 / threshold +0.08, haze
+  60–1800 m ×0.90, SSR strength 0.6, emissive ×0.85), OBB-extras filter in
+  app (`LOC_EXTRAS_MARGIN_M` 2.6 m workaround for the facade lib bug).
+- **Terrain:** terrain v0.4.0 material v4 — 7 CC0 Poly Haven scanned tiles →
+  5 rings × (albedo, normal, ORM) + 1024² detail normal+height (17 PNGs,
+  44.0 MiB), bake-time splat/triplanar cliffs/cavity, app tone R×0.88/G×1.02/
+  B×0.94, per-site params (golden snow 2120 m / rock_slope 0.08; chicago
+  rock_slope 0.16), detail-normal world UV 32 m strength 0.25 (`SKY_DETAIL=off`).
+- **Vegetation:** density grid from `veg_density.json` (`terrain.DensityGrid`
+  → `flora.species_mix_for`/`trees_for_cell`, class-gated, 234 trees at
+  chicago_res QA view vs 15 synthetic), **blade grass default in loc runs**
+  (16-blade 112-tri clumps, 3 layers, 295 clumps / 33,040 tris at res),
+  flora v0.7 lacy near crowns, 2 leaf ORM textures (8,388,608 B) +
+  `leaf_transmission`, wind flutter per species.
+- **Captures + QA:** 13 phase17 PNGs (loop/res/ind/golden day + dusk + SSR
+  off pairs + 4 junction close-ups + trees_blades_closeup + golden_scrub);
+  `qa_loc.script` 37/37; tests 254/254 (`tests/wave11p2/p5/p52/p6_tests`
+  added); selftest 95/95; 16 QA scripts; matrix 6/6.
+
+### Fixture consistency (Phase 7 step 1)
+
+Re-ran every documented capture command on the Phase 6 renderer (`0b3f734`) in
+a fresh rsync copy. **Result: the synthetic fixtures were STALE, not
+reproduced** — the Phase 6 renderer differs on the default synthetic path
+(terrain material v4 tile/tone turns the ground warm golden-tan, flora v0.7
+lacy near crowns change tree silhouettes, the deferred 6-face scene env
+capture completes between QA script captures, and phase16's `about_hud` new
+version/attribution lines). Only `phase11/hdr_eclipse.png` reproduced
+byte-identically (79bd65f6…); all 13 phase17 PNGs also reproduce
+byte-identically (they were captured after Phase 6). **58 committed PNGs**
+across phase2 (2), phase3 (1), phase4 qa (1), phase5 (1), phase6 (2), phase7
+(6), phase8 (5), phase9 (5), phase10 (9), phase11 (6), phase12 (3), phase13
+(5), phase14 (2), phase15 (6), phase16 (4) were regenerated with the
+documented commands + `qa_about` and every sha256/size table in `NOTES.md`,
+the hash assertions and pixel-probe bounds in `tests/*.blood` were refreshed
+to the measured current bytes (ground colour probes updated from green-olive
+to warm golden-tan; tree green-pixel counts 140,813/137,109; art ground
+occlusion tolerance ≤ 8 DN sampled with a 14-px crown-gap horizon sliver
+noted; env face-state drift ≤ 4–6 DN between art on/off captures). No stale
+fixture remains; `diff -rq` against a fresh-copy re-run is empty. Capture
+determinism re-checked (city_day/city_night ×3 cold stores byte-identical).
+Details: phase NOTES header line on each affected NOTES + below.
+
+### Known limits (honest — against the high-end CG bar)
+
+**No high-end CG claim.** The Phase 7 vision gate against the owner bar reads
+**REVIEW / 2–5 at best** on every real-site capture; structural + data
+criteria pass with evidence, realism criteria are REVIEW:
+
+- **Vision verdicts:** orchestrator Phase 6/7 gate reads `res_dev_day` **FAIL/high
+  REVIEW** (lacy silhouette weakly suggested, crown opaque sculptural; no
+  visible blade grass in lawns; lawns smooth yellow-green; flat lighting,
+  coarse roofs), `golden_day` **FAIL** (cool flat haze, no shadow key, smooth
+  pastel terrain, sparse distant tree card line), `ind_day` **FAIL** (93
+  trees collapse to a distant thin line, huge flat blotchy field, repetitive
+  slab facade, flat lighting), `golden_scrub` **FAIL** (no scrub/shrub layer,
+  sparse bright green crossed-card tufts, flat terrain), `trees_blades_closeup`
+  **REVIEW** (wide framing, blades 4–5 tiny sparse tufts, crown cropped;
+  lacy/ORM transmission unproven); child phase17 scores 2/5 on those four.
+  Junction close-ups pass structurally (continuous asphalt, arcs, clipped
+  markings) with minor notes. No capture PASSes the high-end CG bar.
+- **Lighting / exposure:** captures use flat lighting — low sun-angle contrast
+  and no GI; day ground reads dry/warm golden-tan (the CC0 `leafy_grass` tile
+  is dry leaf litter; the terrain material is ~3–4/5) and `detail_ground`
+  normal is not readable at street distance; golden DEM relief looks gentle
+  and washed by haze; no snow/rock at the fixture's 1730 m.
+- **SSR not visually legible on glass:** loop dusk A/B 0.40–0.70 % px, res
+  0.03 % — reflections remain weak/subtle; env faces are 128² low-frequency.
+- **Tree crowns card-solid / blades sparse tufts:** lacy near broadleaf/maple
+  only (≈9.6k tris, alpha-card noise at edges); blade grass 295 clumps within
+  22 m (~2/3 rejected by road/house/tree filters) reads as tufts not a sward;
+  trees hard-gated to tree/scrub-dominant cells (residential built-dominant
+  blocks get none; scrub layer thin/absent in frames).
+- **Terrain flat at distance / golden relief washed:** far ring low-poly, fog
+  60–1800 m; junction adjacency limits terrain v0.5.0 **KI-27/28** (adjacent
+  junction polygons not merged; narrow-angle fork trims 18–28 m →
+  junction∩junction overlap chicago_res 594 m² / chicago 2,640 m² / golden
+  2,244 m²; strip∩junction 6.6 / 0.0 / 99.7 / 49.3 m²; ind closed-loop
+  service way 59.7 m trim) — measured by QA verbs, a terrain patch is owed.
+- **Facade v0.6 lib bugs worked around app-side:** OBB-anchored warehouse
+  extras (parapet/dock/canopy/plinth) on irregular footprints (`fill < 0.90`)
+  sit 5–20 m outside the walls — app filters extras to ≤ 2.6 m from the ring
+  (`loc_filter_extras`); `meshbuf_roof_check.ok` boundary term compares f32
+  mesh positions to the f64 ring at 1e-5 m and fails on ~300 m buildings from
+  rounding — the audit asserts structural fields instead (0 fails).
+- **Synthetic fixtures gating:** v4 materials/lacy crowns/env capture apply
+  to the synthetic path too (see Fixture consistency); leaves are now
+  regenerated on the current renderer rather than byte-stable from HEAD.
+- **Clouds:** analytic cloud layer is opt-in/deprecated (`SKY_CLOUDS=on`,
+  default OFF, 2/5) — data-driven clouds deferred to Wave 12.
+- **Packaged app:** default `SKY_TERRAIN_DEM=fixture` has no bundled DEM
+  tiles (prints `procedural terrain (no DEM)`) and no loc bundles (runs the
+  synthetic path); `SKY_QA=selftest` needs repo fixtures.
+- Other unchanged limits: golden far-LOD cuboids over the hill line / ghosted
+  right storefront (`junction_golden`), blunt kerb loop nose at narrow service
+  mouth, saw-tooth roofs edge-on from ground eye, 2 px window glints B=250 at
+  dusk/night, no interiors/rooms (0b NO-GO), 2048² leaf atlases not shipped
+  (0d NO-GO), z16 terrain inset dead (404; terrain 44.0 MiB).
+
+### Env hooks (Wave 11 additions)
+
+| Env | Effect |
+| --- | --- |
+| `SKY_SITE=synthetic\|chicago\|chicago_res\|chicago_ind\|golden` | loc site bundle routing (unset/`synthetic` = synthetic path); sets observer/view/DEM dir |
+| `SKY_DATA_SRC=fixture\|live\|off` | loc bundle source; `off` = seeded fallback + status line |
+| `SKY_LOD_NEAR=<m>` / `SKY_LOD_MID=<m>` | building LOD radii (defaults 130 / 400) |
+| `SKY_SSR=on\|off`, `SKY_SSR_STEPS=<n>`, `SKY_SSR_STRENGTH=<f>` | SSR pass escape hatch / steps (default 12) / loc strength (0.6 vs 0.8) |
+| `SKY_PARALLAX=on\|off` | facade-wall detail parallax (0.06 UV / 8 taps; default on) |
+| `SKY_DAPPLE=on\|off` | shadow cutout LOD clamp 1.0 (off → −1.0) |
+| `SKY_VEG=grid\|off` | density-grid tree scatter (default grid in loc runs; off → synthetic scatter) |
+| `SKY_GROUND_COVER=blades\|grass\|tufts\|clumps\|off` | **blades default in `SKY_SITE` runs** (16-blade clumps, 295 at res); synthetic default off; `grass` = legacy card clumps opt-in |
+| `SKY_DETAIL=on\|off` | terrain 1024² detail-normal tile (world UV 32 m, strength 0.25) |
+| `SKY_LEAF_ORM=on\|off` | leaf ORM textures + `leaf_transmission` on near broadleaf/maple |
+| `SKY_ENV_SCENE=on\|off` | 6-face env capture with scene geometry (default on; off = dome-only) |
+| `SKY_ENV=faces\|analytic\|off` | env reflection mode (captured faces default) |
+| `SKY_CLOUDS=on\|off` | analytic cloud layer opt-in (default OFF; deprecated) |
+| `SKY_TERRAIN_DEM=fixture\|live\|off` | DEM source (`fixture` default; packaged app has no bundled tiles) |
+| `SKY_CONTACT=on\|off` | contact shadows opt-in (default OFF) |
+| `SKY_WIND_T=<s>`, `SKY_WIND=off` | frozen wind clock / disable wind options |
+| `SKY_BLOOM_SCALE=<f>`, `SKY_BLOOM_THRESH=<f>`, `SKY_EMISSIVE_SCALE=<f>` | loc street exposure clamp (0.45 / 0.08 / 0.85; synthetic 1.0 / 0.0 / 1.0) |
+| `SKY_CAPTURE_VIEW_X/Z=<m>`, `SKY_STATUS=off`, `SKY_CAPTURE_EYE_Y=<m>`, `SKY_CAPTURE_FOV=<deg>` | capture-only view/eye/FOV overrides, status-line hide |
+| `SKY_OFFLINE=1`, `SKY_STORE_DIR=<dir>` | offline QA + scratch store (all captures) |
+
+### Testing (fresh rsync copy, release, no verdict cache)
+
+- `blood check` ok; **254/254 tests** (`cd tests && BLOOD_NO_VERDICT_CACHE=1
+  blood test . --release`; Wave 11 adds `wave11p2/p5/p52/p6` suites; Phase 7
+  updated hash/size tables + pixel probes in existing suites); selftest
+  **95/95** ×2 (no store) and once with a temp store.
+- **16 QA scripts** all green with documented envs: qa_day_night 50, qa_picker
+  16, qa_card 18, qa_locate 18, qa_views 60, qa_solar 54, qa_art 34, qa_anim
+  30, qa_ground 48, qa_hdr 20, qa_city 48, qa_terrain 32, qa_about 5,
+  **qa_loc 37** (`SKY_SITE=chicago_res`, real-data path).
+- Matrix **6/6** byte-identical (`report.json` `fa9081d8…`); capture
+  reproducibility `diff -rq` empty in the fresh copy.
+- Bench (quiet host, `bench_quiet.sh` 3 runs, load1 **1.45–1.64 < 2.0**,
+  1280×880 release, 2026-12-28): all gates PASS —
+
+| Site (layers) | tris | day wall/GPU | dusk wall/GPU | night wall/GPU | first frame (day/dusk/night) | host |
+| --- | ---: | --- | --- | --- | --- | --- |
+| synthetic (osm,horizon) | 519,980 | 5.8/2.6 | 6.2/4.5 | 6.8/5.1 | 560 / 545 / 537 ms | QUIET 1.45 |
+| `SKY_SITE=chicago` (osm) | 296,263 | 5.1/2.1 | 5.3/3.7 | 5.2/3.6 | 531 / 510 / 506 ms | QUIET 1.53 |
+| `SKY_SITE=chicago_res` (osm) | 852,406 | 5.9/2.6 | 6.1/4.3 | 6.2/4.2 | 683 / 664 / 663 ms | QUIET 1.49 |
+| `SKY_SITE=chicago_ind` (osm) | 319,388 | 4.4/1.9 | 5.2/3.6 | 5.1/3.5 | 449 / 433 / 427 ms | QUIET 1.58 |
+| `SKY_SITE=golden` (osm) | 634,265 | 5.4/2.5 | 5.6/2.5 | 5.8/3.9 | 678 / 644 / 661 ms | QUIET 1.64 |
+
+Targets: day ≤ 8.0, dusk ≤ 15.0, night ≤ 13.0 wall ms; 16 ms hard gate; first
+frame ≤ 0.9 s synthetic / ≤ 1.1 s loc — all PASS on a quiet host. `env_capt 1`
+steady, `env_ms` ~9–12 ms dusk/night (6 faces with scene) and ~175 ms day first
+bucket, `env_capt=0` frame 1; `ssr_gpu_ms` 0.1–0.2 ms.
+- Packaging: version **1.2.0** (`sky.hud.APP_VERSION`, `package_dmg.sh`
+  default + Info.plist + About card + DMG filename in sync); DMG sha/bytes in
+  `packaging/NOTES.md`.
 
 ## Wave 11 Phase 6 — vegetation + terrain material v4 (2026-12-28)
 
@@ -1827,8 +2056,12 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 | `SKY_FLORA_TILES=off` | Wave 9 Phase 4b probe: skip `data/assets/flora_tiles` PNGs and run the runtime `flora` generators |
 | `SKY_FLORA=legacy4` | Wave 9 Phase 4b A/B: frozen `flora.build_tree_v4` per-tree merged trees (pre-v0.5.1 look) |
 | `SKY_FOLIAGE_SHADOW=off` | Wave 9 Phase 4b KI-16 probe: drop shadow reception on leaf cards (translucency A/B; no visible gain → shadows stay on) |
-| `SKY_GROUND_COVER=grass\|tufts\|off` | Wave 10 Phase 6.1: **default OFF** (boulders/shrubs/aprons only; 0 grass clumps). `grass`: opt-in dense clumps via `flora.ground_cover_batch_clump` (≤ 400; darker/smaller 0.70–1.15, seat 0.04 m, tint 0.34–0.44); `tufts`: legacy probe; `off`: disable all ground cover |
-| `SKY_CLOUDS=on` | Wave 10 Phase 6.1: analytic cloud layer opt-in (default OFF, `Layers.clouds: false`; drawer CLOUDS toggle kept; `sky_clouds.png` showcase captured with it on) |
+| `SKY_GROUND_COVER=blades\|grass\|tufts\|clumps\|off` | Wave 11 Phase 6: **blades default in `SKY_SITE` runs** (16-blade 112-tri clumps, 3 layers, 295 clumps / 33,040 tris at chicago_res; class-gated, road/house/tree clearance); synthetic default OFF (boulders/shrubs/aprons only). `grass`: opt-in dense card clumps via `flora.ground_cover_batch_clump` (≤ 400; `SKY_GROUND_COVER=grass` opt-in only); `tufts`: legacy probe; `off`: disable all ground cover |
+| `SKY_VEG=grid\|off` | Wave 11 Phase 6: density-grid tree scatter (default grid in `SKY_SITE` runs; `off` restores the synthetic scatter) |
+| `SKY_DETAIL=on\|off` | Wave 11 Phase 6: terrain 1024² detail-normal tile (world UV 32 m, strength 0.25; `off` drops the tile) |
+| `SKY_LEAF_ORM=on\|off` | Wave 11 Phase 6: leaf ORM textures + `MeshOpts.leaf_transmission` on near broadleaf/maple (2 × 4 MiB linear; `off` restores no-ORM) |
+| `SKY_ENV_SCENE=on\|off` | Wave 11 Phase 6: 6-face scene env capture with buildings/terrain/trees (default on; `off` = dome-only capture) |
+| `SKY_CLOUDS=on` | Wave 10 Phase 6.1: analytic cloud layer opt-in (default OFF, `Layers.clouds: false`; drawer CLOUDS toggle kept; `sky_clouds.png` showcase captured with it on; deprecated — Wave 12 data-driven clouds) |
 | `SKY_WIND=off` | Wave 10 Phase 6 switch: disable flora `MeshOpts.wind` (flora v0.6.0) |
 | `SKY_WIND_T=<s>` | Wave 10 Phase 6 wind clock freeze (captures/bench default 0; live ticks advance `app.wind_live_s`) |
 | `SKY_SITE=synthetic\|chicago\|chicago_res\|chicago_ind\|golden` | Wave 11 Phase 5 site routing: unset/`synthetic` = existing phase13 synthetic path (byte-identical); a loc site loads `tests/fixtures/loc/<site>/` (site.json, buildings.json, veg_density.json, roads.json) via `sky.data.loc` → `typology.resolve` → `facade.add_building_polygon`, sets the observer from site.json (+ its `view` road viewpoint, yaw) and the DEM dir; `golden` also selects the Golden CO DEM (`tests/fixtures/dem/golden`, z14 16 tiles). `phase16` fixtures use `SKY_SITE=golden SKY_DATA_FIXTURES=tests/fixtures/phase16` |

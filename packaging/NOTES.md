@@ -70,3 +70,51 @@
   mode shows the visible `procedural terrain (no DEM)` status line unless
   `SKY_TERRAIN_DEM=live` caches tiles; `SKY_QA=selftest` needs the repo
   fixtures (dev harness, not a shipping path).
+
+## Release artifact — 1.2.0 (Wave 11 closeout, 2026-12-28)
+
+- **Build command:** `scripts/package_dmg.sh 1.2.0` (default VERSION is now
+  1.2.0; `sky.hud.APP_VERSION = "1.2.0"` mirrors it and feeds the About card).
+- **Artifact:** `dist/SkiesAbove-1.2.0.dmg` — **118,039,017 bytes** (113M),
+  sha256 `e5a3e1fb31022cb4c488b57d3374c619ca8f71ed34675d49e3a04df9b629ee42`.
+  `dist/` is gitignored (untracked); rebuild from the closeout commit.
+- **Bundle:** `SkiesAbove.app` 114M (data 107M — Wave 11 assets: facade 148.75
+  MiB upload / flora 55.25 MiB / terrain 44.0 MiB), binary
+  `Contents/MacOS/SkiesAbove-bin` **5,679,136 bytes**, sha256
+  `842cb48aca9c1549eb6216b7bdd24074d06e6863ceea126c2b9a4bdf54ffbded`
+  (arm64 Mach-O release, Blood 0.0.19).
+- **DMG verify:** `hdiutil verify` → checksum VALID (CRC32 `0A7E0D52`);
+  `hdiutil attach -nobrowse -readonly` → mounted at a scratch mountpoint
+  (volume `Skies Above 1.2.0`, `Applications` symlink + `SkiesAbove.app`);
+  `hdiutil detach` clean (`"disk5" ejected`, 0 leftover 1.2.0 volumes).
+- **Mounted bundle verification** (from the mounted image, then copied out):
+  - `plutil -lint Contents/Info.plist` → OK;
+    `CFBundleIdentifier = com.alejandrodelvillar.skiesabove`,
+    `CFBundleShortVersionString = 1.2.0`, `CFBundleVersion = 1.2.0`,
+    `CFBundleName = Skies Above`, `CFBundleExecutable = SkiesAbove`,
+    `CFBundleIconFile = AppIcon`.
+  - `Contents/Resources/AppIcon.icns` sha256
+    `75a6610013619d85b6b3871fd0fb0eadb8c1469ed824bea68f6a0b727e6df683`
+    — byte-identical to `packaging/AppIcon.icns`.
+  - `codesign -dv --verbose=2` → `Identifier=com.alejandrodelvillar.skiesabove`,
+    `Format=app bundle with generic`, `Signature=adhoc`, `TeamIdentifier=not
+    set`; `codesign --verify --deep --strict` passed at build.
+  - Copied-out binary byte size matches the build tree (5,679,136 B, same
+    sha256).
+  - Headless capture from the copied-out bundle: night frame 1280×880 PNG
+    (`SKY_CAPTURE_JD=2461395.75 SKY_CAPTURE_PNG=…`, scratch store) —
+    **829,635 bytes**, sha256
+    `3798f067a47d0cc84b1697b61d4d58df12fcbf2c1871d6d343140aad20e59558`;
+    About-on capture (`SKY_HUD=1 SKY_HUD_ABOUT=1 SKY_ABOUT=1`, day JD
+    `2461213.25`) — **856,009 bytes**, sha256
+    `3ef9c603c7101b5b1617fc0fca29f718eee1bc4f718dedc60ef8a3eeaf1e6479`;
+    vision read confirmed the icon, **`Version 1.2.0`** and all five
+    attribution lines (OSM, Overture, Mapzen, Poly Haven, Plasma) unclipped.
+- **Known packaging notes:** committed DEM fixtures (`tests/fixtures/dem/`)
+  are not bundled, so the packaged app's default `SKY_TERRAIN_DEM=fixture`
+  mode prints/ships `status_terrain=procedural terrain (no DEM)` (visible in
+  the capture run: `sky.app: status_terrain=procedural terrain (no DEM)`)
+  unless `SKY_TERRAIN_DEM=live` caches tiles; the loc bundles
+  (`tests/fixtures/loc/`) are also dev fixtures, not bundled — the packaged
+  app runs the synthetic path (`SKY_SITE` unset). `SKY_QA=selftest` needs the
+  repo fixtures (dev harness, not a shipping path).

@@ -94,38 +94,75 @@ citations for M81, M101, NGC 1300, NGC 4565, M83 and M64 use the same rule
 The native Skies Above app draws the ground, horizon, buildings, roads, trees
 and terrain from local data and committed fixtures:
 
-- **OpenStreetMap — ODbL 1.0.** Building footprints, road polylines and landuse
-  tags come from OpenStreetMap data © OpenStreetMap contributors
-  (<https://www.openstreetmap.org/copyright>), licensed under the **Open
-  Database License (ODbL) 1.0**
+- **OpenStreetMap — ODbL 1.0.** Building footprints, road networks, vegetation
+  points/polygons and landuse tags come from OpenStreetMap data ©
+  OpenStreetMap contributors (<https://www.openstreetmap.org/copyright>),
+  licensed under the **Open Database License (ODbL) 1.0**
   (<https://opendatacommons.org/licenses/odbl/>). This covers the recorded
-  Overpass fixture `tests/fixtures/phase3/overpass_chicago.json` (from the
-  Overpass API) and the OSM map tiles the app may cache for the map picker.
+  Overpass fixtures (`tests/fixtures/phase3/overpass_chicago.json`) and the
+  per-site real-data bundles (`tests/fixtures/loc/<site>/buildings.json`,
+  `roads.json`, `veg_density.json`, baked from `osm_base` extracts — see each
+  `SOURCES.md`) and the OSM map tiles the app may cache for the map picker.
   The synthetic test cities (`tests/fixtures/phase13/osm_city.json`,
   `tests/fixtures/phase16/golden_osm.json`) are generated layouts authored for
   this project — not surveyed real-world footprints — placed on the real DEM.
+- **Overture Maps Buildings — ODbL 1.0.** Building records (class/subtype,
+  height, `num_floors`, footprint polygons, building parts) in the four
+  location bundles (`tests/fixtures/loc/{chicago,chicago_res,chicago_ind,golden}/buildings.json`)
+  come from **Overture Maps Foundation**, `theme=buildings` release
+  **2026-12-16.0**: "Contains data from Overture Maps Foundation, Buildings
+  theme, release 2026-12-16.0 (ODbL-1.0). © Overture Maps Foundation, 2025."
+  The release's STAC collection declares **ODbL-1.0** (measured in spike 0c;
+  Overture's other themes use CDLA-Permissive-2.0 — not this theme). ODbL is
+  attribution + share-alike, so the derived bundles stay ODbL. Per-site
+  provenance, retrieval dates, record counts and raw-extract sha256 lines are
+  in `tests/fixtures/loc/<site>/SOURCES.md` and
+  `tests/fixtures/loc/bake_manifest.json`.
+- **ESA WorldCover 10 m (2020, v100) — CC BY 4.0.** Vegetation category/density
+  classes in `veg_density.json` (per-cell `class_fracs` tree/shrub/grass/
+  water/built/bare, `dominant_class`, `trees_per_ha`) are derived from the
+  **ESA WorldCover 10 m 2020 v100** rasters (`N39W090` for Chicago,
+  `N39W108` for Golden): "ESA WorldCover 10 m 2020 v100 © ESA WorldCover
+  project 2020 / Contains modified Copernicus Sentinel data (2020) processed
+  by ESA WorldCover consortium." The rasters themselves are not shipped; only
+  the derived per-cell JSON fractions are committed.
 - **Elevation — Mapzen terrarium tiles (SRTM et al.).** Terrain elevation and
   the real DEM heightfield come from Mapzen/Amazon **terrarium** PNG tiles
   (AWS Terrain Tiles, `s3.amazonaws.com/elevation-tiles-prod/terrarium/<z>/<x>/<y>.png`),
   which aggregate **SRTM**, 3DEP, GMTED and national elevation datasets; see
   the Mapzen Terrain Tiles documentation and the individual source licences
-  (public domain / CC BY 4.0). Zoom-14 tiles covering the Chicago and Golden,
-  CO fixtures are committed under `tests/fixtures/dem/{chicago,golden}/`
+  (public domain / CC BY 4.0). Zoom-14 tiles covering the four site fixtures
+  are committed under `tests/fixtures/dem/{chicago,chicago_res,chicago_ind,golden}/`
   (provenance in `tests/fixtures/dem/NOTES.md`).
-- **ESA WorldCover — not used.** No ESA WorldCover raster data is bundled or
-  shipped in this version (Wave 10 does not consume land-cover rasters; the
-  vegetation density work is planned for Wave 11).
-- **GlobalBuildingAtlas (GBA) — no data shipped.** No GlobalBuildingAtlas data
-  is shipped in the app, the DMG or the test fixtures. GBA.Height and GBA.LoD1
-  are licensed **CC BY-NC 4.0 (non-commercial, research/validation only)** and
-  are deliberately absent from shipping builds and committed fixtures; the
-  building heights in the synthetic fixtures are authored.
+- **Terrain materials — Poly Haven, CC0 1.0.** The terrain material tiles
+  (`data/assets/terrain_materials/`, build-time only — the 512² scanned
+  albedo/normal/ORM tiles are never uploaded at runtime; baked chunk tiles in
+  `data/assets/terrain_tiles/` are derived from them) are derived from seven
+  **Poly Haven** scanned PBR textures, **CC0 1.0 Universal** (public domain;
+  credit given for provenance): `leafy_grass`, `grass_ground`, `farm_soil`,
+  `rocks_ground_03`, `rock_face_03`, `rock_ground`, `snow_02`
+  (`plasma/terrain/scripts/material_sources.json` pins URL + sha256 per map;
+  `data/assets/terrain_materials/SOURCES.md` records the derivation). No
+  attribution is required by CC0.
+- **GlobalBuildingAtlas (GBA), NC data, and licensed imagery — none shipped.**
+  No GlobalBuildingAtlas data is shipped in the app, the DMG or the test
+  fixtures. GBA.Height and GBA.LoD1 are licensed **CC BY-NC 4.0
+  (non-commercial, research/validation only)** and were used only in a scratch
+  validation comparison of heights (`tools/loc_bake/validation/`, gitignored;
+  no `gba_*` field exists in any bundle — asserted by tests). **No licensed
+  photogrammetry** (Google/Cesium/Maxar or similar) is used, downloaded or
+  shipped. The ETH/Google Canopy Height and Meta/WRI 1 m canopy datasets were
+  not used (licence unverified); ESA WorldCover + OSM carry the density grid.
+- **Fixture provenance.** Every real-data bundle carries a per-site
+  `tests/fixtures/loc/<site>/SOURCES.md` (dataset, licence, attribution line,
+  record counts, retrieval timestamps, raw sha256) and the shared
+  `tests/fixtures/loc/bake_manifest.json`.
 - **Plasma libraries.** The renderer and its supporting libraries — `gpu3d`,
-  `terrain`, `facade`, `flora`, `showcase`, `viewcard`, `geom`, `imaging`,
-  `png`, `golden`, `gauge`, `overlay`, `ui3d`, `micro3d`, `dem`, `tiles`,
-  `net`, `cache`, `store`, `geocode`, `geodesy`, `astro`, `starcat`, `osmgeo`,
-  `maptile`, `tz` — are the author's own Plasma project and are used under
-  their MIT licence (pinned as git submodules under `plasma/`). The
+  `terrain`, `facade`, `flora`, `typology`, `showcase`, `viewcard`, `geom`,
+  `imaging`, `png`, `golden`, `gauge`, `overlay`, `ui3d`, `micro3d`, `dem`,
+  `tiles`, `net`, `cache`, `store`, `geocode`, `geodesy`, `astro`, `starcat`,
+  `osmgeo`, `maptile`, `tz` — are the author's own Plasma project and are used
+  under their MIT licence (pinned as git submodules under `plasma/`). The
   `streetscape` library exists in the Plasma catalogue only and is **not**
   consumed by the app.
 - **App icon.** The icon (`packaging/AppIcon-1024.png`, `AppIcon.icns`,
