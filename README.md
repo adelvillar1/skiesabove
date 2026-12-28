@@ -1,5 +1,178 @@
 # Skies Above — Blood app (v1.2.0 — Wave 11 closeout: gpu3d v0.14.0, facade v0.6.0, terrain v0.5.0, typology v0.1.0, flora v0.7.0, showcase v0.1.0, viewcard v0.1.1)
 
+## Wave 12 Phase 4.5 — terrain follows the observer (owner bug fix) + constellation-line visibility (2026-12-28)
+
+Owner report: "when setting a location the coordinates change, but the terrain
+never switches to the new location." Before this phase terrain/DEM/ground/roads/
+buildings/veg were built once at boot from `SKY_SITE`; `apply_observer` only
+reduced the observer and reloaded OSM/horizon. Now **every observer change**
+(APPLY, preset pick, USE MY LOCATION, map-picker APPLY, `qa set_observer`)
+re-resolves the site and rebuilds the ground for the new place. No version /
+pin / DMG change (v1.2.0 stays; DMG rebuild is Phase 6/7).
+
+### Site resolution (`packages/sky.data/src/site.blood`)
+
+`resolve_site(obs_lat, obs_lon, offline, loc_root, cache_root)`:
+
+1. **`.Bundled { site, dist_m }`** — nearest committed bundle centre read from
+   `tests/fixtures/loc/<site>/site.json` (chicago 41.8781,-87.6298;
+   chicago_res 41.968,-87.675; chicago_ind 41.83070,-87.71857; golden
+   39.7555,-105.2211) within **`SITE_MATCH_M` = 50 km** (flat-earth distance,
+   same 111320 m/deg × cos(lat) frame as the bundles/geocode);
+2. **`.Live { dem_zoom: 14 }`** — unbundled and online, or the terrarium z14
+   tiles covering ±2.5 km are already in the shared store cache
+   (`dem_tiles_cached` is read-only — no network probe);
+3. **`.Fallback { reason }`** — unbundled, offline and no cached tiles.
+
+Cache-only resolution means `SKY_OFFLINE=1` / `cfg.allow_network == false`
+never fetches. Helpers: `site_centers`, `nearest_site`, `site_distance_m`,
+`site_coord_label` (`39.7555,-105.2211`), `dem_tiles_cached`.
+
+### Rebuild (`sky.app.rebuild_ground_for_site`)
+
+`apply_observer` calls `rebuild_ground_for_site(app, cfg)` when the observer
+moved or the boot site was `synthetic` (same coords + bundled boot = no-op, no
+pause). It rewrites CPU scene state and bumps `ground_gpu.site_rev` (+
+`osm_rev`/`horizon_rev`); the next ground pump/prepare sees
+`site_applied_rev != site_rev` → `sky.gpu.ground_site_reset` releases the old
+site's GPU handles (terrain chunks + ORM/detail bindings, stand-ins, facade
+groups + OSM styles/spills, road/pavement/ribbon meshes, flora + cover, horizon
+mesh, shadow map, env faces/captures) and the existing `ensure_*` paths rebuild
+terrain chunks/materials, roads, buildings, trees, cover, blades, plinths,
+spills and avoid geometry. Context-static assets (context/target/slot, base
+textures, the 2×1024² terrain detail tiles, road texture, per-style facade
+texture cache) are kept — `ensure_terrain` now builds the detail/road tiles
+once. Local origin is re-centred on the new observer (flat-earth offset from
+the bundle centre, `loc_shift_bldgs` + road/veg origin shift); birds-eye
+geometry is deterministic for repeated switches.
+
+- **(a) DEM** — bundled: `load_dem_grid_from_dir` on `tests/fixtures/dem/<site>`
+  → `terrain.heightfield_from_dem_grid`; live: `load_dem_grid` (terrarium z14
+  ±2.5 km, cache-first, 16-tile cap) → same heightfield; offline-unbundled:
+  `.None` → procedural `heightfield_new` fallback + status.
+- **(b) Terrain** — `ground_site_reset` frees the old chunks/ORM; `ensure_terrain`
+  rebuilds chunks, ORM, detail tiles/bindings on the next pump.
+- **(c) Horizon** — `load_horizon_data` reloads the real-horizon tiles for the
+  new observer/DEM (ON layers only, as before).
+- **(d) Roads** — bundled: `tests/fixtures/loc/<site>/roads.json` non-footway
+  ways → `OsmRoadPath` → road network; unbundled: OSM layer ON + online →
+  existing `load_osm_data` Overpass ways; offline/no layer → none + status.
+- **(e) Buildings** — bundled: loc bundle → `loc_bldgs_from` →
+  `typology.resolve` → facade polygons (existing `loc_city` path); unbundled +
+  OSM layer ON + online → existing Overpass OSM-box/facade path at the new
+  centre (same `ensure_osm` / typology style policy as synthetic); otherwise
+  none + `buildings: none (no location data)`. No new live-building code path
+  was needed — the existing OSM path is reused.
+- **(f) Veg** — bundled: `veg_density.json` → `density_grid_from_veg` (origin
+  shifted); unbundled: empty grid → the existing uniform seeded scatter
+  fallback.
+- **(g)** trees/cover/blades/plinths/spills/avoid geometry rebuild through the
+  existing ensure paths after the reset; **(h)** sky/astronomy already follow
+  the observer (`sky.model.Observer` → scene/astro inputs).
+
+### Status lines (printed on every switch; QA `status_site` / `status_terrain_line` / `status_buildings`)
+
+```
+site: golden (bundled)                                buildings: 233 (golden)
+site: chicago_res (bundled)                           buildings: 493 (chicago_res)
+site: chicago (bundled)                               buildings: 192 (chicago)
+site: 43.0700,-89.4000 (DEM live, 16 tiles)           buildings: none (no location data)   [online live smoke]
+site: 43.0700,-89.4000 (no bundled site; offline)
+terrain: procedural (offline, no DEM)
+buildings: none (no location data)
+```
+
+HUD status overlay draws `status_site`, optional `status_terrain_line`, then the
+existing `status_osm` / `status_horizon` / `status_terrain`, then
+`status_buildings`. Existing `loc:` / `procedure terrain` status paths are
+unchanged.
+
+### QA verbs (`tests/fixtures/phase17/qa_location.script`)
+
+- `msg set_observer <lat> <lon>` — runs the real `apply_observer` path.
+- `ground_site_kind` (synthetic|bundled|live|fallback), `ground_dem_base_m`
+  (± tol), `ground_rebuild_ms` (± tol), `ground_rebuild_count`,
+  `status_site` / `status_terrain_line` / `status_buildings` text, plus existing
+  `ground_buildings` (rendered) and `loc_buildings` (bundle count; chicago
+  renders 188 of 192 — 4 zero-tri buildings skipped).
+- `SKY_QA_HUD=off` runs script captures with the HUD off; `SKY_QA_EYE_Y=<m>` /
+  `SKY_QA_FOV=<deg>` camera overrides for QA script captures; live smoke opts
+  in with `SKY_ALLOW_NETWORK=1` + scratch `SKY_STORE_DIR`.
+
+### Captures (HUD off, same elevated camera eye 30 m / yaw 100 / pitch −6, 15:00 CDT)
+
+- `tests/fixtures/phase17/loc_switch_golden.png` 1,227,294 B sha256
+  `7ec1f6faec2a131d9125b501745ca1337015831108f4d738fea481f4190ea644`
+  — golden: bundled buildings, hazy east ridge rising behind them (DEM base
+  1729.54 m); vision: hillside visible, status `site: golden (bundled)`.
+- `tests/fixtures/phase17/loc_switch_res.png` 1,255,562 B sha256
+  `90b60494fc76b6f576199ae02648dcb808475ad7fd1b182e640e1531b4506566`
+  — chicago_res: flat to the horizon, houses/trees/blades; vision honest
+  verdict: flat city, no hills; status `site: chicago_res (bundled)`.
+
+### Timings (synchronous rebuild, CPU; warm caches; host LOADED load1 2.9–6.8)
+
+| Switch | ms |
+| --- | ---: |
+| synthetic boot → golden (bundled DEM + 233 bldgs) | 140–141 |
+| → chicago_res (182.71 m, 493 bldgs) | 134 |
+| → chicago (181.29 m, 192 bldgs) | 126–137 |
+| → 43.07,−89.40 offline (procedural fallback) | 0.6 |
+| → golden again | 142–144 |
+| live DEM cached (16 tiles, base 262.46 m) | 144 |
+| first cold golden switch (page cache cold) | ~376 |
+
+`ground_rebuild_ms` is the synchronous CPU pause on APPLY (DEM decode +
+heightfield + loc JSON parse); the GPU rebuild follows in the next ground
+pump/prepare (first frame after a switch shows the rebuild, not a steady
+frame). No first-frame regression for ordinary boots (Day/Dusk/Night bench
+below).
+
+### Default preserved / Phase 6 note
+
+Boot with no `SKY_SITE` env is unchanged (synthetic fixture path, byte-identical
+day captures, all existing tests/QA green); `SKY_SITE=chicago*|golden` starts as
+`bundled` (re-applying the same coords is a no-op), anything else as
+`synthetic` (first observer change resolves and rebuilds). **Phase 6 will flip
+the boot default to `auto`** (resolve the initial observer at boot) — this
+phase deliberately keeps the default for byte-parity.
+
+### Limits (honest)
+
+- Live DEM needs network **or** previously cached terrarium tiles; offline with
+  no cache → procedural terrain + status (`terrain: procedural (offline, no
+  DEM)`).
+- Outside the four bundled sites, roads/buildings depend on the OSM layer being
+  ON and Overpass being reachable; offline or layer OFF → none + status.
+- Outside bundled sites vegetation uses the uniform seeded fallback (no ESA
+  density grid); lit-window/facade style priors use the existing region prior.
+- Rebuild is **synchronous** on the observer APPLY (~0.13–0.15 s warm, ~0.38 s
+  cold on this host); a debounced/async path is left for a later phase.
+- QA `loc_buildings` reports bundle count for bundled sites; the rendered
+  counter (`ground_buildings`) is 188 for chicago (4 zero-tri buildings).
+- Bundled site centre matching is flat-earth 50 km — a point 10 km from one
+  bundle matches whichever bundle is nearest, not the locality name.
+
+### Constellation-line visibility (owner add-on, same commit)
+
+`LINE_HDR_DIM_GAIN` 0.39 → **0.53** (+35.9 % night/dusk linear emissive) in
+`packages/sky.gpu/src/sky_gpu.blood`; day path (`line_hdr_dim ≥ 0`) stays
+exactly 1.0 so all day captures are byte-identical; thinning, 42-prominent
+filter, twilight extinction, the star-field altitude gate and the day gate are
+unchanged; legacy `SKY_SKY=legacy` path untouched. Before/after probe
+(brightness-only A/B — changed pixels are exactly the constellation-line
+pixels): `phase13/city_night.png` 8,020 changed px (0.712 % frame), mean luma
+26.02 → 30.55 (**+17.4 %**), max channel 247, line px ≥ 250 = 0;
+`phase11/hdr_night.png` 8,722 px, 25.61 → 29.93 (+16.9 %); `hdr_night_osm` 8,343
+px, 25.64 → 30.04; dusk `hdr_dusk` 4,904 px, 19.67 → 20.51 (+4.3 %, max 142).
+Right-sky line probe (b ≥ 35, b ≥ max(r,g)+10): city_night 1,566 px / 19,037 →
+2,176 px / 28,664 (energy +50 %, more faint lines cross the threshold; the
+geometry mask is unchanged). 27 night/dusk captures regenerated + hashes/sizes
+refreshed in NOTES/tests; 5,000+ lines still subordinate to bright stars.
+`tests/phase3a1/3a2/3b/5` line constants/energy bounds updated with new
+numbers; matrix re-pinned once (6/6 byte-identical, `report.json` unchanged
+`fa9081d8…`).
+
 ## Wave 11 Phase 7 — closeout: version 1.2.0, DMG, fixture consistency (2026-12-28)
 
 **Version 1.2.0.** `sky.hud.APP_VERSION = "1.2.0"`

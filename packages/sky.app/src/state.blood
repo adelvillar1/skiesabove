@@ -182,6 +182,19 @@ pub struct AppState {
     pub loc_buildings: u64,
     /// Location-mode road polylines (from `roads.json`, footways skipped).
     pub loc_roads: Vec<sky.gpu.OsmRoadPath>
+    /// Wave 12 Phase 4.5: ground site rebuild state for observer switches —
+    /// resolved kind (`synthetic` | `bundled` | `live` | `fallback`), identity
+    /// key + last-built observer coords, the exact switch status lines and the
+    /// last rebuild timing/count.
+    pub ground_site_kind: str
+    pub ground_site_key: str
+    pub status_site: str
+    pub status_buildings: str
+    pub status_terrain_line: str
+    pub ground_last_lat: f64
+    pub ground_last_lon: f64
+    pub ground_rebuild_ms: f64
+    pub ground_rebuild_count: u64
 }
 
 /// Runtime data configuration (store/cache root, optional fixtures dir, and
@@ -321,7 +334,16 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         loc_site: "".clone(),
         loc_status: "".clone(),
         loc_buildings: 0u64,
-        loc_roads: Vec.new<sky.gpu.OsmRoadPath>()
+        loc_roads: Vec.new<sky.gpu.OsmRoadPath>(),
+        ground_site_kind: "synthetic".clone(),
+        ground_site_key: "synthetic".clone(),
+        status_site: "".clone(),
+        status_buildings: "".clone(),
+        status_terrain_line: "".clone(),
+        ground_last_lat: 0.0,
+        ground_last_lon: 0.0,
+        ground_rebuild_ms: 0.0,
+        ground_rebuild_count: 0u64
     }
 }
 
@@ -904,10 +926,282 @@ pub fn apply_now(mut app: AppState, unix_ms: f64) {
     reduce_state(mut app, sky.model.Action.SetNow(unix_ms))
 }
 
+/// Wave 12 Phase 4.5: resolves a fixture-relative path (`tests/fixtures/...`)
+/// for both cwd conventions (repo root and `tests/` — tests append `../`).
+pub fn test_asset_path(p: str) -> str needs { std.sys.Fs } {
+    let here = std.sys.Fs.exists(p.clone()) ?? false
+    if here { return p.clone() }
+    let up = "../${p}"
+    let there = std.sys.Fs.exists(up.clone()) ?? false
+    if there { return up }
+    p.clone()
+}
+
+/// Applies a DEM load outcome to the app state (heightfield + base/tile stats
+/// + terrain status). Shared by boot (`load_dem_terrain`) and the observer
+/// switch rebuild.
+priv fn apply_dem_load(mut app: AppState, dl: Option<sky.data.DemLoad>, site_name: str) {
+    app.terrain_dem_site = site_name.clone()
+    match dl {
+        .Some(d) => {
+            let hf = sky.gpu.app_terrain_heightfield_from_dem(d.grid)
+            app.terrain_dem_relief_m = hf.max_h - hf.min_h
+            app.terrain_dem_base_m = d.base_elev_m
+            app.terrain_dem_tiles = d.tiles_used
+            app.terrain_dem_on = true
+            app.ground_gpu.terrain_hf = .Some(hf)
+            app.status_terrain = "".clone()
+        }
+        .None => {
+            app.terrain_dem_on = false
+            app.terrain_dem_base_m = 0.0
+            app.terrain_dem_tiles = 0u64
+            app.terrain_dem_relief_m = 0.0
+            app.ground_gpu.terrain_hf = .None
+            app.status_terrain = TERRAIN_STATUS_PROCEDURAL.clone()
+        }
+    }
+}
+
+/// Ground look switches for the resolved site kind: bundled real-data runs
+/// use the street-level haze/bloom/SSR/emissive clamp + blade grass; unbundled
+/// locations use the web-default look and no location bundle.
+priv fn apply_site_look(mut app: AppState, bundled: bool) {
+    if bundled {
+        app.ground_gpu.loc_haze = true
+        app.ground_gpu.cover_blades_on = true
+        app.sky_gpu.bloom_strength_scale = 0.45f32
+        app.sky_gpu.bloom_threshold_add = 0.08f32
+        app.ground_gpu.ssr_strength = 0.6f32
+        app.ground_gpu.emissive_scale = 0.85f32
+    } else {
+        app.ground_gpu.loc_haze = false
+        app.sky_gpu.bloom_strength_scale = 1.0f32
+        app.sky_gpu.bloom_threshold_add = 0.0f32
+        app.ground_gpu.ssr_strength = 0.8f32
+        app.ground_gpu.emissive_scale = 1.0f32
+        app.ground_gpu.loc_site = "chicago".clone()
+    }
+}
+
+/// Wave 12 Phase 4.5: makes the ground follow the observer. Resolves the site
+/// for the current observer (`sky.data.resolve_site`: nearest bundled site
+/// within 50 km → live terrarium z14 DEM → procedural fallback), then rebuilds
+/// the CPU-side site state: DEM heightfield (`terrain_dem_on/base/tiles`),
+/// location bundle buildings/roads/veg grid (shifted to the observer) or the
+/// unbundled OSM/Overpass path, ground look switches, and bumps `site_rev` +
+/// `osm_rev`/`horizon_rev` so the next ground pump releases the old site's GPU
+/// handles (`sky.gpu.ground_site_reset`) and rebuilds terrain chunks,
+/// materials, roads, buildings, trees, cover and blades. Writes the exact
+/// switch status lines (`status_site`, `status_terrain_line`,
+/// `status_buildings`) and prints them. Synchronous; never fetches when
+/// `cfg.allow_network` is false. Returns true when a rebuild ran.
+pub fn rebuild_ground_for_site(mut app: AppState, cfg: DataConfig) -> bool needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
+    let t0 = std.perf.now_ns()
+    let obs = app.state.observer
+    let center = obs.lat_lon()
+    let offline = !cfg.allow_network
+    let loc_root = test_asset_path("tests/fixtures/loc".clone())
+    let cache_root = if cfg.store_dir.len() > 0u64 { sky.data.cache_dir(cfg.store_dir.clone()) } else { "".clone() }
+    let res = sky.data.resolve_site(center.lat_deg, center.lon_deg, offline, loc_root.clone(), cache_root.clone())
+    let coord = sky.data.site_coord_label(center.lat_deg, center.lon_deg)
+    let kind = "synthetic".clone()
+    let site_line = "".clone()
+    let buildings_line = "".clone()
+    let terrain_line = "".clone()
+    let key = "".clone()
+    match res {
+        .Bundled { site, dist_m } => {
+            let _ = dist_m
+            kind = "bundled".clone()
+            key = "bundled:${site}"
+            site_line = "site: ${site} (bundled)"
+            // Bundled DEM fixture tiles, centred on the observer.
+            let dem_dir = test_asset_path("tests/fixtures/dem/${site}")
+            let dl = sky.data.load_dem_grid_from_dir(
+                center, dem_dir, sky.gpu.TERRAIN_DEM_ZOOM,
+                sky.gpu.TERRAIN_DEM_HALF_EXTENT_M, sky.gpu.TERRAIN_GRID_N
+            )
+            apply_dem_load(mut app, dl, site.clone())
+            if !app.terrain_dem_on {
+                terrain_line = "terrain: procedural (no DEM)"
+            }
+            // Location bundle (buildings, roads, veg grid) shifted to the
+            // observer: bundle origin is the site centre, so subtract the
+            // observer offset + the bundle view point (matches boot).
+            match sky.data.load_loc(loc_root.clone(), site.clone()) {
+                .Loaded { bundle } => {
+                    let st = bundle.site.clone()
+                    let ox = (center.lon_deg - st.lon) * geodesy.metres_per_deg_lon(st.lat)
+                    let oz = (st.lat - center.lat_deg) * geodesy.metres_per_deg_lat(st.lat)
+                    let vx = if st.has_view { st.view_x } else { 0.0 }
+                    let vz = if st.has_view { st.view_z } else { 0.0 }
+                    let sx = ox + vx
+                    let sz = oz + vz
+                    let bldgs = sky.gpu.loc_bldgs_from(bundle.buildings.view_of())
+                    sky.gpu.loc_shift_bldgs(mut bldgs, sx, sz)
+                    let n = bldgs.len()
+                    let region_nm = sky.gpu.loc_region(site.clone())
+                    let summary = sky.gpu.loc_summary_text(bldgs.view_of(), region_nm)
+                    let roads = Vec.with_capacity<sky.gpu.OsmRoadPath>(bundle.roads.len())
+                    for r in bundle.roads.view_of() {
+                        if r.class == "footway" { continue }
+                        let pts = r.points_xz.clone()
+                        let i = 0u64
+                        while i < pts.len() / 2u64 {
+                            pts[i * 2u64] = pts[i * 2u64] - sx
+                            pts[i * 2u64 + 1u64] = pts[i * 2u64 + 1u64] - sz
+                            i += 1u64
+                        }
+                        roads.push(sky.gpu.OsmRoadPath {
+                            class: r.class.clone(), points_xz: pts, width_m: r.width_m, oneway: r.oneway
+                        })
+                    }
+                    let vg = sky.gpu.density_grid_from_veg(bundle.veg)
+                    vg.origin_x = vg.origin_x - sx
+                    vg.origin_z = vg.origin_z - sz
+                    app.loc_roads = roads
+                    app.ground_gpu.loc_bldgs = bldgs
+                    app.ground_gpu.loc_site = site.clone()
+                    app.ground_gpu.loc_on = true
+                    app.ground_gpu.veg_grid = Vec.with_capacity<terrain.DensityGrid>(1u64)
+                    app.ground_gpu.veg_grid.push(vg)
+                    app.loc_on = true
+                    app.loc_site = site.clone()
+                    app.loc_buildings = n
+                    app.loc_status = "${sky.data.loc_status(n, bundle.veg.cells.len(), site.clone(), sky.data.DataSrc.Fixture)} · ${summary}"
+                    app.status_osm = app.loc_status.clone()
+                    app.osm = OsmLoad.Idle
+                    buildings_line = "buildings: ${n} (${site})"
+                }
+                .Failed { error: _ } => {
+                    app.loc_on = false
+                    app.loc_site = "".clone()
+                    app.loc_buildings = 0u64
+                    app.loc_status = sky.data.loc_status_fallback()
+                    app.loc_roads = Vec.new<sky.gpu.OsmRoadPath>()
+                    app.ground_gpu.loc_on = false
+                    app.ground_gpu.loc_bldgs = Vec.new<sky.gpu.LocBldg>()
+                    app.ground_gpu.veg_grid = Vec.new<terrain.DensityGrid>()
+                    buildings_line = "buildings: none (no location data)"
+                }
+            }
+            apply_site_look(mut app, true)
+        }
+        .Live { dem_zoom } => {
+            kind = "live".clone()
+            key = "live:${center.lat_deg}:${center.lon_deg}"
+            let dl = sky.data.load_dem_grid(
+                center, cache_root.clone(), sky.data.terrarium_source(),
+                dem_zoom, sky.gpu.TERRAIN_DEM_HALF_EXTENT_M, sky.gpu.TERRAIN_GRID_N,
+                sky.gpu.TERRAIN_DEM_MAX_TILES, cfg.allow_network
+            )
+            apply_dem_load(mut app, dl, "live".clone())
+            if app.terrain_dem_on {
+                site_line = "site: ${coord} (DEM live, ${app.terrain_dem_tiles} tiles)"
+            } else {
+                kind = "fallback".clone()
+                key = "fallback:${center.lat_deg}:${center.lon_deg}"
+                site_line = "site: ${coord} (DEM unavailable)"
+                terrain_line = "terrain: procedural (no DEM)"
+            }
+            // unbundled: no location bundle → uniform seeded vegetation.
+            app.loc_on = false
+            app.loc_site = "".clone()
+            app.loc_buildings = 0u64
+            app.loc_status = "".clone()
+            app.loc_roads = Vec.new<sky.gpu.OsmRoadPath>()
+            app.ground_gpu.loc_on = false
+            app.ground_gpu.loc_bldgs = Vec.new<sky.gpu.LocBldg>()
+            app.ground_gpu.veg_grid = Vec.new<terrain.DensityGrid>()
+            app.ground_gpu.loc_site = "live".clone()
+            apply_site_look(mut app, false)
+            // OSM roads/buildings for the new centre when the OSM layer is on.
+            if app.state.layers.osm {
+                app.osm = OsmLoad.Idle
+                app.status_osm = "".clone()
+                load_osm_data(mut app, cfg.clone())
+            } else {
+                app.osm = OsmLoad.Idle
+                app.status_osm = "".clone()
+            }
+            match app.osm {
+                .Ready { buildings, .. } => { buildings_line = "buildings: ${buildings} (OSM)" }
+                _ => { buildings_line = "buildings: none (no location data)" }
+            }
+        }
+        .Fallback { reason: _ } => {
+            kind = "fallback".clone()
+            key = "fallback:${center.lat_deg}:${center.lon_deg}"
+            if offline {
+                site_line = "site: ${coord} (no bundled site; offline)"
+                terrain_line = "terrain: procedural (offline, no DEM)"
+            } else {
+                site_line = "site: ${coord} (no local data)"
+                terrain_line = "terrain: procedural (no DEM)"
+            }
+            apply_dem_load(mut app, .None, "fallback".clone())
+            app.loc_on = false
+            app.loc_site = "".clone()
+            app.loc_buildings = 0u64
+            app.loc_status = "".clone()
+            app.loc_roads = Vec.new<sky.gpu.OsmRoadPath>()
+            app.ground_gpu.loc_on = false
+            app.ground_gpu.loc_bldgs = Vec.new<sky.gpu.LocBldg>()
+            app.ground_gpu.veg_grid = Vec.new<terrain.DensityGrid>()
+            app.ground_gpu.loc_site = "chicago".clone()
+            apply_site_look(mut app, false)
+            if app.state.layers.osm {
+                app.osm = OsmLoad.Idle
+                app.status_osm = "".clone()
+                load_osm_data(mut app, cfg.clone())
+            } else {
+                app.osm = OsmLoad.Idle
+                app.status_osm = "".clone()
+            }
+            match app.osm {
+                .Ready { buildings, .. } => { buildings_line = "buildings: ${buildings} (OSM)" }
+                _ => { buildings_line = "buildings: none (no location data)" }
+            }
+        }
+    }
+    app.ground_site_kind = kind.clone()
+    app.ground_site_key = key.clone()
+    app.status_site = site_line.clone()
+    app.status_buildings = buildings_line.clone()
+    app.status_terrain_line = terrain_line.clone()
+    app.ground_last_lat = center.lat_deg
+    app.ground_last_lon = center.lon_deg
+    app.ground_gpu.site_rev += 1u64
+    app.osm_rev += 1u64
+    app.horizon_rev += 1u64
+    app.ground_rebuild_count += 1u64
+    app.ground_rebuild_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    true
+}
+
+/// Wave 12 Phase 4.5: the exact switch status lines as one printable block
+/// (empty when no switch has happened): `site: ...`, optional `terrain: ...`,
+/// `buildings: ...`, each on its own line.
+pub fn site_status_text(app: AppState) -> str {
+    if app.status_site.len() == 0u64 { return "".clone() }
+    if app.status_terrain_line.len() > 0u64 {
+        "${app.status_site}\n${app.status_terrain_line}\n${app.status_buildings}\n"
+    } else {
+        "${app.status_site}\n${app.status_buildings}\n"
+    }
+}
+
 /// Set the observer (preset pick or APPLY): updates the model, seeds the
-/// drafts, clears the eclipse note, and reloads any ON data layer for the new
-/// place (OFF→on-demand semantics preserved: only ON layers load).
-pub fn apply_observer(mut app: AppState, move obs: sky.model.Observer) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+/// drafts, clears the eclipse note, re-resolves the site and rebuilds the
+/// ground for the new location (Wave 12 Phase 4.5), then reloads any ON data
+/// layer for the new place (OFF→on-demand semantics preserved: only ON layers
+/// load).
+pub fn apply_observer(mut app: AppState, move obs: sky.model.Observer) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process
+} {
     let cfg = app.cfg.clone()
     let o = obs.clone()
     app.state = sky.model.reduce(app.state.clone(), sky.model.Action.SetObserver(move obs))
@@ -915,17 +1209,20 @@ pub fn apply_observer(mut app: AppState, move obs: sky.model.Observer) needs { s
     app.hud.lon_draft = o.lon_deg
     app.hud.preset_open = false
     app.hud.next_eclipse_note = "".clone()
-    let layers = app.state.layers
-    if layers.osm {
-        app.osm = OsmLoad.Idle
-        app.status_osm = "".clone()
+    // Wave 12 Phase 4.5: terrain/ground follow the observer. Same coords after
+    // a real rebuild → keep the built site (no pause); any coordinate change
+    // (or the first change from synthetic boot) re-resolves + rebuilds.
+    let same = app.state.observer.lat_deg == app.ground_last_lat
+        && app.state.observer.lon_deg == app.ground_last_lon
+        && app.ground_site_kind != "synthetic"
+    if !same {
+        let _ = rebuild_ground_for_site(mut app, cfg.clone())
     }
+    let layers = app.state.layers
     if layers.horizon {
         app.horizon = HorizonLoad.Idle
         app.status_horizon = "".clone()
-    }
-    if layers.osm || layers.horizon {
-        load_layers_if_needed(mut app, cfg)
+        load_horizon_data(mut app, cfg.clone())
     }
 }
 
@@ -1839,7 +2136,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
         }
         let osm_on = layers.osm && osm_ready
         let horizon_on = layers.horizon && horizon_ready
-        let tree_key = if osm_ready { app.osm_rev } else { 0u64 }
+        let tree_key = app.osm_rev
         let need_tree_build = !app.ground_gpu.trees_built || app.ground_gpu.trees_key != tree_key
         let osm_avoid: Option<osmgeo.Geometry> = if need_tree_build && osm_ready {
             if app.loc_on {
@@ -1951,7 +2248,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
     }
     let osm_on = layers.osm && osm_ready
     let horizon_on = layers.horizon && horizon_ready
-    let tree_key = if osm_ready { app.osm_rev } else { 0u64 }
+    let tree_key = app.osm_rev
     let need_tree_build = !app.ground_gpu.trees_built || app.ground_gpu.trees_key != tree_key
     let osm_avoid: Option<osmgeo.Geometry> = if need_tree_build && osm_ready {
         if app.loc_on {

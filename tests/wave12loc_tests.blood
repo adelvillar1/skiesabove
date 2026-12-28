@@ -1,0 +1,197 @@
+// Wave 12 Phase 4.5 tests — location follows the observer (owner bug fix).
+// Covers: `sky.data.resolve_site` (nearest bundled site within 50 km from the
+// fixture `site.json` centres → else live terrarium z14 DEM → else offline
+// procedural fallback, cache-only), `sky.app.apply_observer` →
+// `rebuild_ground_for_site` (DEM heightfield base/tiles, location bundle
+// buildings/roads/veg grid, status lines, rebuild count/timing, same-coords
+// no-op, determinism, observer-offset re-centring).
+
+priv fn w12l_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn w12l_obs(lat: f64, lon: f64) -> sky.model.Observer {
+    sky.model.Observer { name: "Custom".clone(), lat_deg: lat, lon_deg: lon, zone: "".clone() }
+}
+
+priv fn w12l_kind(r: sky.data.SiteResolution) -> str {
+    match r {
+        .Bundled { site: _, dist_m: _ } => "bundled".clone(),
+        .Live { dem_zoom: _ } => "live".clone(),
+        .Fallback { reason: _ } => "fallback".clone()
+    }
+}
+
+priv fn w12l_site(move r: sky.data.SiteResolution) -> str {
+    match move r {
+        .Bundled { site, dist_m: _ } => site,
+        _ => "".clone()
+    }
+}
+
+priv fn w12l_bundled_dist(r: sky.data.SiteResolution) -> f64 {
+    match r {
+        .Bundled { site: _, dist_m } => dist_m,
+        _ => -1.0
+    }
+}
+
+test "w12loc resolve_site: bundled ≤ 50 km, live unbundled, offline fallback" {
+    provide { std.sys.Host } {
+        let loc_root = "../tests/fixtures/loc".clone()
+        let centers = sky.data.site_centers(loc_root.clone())
+        assert centers.len() == 4u64
+        // Flat-earth distance sanity: 1° latitude ≈ 111.32 km at the equator.
+        assert w12l_close(sky.data.site_distance_m(0.0, 0.0, 1.0, 0.0), 111320.0, 1.0)
+        assert w12l_close(sky.data.site_distance_m(41.8781, -87.6298, 41.8781, -87.6298), 0.0, 1.0e-9)
+        // Nearest bundled site matches the fixture site.json centres.
+        let td = std.r#test.TempDir.with_prefix("w12lresolve")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache = td.path().clone()
+        let r_golden = sky.data.resolve_site(39.7555, -105.2211, true, loc_root.clone(), cache.clone())
+        assert w12l_kind(r_golden.clone()) == "bundled".clone()
+        assert w12l_site(r_golden.clone()) == "golden".clone()
+        assert w12l_bundled_dist(r_golden.clone()) < 1.0
+        let r_loop = sky.data.resolve_site(41.8781, -87.6298, true, loc_root.clone(), cache.clone())
+        assert w12l_kind(r_loop.clone()) == "bundled".clone() && w12l_site(r_loop.clone()) == "chicago".clone()
+        let r_res = sky.data.resolve_site(41.968, -87.675, false, loc_root.clone(), cache.clone())
+        assert w12l_kind(r_res.clone()) == "bundled".clone() && w12l_site(r_res.clone()) == "chicago_res".clone()
+        let r_ind = sky.data.resolve_site(41.83070, -87.71857, false, loc_root.clone(), cache.clone())
+        assert w12l_kind(r_ind.clone()) == "bundled".clone() && w12l_site(r_ind.clone()) == "chicago_ind".clone()
+        // 22 km west of the Loop is still one of the bundled Chicago sites
+        // (nearest of chicago/chicago_res/chicago_ind/chicago_ind; dist < 50 km).
+        let r_near = sky.data.resolve_site(41.8781, -87.9, true, loc_root.clone(), cache.clone())
+        assert w12l_kind(r_near.clone()) == "bundled".clone()
+        assert w12l_site(r_near.clone()) == "chicago_ind".clone()
+        assert w12l_bundled_dist(r_near.clone()) > 15000.0 && w12l_bundled_dist(r_near.clone()) < 50000.0
+        // Far point (43.07, -89.40 ≈ 132 km NNW of Chicago): live when online,
+        // procedural fallback when offline with no cached DEM tiles.
+        let r_live = sky.data.resolve_site(43.07, -89.40, false, loc_root.clone(), cache.clone())
+        assert w12l_kind(r_live.clone()) == "live".clone()
+        let r_fb = sky.data.resolve_site(43.07, -89.40, true, loc_root.clone(), cache.clone())
+        assert w12l_kind(r_fb.clone()) == "fallback".clone()
+        // Just outside the 50 km radius (42.6, -87.6298 ≈ 80 km north of the
+        // Loop, nearest bundle chicago_res ≈ 70 km) → unbundled.
+        let r_out_live = sky.data.resolve_site(42.6, -87.6298, false, loc_root.clone(), cache.clone())
+        assert w12l_kind(r_out_live.clone()) == "live".clone()
+        let r_out_fb = sky.data.resolve_site(42.6, -87.6298, true, loc_root.clone(), cache.clone())
+        assert w12l_kind(r_out_fb.clone()) == "fallback".clone()
+        // A cached DEM window resolves live offline too: golden's z14 tiles
+        // seeded into the shared cache are detected without any network call.
+        let cache_root = sky.data.cache_dir(cache.clone())
+        let _ = sky.data.seed_dem_tiles_from_dir(cache_root.clone(), "../tests/fixtures/dem/golden".clone(), sky.data.terrarium_source())
+        assert sky.data.dem_tiles_cached(geodesy.LatLon.new(39.7555, -105.2211), cache_root.clone(), 16u64)
+        // Status coordinate label formatting (4 decimals, signed).
+        assert sky.data.site_coord_label(39.7555, -105.2211) == "39.7555,-105.2211".clone()
+        assert sky.data.site_coord_label(43.07, -89.4) == "43.0700,-89.4000".clone()
+    }
+}
+
+test "w12loc observer switch rebuilds ground: golden → res → chicago → fallback → golden" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let td = std.r#test.TempDir.with_prefix("w12lswitch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = sky.app.DataConfig { store_dir: td.path().clone(), fixtures_dir: .None, allow_network: false }
+        let app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
+        app.cfg = cfg.clone()
+        // Synthetic boot identity: no rebuild yet, no switch status lines.
+        assert app.ground_site_kind == "synthetic".clone()
+        assert app.ground_rebuild_count == 0u64
+        assert app.status_site.len() == 0u64 && app.status_buildings.len() == 0u64
+
+        // Golden: bundled golden bundle + DEM (base 1729.54 m, 16 tiles, 233
+        // buildings) — terrain/base/heightfield follow the observer.
+        sky.app.apply_observer(mut app, w12l_obs(39.7555, -105.2211))
+        assert app.ground_site_kind == "bundled".clone()
+        assert app.ground_site_key == "bundled:golden".clone()
+        assert app.terrain_dem_on
+        let mut_hf_on = false
+        match app.ground_gpu.terrain_hf { .Some(_) => { mut_hf_on = true }, .None => () }
+        assert mut_hf_on
+        assert w12l_close(app.terrain_dem_base_m, 1729.54, 0.05)
+        assert app.terrain_dem_tiles == 16u64
+        assert app.terrain_dem_site == "golden".clone()
+        assert app.loc_on && app.loc_buildings == 233u64
+        assert app.ground_gpu.loc_on && app.ground_gpu.loc_bldgs.len() == 233u64
+        assert app.ground_gpu.veg_grid.len() == 1u64
+        assert app.ground_gpu.loc_site == "golden".clone()
+        assert app.loc_roads.len() == 197u64
+        assert app.status_site == "site: golden (bundled)".clone()
+        assert app.status_buildings == "buildings: 233 (golden)".clone()
+        assert app.status_terrain_line.len() == 0u64
+        assert app.ground_rebuild_count == 1u64
+        assert app.ground_rebuild_ms > 0.0
+        assert app.ground_gpu.site_rev == 1u64
+        let golden_base = app.terrain_dem_base_m
+        let golden_ring0 = app.ground_gpu.loc_bldgs[0u64].ring[0u64]
+        let golden_ring_z = app.ground_gpu.loc_bldgs[0u64].ring[1u64]
+
+        // chicago_res: base 182.71 m, 16 tiles, 493 buildings.
+        sky.app.apply_observer(mut app, w12l_obs(41.968, -87.675))
+        assert app.ground_site_key == "bundled:chicago_res".clone()
+        assert app.terrain_dem_on && w12l_close(app.terrain_dem_base_m, 182.71, 0.05)
+        assert app.terrain_dem_tiles == 16u64
+        assert app.loc_on && app.loc_buildings == 493u64 && app.ground_gpu.loc_bldgs.len() == 493u64
+        assert app.loc_roads.len() > 0u64
+        assert app.status_site == "site: chicago_res (bundled)".clone()
+        assert app.status_buildings == "buildings: 493 (chicago_res)".clone()
+        assert app.ground_rebuild_count == 2u64
+
+        // chicago (Loop): base 181.29 m, 12 tiles, 192 buildings.
+        sky.app.apply_observer(mut app, w12l_obs(41.8781, -87.6298))
+        assert app.ground_site_key == "bundled:chicago".clone()
+        assert w12l_close(app.terrain_dem_base_m, 181.29, 0.05)
+        assert app.terrain_dem_tiles == 12u64
+        assert app.loc_on && app.loc_buildings == 192u64
+        assert app.status_site == "site: chicago (bundled)".clone()
+        assert app.status_buildings == "buildings: 192 (chicago)".clone()
+        assert app.ground_rebuild_count == 3u64
+
+        // Far point offline: procedural fallback + honest status lines; the
+        // old site's location data is discarded (no silent stale terrain).
+        sky.app.apply_observer(mut app, w12l_obs(43.07, -89.40))
+        assert app.ground_site_kind == "fallback".clone()
+        assert app.ground_site_key == "fallback:43.07:-89.4".clone()
+        assert !app.terrain_dem_on
+        let mut_hf_none = false
+        match app.ground_gpu.terrain_hf { .Some(_) => (), .None => { mut_hf_none = true } }
+        assert mut_hf_none
+        assert app.terrain_dem_base_m == 0.0
+        assert !app.loc_on && app.loc_buildings == 0u64
+        assert app.ground_gpu.loc_bldgs.len() == 0u64 && app.ground_gpu.veg_grid.len() == 0u64
+        assert app.status_site == "site: 43.0700,-89.4000 (no bundled site; offline)".clone()
+        assert app.status_terrain_line == "terrain: procedural (offline, no DEM)".clone()
+        assert app.status_terrain == "procedural terrain (no DEM)".clone()
+        assert app.status_buildings == "buildings: none (no location data)".clone()
+        assert app.ground_rebuild_count == 4u64
+
+        // Back to golden: identical scene data as the first golden rebuild
+        // (deterministic repeated switches).
+        sky.app.apply_observer(mut app, w12l_obs(39.7555, -105.2211))
+        assert app.ground_site_kind == "bundled".clone()
+        assert w12l_close(app.terrain_dem_base_m, golden_base, 1.0e-9)
+        assert app.loc_buildings == 233u64
+        assert app.ground_gpu.loc_bldgs[0u64].ring[0u64] == golden_ring0
+        assert app.ground_rebuild_count == 5u64
+
+        // Applying the same observer again is a no-op (no pause, no rebuild).
+        let cnt_before = app.ground_rebuild_count
+        let ms_before = app.ground_rebuild_ms
+        sky.app.apply_observer(mut app, w12l_obs(39.7555, -105.2211))
+        assert app.ground_rebuild_count == cnt_before
+        assert app.ground_rebuild_ms == ms_before
+
+        // Small offset inside the golden bundle re-centres the DEM on the new
+        // observer: still bundled golden, base elevation changes, origin
+        // re-centred (first building ring shifts by ~ the observer offset).
+        sky.app.apply_observer(mut app, w12l_obs(39.7565, -105.2211))
+        assert app.ground_site_kind == "bundled".clone()
+        assert app.ground_site_key == "bundled:golden".clone()
+        assert app.loc_buildings == 233u64
+        assert w12l_close(app.terrain_dem_base_m, 1726.5, 0.5)
+        assert !w12l_close(app.terrain_dem_base_m, golden_base, 1.0e-9)
+        assert w12l_close(app.ground_gpu.loc_bldgs[0u64].ring[1u64], golden_ring_z + 111.32, 0.05)
+        assert app.ground_rebuild_count == 6u64
+    }
+}

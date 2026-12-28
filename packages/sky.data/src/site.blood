@@ -1,0 +1,180 @@
+/// Wave 12 Phase 4.5: observer location → site resolution.
+///
+/// `resolve_site(obs_lat, obs_lon)` picks, in order:
+///   1. `.Bundled { site, dist_m }` — the nearest committed location bundle
+///      (`tests/fixtures/loc/<site>/site.json` centre; all four sites read from
+///      their fixture `site.json`) within `SITE_MATCH_M` = 50 km (flat-earth
+///      distance, the same 111320 m/deg × cos(lat) frame as the bundles);
+///   2. `.Live { dem_zoom }` — unbundled and online (or the terrarium z14 tiles
+///      covering ±2.5 km are already cached, checked without any network call);
+///   3. `.Fallback { reason }` — unbundled and offline with no cached tiles.
+///
+/// Cache-only: `resolve_site` never touches the network (`dem_tiles_cached`
+/// only reads the shared store cache), so `SKY_OFFLINE=1` can never fetch.
+namespace sky.data
+
+/// Bundled-site match radius (metres): nearest fixture site within 50 km.
+pub const SITE_MATCH_M: f64 = 50000.0
+/// Live-DEM zoom for an unbundled observer (terrarium z14).
+pub const LIVE_DEM_ZOOM: u32 = 14u32
+/// Live-DEM half extent around the observer (±2.5 km, matching the bundles).
+pub const LIVE_DEM_HALF_EXTENT_M: f64 = 2500.0
+/// Live-DEM tile cap (16 z14 tiles cover ±2.5 km).
+pub const LIVE_DEM_MAX_TILES: u64 = 16u64
+
+/// One bundled site centre read from `site.json`.
+@derive(Eq)
+pub struct SiteCenter {
+    pub site: str,
+    pub lat: f64,
+    pub lon: f64
+}
+
+/// Nearest-site result (site name + centre + flat-earth distance in metres).
+@derive(Eq)
+pub struct SiteMatch {
+    pub site: str,
+    pub lat: f64,
+    pub lon: f64,
+    pub dist_m: f64
+}
+
+/// Resolution outcome for an observer position (see module docs).
+@derive(Eq)
+pub enum SiteResolution {
+    Bundled { site: str, dist_m: f64 },
+    Live { dem_zoom: u32 },
+    Fallback { reason: str }
+}
+
+/// Flat-earth distance in metres between two lat/lon points (111320 m/deg
+/// latitude, `metres_per_deg_lon` at the mean latitude — the bundle frame).
+pub fn site_distance_m(lat0: f64, lon0: f64, lat1: f64, lon1: f64) -> f64 {
+    let mlat = (lat0 + lat1) * 0.5
+    let dx = (lon1 - lon0) * geodesy.metres_per_deg_lon(mlat)
+    let dz = (lat1 - lat0) * geodesy.metres_per_deg_lat(mlat)
+    std.f64.sqrt(dx * dx + dz * dz)
+}
+
+/// Reads the four bundled site centres from `<loc_root>/<site>/site.json`.
+/// Missing or malformed files are skipped (never panics); a zero coordinate
+/// (unset) is skipped too.
+pub fn site_centers(loc_root: str) -> Vec<SiteCenter> needs { std.sys.Fs } {
+    let out = Vec.with_capacity<SiteCenter>(4)
+    for site in loc_sites() {
+        let dir = std.path.join(loc_root.clone(), site.clone())
+        let path = std.path.join(dir, "site.json".clone())
+        let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+        match text_opt {
+            .Some(text) => {
+                let parsed: Option<LocSite> = try { .Some(parse_loc_site_json(text)?) } catch { _ => .None }
+                match parsed {
+                    .Some(s) => {
+                        if s.lat != 0.0 || s.lon != 0.0 {
+                            out.push(SiteCenter { site: site.clone(), lat: s.lat, lon: s.lon })
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+    }
+    out
+}
+
+/// Nearest bundled site to `(lat, lon)` by flat-earth distance (ties keep the
+/// earlier site in `loc_sites()` order). `.None` when `centers` is empty.
+pub fn nearest_site(centers: [SiteCenter], lat: f64, lon: f64) -> Option<SiteMatch> {
+    let best: Option<SiteMatch> = .None
+    for c in centers {
+        let d = site_distance_m(lat, lon, c.lat, c.lon)
+        match best {
+            .Some(b) => {
+                if d < b.dist_m {
+                    best = .Some(SiteMatch { site: c.site.clone(), lat: c.lat, lon: c.lon, dist_m: d })
+                }
+            }
+            .None => {
+                best = .Some(SiteMatch { site: c.site.clone(), lat: c.lat, lon: c.lon, dist_m: d })
+            }
+        }
+    }
+    best
+}
+
+/// True when every terrarium z14 tile covering ±2.5 km around `center` is
+/// present in the shared cache under `cache_root` (read-only; never fetches).
+pub fn dem_tiles_cached(center: geodesy.LatLon, cache_root: str, max_tiles: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if cache_root.len() == 0u64 {
+        return false
+    }
+    let coords = tiles.tiles_for_radius(center, LIVE_DEM_HALF_EXTENT_M, LIVE_DEM_ZOOM)
+    let n = coords.len()
+    if n == 0u64 || n > max_tiles {
+        return false
+    }
+    let .Some(c) = open_shared_cache(cache_root, 67_108_864u64, 0u64) else {
+        return false
+    }
+    let source = terrarium_source()
+    for coord in coords {
+        let key = tiles.cache_key(source.clone(), coord)
+        match cache.get(mut c, key) {
+            .Some(_) => (),
+            .None => return false
+        }
+    }
+    true
+}
+
+/// Resolves an observer position to a bundled site, a live DEM window or the
+/// procedural fallback (see module docs). `offline` disables network and only
+/// accepts cached terrarium tiles; `cache_root` is `<store>/cache` (empty →
+/// no cache check, offline always falls back).
+pub fn resolve_site(
+    lat: f64,
+    lon: f64,
+    offline: bool,
+    loc_root: str,
+    cache_root: str
+) -> SiteResolution needs { std.sys.Fs, std.sys.Clock } {
+    let centers = site_centers(loc_root)
+    let near = nearest_site(centers.view_of(), lat, lon)
+    match near {
+        .Some(m) => {
+            if m.dist_m <= SITE_MATCH_M {
+                return .Bundled { site: m.site.clone(), dist_m: m.dist_m }
+            }
+        }
+        .None => ()
+    }
+    if !offline {
+        return .Live { dem_zoom: LIVE_DEM_ZOOM }
+    }
+    let center = geodesy.LatLon.new(lat, lon)
+    if dem_tiles_cached(center, cache_root, LIVE_DEM_MAX_TILES) {
+        .Live { dem_zoom: LIVE_DEM_ZOOM }
+    } else {
+        .Fallback { reason: "offline, no DEM tiles cached".clone() }
+    }
+}
+
+/// Short status label for the live site line coordinate pair: four decimals
+/// `lat,lon` (e.g. `39.7555,-105.2211`).
+pub fn site_coord_label(lat: f64, lon: f64) -> str {
+    "${fixed4(lat)},${fixed4(lon)}"
+}
+
+priv fn fixed4(x: f64) -> str {
+    let scaled = std.f64.round(x * 10000.0)
+    let neg = scaled < 0.0
+    let a = std.f64.abs(scaled).to_u64()
+    let whole = a / 10000u64
+    let frac = a % 10000u64
+    let f = if frac < 10u64 { "000${frac}" }
+        else if frac < 100u64 { "00${frac}" }
+        else if frac < 1000u64 { "0${frac}" }
+        else { "${frac}" }
+    if neg { "-${whole}.${f}" } else { "${whole}.${f}" }
+}

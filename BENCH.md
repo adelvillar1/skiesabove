@@ -123,3 +123,27 @@ night 1.8 / 1.2 (430.0); first frame 536.9 ms (build 508.5, flora 103.5,
 cover 0.9, cover tris 1,210 = 11 rocks), tris 471,206.
 `SKY_GROUND_COVER=tufts` probe: 250 cap reached at 250 (phase3) / 228 (phase13)
 tufts, cover tris +1,500, ground steady 6.3 ms wall (day) — not shipped.
+
+## Wave 12 Phase 4.5 bench + observer-switch rebuild timing (1280×880 release)
+
+Host **LOADED** (`load1` 2.9–3.1, 5-min 4.3–4.5), so numbers are annotated;
+`SKY_HDR_BENCH=1`, 3 runs per site, fresh `SKY_STORE_DIR`, offline,
+`SKY_SITE=<site> SKY_LAYERS=osm,horizon` (no seeded fixture cache):
+
+| Site | tris | first ms (day / dusk / night, min–med) | steady wall ms (min/med) | steady GPU ms (med) |
+| --- | ---: | --- | --- | --- |
+| synthetic | 201,217 | 544–562 / 516–538 / 521–544 | 4.2/4.3 · 4.9/5.3 · 5.9/6.3 | 1.5 · 3.5 · 4.2 |
+| chicago | 289,923 | 551–570 / 526–527 / 536–549 | 5.1/5.3 · 3.9/4.4 · 5.3/5.3 | 2.0 · 2.0 · 3.4 |
+| chicago_res | 673,417 | 727–735 / 687–700 / 702–736 | 5.6/5.8 · 4.1/4.1 · 7.7/9.1 | 2.5 · 2.3 · 6.9 |
+| chicago_ind | 283,002 | 492–498 / 468–476 / 488–493 | 5.1/5.2 · 3.7/3.8 · 5.4/7.9 | 1.8 · 1.7 · 5.1 |
+| golden | 616,092 | 689–755 / 690–700 / 680–724 | 5.6/7.4 · 6.6/8.3 · 4.0/4.2 | 2.9 · 3.7 · 2.3 |
+
+All targets PASS (day ≤ 8 / dusk ≤ 15 / night ≤ 13 wall ms; first ≤ 900 ms
+synthetic / ≤ 1100 ms loc). Tri counts differ from the Phase 7 quiet table
+because that run seeded the phase3 fixture cache; raw-store bench only.
+
+Observer-switch rebuild (`ground_rebuild_ms`, synchronous CPU, warm caches;
+host LOADED): golden 140–141 ms, chicago_res 134, chicago 126–137, offline far
+point 0.6, back to golden 142–144, live cached (16 terrarium tiles) 144, first
+cold golden 376. GPU rebuild (terrain chunks/ORM, roads, buildings, trees,
+cover, blades) follows on the next ground pump/prepare after `site_rev` bump.

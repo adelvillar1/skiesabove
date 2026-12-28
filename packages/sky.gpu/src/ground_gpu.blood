@@ -394,6 +394,16 @@ pub struct GroundGpu {
     /// chicago_ind|golden`, `SKY_DATA_SRC=fixture`): `loc_bldgs` polygon
     /// buildings replace the OSM geometry building path when `loc_on`.
     pub loc_on: bool,
+    /// Wave 12 Phase 4.5: site rebuild bookkeeping. The app bumps `site_rev`
+    /// whenever the observer resolves to a different site/DEM; the ground pump
+    /// compares `site_applied_rev` and calls `ground_site_reset` (releasing the
+    /// old site's GPU handles + rebuild flags) before the next frame.
+    pub site_rev: u64,
+    pub site_applied_rev: u64,
+    pub r_site_rev: u64,
+    /// Ground-prepare build time (ms) of the frame that applied the last site
+    /// reset (the GPU-side half of an observer-switch pause).
+    pub site_rebuild_ms: f64,
     pub loc_bldgs: Vec<LocBldg>,
     pub loc_site: str,
     pub loc_near_m: f64,
@@ -665,6 +675,10 @@ pub fn ground_gpu_new() -> GroundGpu {
         translucency_on: true,
         normal_on: true,
         loc_on: false,
+        site_rev: 0u64,
+        site_applied_rev: 0u64,
+        r_site_rev: 0u64,
+        site_rebuild_ms: 0.0,
         loc_bldgs: Vec.new<LocBldg>(),
         loc_site: "".clone(),
         loc_near_m: LOD_NEAR_DEFAULT_M,
@@ -1196,55 +1210,64 @@ priv fn ensure_terrain(
     // Wave 11 Phase 6: 2 × 1024² detail normal+height tiles (slot 9 normal
     // mode, world-UV 32 m tile): `detail_ground.png` (grass-soil) bound to all
     // chunks, `detail_rock.png` uploaded for probes / rock chunks.
-    let det_g_opt: Option<Vec<u8>> = if tiles_dir.len() > 0u64 {
-        load_rgba_png(std.path.join(tiles_dir.clone(), "detail_ground.png".clone()), 1024u64, 1024u64)
-    } else {
-        .None
-    }
-    let det_g_rgba = match det_g_opt {
-        .Some(v) => { mut_png += 1u64; v }
-        .None => {
-            let ms_fb = terrain.mat_set_new(11u64, 128u64)
-            let dt = terrain.detail_tile_from_materials(ms_fb, 0u64, 1024u64)
-            let out = Vec.with_capacity<u8>(dt.rgba.len())
-            let k = 0u64
-            while k < dt.rgba.len() {
-                out.push(dt.rgba[k])
-                k += 1u64
-            }
-            out
+    // Wave 12 Phase 4.5: detail + road textures are static per context; keep
+    // them across a site rebuild (only build when missing).
+    if g.terrain_detail is .None {
+        let det_g_opt: Option<Vec<u8>> = if tiles_dir.len() > 0u64 {
+            load_rgba_png(std.path.join(tiles_dir.clone(), "detail_ground.png".clone()), 1024u64, 1024u64)
+        } else {
+            .None
         }
-    }
-    let Some(detail_tex) = upload_rgba_mip(ctx, det_g_rgba.view_of(), 1024u64, 1024u64, false, true) else { return false }
-    g.terrain_detail = .Some(detail_tex)
-    let det_r_opt: Option<Vec<u8>> = if tiles_dir.len() > 0u64 {
-        load_rgba_png(std.path.join(tiles_dir.clone(), "detail_rock.png".clone()), 1024u64, 1024u64)
-    } else {
-        .None
-    }
-    let det_r_rgba = match det_r_opt {
-        .Some(v) => { mut_png += 1u64; v }
-        .None => {
-            let ms_fb2 = terrain.mat_set_new(11u64, 128u64)
-            let dt = terrain.detail_tile_from_materials(ms_fb2, 1u64, 1024u64)
-            let out = Vec.with_capacity<u8>(dt.rgba.len())
-            let k = 0u64
-            while k < dt.rgba.len() {
-                out.push(dt.rgba[k])
-                k += 1u64
+        let det_g_rgba = match det_g_opt {
+            .Some(v) => { mut_png += 1u64; v }
+            .None => {
+                let ms_fb = terrain.mat_set_new(11u64, 128u64)
+                let dt = terrain.detail_tile_from_materials(ms_fb, 0u64, 1024u64)
+                let out = Vec.with_capacity<u8>(dt.rgba.len())
+                let k = 0u64
+                while k < dt.rgba.len() {
+                    out.push(dt.rgba[k])
+                    k += 1u64
+                }
+                out
             }
-            out
-        }
+        };
+        let Some(detail_tex) = upload_rgba_mip(ctx, det_g_rgba.view_of(), 1024u64, 1024u64, false, true) else { return false }
+        g.terrain_detail = .Some(detail_tex)
+        mut_tex_bytes += 1024u64 * 1024u64 * 4u64
     }
-    let Some(detail_rock_tex) = upload_rgba_mip(ctx, det_r_rgba.view_of(), 1024u64, 1024u64, false, true) else { return false }
-    g.terrain_detail_rock = .Some(detail_rock_tex)
+    if g.terrain_detail_rock is .None {
+        let det_r_opt: Option<Vec<u8>> = if tiles_dir.len() > 0u64 {
+            load_rgba_png(std.path.join(tiles_dir.clone(), "detail_rock.png".clone()), 1024u64, 1024u64)
+        } else {
+            .None
+        }
+        let det_r_rgba = match det_r_opt {
+            .Some(v) => { mut_png += 1u64; v }
+            .None => {
+                let ms_fb2 = terrain.mat_set_new(11u64, 128u64)
+                let dt = terrain.detail_tile_from_materials(ms_fb2, 1u64, 1024u64)
+                let out = Vec.with_capacity<u8>(dt.rgba.len())
+                let k = 0u64
+                while k < dt.rgba.len() {
+                    out.push(dt.rgba[k])
+                    k += 1u64
+                }
+                out
+            }
+        };
+        let Some(detail_rock_tex) = upload_rgba_mip(ctx, det_r_rgba.view_of(), 1024u64, 1024u64, false, true) else { return false }
+        g.terrain_detail_rock = .Some(detail_rock_tex)
+        mut_tex_bytes += 1024u64 * 1024u64 * 4u64
+    }
     g.terrain_detail_px = 1024u64
     g.terrain_orm_bytes = mut_orm_bytes
-    mut_tex_bytes += 2u64 * 1024u64 * 1024u64 * 4u64
-    let rt = build_road_texture()
-    let Some(road_t) = upload_tex_mip(ctx, rt, true, true) else { return false }
-    g.road_tex = .Some(road_t)
-    g.road_tex_bytes = rt.w * rt.h * 4u64
+    if g.road_tex is .None {
+        let rt = build_road_texture()
+        let Some(road_t) = upload_tex_mip(ctx, rt, true, true) else { return false }
+        g.road_tex = .Some(road_t)
+        g.road_tex_bytes = rt.w * rt.h * 4u64
+    }
     g.terrain_hf = .Some(hf)
     g.terrain_png = mut_png
     g.terrain_tex_bytes = mut_tex_bytes
@@ -3041,6 +3064,120 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.target_w = 0u64
     g.target_h = 0u64
     g.r_valid = false
+    g.r_site_rev = 0u64
+}
+
+/// Wave 12 Phase 4.5: releases every GPU handle that is built from the
+/// previous site's data (terrain chunks, stand-in facade buildings, OSM /
+/// location buildings + roads + aprons + kerbs + markings, trees, ground
+/// cover, horizon mesh, shadow map, env face set) and clears the build flags
+/// so the next `ground_pump`/`ground_prepare` rebuilds them from the new
+/// `terrain_hf` / `loc_bldgs` / `osm` / `veg_grid` state. The context, target
+/// and slot binding, base textures, terrain detail/road textures and the
+/// per-style facade texture cache stay (reused / pruned by the rebuilds).
+/// The app bumps `site_rev` after rewriting the CPU-side site state; both
+/// pumps call this whenever `site_applied_rev != site_rev`.
+pub fn ground_site_reset(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu3d.GpuMetal } {
+    // terrain chunks (albedo/normal/orm + mesh); detail + road textures stay.
+    for ch in g.terrain_chunks.view_of() {
+        release_mesh(.Some(ch.mesh), ctx)
+        release_tex(.Some(ch.albedo), ctx)
+        release_tex(.Some(ch.normal), ctx)
+        release_tex(.Some(ch.orm), ctx)
+    }
+    g.terrain_chunks = Vec.new<TerrainChunkGpu>()
+    g.terrain_built = false
+    g.terrain_png = 0u64
+    g.terrain_tex_bytes = 0u64
+    g.terrain_orm_bytes = 0u64
+    g.terrain_tris = 0u64
+    g.terrain_v4 = false
+    // stand-in facade buildings (seated on the old site heightfield).
+    for grp in g.standin_groups.view_of() {
+        release_mesh(.Some(grp.mesh), ctx)
+    }
+    g.standin_groups = Vec.new<FacadeGroupGpu>()
+    g.standin_styles = Vec.new<OsmStyleInfo>()
+    g.standin_built = false
+    g.small_building_count = 0u64
+    g.small_tris = 0u64
+    // OSM / location buildings, roads, aprons, kerbs, markings, spills.
+    for grp2 in g.facade_groups.view_of() {
+        release_mesh(.Some(grp2.mesh), ctx)
+    }
+    g.facade_groups = Vec.new<FacadeGroupGpu>()
+    g.osm_styles = Vec.new<OsmStyleInfo>()
+    g.spills = Vec.new<OsmSpill>()
+    match g.roads_mesh {
+        .Some(m) => { release_mesh(.Some(m), ctx); g.roads_mesh = .None }
+        .None => ()
+    }
+    match g.pavement_mesh {
+        .Some(m) => { release_mesh(.Some(m), ctx); g.pavement_mesh = .None }
+        .None => ()
+    }
+    g.pavement_tris = 0u64
+    release_ribbons(mut g, ctx)
+    reset_road_counters(mut g)
+    g.building_count = 0u64
+    g.wall_tris = 0u64
+    g.roof_tris = 0u64
+    g.pitched_tris = 0u64
+    g.gable_tris = 0u64
+    g.extra_tris = 0u64
+    g.road_tris = 0u64
+    g.osm_build_ms = 0.0
+    g.osm_built = false
+    g.osm_built_rev = 0u64
+    // trees + ground cover; atlases/bark/ORM textures stay cached.
+    release_flora(mut g, ctx)
+    release_cover(mut g, ctx)
+    g.trees_built = false
+    g.trees_key = 0u64
+    g.trees_near = 0u64
+    g.trees_mid = 0u64
+    g.trees_far = 0u64
+    g.trees_shrubs = 0u64
+    g.lacy_sites = 0u64
+    g.cover_built = false
+    g.cover_key = 0u64
+    // horizon mesh.
+    match g.horizon_mesh {
+        .Some(m) => { release_mesh(.Some(m), ctx); g.horizon_mesh = .None }
+        .None => ()
+    }
+    g.horizon_built = false
+    g.horizon_built_rev = 0u64
+    g.horizon_tris = 0u64
+    // shadow map + env face set belong to the old scene.
+    match g.shadow_map {
+        .Some(sm) => { let _ = try { sm.release(ctx)?; true } catch { _ => false } }
+        .None => ()
+    }
+    g.shadow_map = .None
+    g.shadow_valid = false
+    g.shadow_trees_key = 0u64
+    g.shadow_osm_rev = 0u64
+    match g.env_faces {
+        .Some(old) => {
+            release_tex(.Some(old.sharp), ctx)
+            release_tex(.Some(old.rough), ctx)
+        }
+        .None => ()
+    }
+    g.env_faces = .None
+    g.env_faces_bucket = -1000000i64
+    g.env_faces_cov = -1.0
+    g.env_cap_pending = false
+    g.env_cap_face = 0u64
+    g.env_cap_atlas = .None
+    g.env_cap_rt = .None
+    g.env_cap_bucket = -1000000i64
+    g.env_cap_cov = -1.0
+    g.env_cap_ms_acc = 0.0
+    g.loc_stats = loc_city_stats_new()
+    g.r_valid = false
+    g.site_applied_rev = g.site_rev
 }
 
 /// Sum of two linear RGB triples (ground/road ambient + twilight floor).
@@ -4394,6 +4531,7 @@ pub fn ground_pump(
         && g.r_render_sun == render_sun_alt_deg && g.r_cov == coverage && g.r_daylight == daylight
         && g.r_terrain == terrain && g.r_osm == osm_on && g.r_horizon == horizon_on
         && g.r_osm_rev == osm_rev && g.r_horizon_rev == horizon_rev
+        && g.r_site_rev == g.site_rev
         && g.r_grad_sun == render_sun_alt_deg && g.r_grad_cov == coverage
     if key_same {
         return false
@@ -4417,6 +4555,12 @@ pub fn ground_pump(
         .None => return false
     }
     let _ = try { ctx.set_time(if g.wind_on { g.wind_time } else { 0.0f32 })?; true } catch { _ => false }
+    // Wave 12 Phase 4.5: a site switch (app bumped `site_rev`) releases the
+    // old site's GPU handles and forces a full rebuild before this frame.
+    let site_changed = g.site_applied_rev != g.site_rev
+    if site_changed {
+        ground_site_reset(mut g, ctx)
+    }
 
     // Target sized to the viewport.
     if g.target is .None || g.target_w != tw || g.target_h != th {
@@ -4481,6 +4625,7 @@ pub fn ground_pump(
     }
     let b1 = std.perf.now_ns()
     g.build_ms = (b1 - b0).to_f64() / 1_000_000.0
+    if site_changed { g.site_rebuild_ms = g.build_ms }
 
     let light = ground_lighting(render_sun_alt_deg, coverage)
     let cam = camera_for_view(view)
@@ -4630,6 +4775,7 @@ pub fn ground_pump(
     g.r_horizon = horizon_on
     g.r_osm_rev = osm_rev
     g.r_horizon_rev = horizon_rev
+    g.r_site_rev = g.site_rev
     g.r_grad_sun = render_sun_alt_deg
     g.r_grad_cov = coverage
     g.image_ready = true
@@ -4677,6 +4823,11 @@ pub fn ground_prepare(
         ground_forget(mut g)
         g.hdr_ctx_gen = ctx_gen
     }
+    // Wave 12 Phase 4.5: observer-switch rebuild (release old site handles).
+    let site_changed = g.site_applied_rev != g.site_rev
+    if site_changed {
+        ground_site_reset(mut g, ctx)
+    }
     let need_osm_build = osm_on && (!g.osm_built || g.osm_built_rev != osm_rev)
     let b0 = std.perf.now_ns()
     if !ensure_base(mut g, ctx) {
@@ -4713,6 +4864,7 @@ pub fn ground_prepare(
     }
     let b1 = std.perf.now_ns()
     g.build_ms = (b1 - b0).to_f64() / 1_000_000.0
+    if site_changed { g.site_rebuild_ms = g.build_ms }
     if g.env_on {
         if g.env_mode == 2u8 && g.env_scene_on {
             // Wave 11 Phase 6: 6-face env capture with the real scene geometry

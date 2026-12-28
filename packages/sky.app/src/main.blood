@@ -151,6 +151,7 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
         .Some(build_frame_data(s.state, view, s.assets, s.state.layers, .Some(data)))
     }
     let has_status = s.status_osm.len() > 0u64 || s.status_horizon.len() > 0u64 || s.status_terrain.len() > 0u64
+        || s.status_site.len() > 0u64 || s.status_buildings.len() > 0u64 || s.status_terrain_line.len() > 0u64
     if !has_status && !s.views.open {
         v.zstack() { mut v =>
             draw_base_stack(mut v, s, vp.w, vp.h, fb_opt, gpu_ground)
@@ -165,9 +166,18 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
     v.zstack() { mut v =>
         draw_base_stack(mut v, s, vp.w, vp.h, fb_opt, gpu_ground)
         v.col("status_layer", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.End, align: ui.Align.Start }) { mut v =>
+            if s.status_site.len() > 0u64 {
+                v.text("status_site", s.status_site, status_st)
+            }
+            if s.status_terrain_line.len() > 0u64 {
+                v.text("status_terrain_line", s.status_terrain_line, status_st)
+            }
             v.text("status_osm", s.status_osm, status_st)
             v.text("status_horizon", s.status_horizon, status_st)
             v.text("status_terrain", s.status_terrain, status_st)
+            if s.status_buildings.len() > 0u64 {
+                v.text("status_buildings", s.status_buildings, status_st)
+            }
         }
         if s.views.open {
             sky.views.draw_card(mut v, s.views.clone(), s.view_gpu.image_ready)
@@ -518,6 +528,18 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     // terrarium tiles), live (cache/network) or off (procedural fallback +
     // visible `procedural terrain (no DEM)` status line).
     load_dem_terrain(mut app, cfg.clone(), site, terrain_dem_mode)
+    // Wave 12 Phase 4.5: boot identity for the observer-switch rebuild —
+    // SKY_SITE bundle runs start as `bundled`, everything else as `synthetic`
+    // (the first observer change from synthetic re-resolves + rebuilds).
+    app.ground_last_lat = app.state.observer.lat_deg
+    app.ground_last_lon = app.state.observer.lon_deg
+    if app.loc_on {
+        app.ground_site_kind = "bundled".clone()
+        app.ground_site_key = "bundled:${app.loc_site}"
+    } else {
+        app.ground_site_kind = "synthetic".clone()
+        app.ground_site_key = "synthetic".clone()
+    }
     // Wave 9 Phase 4b: `SKY_FLORA=legacy4` A/B switch — frozen v0.4 per-tree
     // `build_tree_v4` merged card groups instead of the shipped v5.1 instanced
     // growth-model trees. `SKY_FOLIAGE_SHADOW=off` drops shadow reception on
@@ -1446,7 +1468,23 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
         fixtures_dir: qa_resolve_fixtures(),
         allow_network: allow_net
     }
-    let app = prepare_app(DEFAULT_JD, assets.clone(), DEFAULT_WIDTH, DEFAULT_HEIGHT, cfg_s, true)
+    // Wave 12 Phase 4.5: `SKY_QA_HUD=off` runs QA script captures with the HUD
+    // off (plain status overlay, same tree as SKY_CAPTURE_PNG); default on.
+    let qa_hud = match std.sys.Env.var_non_empty("SKY_QA_HUD") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    let app = prepare_app(DEFAULT_JD, assets.clone(), DEFAULT_WIDTH, DEFAULT_HEIGHT, cfg_s, qa_hud)
+    // Wave 12 Phase 4.5: `SKY_QA_EYE_Y=<m>` / `SKY_QA_FOV=<deg>` camera
+    // overrides for switch captures (same semantics as SKY_CAPTURE_EYE_Y/FOV).
+    match std.sys.Env.var_non_empty("SKY_QA_EYE_Y") {
+        .Some(es) => { app.capture_eye_y = .Some(parse_f64_or(es, 0.0)) },
+        .None => ()
+    }
+    match std.sys.Env.var_non_empty("SKY_QA_FOV") {
+        .Some(fs) => { app.capture_fov = .Some(parse_f64_or(fs, sky.model.FOV_DEFAULT_DEG)) },
+        .None => ()
+    }
     let sh = ui.Window.open(app.width, app.height, "Skies Above QA script", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
     if !sh.is_open() {
         print_out("sky.app: headless window failed to open\n")
@@ -1456,6 +1494,7 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
     let scene = ui.Scene.open<sky.hud.Msg>(64u64, app.width, app.height)
     scene.prefer(ui.MotionPref.Instant)
     let qs = qa_new(app)
+    let last_site_print = 0u64
     for step in script.steps {
         let line = step.line
         let what = qa_apply(mut qs, step)
@@ -1471,7 +1510,11 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
                 // direct QA state mutations (set_jd/look/toggles) bypass the
                 // normal msg-driven invalidation, so always invalidate here.
                 scene.invalidate()
-                let kind = scene.step_host_with(qs.app.clone(), mut sh, draw_app)
+                let kind = if qs.app.hud_on {
+                    scene.step_host_with(qs.app.clone(), mut sh, draw_app)
+                } else {
+                    scene.step_with(qs.app.clone(), mut sh, ui.OutlineText {}, draw_app)
+                }
                 let _ = ui.Window.present(mut sh, mut scene, kind, true)
                 let ok = golden.capture_png(sh, cap_path.clone())
                 qa_record_capture(mut qs, line, cap_path, ok)
@@ -1489,6 +1532,13 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
                 let _ = pump_art(mut qs.app, mut sh)
                 let _ = pump_ground(mut qs.app, mut sh)
             }
+        }
+        // Wave 12 Phase 4.5: print the exact switch status lines whenever an
+        // observer change rebuilt the ground.
+        if qs.app.ground_rebuild_count != last_site_print {
+            last_site_print = qs.app.ground_rebuild_count
+            let lines = site_status_text(qs.app)
+            if lines.len() > 0u64 { print_out(lines) }
         }
     }
     for res in qs.results {

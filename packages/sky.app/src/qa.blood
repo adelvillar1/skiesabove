@@ -112,6 +112,8 @@ pub enum QaAction {
     GalaxyOpen(str)
     // Wave 7 views Stage B QA: directly set the galaxy/Milky clock T (Myr).
     ViewTime(f64)
+    // Wave 12 Phase 4.5: observer change through the real apply_observer path.
+    SetObserver(f64, f64)
 }
 
 /// Text-valued `expect` fields (exact string compare).
@@ -157,7 +159,11 @@ pub enum QaTextField {
     // Wave 11 Phase 5 location-data text fields
     LocArchetypes,
     LocRoofs,
-    LocLodCounts
+    LocLodCounts,
+    // Wave 12 Phase 4.5 switch status lines
+    StatusSite,
+    StatusBuildings,
+    StatusTerrainLine
 }
 
 /// One scripted assertion.
@@ -318,6 +324,11 @@ pub enum QaExpect {
     SsrRan(bool),
     EnvCaptures(u64),
     EnvMs(f64, f64),
+    // Wave 12 Phase 4.5: observer-switch rebuild expectations
+    GroundSiteKind(str),
+    GroundDemBaseM(f64, f64),
+    GroundRebuildMs(f64, f64),
+    GroundRebuildCount(u64),
     Text(QaTextField, str)
 }
 
@@ -508,6 +519,12 @@ priv fn parse_msg(ws: [str]) -> Option<QaAction> {
     if verb == "apply" {
         if ws.len() != 2u64 { return .None }
         return .Some(QaAction.Msg(sky.hud.Msg.ApplyObserver))
+    }
+    if verb == "set_observer" {
+        if ws.len() != 4u64 { return .None }
+        let lat = parse_f64(ws[2u64]) ?? return .None
+        let lon = parse_f64(ws[3u64]) ?? return .None
+        return .Some(QaAction.SetObserver(lat, lon))
     }
     if verb == "locate" {
         if ws.len() != 2u64 { return .None }
@@ -1422,6 +1439,21 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         match expect_num(ws, 0.001) { .Some((v, t)) => return .Some(QaExpect.LocFromData(v, t)), .None => return .None }
     }
     if f == "loc_summary" { return .Some(QaExpect.LocSummary(expected.clone())) }
+    if f == "ground_site_kind" { return .Some(QaExpect.GroundSiteKind(expected.clone())) }
+    if f == "ground_dem_base_m" {
+        match expect_num(ws, 0.05) { .Some((v, t)) => return .Some(QaExpect.GroundDemBaseM(v, t)), .None => return .None }
+    }
+    if f == "ground_rebuild_ms" {
+        match expect_num(ws, 5.0) { .Some((v, t)) => return .Some(QaExpect.GroundRebuildMs(v, t)), .None => return .None }
+    }
+    if f == "ground_rebuild_count" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.GroundRebuildCount(v))
+    }
+    if f == "status_site" { return .Some(QaExpect.Text(.StatusSite, expected.clone())) }
+    if f == "status_buildings" { return .Some(QaExpect.Text(.StatusBuildings, expected.clone())) }
+    if f == "status_terrain_line" { return .Some(QaExpect.Text(.StatusTerrainLine, expected.clone())) }
     if f == "ssr_ran" {
         let b = parse_bool(ws[2u64]) ?? return .None
         return .Some(QaExpect.SsrRan(b))
@@ -1698,7 +1730,7 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .PostBloom(b) => bool_result(line, "post_bloom", r.app.sky_gpu.bloom, b),
         .PostAo(b) => bool_result(line, "post_ao", r.app.sky_gpu.ao_ran, b),
         .LocLoaded(b) => bool_result(line, "loc_loaded", r.app.loc_on && r.app.ground_gpu.loc_stats.buildings > 0u64, b),
-        .LocBuildings(v) => count_result(line, "loc_buildings", r.app.ground_gpu.loc_stats.buildings, v),
+        .LocBuildings(v) => count_result(line, "loc_buildings", r.app.loc_buildings, v),
         .LocFromData(v, t) => {
             let n = r.app.ground_gpu.loc_stats.buildings
             let fd = r.app.ground_gpu.loc_stats.from_data
@@ -1710,6 +1742,10 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .SsrRan(b) => bool_result(line, "ssr_ran", r.app.sky_gpu.ssr_ran, b),
         .EnvCaptures(v) => count_result(line, "env_captures", r.app.ground_gpu.env_faces_captures, v),
         .EnvMs(v, t) => num_result(line, "env_ms", r.app.ground_gpu.env_faces_ms, v, t),
+        .GroundSiteKind(want) => text_result(line, "ground_site_kind", r.app.ground_site_kind.clone(), want),
+        .GroundDemBaseM(v, t) => num_result(line, "ground_dem_base_m", r.app.terrain_dem_base_m, v, t),
+        .GroundRebuildMs(v, t) => num_result(line, "ground_rebuild_ms", r.app.ground_rebuild_ms, v, t),
+        .GroundRebuildCount(v) => count_result(line, "ground_rebuild_count", r.app.ground_rebuild_count, v),
         .SkyEngine(want) => {
             let got = if r.app.sky_legacy { "legacy".clone() } else { "hdr".clone() }
             text_result(line, "sky_engine", got, want)
@@ -1813,7 +1849,10 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
                 .LocStatus => text_result(line, "loc_status", r.app.hud.loc_status.clone(), want),
                 .LocArchetypes => text_result(line, "loc_archetypes", sky.gpu.loc_archetypes_text(r.app.ground_gpu.loc_stats), want),
                 .LocRoofs => text_result(line, "loc_roofs", sky.gpu.loc_roofs_text(r.app.ground_gpu.loc_stats), want),
-                .LocLodCounts => text_result(line, "loc_lod_counts", sky.gpu.loc_lod_text(r.app.ground_gpu.loc_stats), want)
+                .LocLodCounts => text_result(line, "loc_lod_counts", sky.gpu.loc_lod_text(r.app.ground_gpu.loc_stats), want),
+                .StatusSite => text_result(line, "status_site", r.app.status_site.clone(), want),
+                .StatusBuildings => text_result(line, "status_buildings", r.app.status_buildings.clone(), want),
+                .StatusTerrainLine => text_result(line, "status_terrain_line", r.app.status_terrain_line.clone(), want)
             }
         }
     }
@@ -1878,6 +1917,15 @@ priv fn apply_action(mut r: QaRunner, move a: QaAction) needs { std.sys.Fs, std.
         .ViewTime(v) => {
             if r.app.views.open { r.app.views.spin_myr = v }
             r.app.views.rev += 1u64
+        }
+        .SetObserver(lat, lon) => {
+            let obs = sky.model.Observer {
+                name: "Custom".clone(),
+                lat_deg: lat,
+                lon_deg: lon,
+                zone: "".clone()
+            }
+            apply_observer(mut r.app, obs)
         }
     }
     refresh_clock(mut r.app)
