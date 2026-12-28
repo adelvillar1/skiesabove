@@ -1,0 +1,321 @@
+/// Wave 12 Phase 2 — weather data client (`sky.data.weather`).
+///
+/// Pure resolution lives in Plasma `weather` v0.1.0; this module adds only
+/// filesystem touches: fixture loading from `tests/fixtures/weather/`, the
+/// weather cache under `<cache_dir>/weather/`, and the fixture-match fallback
+/// used by QA/tests (no network in this phase — `net.get` + TTL wiring land in
+/// Phase 5 behind `SKY_WEATHER`).
+///
+/// Cache contract (`<cache_dir>/weather/`):
+///   - `<station>.metar.txt` — one raw METAR/SPECI line (verbatim `rawOb`);
+///   - `<station>.metar.json` — raw AWC JSON array (optional alternative);
+///   - `<station>.openmeteo.json` — raw Open-Meteo response.
+///
+/// `weather_for_obs(obs_jd, site, cache_dir, offline)` never reads the clock
+/// or environment (`needs { std.sys.Fs }` only): time comes from `obs_jd`, so
+/// freshness is deterministic and tests need no Clock/Env provider.
+namespace sky.data
+
+/// Fixture directory relative to the `tests/` member working directory.
+pub const WEATHER_FIXTURES_DIR: str = "../tests/fixtures/weather"
+/// Fixture directory relative to the repo root (QA scripts run there).
+pub const WEATHER_FIXTURES_DIR_ROOT: str = "tests/fixtures/weather"
+/// The five recorded fixtures shipped in `tests/fixtures/weather/` (order is
+/// deterministic and used for fixture matching).
+pub const WEATHER_FIXTURE_NAMES: [str; 5] = [
+    "sct_kmdw_281153Z",
+    "ovc_kord_271351Z",
+    "clear_kord_280251Z",
+    "golden_clear_kbjc_281215Z",
+    "golden_bkn_kbjc_252150Z"
+]
+
+/// Loaded raw fixture pair (verbatim bodies + presence flags).
+pub struct WeatherFixture {
+    pub name: str
+    pub metar_raw: str
+    pub open_meteo_raw: str
+    pub has_metar: bool
+    pub has_forecast: bool
+}
+
+priv fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let t: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    t
+}
+
+priv fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a >= b { a - b } else { b - a }
+}
+
+priv fn dir_has_weather_fixtures(dir: str) -> bool needs { std.sys.Fs } {
+    let p = std.path.join(dir.clone(), "sct_kmdw_281153Z.metar.txt".clone())
+    match read_opt(p) {
+        .Some(s) => s.len() > 0u64,
+        .None => false
+    }
+}
+
+/// Resolves the committed fixture directory: `../tests/fixtures/weather`
+/// (tests member cwd) else `tests/fixtures/weather` (repo root cwd).
+pub fn weather_fixtures_dir() -> str needs { std.sys.Fs } {
+    if dir_has_weather_fixtures(WEATHER_FIXTURES_DIR.clone()) {
+        return WEATHER_FIXTURES_DIR.clone()
+    }
+    WEATHER_FIXTURES_DIR_ROOT.clone()
+}
+
+/// Loads one fixture pair from an explicit directory (missing files yield
+/// empty bodies with `has_* = false`; never panics).
+pub fn load_weather_fixture_from(dir: str, name: str) -> WeatherFixture needs { std.sys.Fs } {
+    let mp = std.path.join(dir.clone(), "${name}.metar.txt".clone())
+    let op = std.path.join(dir.clone(), "${name}.openmeteo.json".clone())
+    let m_opt = read_opt(mp)
+    let o_opt = read_opt(op)
+    let has_m = m_opt.is_some()
+    let has_o = o_opt.is_some()
+    let m_raw = match m_opt { .Some(s) => s, .None => "".clone() }
+    let o_raw = match o_opt { .Some(s) => s, .None => "".clone() }
+    WeatherFixture {
+        name: name.clone(),
+        metar_raw: m_raw,
+        open_meteo_raw: o_raw,
+        has_metar: has_m,
+        has_forecast: has_o
+    }
+}
+
+/// Loads one fixture pair from `tests/fixtures/weather/` (resolved relative to
+/// the tests member or repo-root cwd).
+pub fn load_weather_fixture(name: str) -> WeatherFixture needs { std.sys.Fs } {
+    let dir = weather_fixtures_dir()
+    load_weather_fixture_from(dir, name)
+}
+
+/// Copies one recorded fixture pair into the weather cache under its station
+/// key (`<cache_dir>/weather/<station>.metar.txt` + `<station>.openmeteo.json`).
+/// Returns the bytes written (0 when the fixture cannot be read/parsed).
+pub fn store_weather_fixture(cache_dir: str, fixtures_dir: str, name: str) -> u64 needs { std.sys.Fs } {
+    let fx = load_weather_fixture_from(fixtures_dir, name)
+    if !fx.has_metar || !fx.has_forecast { return 0u64 }
+    let station = metar_station_token(fx.metar_raw.clone())
+    if station.len() == 0u64 { return 0u64 }
+    let wdir = weather.weather_cache_dir(cache_dir.clone())
+    let _ = try { std.sys.Fs.make_dir_all(wdir.clone())?; true } catch { _ => false }
+    let mp = weather.metar_text_cache_path(cache_dir.clone(), station.clone())
+    let fp = weather.forecast_cache_path(cache_dir.clone(), station.clone())
+    let mbytes = std.bytes.of_str(fx.metar_raw.clone())
+    let fbytes = std.bytes.of_str(fx.open_meteo_raw.clone())
+    let ok1 = try { std.sys.Fs.write_atomic(mp, mbytes.view_of())?; true } catch { _ => false }
+    let ok2 = try { std.sys.Fs.write_atomic(fp, fbytes.view_of())?; true } catch { _ => false }
+    if ok1 && ok2 { fx.metar_raw.len() + fx.open_meteo_raw.len() } else { 0u64 }
+}
+
+/// Cloud status line for a resolved weather state (`WeatherNow.status`):
+/// `clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)` /
+/// `clouds: 55 % low (Open-Meteo 2026-12-28 12:15Z forecast)` /
+/// `clouds: unavailable (offline)` / `clouds: none (no weather data)` /
+/// `clouds: off`.
+pub fn clouds_status_line(now: weather.WeatherNow) -> str {
+    now.status.clone()
+}
+
+priv fn metar_station_token(raw: str) -> str {
+    let parts = raw.trim().split(" ")
+    let toks = Vec.with_capacity<str>(parts.len())
+    for t in move parts {
+        if t.len() > 0u64 { toks.push(t) }
+    }
+    if toks.len() < 2u64 { return "".clone() }
+    let i = if toks[0u64] == "METAR" || toks[0u64] == "SPECI" { 1u64 } else { 0u64 }
+    if i + 1u64 >= toks.len() { return "".clone() }
+    toks[i].clone()
+}
+
+priv fn parse_obs_raw(
+    raw: str,
+    station: str,
+    site: weather.SiteInfo,
+    obs_epoch_hint: u64
+) -> Option<weather.WeatherObs> {
+    let (yy, mm) = weather.epoch_to_year_month(obs_epoch_hint)
+    let st_elev = match weather.station_coords(station.clone()) {
+        .Some(s) => s.elev_m,
+        .None => site.elev_m
+    }
+    weather.parse_metar(raw, yy, mm, st_elev, site.elev_m)
+}
+
+// Reads the cached raw observation for `station` (text line preferred, AWC
+// JSON array alternative) and keeps the freshest parse for that station.
+priv fn cache_obs_for(
+    cache_dir: str,
+    station: str,
+    site: weather.SiteInfo,
+    now_s: u64
+) -> Option<weather.WeatherObs> needs { std.sys.Fs } {
+    let mut_have = false
+    let mut_best: Option<weather.WeatherObs> = .None
+    let mut_best_epoch = 0u64
+    let txt_path = weather.metar_text_cache_path(cache_dir.clone(), station.clone())
+    match read_opt(txt_path) {
+        .Some(raw) => {
+            match parse_obs_raw(raw, station.clone(), site.clone(), now_s) {
+                .Some(o) => {
+                    if o.station == station {
+                        mut_best_epoch = o.obs_epoch_s
+                        mut_best = .Some(o)
+                        mut_have = true
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    let json_path = weather.metar_cache_path(cache_dir.clone(), station.clone())
+    match read_opt(json_path) {
+        .Some(raw) => {
+            let parsed: Option<Vec<weather.WeatherObs>> = try {
+                .Some(weather.parse_awc_metars(raw, site.elev_m)?)
+            } catch { _ => .None }
+            match parsed {
+                .Some(list) => {
+                    for o in list.view_of() {
+                        if o.station == station {
+                            let better = if !mut_have { true } else { o.obs_epoch_s > mut_best_epoch }
+                            if better {
+                                mut_best_epoch = o.obs_epoch_s
+                                mut_best = .Some(o.clone())
+                                mut_have = true
+                            }
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    mut_best
+}
+
+priv fn cache_forecast_for(
+    cache_dir: str,
+    station: str,
+    at_epoch: u64
+) -> Option<weather.WeatherForecast> needs { std.sys.Fs } {
+    let path = weather.forecast_cache_path(cache_dir.clone(), station.clone())
+    match read_opt(path) {
+        .Some(raw) => {
+            let fc_opt: Option<weather.WeatherForecast> = try {
+                weather.parse_open_meteo(raw, .Some(at_epoch))?
+            } catch { _ => .None }
+            fc_opt
+        }
+        .None => .None
+    }
+}
+
+// Fixture match by station + time window: for each station in the chain
+// (primary then fallback), consider each recorded fixture pair whose METAR
+// belongs to that station and whose observation time is within ±6 h of
+// `obs_jd` (the observation-time window), resolve it at `obs_jd` and prefer a
+// fresh observation (nearest in time), else its forecast within the horizon.
+// Falls through to the fallback station only when the primary has no
+// resolvable fixture at this time.
+priv fn fixture_match(
+    chain: Vec<str>,
+    site: weather.SiteInfo,
+    obs_jd: f64,
+    now_s: u64
+) -> weather.WeatherNow needs { std.sys.Fs } {
+    let fdir = weather_fixtures_dir()
+    let window_s = (weather.FORECAST_HORIZON_H * 3600.0).to_u64()
+    for station in chain.view_of() {
+        let mut_have = false
+        let mut_best: weather.WeatherNow = weather.view_none()
+        let mut_best_obs_epoch = 0u64
+        let mut_best_is_obs = false
+        for name in WEATHER_FIXTURE_NAMES {
+            let fx = load_weather_fixture_from(fdir.clone(), name.clone())
+            if fx.has_metar {
+                let raw_st = metar_station_token(fx.metar_raw.clone())
+                if raw_st == station {
+                    let mut_obs: Option<weather.WeatherObs> = parse_obs_raw(
+                        fx.metar_raw.clone(), station.clone(), site.clone(), now_s
+                    )
+                    let mut_near = false
+                    if mut_obs is .Some(o) {
+                        mut_near = abs_diff_u64(o.obs_epoch_s, now_s) <= window_s
+                    }
+                    if mut_near {
+                        let mut_fc: Option<weather.WeatherForecast> = .None
+                        if fx.has_forecast {
+                            let f_opt: Option<weather.WeatherForecast> = try {
+                                weather.parse_open_meteo(fx.open_meteo_raw.clone(), .Some(now_s))?
+                            } catch { _ => .None }
+                            mut_fc = f_opt
+                        }
+                        let res = weather.resolve(mut_obs, mut_fc, now_s, obs_jd, obs_jd)
+                        let res_is_obs = res.kind == .Obs
+                        if res_is_obs || res.kind == .Forecast {
+                            let res_epoch = res.obs_epoch_s
+                            let take = if !mut_have { true }
+                                else if !mut_best_is_obs && res_is_obs { true }
+                                else if mut_best_is_obs && res_is_obs {
+                                    abs_diff_u64(res_epoch, now_s) < abs_diff_u64(mut_best_obs_epoch, now_s)
+                                } else { false }
+                            if take {
+                                mut_best = res
+                                mut_best_obs_epoch = res_epoch
+                                mut_best_is_obs = res_is_obs
+                                mut_have = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if mut_have {
+            return mut_best
+        }
+    }
+    weather.view_none()
+}
+
+/// Resolves the cloud state for a site at observer JD `obs_jd` (no network).
+///
+/// Order:
+///   1. `offline` → `clouds: unavailable (offline)`;
+///   2. cache-first under `<cache_dir>/weather/` (primary station, then the
+///      site fallback: chicago_res → KORD then KMDW) — the first station with
+///      any parsed cached body resolves (fresh METAR ≤ 90 min else forecast
+///      within ±6 h else `clouds: none (no weather data)`);
+///   3. fixture match from `tests/fixtures/weather/` by station + time window
+///      (primary station first, then fallback);
+///   4. otherwise `clouds: none (no weather data)`.
+pub fn weather_for_obs(
+    obs_jd: f64,
+    site: str,
+    cache_dir: str,
+    offline: bool
+) -> weather.WeatherNow needs { std.sys.Fs } {
+    if offline { return weather.view_offline() }
+    let si = match weather.site_info(site.clone()) {
+        .Some(x) => x,
+        .None => return weather.view_none()
+    }
+    let now_s = weather.jd_to_epoch_s(obs_jd)
+    let chain = weather.station_chain_for_site(site.clone())
+    if chain.len() == 0u64 { return weather.view_none() }
+    for station in chain.view_of() {
+        let obs_opt = cache_obs_for(cache_dir.clone(), station.clone(), si.clone(), now_s)
+        let fc_opt = cache_forecast_for(cache_dir.clone(), station.clone(), now_s)
+        let has = obs_opt.is_some() || fc_opt.is_some()
+        if has {
+            return weather.resolve(obs_opt, fc_opt, now_s, obs_jd, obs_jd)
+        }
+    }
+    fixture_match(chain, si, obs_jd, now_s)
+}

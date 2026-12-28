@@ -185,6 +185,67 @@ under `osm.cache_key(bbox_for(center, osm_radius_m), osm_radius_m)` (else
 files are skipped (never fails/panics). With the cache seeded, clients run with
 `allow_network = false` and still return `.Ready` (`from_cache = true`).
 
+### Weather client (`src/weather.blood`, Wave 12 Phase 2)
+
+Pin: Plasma `weather` **v0.1.0** (`plasma/weather` submodule; `Dep { name:
+"weather" }` in `sky.data` + `tests`). Pure parsing/resolution/deck-bake lives
+in the library; this module owns only the filesystem touches (fixture load,
+weather cache, fixture match) and declares `needs { std.sys.Fs }` — no clock,
+no env, no network, no process (tests assert the source contains none of
+`std.sys.Clock`/`Env`/`Process`/`time`/`net.get(`). The real `net.get` fetch +
+cache TTL is Phase 5 work (`SKY_WEATHER=live|fixture|off`); Phase 2 ships the
+fixture/cache/offline paths and the exact status line.
+
+```blood
+pub const WEATHER_FIXTURES_DIR: str          // "../tests/fixtures/weather" (tests cwd)
+pub const WEATHER_FIXTURES_DIR_ROOT: str     // "tests/fixtures/weather" (repo root)
+pub const WEATHER_FIXTURE_NAMES: [str; 5]    // sct_kmdw_281153Z, ovc_kord_271351Z,
+                                             // clear_kord_280251Z, golden_clear_kbjc_281215Z,
+                                             // golden_bkn_kbjc_252150Z
+pub struct WeatherFixture { name: str, metar_raw: str, open_meteo_raw: str,
+                            has_metar: bool, has_forecast: bool }
+pub fn weather_fixtures_dir() -> str needs { std.sys.Fs }
+pub fn load_weather_fixture(name: str) -> WeatherFixture needs { std.sys.Fs }
+pub fn load_weather_fixture_from(dir: str, name: str) -> WeatherFixture needs { std.sys.Fs }
+pub fn store_weather_fixture(cache_dir: str, fixtures_dir: str, name: str) -> u64 needs { std.sys.Fs }
+pub fn clouds_status_line(now: weather.WeatherNow) -> str
+pub fn weather_for_obs(obs_jd: f64, site: str, cache_dir: str, offline: bool)
+    -> weather.WeatherNow needs { std.sys.Fs }
+```
+
+`load_weather_fixture` reads `tests/fixtures/weather/<name>.metar.txt` +
+`<name>.openmeteo.json` (missing files → empty bodies, `has_* = false`, never
+panics). `store_weather_fixture` copies one fixture pair into the cache under
+its station key and returns bytes written.
+
+Cache layout: `<cache_dir>/weather/` = `<station>.metar.txt` (one raw
+METAR/SPECI line), `<station>.metar.json` (raw AWC JSON array, optional
+alternative), `<station>.openmeteo.json` (raw Open-Meteo body). Paths come from
+`weather.metar_text_cache_path` / `metar_cache_path` / `forecast_cache_path`.
+
+`weather_for_obs(obs_jd, site, cache_dir, offline)` order:
+1. `offline == true` → `clouds: unavailable (offline)` (`.Offline`);
+2. unknown site → `clouds: none (no weather data)`;
+3. **cache-first**: for each station in `weather.station_chain_for_site(site)`
+   (primary then fallback; `chicago_res` → `KORD` then `KMDW`), read the cached
+   observation + Open-Meteo body; the first station with any parsed cached body
+   resolves with `weather.resolve(now_s = jd_to_epoch_s(obs_jd), jd_now =
+   obs_jd)` (fresh METAR ≤ 90 min wins; stale → forecast within ±6 h; else
+   none);
+4. **fixture match** by station + observation-time window: candidates are the
+   recorded fixtures whose METAR station matches the chain entry and whose
+   observation time is within ±6 h of `obs_jd`; each is resolved at `obs_jd`
+   (fresh observation preferred, nearest in time; else its forecast within the
+   horizon); the primary station wins over the fallback;
+5. otherwise `clouds: none (no weather data)`.
+
+`clouds_status_line(now)` returns `now.status` (the exact D13d strings:
+`clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)`, `clouds: 55 %
+low (Open-Meteo 2026-12-28 12:15Z forecast)`, `clouds: unavailable (offline)`,
+`clouds: none (no weather data)`, `clouds: off`). No HUD/cloud-rendering wiring
+in Phase 2 (Phase 5). Fixtures: `tests/fixtures/weather/` (5 pairs + `raw/` +
+`SOURCES.md`, provenance hashes in `NOTES.md`).
+
 ## Offline / injection semantics
 
 - OSM: `load_osm(..., allow_network, fetch)` never touches `net` inside
@@ -205,6 +266,10 @@ files are skipped (never fails/panics). With the cache seeded, clients run with
 - IP location (`USE MY LOCATION`) is not duplicated here: `sky.app` calls
   Plasma `geocode` v0.2.0 (`ip_locate`/`parse_ip_locate`) directly (added as a
   `sky.app` dep) and reads the recorded fixture under `SKY_IPLOC_FIXTURE`.
+- Weather (Wave 12 Phase 2): `weather_for_obs(..., offline = true)` returns
+  `clouds: unavailable (offline)` without reading the cache or fixtures;
+  fixture/cache resolution takes time from `obs_jd` only (no clock, no env);
+  the `net.get` fetch + 60 min TTL is Phase 5 (`SKY_WEATHER`).
 
 ## Files / fixtures provenance
 
@@ -220,6 +285,14 @@ files are skipped (never fails/panics). With the cache seeded, clients run with
   network). Exact provenance, hashes and reproduction commands are in
   `tests/fixtures/phase3/NOTES.md`. The fixtures are synthetic, not live
   captures.
+- `tests/fixtures/weather/` — Wave 12 Phase 2 recorded weather fixture pairs
+  (`*.metar.txt` verbatim AWC `rawOb` lines + `*.openmeteo.json` byte-identical
+  archived Open-Meteo bodies), archived `raw/` responses, `SOURCES.md` (exact
+  request URLs, fetch times, sha256, licences: NOAA/NWS AWC public domain;
+  Open-Meteo data CC BY 4.0, free tier non-commercial) and `NOTES.md`
+  (provenance hashes). Five fixtures: `sct_kmdw_281153Z` (KMDW FEW018 SCT250
+  vs Open-Meteo 55 % low disagreement), `ovc_kord_271351Z`,
+  `clear_kord_280251Z`, `golden_clear_kbjc_281215Z`, `golden_bkn_kbjc_252150Z`.
 
 ### Location bundles (`src/loc.blood`, Wave 11 Phase 2)
 

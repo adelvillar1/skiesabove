@@ -1,0 +1,254 @@
+// Wave 12 Phase 2 tests — `sky.data.weather` (weather fixture loader, site →
+// station mapping, fixture/cache/offline resolution, status lines).
+// Covers: `load_weather_fixture` over the five recorded pairs; site→station
+// (haversine nearest + chicago_res KORD fallback KMDW); `weather_for_obs`
+// fixture-match by station + time window (fresh METAR, stale → forecast,
+// offline, no data); cache path under `<cache_dir>/weather/` (seeded fixture
+// pair + AWC JSON alternative); exact D13d status lines, cover, layers and
+// occ; no-clock/no-env source check.
+
+priv fn w12w_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn w12w_fixes() -> str {
+    "../tests/fixtures/weather".clone()
+}
+
+test "w12w fixture loading: five recorded pairs from tests/fixtures/weather" {
+    provide { std.sys.Host } {
+        let dir = sky.data.weather_fixtures_dir()
+        assert dir.ends_with("tests/fixtures/weather")
+        assert sky.data.WEATHER_FIXTURE_NAMES.len() == 5u64
+        let names: [str; 5] = sky.data.WEATHER_FIXTURE_NAMES
+        let stations: [str; 5] = ["KMDW", "KORD", "KORD", "KBJC", "KBJC"]
+        let i = 0u64
+        while i < 5u64 {
+            let fx = sky.data.load_weather_fixture(names[i])
+            assert fx.has_metar && fx.has_forecast
+            assert fx.name == names[i]
+            assert fx.metar_raw.contains(stations[i])
+            assert fx.metar_raw.starts_with("METAR")
+            assert fx.open_meteo_raw.contains("\"elevation\"")
+            assert fx.open_meteo_raw.contains("cloud_cover")
+            i += 1u64
+        }
+        // Explicit-dir loader and a missing fixture (never panics).
+        let one = sky.data.load_weather_fixture_from(w12w_fixes(), "sct_kmdw_281153Z")
+        assert one.has_metar && one.metar_raw.contains("FEW018 SCT250")
+        let missing = sky.data.load_weather_fixture("no_such_fixture")
+        assert !missing.has_metar && !missing.has_forecast
+        assert missing.metar_raw.len() == 0u64 && missing.open_meteo_raw.len() == 0u64
+    }
+}
+
+test "w12w site mapping: station_for_site, fallback and chain" {
+    assert weather.station_for_site("chicago") == "KMDW"
+    assert weather.station_for_site("chicago_res") == "KORD"
+    assert weather.station_for_site("chicago_ind") == "KMDW"
+    assert weather.station_for_site("golden") == "KBJC"
+    assert weather.station_for_site("mars") == ""
+    assert weather.station_fallback_for_site("chicago_res") == "KMDW"
+    assert weather.station_fallback_for_site("golden") == ""
+    let chain_res = weather.station_chain_for_site("chicago_res")
+    assert chain_res.len() == 2u64 && chain_res[0u64] == "KORD" && chain_res[1u64] == "KMDW"
+    let chain_gold = weather.station_chain_for_site("golden")
+    assert chain_gold.len() == 1u64 && chain_gold[0u64] == "KBJC"
+    // Observer elevations used for ft→m bases match the spike site table.
+    let res = match weather.site_info("chicago_res") { .Some(s) => s, .None => { assert false; return } }
+    assert res.elev_m == 185.0
+    let gold = match weather.site_info("golden") { .Some(s) => s, .None => { assert false; return } }
+    assert gold.elev_m == 1733.0
+    // Haversine: chicago_res is marginally nearer KORD than KMDW (21.3 vs 21.5 km).
+    let d_ord = weather.haversine_m(res.lat, res.lon, 41.9602, -87.9316)
+    let d_mdw = weather.haversine_m(res.lat, res.lon, 41.7841, -87.7552)
+    assert d_ord > 20000.0 && d_ord < 22500.0 && d_mdw > d_ord && d_mdw < 22000.0
+    let d_bjc = weather.haversine_m(gold.lat, gold.lon, 39.9008, -105.1042)
+    assert d_bjc > 18000.0 && d_bjc < 20000.0
+}
+
+test "w12w fixtures resolve to expected status strings, cover and layers" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("w12wfix")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache = td.path().clone()
+
+        // sct_kmdw_281153Z @ chicago_res: KORD has no fresh fixture at this
+        // time -> fallback KMDW; fresh METAR wins over Open-Meteo 55 % low.
+        let jd_sct = weather.epoch_s_to_jd(1798458780u64 + 600u64)
+        let sct = sky.data.weather_for_obs(jd_sct, "chicago_res", cache.clone(), false)
+        assert sct.kind == .Obs && sct.source == "metar" && sct.station == "KMDW"
+        assert sct.status == "clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)"
+        assert sky.data.clouds_status_line(sct.clone()) == sct.status
+        assert sct.cover == 50u8 && sct.cover_oktas == 4u8
+        assert sct.condition == .PartlyCloudy
+        assert sct.layers.len() == 2u64
+        assert sct.layers[0u64].kind == .Low && sct.layers[0u64].cover == .Few
+        assert sct.layers[0u64].base_ft == 1800u32
+        assert w12w_close(sct.layers[0u64].base_m, 549.64, 0.01)
+        assert sct.layers[1u64].kind == .High && sct.layers[1u64].cover == .Scatter
+        assert sct.layers[1u64].base_ft == 25000u32
+        assert w12w_close(sct.layers[1u64].base_m, 7621.0, 0.01)
+        assert w12w_close(sct.occ, 0.3125, 0.000001)
+
+        // ovc_kord_271351Z @ chicago_res: primary KORD fresh OVC 9000 ft.
+        let jd_ovc = weather.epoch_s_to_jd(1798379460u64 + 600u64)
+        let ovc = sky.data.weather_for_obs(jd_ovc, "chicago_res", cache.clone(), false)
+        assert ovc.kind == .Obs && ovc.station == "KORD"
+        assert ovc.status == "clouds: 100 % OVC 9000 ft (METAR KORD 271351Z)"
+        assert ovc.cover == 100u8 && ovc.cover_oktas == 8u8
+        assert ovc.condition == .Overcast
+        assert ovc.layers.len() == 1u64 && ovc.layers[0u64].kind == .Mid
+        assert w12w_close(ovc.layers[0u64].base_m, 2760.2, 0.01)
+        assert w12w_close(ovc.occ, 0.70, 0.000001)
+
+        // clear_kord_280251Z @ chicago_res: fresh CLR.
+        let jd_clr = weather.epoch_s_to_jd(1798426260u64 + 600u64)
+        let clr = sky.data.weather_for_obs(jd_clr, "chicago_res", cache.clone(), false)
+        assert clr.kind == .Obs && clr.station == "KORD"
+        assert clr.status == "clouds: 0 % CLR (METAR KORD 280251Z)"
+        assert clr.cover == 0u8 && clr.layers.len() == 0u64 && clr.occ == 0.0
+        assert clr.condition == .Clear
+
+        // golden_clear_kbjc_281215Z @ golden: KBJC (KGOLD does not exist).
+        let jd_gc = weather.epoch_s_to_jd(1798460100u64 + 600u64)
+        let gc = sky.data.weather_for_obs(jd_gc, "golden", cache.clone(), false)
+        assert gc.kind == .Obs && gc.station == "KBJC"
+        assert gc.status == "clouds: 0 % CLR (METAR KBJC 281215Z)"
+        assert gc.cover == 0u8 && gc.layers.len() == 0u64
+
+        // golden_bkn_kbjc_252150Z @ golden: BKN 11000 + forecast high fill.
+        let jd_bkn = weather.epoch_s_to_jd(1798235400u64 + 600u64)
+        let bkn = sky.data.weather_for_obs(jd_bkn, "golden", cache.clone(), false)
+        assert bkn.kind == .Obs && bkn.station == "KBJC"
+        assert bkn.status == "clouds: 75 % BKN 11000 ft (METAR KBJC 252150Z)"
+        assert bkn.cover == 75u8 && bkn.cover_oktas == 6u8
+        assert bkn.layers.len() == 2u64
+        assert bkn.layers[0u64].kind == .Mid && bkn.layers[0u64].cover == .Broken
+        assert w12w_close(bkn.layers[0u64].base_m, 3313.8, 0.01)
+        assert bkn.layers[1u64].kind == .High && bkn.layers[1u64].from_forecast
+        assert w12w_close(bkn.occ, 0.6125, 0.000001)
+    }
+}
+
+test "w12w offline, no-data and stale-forecast paths" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("w12woff")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache = td.path().clone()
+
+        // offline -> unavailable (offline), never reads the cache/fixtures.
+        let jd_sct = weather.epoch_s_to_jd(1798458780u64 + 600u64)
+        let off = sky.data.weather_for_obs(jd_sct, "chicago_res", cache.clone(), true)
+        assert off.kind == .Offline
+        assert off.status == "clouds: unavailable (offline)"
+        assert sky.data.clouds_status_line(off.clone()) == "clouds: unavailable (offline)"
+        assert off.cover == 0u8 && off.layers.len() == 0u64 && off.occ == 0.0
+
+        // no data: far outside every fixture/forecast window -> none.
+        let jd_far = weather.epoch_s_to_jd(1798458780u64 + 200u64 * 86400u64)
+        let none = sky.data.weather_for_obs(jd_far, "chicago_res", cache.clone(), false)
+        assert none.kind == .None
+        assert none.status == "clouds: none (no weather data)"
+        assert sky.data.clouds_status_line(none.clone()) == "clouds: none (no weather data)"
+        assert none.cover == 0u8 && none.layers.len() == 0u64 && none.occ == 0.0
+        let unknown = sky.data.weather_for_obs(jd_sct, "mars", cache.clone(), false)
+        assert unknown.kind == .None && unknown.status == "clouds: none (no weather data)"
+
+        // stale METAR (> 90 min) -> Open-Meteo forecast fills the view.
+        let jd_stale = weather.epoch_s_to_jd(1798458780u64 + 7200u64)
+        let stale = sky.data.weather_for_obs(jd_stale, "chicago_res", cache.clone(), false)
+        assert stale.kind == .Forecast && stale.source == "open-meteo"
+        assert stale.status == "clouds: 55 % low (Open-Meteo 2026-12-28 12:15Z forecast)"
+        assert stale.cover == 55u8 && stale.layers.len() == 1u64
+        assert stale.layers[0u64].kind == .Low && stale.layers[0u64].from_forecast
+        assert w12w_close(stale.occ, 0.275, 0.000001)
+        assert stale.condition == .PartlyCloudy
+    }
+}
+
+test "w12w cache: seeded fixture pair resolves from <cache>/weather (stale falls to forecast)" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("w12wcache")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cache = td.path().clone()
+        let dir = w12w_fixes()
+
+        // Seed the OVC KORD pair into <cache>/weather/KORD.{metar.txt,openmeteo.json}.
+        let bytes = sky.data.store_weather_fixture(cache.clone(), dir.clone(), "ovc_kord_271351Z")
+        assert bytes > 0u64
+        let mp = weather.metar_text_cache_path(cache.clone(), "KORD")
+        let fp = weather.forecast_cache_path(cache.clone(), "KORD")
+        assert mp.ends_with("weather/KORD.metar.txt")
+        assert fp.ends_with("weather/KORD.openmeteo.json")
+        let mraw: str = std.sys.Fs.read_text(mp.clone()) ?? ""
+        assert mraw.contains("OVC090")
+        // Cache-first: fresh cached METAR at its time -> Obs 100 % OVC.
+        let jd_ovc = weather.epoch_s_to_jd(1798379460u64 + 600u64)
+        let ovc = sky.data.weather_for_obs(jd_ovc, "chicago_res", cache.clone(), false)
+        assert ovc.kind == .Obs && ovc.station == "KORD"
+        assert ovc.status == "clouds: 100 % OVC 9000 ft (METAR KORD 271351Z)"
+        assert ovc.cover == 100u8 && w12w_close(ovc.occ, 0.70, 0.000001)
+
+        // Replace the cache with the clear KORD pair: fresh CLR at its time.
+        let bytes2 = sky.data.store_weather_fixture(cache.clone(), dir.clone(), "clear_kord_280251Z")
+        assert bytes2 > 0u64
+        let mraw2: str = std.sys.Fs.read_text(mp.clone()) ?? ""
+        assert mraw2.contains("CLR")
+        let jd_clr = weather.epoch_s_to_jd(1798426260u64 + 600u64)
+        let clr = sky.data.weather_for_obs(jd_clr, "chicago_res", cache.clone(), false)
+        assert clr.kind == .Obs
+        assert clr.status == "clouds: 0 % CLR (METAR KORD 280251Z)"
+        assert clr.layers.len() == 0u64 && clr.occ == 0.0
+
+        // Cache stale path: seed the SCT KMDW pair and query 2 h later; the
+        // cached current Open-Meteo body yields the forecast stamp.
+        let bytes3 = sky.data.store_weather_fixture(cache.clone(), dir.clone(), "sct_kmdw_281153Z")
+        assert bytes3 > 0u64
+        let jd_stale = weather.epoch_s_to_jd(1798458780u64 + 7200u64)
+        let stale = sky.data.weather_for_obs(jd_stale, "chicago_ind", cache.clone(), false)
+        assert stale.kind == .Forecast
+        assert stale.status == "clouds: 55 % low (Open-Meteo 2026-12-28 12:15Z forecast)"
+        assert stale.cover == 55u8
+
+        // AWC JSON cache alternative: <cache>/weather/KMDW.metar.json.
+        let td2 = std.r#test.TempDir.with_prefix("w12wjson")?
+        defer std.r#test.TempDir.close_quiet(move td2)
+        let cache2 = td2.path().clone()
+        let wdir = weather.weather_cache_dir(cache2.clone())
+        let _ = try { std.sys.Fs.make_dir_all(wdir.clone())?; true } catch { _ => false }
+        let raw_json: str = std.sys.Fs.read_text("../tests/fixtures/weather/raw/awc_current_kord_kmdw_kbjc.json".clone()) ?? ""
+        assert raw_json.len() > 1000u64
+        let jbytes = std.bytes.of_str(raw_json)
+        let jp = weather.metar_cache_path(cache2.clone(), "KMDW")
+        let _ = try { std.sys.Fs.write_atomic(jp, jbytes.view_of())?; true } catch { _ => false }
+        let jd_sct = weather.epoch_s_to_jd(1798458780u64 + 600u64)
+        let json_obs = sky.data.weather_for_obs(jd_sct, "chicago", cache2.clone(), false)
+        assert json_obs.kind == .Obs && json_obs.station == "KMDW"
+        assert json_obs.status == "clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)"
+        assert json_obs.cover == 50u8
+    }
+}
+
+test "w12w no clock/env/network leak in sky.data.weather" {
+    provide { std.sys.Host } {
+        let src: str = std.sys.Fs.read_text("../packages/sky.data/src/weather.blood".clone()) ?? ""
+        assert src.len() > 2000u64
+        // Pure-Fs module: no clock, no env, no process/network calls.
+        assert !src.contains("std.sys.Clock")
+        assert !src.contains("std.sys.Env")
+        assert !src.contains("std.sys.Process")
+        assert !src.contains("std.time")
+        assert !src.contains("net.get(")
+        assert !src.contains("net.Request")
+        assert src.contains("needs { std.sys.Fs }")
+        // The library itself is pure (no `needs` in plasma/weather/src).
+        let lib_metar: str = std.sys.Fs.read_text("../plasma/weather/src/weather.blood".clone()) ?? ""
+        let lib_deck: str = std.sys.Fs.read_text("../plasma/weather/src/deck.blood".clone()) ?? ""
+        assert lib_metar.len() > 2000u64 && lib_deck.len() > 2000u64
+        assert !lib_metar.contains("needs {")
+        assert !lib_deck.contains("needs {")
+        assert !lib_metar.contains("std.sys.Fs")
+        assert !lib_deck.contains("std.sys.Fs")
+    }
+}
