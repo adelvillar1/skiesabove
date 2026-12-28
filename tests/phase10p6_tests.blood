@@ -211,6 +211,13 @@ test "p10p6 GPU: wind fixed-t determinism, backlight/wind opts, grass clumps, cl
         assert !mut_app.ground_gpu.cover_grass_on
         mut_app.ground_gpu.cover_grass_on = true
         assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+        // Wave 12 Phase 4: finish the deferred 256² env face capture before
+        // hashing frames (one face per frame).
+        let ep6 = 0u64
+        while ep6 < 12u64 && (sky.gpu.env_capture_pending(mut_app.ground_gpu) || mut_app.ground_gpu.env_faces_captures == 0u64) {
+            let _ = sky.app.pump_ground(mut mut_app, mut mut_sh)
+            ep6 += 1u64
+        }
         // Wind determinism: t=0 hash, same-t no-op, t=1.5 differs, back to 0 matches.
         let h0 = match mut_app.sky_gpu.out {
             .Some(rt) => p106_hex((rt.readback_rgba8()?).rgba.view_of()),
@@ -254,11 +261,11 @@ test "p10p6 GPU: wind fixed-t determinism, backlight/wind opts, grass clumps, cl
         assert sky.app.pump_ground(mut mut_app, mut mut_sh)
         assert mut_app.ground_gpu.cover_clumps == 0u64 && mut_app.ground_gpu.clump_batches.len() == 0u64
         assert mut_app.ground_gpu.cover_tris == mut_app.ground_gpu.cover_rocks * 110u64
-        // Glass env boost: glass upper walls 4.0×, masonry stays 2.8×.
-        assert sky.gpu.FACADE_ENV_BOOST == 2.8f32 && sky.gpu.FACADE_ENV_BOOST_GLASS == 4.0f32
+        // Glass env boost: glass upper walls 4.5× (Wave 12 Phase 4), masonry 2.8×.
+        assert sky.gpu.FACADE_ENV_BOOST == 2.8f32 && sky.gpu.FACADE_ENV_BOOST_GLASS == 4.5f32
         let smg = facade.style_material(facade.STYLE_GLASS)
         let gm = sky.gpu.facade_group_material(facade.STYLE_GLASS, sky.gpu.OSM_GROUP_UPPER)
-        assert p106_close(gm.env_reflect.to_f64(), smg.glass_env * 4.0, 1e-5)
+        assert p106_close(gm.env_reflect.to_f64(), smg.glass_env * 4.5, 1e-5)
         let smb = facade.style_material(facade.STYLE_BRICK)
         let bm = sky.gpu.facade_group_material(facade.STYLE_BRICK, sky.gpu.OSM_GROUP_UPPER)
         assert p106_close(bm.env_reflect.to_f64(), smb.masonry_env * 2.8, 1e-5)

@@ -329,6 +329,16 @@ pub enum QaExpect {
     GroundDemBaseM(f64, f64),
     GroundRebuildMs(f64, f64),
     GroundRebuildCount(u64),
+    // Wave 12 Phase 4: rig v12 / Look / exposure / env / SSR / roof-check
+    LightRigKind(str),
+    LightSunRgb(f64, f64, f64, f64),
+    LightExposure(f64, f64),
+    LightSoftness(f64, f64),
+    LightLookOn(bool),
+    EnvPx(u64),
+    EnvCaptured(bool),
+    SsrMode(str),
+    LocRoofCheckOk(f64, f64),
     Text(QaTextField, str)
 }
 
@@ -1465,6 +1475,37 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     if f == "env_ms" {
         match expect_num(ws, 0.5) { .Some((v, t)) => return .Some(QaExpect.EnvMs(v, t)), .None => return .None }
     }
+    if f == "light_rig_kind" { return .Some(QaExpect.LightRigKind(expected.clone())) }
+    if f == "light_sun_rgb" {
+        if ws.len() < 5u64 { return .None }
+        let r = parse_f64(ws[2u64]) ?? return .None
+        let g = parse_f64(ws[3u64]) ?? return .None
+        let b = parse_f64(ws[4u64]) ?? return .None
+        let tol: f64 = if ws.len() > 5u64 { parse_f64(ws[5u64]) ?? 0.02 } else { 0.02 }
+        return .Some(QaExpect.LightSunRgb(r, g, b, tol))
+    }
+    if f == "light_exposure" {
+        match expect_num(ws, 0.01) { .Some((v, t)) => return .Some(QaExpect.LightExposure(v, t)), .None => return .None }
+    }
+    if f == "light_softness" {
+        match expect_num(ws, 0.01) { .Some((v, t)) => return .Some(QaExpect.LightSoftness(v, t)), .None => return .None }
+    }
+    if f == "light_look_on" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.LightLookOn(b))
+    }
+    if f == "env_px" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.EnvPx(v))
+    }
+    if f == "env_captured" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.EnvCaptured(b))
+    }
+    if f == "ssr_mode" { return .Some(QaExpect.SsrMode(expected.clone())) }
+    if f == "loc_roof_check_ok" {
+        match expect_num(ws, 0.001) { .Some((v, t)) => return .Some(QaExpect.LocRoofCheckOk(v, t)), .None => return .None }
+    }
     .None
 }
 
@@ -1746,6 +1787,41 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .GroundDemBaseM(v, t) => num_result(line, "ground_dem_base_m", r.app.terrain_dem_base_m, v, t),
         .GroundRebuildMs(v, t) => num_result(line, "ground_rebuild_ms", r.app.ground_rebuild_ms, v, t),
         .GroundRebuildCount(v) => count_result(line, "ground_rebuild_count", r.app.ground_rebuild_count, v),
+        .LightRigKind(want) => {
+            let got = if r.app.ground_gpu.light_v12 { "v12".clone() } else { "v11".clone() }
+            text_result(line, "light_rig_kind", got, want)
+        }
+        .LightSunRgb(wr, wg, wb, tol) => {
+            let light = sky.gpu.rig_light(r.app.ground_gpu, r.app.sky_gpu.r_render_sun, r.app.sky_gpu.r_cov)
+            let sr = light.sun_color[0].to_f64()
+            let sg = light.sun_color[1].to_f64()
+            let sb = light.sun_color[2].to_f64()
+            if approx(sr, wr, tol) && approx(sg, wg, tol) && approx(sb, wb, tol) {
+                QaResult { line: line, ok: true, detail: "light_sun_rgb=${f4(sr)},${f4(sg)},${f4(sb)}" }
+            } else {
+                QaResult { line: line, ok: false, detail: "light_sun_rgb expected ${f4(wr)},${f4(wg)},${f4(wb)} got ${f4(sr)},${f4(sg)},${f4(sb)}" }
+            }
+        }
+        .LightExposure(v, t) => {
+            let ex = if r.app.sky_gpu.rig_v12 && r.app.sky_gpu.exposure_table_on {
+                sky.gpu.exposure_for_sun_alt(r.app.sky_gpu.r_render_sun) * r.app.sky_gpu.exposure_scale.to_f64()
+            } else { 1.0 }
+            num_result(line, "light_exposure", ex, v, t)
+        }
+        .LightSoftness(v, t) => {
+            let soft = if r.app.ground_gpu.light_v12 {
+                sky.gpu.shadow_softness_for(r.app.sky_gpu.r_sun_alt).to_f64()
+            } else { 1.0 }
+            num_result(line, "light_softness", soft, v, t)
+        }
+        .LightLookOn(b) => bool_result(line, "light_look_on", r.app.sky_gpu.look_on, b),
+        .EnvPx(v) => count_result(line, "env_px", r.app.ground_gpu.env_face_px, v),
+        .EnvCaptured(b) => bool_result(line, "env_captured", sky.gpu.env_captured_ready(r.app.ground_gpu), b),
+        .SsrMode(want) => {
+            let got = if r.app.ground_gpu.ssr_mode == 1u8 { "replace".clone() } else { "add".clone() }
+            text_result(line, "ssr_mode", got, want)
+        }
+        .LocRoofCheckOk(v, t) => num_result(line, "loc_roof_check_ok", sky.gpu.loc_roof_check_ok(r.app.ground_gpu.loc_stats), v, t),
         .SkyEngine(want) => {
             let got = if r.app.sky_legacy { "legacy".clone() } else { "hdr".clone() }
             text_result(line, "sky_engine", got, want)

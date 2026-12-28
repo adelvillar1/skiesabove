@@ -90,6 +90,137 @@ pub const HAZE_GAIN: f64 = 0.95
 pub const SUN_CLEAR_GAIN: f64 = 1.95
 pub const HEMI_CLEAR_SCALE: f64 = 0.58
 pub const AMBIENT_CLEAR_SCALE: f64 = 0.50
+/// Wave 12 rig v12 (Phase 4, spike 0L): sun-elevation-keyed key light. Every
+/// change gates on `day_amt` 0.35..0.50 (dusk/night keep the literal v11/web
+/// rig byte-for-byte: `SKY_LIGHT_RIG=v11` restores the v11 rig exactly).
+pub const SUN_CLEAR_GAIN_V12: f64 = 2.95
+pub const HEMI_CLEAR_SCALE_V12: f64 = 0.82
+pub const AMBIENT_CLEAR_SCALE_V12: f64 = 0.60
+/// Low-sun diffuse sky fill boost: hemisphere fill ×(1 + 0.5·lowsun),
+/// ambient ×(1 + 1.0·lowsun) and a ground-only low-sun floor
+/// (`LOW_SUN_FLOOR` adds to `GroundLight.floor`, ground/road ambient only).
+pub const HEMI_LOW_SUN_BOOST: f64 = 0.5
+pub const AMBIENT_LOW_SUN_BOOST: f64 = 1.0
+pub const LOW_SUN_FLOOR: f64 = 0.70
+pub const LOW_SUN_FLOOR_RGB: [f64; 3] = [1.0, 0.96, 0.90]
+pub const RIG_V12_GATE_LO: f64 = 0.35
+pub const RIG_V12_GATE_HI: f64 = 0.50
+/// Site ground albedos for the one-bounce hemisphere ground fill (linear).
+pub const GROUND_ALBEDO_LAWN: [f64; 3] = [0.10, 0.16, 0.05]
+pub const GROUND_ALBEDO_DRY: [f64; 3] = [0.22, 0.18, 0.10]
+/// Kasten–Young airmass (altitude degrees, clamped).
+pub fn kasten_young_airmass(alt_deg: f64) -> f64 {
+    let a = clamp(alt_deg, -1.0, 90.0)
+    let s = clamp(std.f64.sin(a * sky.scene.DEG), 0.0, 1.0)
+    1.0 / (s + 0.50572 * std.f64.pow(a + 6.07995, -1.6364))
+}
+/// Clear-sky extinction RGB: `exp(-τ_ch · (1 − 0.65·cover) · (airmass − 1))`
+/// with τ (0.12, 0.18, 0.28).
+pub fn sun_extinction_rgb(alt_deg: f64, coverage: f64) -> [f64; 3] {
+    let am = kasten_young_airmass(alt_deg)
+    let cl = 1.0 - 0.65 * clamp(coverage, 0.0, 1.0)
+    [
+        std.f64.exp(-0.12 * cl * (am - 1.0)),
+        std.f64.exp(-0.18 * cl * (am - 1.0)),
+        std.f64.exp(-0.28 * cl * (am - 1.0))
+    ]
+}
+/// Scalar extinction reference (green channel, τ 0.18).
+pub fn sun_extinction(alt_deg: f64, coverage: f64) -> f64 {
+    sun_extinction_rgb(alt_deg, coverage)[1]
+}
+/// Sun colour by elevation: linear lerp `#ff9a3c` @0° → `#fff4e0` @≥50° with
+/// `w = (alt/50)^1.4`.
+pub fn sun_colour_v12(alt_deg: f64) -> [f64; 3] {
+    let lo = hex_linear("#ff9a3c")
+    let hi = hex_linear("#fff4e0")
+    let w = std.f64.pow(clamp(alt_deg / 50.0, 0.0, 1.0), 1.4)
+    [lo[0] + (hi[0] - lo[0]) * w, lo[1] + (hi[1] - lo[1]) * w, lo[2] + (hi[2] - lo[2]) * w]
+}
+/// PCF Wide tap-spread by sun altitude: 1.0 at ≥30° → 1.8 at ≤5°.
+pub fn shadow_softness_for(alt_deg: f64) -> f32 {
+    let w = clamp((30.0 - alt_deg) / 25.0, 0.0, 1.0)
+    (1.0 + 0.8 * w).to_f32()
+}
+/// Wave 12 exposure table by render sun altitude (spike 0L): 1.00 at low sun,
+/// 0.94 ≥15°, 0.87 ≥25°, 0.79 ≥40°. Per-site scale (golden ×0.85, ind ×0.92)
+/// is applied by the app (`sky_hdr.exposure_scale`).
+pub fn exposure_for_sun_alt(alt_deg: f64) -> f64 {
+    if alt_deg >= 40.0 { return 0.79 }
+    if alt_deg >= 25.0 { return 0.87 }
+    if alt_deg >= 15.0 { return 0.94 }
+    1.00
+}
+/// Bloom strength multiplier by sun altitude (golden hour keeps some halos).
+pub fn bloom_strength_for_alt(alt_deg: f64) -> f64 {
+    if alt_deg < 15.0 { 0.85 } else if alt_deg < 30.0 { 0.95 } else { 1.0 }
+}
+/// Wave 12 rig v12: sun colour by elevation + Kasten–Young extinction +
+/// clear-day sun:fill rebalance + zenith-weighted hemi sky + albedo-based
+/// bounce hemi ground + low-sun floor. `v11` fields are mixed in below the
+/// `day_amt` 0.35..0.50 gate so dusk/night stay byte-identical.
+pub fn ground_lighting_v12(render_sun_alt_deg: f64, coverage: f64, ground_albedo: [f64; 3]) -> GroundLight {
+    let b = ground_lighting(render_sun_alt_deg, coverage)
+    let spec = b.ground_rgb
+    let w = clamp((spec.day_amt - RIG_V12_GATE_LO) / (RIG_V12_GATE_HI - RIG_V12_GATE_LO), 0.0, 1.0)
+    if w <= 0.0 { return b }
+    let cov = clamp(coverage, 0.0, 1.0)
+    let alt = clamp(render_sun_alt_deg, 0.5, 90.0)
+    let sun_on = clamp(spec.day_amt * 1.6, 0.0, 1.0) * (1.0 - cov * 0.94)
+    let sun_bal = 1.0 + (SUN_CLEAR_GAIN_V12 - 1.0) * w
+    let lowsun = clamp((20.0 - alt) / 15.0, 0.0, 1.0)
+    let hemi_bal = (1.0 + (HEMI_CLEAR_SCALE_V12 - 1.0) * w) * (1.0 + HEMI_LOW_SUN_BOOST * lowsun)
+    let amb_bal = (1.0 + (AMBIENT_CLEAR_SCALE_V12 - 1.0) * w) * (1.0 + AMBIENT_LOW_SUN_BOOST * lowsun)
+    let sun_k = SUN_INTENSITY * sun_on * LIGHT_INV_PI * sun_bal
+    let sc = sun_colour_v12(alt)
+    let ext = sun_extinction_rgb(alt, cov)
+    let hz = [spec.horizon_rgb.r, spec.horizon_rgb.g, spec.horizon_rgb.b]
+    let zen = sky.scene.dome_color_at(alt, 1.0)
+    let hemi_k = HEMI_INTENSITY * spec.day_amt * spec.dim * LIGHT_INV_PI * hemi_bal
+    let amb_c = hex_linear("#223044")
+    let amb_k = (0.10 + 0.38 * (1.0 - spec.day_amt)) * LIGHT_INV_PI * amb_bal
+    let sun12 = [
+        sc[0] * ext[0] * sun_k,
+        sc[1] * ext[1] * sun_k,
+        sc[2] * ext[2] * sun_k
+    ]
+    let sky12 = [
+        (zen.r * 0.6 + hz[0] * 0.4) * hemi_k,
+        (zen.g * 0.6 + hz[1] * 0.4) * hemi_k,
+        (zen.b * 0.6 + hz[2] * 0.4) * hemi_k
+    ]
+    let amb12 = [amb_c[0] * amb_k, amb_c[1] * amb_k, amb_c[2] * amb_k]
+    let grd12 = [
+        ground_albedo[0] * (0.30 * sun12[0] + 0.50 * hemi_k),
+        ground_albedo[1] * (0.30 * sun12[1] + 0.50 * hemi_k),
+        ground_albedo[2] * (0.30 * sun12[2] + 0.50 * hemi_k)
+    ]
+    let old_sun = [b.sun_color[0].to_f64(), b.sun_color[1].to_f64(), b.sun_color[2].to_f64()]
+    let old_amb = [b.ambient[0].to_f64(), b.ambient[1].to_f64(), b.ambient[2].to_f64()]
+    let old_sky = [b.hemi_sky[0].to_f64(), b.hemi_sky[1].to_f64(), b.hemi_sky[2].to_f64()]
+    let old_grd = [b.hemi_ground[0].to_f64(), b.hemi_ground[1].to_f64(), b.hemi_ground[2].to_f64()]
+    let old_fl = [b.floor[0].to_f64(), b.floor[1].to_f64(), b.floor[2].to_f64()]
+    let fl12 = [
+        old_fl[0] + LOW_SUN_FLOOR * lowsun * LOW_SUN_FLOOR_RGB[0],
+        old_fl[1] + LOW_SUN_FLOOR * lowsun * LOW_SUN_FLOOR_RGB[1],
+        old_fl[2] + LOW_SUN_FLOOR * lowsun * LOW_SUN_FLOOR_RGB[2]
+    ]
+    let s = mix3_v12(old_sun, sun12, w)
+    let a = mix3_v12(old_amb, amb12, w)
+    let hs = mix3_v12(old_sky, sky12, w)
+    let hg = mix3_v12(old_grd, grd12, w)
+    let ff = mix3_v12(old_fl, fl12, w)
+    let out = b
+    out.sun_color = [s[0].to_f32(), s[1].to_f32(), s[2].to_f32()]
+    out.ambient = [a[0].to_f32(), a[1].to_f32(), a[2].to_f32()]
+    out.hemi_sky = [hs[0].to_f32(), hs[1].to_f32(), hs[2].to_f32()]
+    out.hemi_ground = [hg[0].to_f32(), hg[1].to_f32(), hg[2].to_f32()]
+    out.floor = [ff[0].to_f32(), ff[1].to_f32(), ff[2].to_f32()]
+    out
+}
+priv fn mix3_v12(a: [f64; 3], c: [f64; 3], t: f64) -> [f64; 3] {
+    [a[0] + (c[0] - a[0]) * t, a[1] + (c[1] - a[1]) * t, a[2] + (c[2] - a[2]) * t]
+}
 /// `day_amt` below which the literal web rig is untouched (dusk day_amt 0.2).
 pub const DAY_BALANCE_START_AMT: f64 = 0.2
 /// Aerial perspective for the GPU ridges/horizon (Phase 3a.2): the literal web
@@ -687,8 +818,19 @@ pub fn shadow_config_lod(sun_dir: geom.Vec3, cutout_lod_max: f32) -> gpu3d.Shado
         // Wave 10 Phase 5 (Decision 5): 5×5 PCF on all receivers (+0.3 ms GPU
         // day, no acne; spike 0e GO).
         pcf: gpu3d.Pcf.Wide,
-        cutout_lod_max: cutout_lod_max
+        cutout_lod_max: cutout_lod_max,
+        // Wave 12: PCF Wide tap-spread (1.0 = exact v0.14 arithmetic).
+        softness: 1.0
     }
+}
+
+/// Wave 12: shadow config with PCF Wide tap-spread softness by sun altitude
+/// (`softness = 1.0` reproduces `shadow_config_lod`).
+pub fn shadow_config_v12(sun_dir: geom.Vec3, cutout_lod_max: f32, softness: f32) -> gpu3d.ShadowConfig {
+    let c = shadow_config_lod(sun_dir, cutout_lod_max)
+    let out = c
+    out.softness = softness
+    out
 }
 
 // ---------------------------------------------------------------- geometry

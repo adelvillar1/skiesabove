@@ -104,7 +104,7 @@ test "w11p5 typology → facade polygon geometry: chicago_res counts, LOD bands,
         assert st.buildings == 493u64 && st.from_data == 491u64
         assert st.lod_hist[0u64] == 46u64 && st.lod_hist[1u64] == 447u64 && st.lod_hist[2u64] == 0u64
         assert st.archetype_hist[0u64] == 290u64 && st.roof_hist[5u64] == 140u64
-        assert st.tris == 28972u64 && og.building_count == 493u64
+        assert st.tris == 29808u64 && og.building_count == 493u64
         assert st.tris <= 250000u64
         // Actual roof forms used (PolyStats.roof_used): flat/gable/hip/DF hip.
         assert st.roof_used_hist[0u64] + st.roof_used_hist[1u64] + st.roof_used_hist[2u64] + st.roof_used_hist[5u64] > 0u64
@@ -158,13 +158,14 @@ test "w11p5 engine defaults: SSR/parallax/dapple/LOD constants + shadow cutout c
         assert g.loc_near_m == 130.0 && g.loc_mid_m == 400.0
         assert g.loc_stats.buildings == 0u64
         // Phase 5.1 street clamp fields: off by default (loc sets them).
-        assert !g.loc_haze && g.ssr_strength == 0.8f32 && g.emissive_scale == 1.0f32
+        assert !g.loc_haze && g.ssr_strength == 0.5f32 && g.emissive_scale == 1.0f32
+        assert g.light_v12 && g.env_face_px == 256u64 && g.ssr_mode == 0u8
         let h = sky.gpu.sky_gpu_new()
         assert h.bloom_strength_scale == 1.0f32 && h.bloom_threshold_add == 0.0f32
         // SSR (gpu3d v0.14): on by default, 12 steps, 30 m / 0.5 m / 0.8.
         assert g.ssr_on && g.ssr_steps == 12u64
-        assert sky.gpu.SSR_STEPS_DEFAULT == 12u64 && sky.gpu.SSR_STRENGTH == 0.8f32
-        assert sky.gpu.SSR_MAX_DISTANCE_M == 30.0f32 && sky.gpu.SSR_THICKNESS_M == 0.5f32
+        assert sky.gpu.SSR_STEPS_DEFAULT == 12u64 && sky.gpu.SSR_STRENGTH == 0.5f32
+        assert sky.gpu.SSR_MAX_DISTANCE_M == 30.0f32 && sky.gpu.SSR_THICKNESS_M == 0.8f32
         // Parallax: 0.06 UV, 8 taps, on by default (mesh-UV facade walls).
         assert g.parallax_on && sky.gpu.FACADE_PARALLAX == 0.06f32 && sky.gpu.FACADE_PARALLAX_STEPS == 8u64
         // Dapple clamp: cutout_lod_max 1.0 default, -1.0 = v0.13.1 sampler.
@@ -176,7 +177,7 @@ test "w11p5 engine defaults: SSR/parallax/dapple/LOD constants + shadow cutout c
         assert sc_off.cutout_lod_max == -1.0f32
         // Deferred env face capture: frames_pumped threshold 2.
         assert g.env_min_frame == 2u64 && g.frames_pumped == 0u64
-        assert sky.gpu.ENV_CAPTURE_MIN_FRAME == 2u64 && sky.gpu.ENV_FACE_PX == 128u64
+        assert sky.gpu.ENV_CAPTURE_MIN_FRAME == 2u64 && sky.gpu.ENV_FACE_PX_DEFAULT == 256u64 && sky.gpu.ENV_FACE_PX_FALLBACK == 128u64
         assert g.env_mode == 2u8 && g.env_faces_captures == 0u64
     }
 }
@@ -193,18 +194,10 @@ test "w11p5p51 roof audit + OBB extras filter for all four sites" {
         assert w11p5_close(sky.gpu.loc_ring_dist(13.0, 5.0, ring), 3.0, 1e-9)
         // Filter unit behaviour: an extras buffer with one triangle inside the
         // ring and one 15 m away keeps the first and drops the second.
-        let mb = facade.mesh_new()
-        let a0 = mb.vertex(1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0)
-        let a1 = mb.vertex(9.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0)
-        let a2 = mb.vertex(5.0, 0.0, 9.0, 0.0, 1.0, 0.0, 0.5, 1.0)
-        mb.indices.push(a0); mb.indices.push(a1); mb.indices.push(a2)
-        let b0 = mb.vertex(25.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0)
-        let b1 = mb.vertex(30.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0)
-        let b2 = mb.vertex(27.0, 0.0, 9.0, 0.0, 1.0, 0.0, 0.5, 1.0)
-        mb.indices.push(b0); mb.indices.push(b1); mb.indices.push(b2)
-        let (kept, k_n, d_n) = sky.gpu.loc_filter_extras(mb, ring, sky.gpu.LOC_EXTRAS_MARGIN_M)
-        assert k_n == 1u64 && d_n == 1u64 && kept.indices.len() == 3u64
-        assert kept.positions.len() == 9u64
+        // Wave 12 Phase 4: app-side `loc_filter_extras` is deleted — facade
+        // v0.7.0 anchors extras to the ring; assert the ring-distance helper
+        // and the invariant bound instead.
+        assert sky.gpu.LOC_EXTRAS_MARGIN_M == 2.6
         // All four sites: no structural roof-check failure, roof AABB within
         // footprint + 1.0 m, extras within footprint + LOC_EXTRAS_MARGIN_M +
         // 0.5 m (the pre-fix chicago_ind parapet box sat 5–20 m outside the
@@ -304,7 +297,7 @@ test "w11p5 phase17 captures: hashes/sizes/NOTES, SSR A/B identity + active, qa_
         // Phase 5.1 sections: framing table, exposure probes, roof audit,
         // LOD radii, HUD-off, dusk SSR, road defects.
         assert notes.contains("Wave 11 Phase 5.1 — orchestrator-vision fix round")
-        assert notes.contains("`loop_day.png` | 1816971")
+        assert notes.contains("`loop_day.png` | 1866697")
         assert notes.contains("near 46, mid 447, far 0")
         assert notes.contains("`6c52f6b9-8c7f-48dd-b6f8-dbbdde43473f`")
         assert notes.contains("SKY_STATUS=off") && notes.contains("SKY_CAPTURE_VIEW_X")
@@ -337,21 +330,21 @@ test "w11p5 phase17 captures: hashes/sizes/NOTES, SSR A/B identity + active, qa_
             "fixtures/phase17/golden_scrub.png"
         ]
         let shas: [str; 13] = [
-            "d5aeb2d7ee5d57f53f96cd0660289cb4dfea02cb8df4755d1d2e84c531e4c5b0",
-            "1c56c30a63a5e9ef16389af5ed63783cca4b71aafeddda0d18f93828b293252d",
-            "80ab666d687f42ae47e6089ca629134358bca457312d033befe8de6ff4655642",
-            "fa45c600e6080fb3748ed8570e8ed6901a5f35833e1e8aa3c4927a5fd6fea19f",
-            "2a758463f81b6239ac9f0e0a827cf0c4089b0348a4ce59fcb6cdb6000978b8e3",
-            "ed42a7459f691f4838704e88817acbcd68c5a66aa1b092ab46b0c5642783b952",
-            "c115d9b0ebbe1f13e26ddddd2faeff6504b84d7a85e31df361e6679a56d31828",
-            "f77b8482823aca961debad79ae62544a9f597c2706aaa73d005aa9651113c2cc",
-            "47d5bd1a6922a2d16582c0314965e69b9988a040cebca9a513252697087adc36",
-            "2ae371404382ae434f194d150b4c0d227a8dcfa1e715361255f2baf80fc492db",
-            "b1a5462b3035721e2a3dc5f93e16a68ad8d70407421e072c3f77eb28967387c7",
-            "6b243e1de0acccf3bd7d734f524540e51a64f8cc0701d4e7d5d023f3e9b92c26",
-            "7bc77ccd67e6d011dcccdadb62b2d881458e6f8ba88ccd1006a316863113b3b9"
+            "89599a39eeb0938be2d7cce66b9ac6cc893cb3b311545f3363d7090f307bb162",
+            "9b0f43785a193515b320ed9478ce281124962800d0b805ea69aa92ab9d21213a",
+            "e26b5ffe53ccfb13e8388c5c89ff9c6b3bbed3f09a7afb4c99847d48d64bc11a",
+            "5de6915ba9a90f69559bac85dabb68fbf92dff82b213fa4bb6bc760f4b03ace4",
+            "edbf078f6c024f56854d1103afb2320e1964147cea69dae37910efc4a2a1eb99",
+            "d5cfbb2268d8fb6f1d01c0dcd13bf6b9e633285ad8c19e7c10e55aa08b7f270f",
+            "4c34cc089fd647653ca9b3dc07b5c8206f5264a6592c0501884c49674bf3f06f",
+            "bb2ce184d8628db5324e7122aa085397e72c6c7af4ed27c036657716c0a40a6d",
+            "018498961cccfdf7885f4745774e71bc1dbd7868e9858432bcb0e1d3e8793747",
+            "1e93d602a850a88081b51abb97e522dcdff909f24a2ac9ba515d3b174a9ff560",
+            "0592a28ceb02f77669ef42b70cbc5b71ea7cdeb66805707bb04f37f01121ac2c",
+            "68afc4777ae050732ae1006ba36c466503d3e16aa44561b016e6194de08c8e36",
+            "dd62027ef1fbe037845b3756452619a18fa7e2848e44e14e4a2ea2689d15f7ea"
         ]
-        let sizes: [u64; 13] = [1816971, 1324171, 976307, 1108640, 1699043, 1696982, 1324046, 1439507, 1449901, 978542, 1388173, 1252940, 1223946]
+        let sizes: [u64; 13] = [1866697, 1366494, 996152, 1129809, 1678350, 1675946, 1366349, 1359839, 1483485, 1008735, 1388060, 1296772, 1250675]
         let i = 0u64
         while i < 13u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?
@@ -378,7 +371,7 @@ test "w11p5 phase17 captures: hashes/sizes/NOTES, SSR A/B identity + active, qa_
         assert qtext.contains("expect loc_archetypes house 290, semi 3, apt 119, midrise 49, tower 1, shed 8, civic 10, outbldg 13, parking 0, unknown 0")
         assert qtext.contains("expect loc_roofs flat 176, gable 96, hip 77, saw 0, mansard 4, df_hip 140")
         assert qtext.contains("expect loc_lod_counts near 46, mid 447, far 0")
-        assert qtext.contains("expect loc_tris 28972") && qtext.contains("expect ground_buildings 493")
+        assert qtext.contains("expect loc_tris 29808") && qtext.contains("expect ground_buildings 493")
         // Wave 11 Phase 5.2 counters (terrain v0.5.0 road network).
         assert qtext.contains("expect ground_road_tris 38548") && qtext.contains("expect ground_kerb_tris 123114")
         assert qtext.contains("expect ground_sidewalk_tris 82076") && qtext.contains("expect ground_road_marking_tris 18746")

@@ -123,7 +123,7 @@ test "p10p5 config: ORM/detail-normal recipe constants, cloud dome uniforms, env
     let on = sky.gpu.dome_uniforms_clouds(30.0, 120.0, 30.0, 0.2, 0.0, 10.0, 60.0, 1280u64, 880u64, 30.0, 0.45, 1.0, true)
     assert on[21u64] == 1.0f32 && on[24u64] == 30.0f32 && on[25u64] == 0.45f32 && on[26u64] == 1.0f32 && on[27u64] == 1.0f32
     // Env face-set bucketting: 5° sun-altitude buckets.
-    assert sky.gpu.ENV_BUCKET_DEG == 5.0 && sky.gpu.ENV_FACE_PX == 128u64
+    assert sky.gpu.ENV_BUCKET_DEG == 5.0 && sky.gpu.ENV_FACE_PX_DEFAULT == 256u64 && sky.gpu.ENV_FACE_PX_FALLBACK == 128u64
     assert sky.gpu.env_bucket(71.49) == 14i64 && sky.gpu.env_bucket(69.0) == 13i64
     assert sky.gpu.env_bucket(-4.0) == -1i64 && sky.gpu.env_bucket(4.99) == 0i64
     // Layers.clouds default OFF (Phase 6.1: opt-in stylized layer) + status
@@ -152,6 +152,13 @@ test "p10p5 GPU: env face-set capture active, ORM/detail/clouds upload flags, cl
         mut_app.ground_gpu.env_scene_on = false
         mut_app.state.layers = mut_app.state.layers.with(.Clouds, true)
         assert sky.app.pump_ground(mut mut_app, mut mut_sh)
+        // Wave 12 Phase 4: the v0.15 EnvCapture path is one face per frame
+        // (256² faces) — pump until the face set is bound.
+        let ep5 = 0u64
+        while ep5 < 8u64 && mut_app.ground_gpu.env_faces_captures == 0u64 {
+            let _ = sky.app.pump_ground(mut mut_app, mut mut_sh)
+            ep5 += 1u64
+        }
         // Env face-set (Decision 2): captured sharp+rough atlases bound, bucket tracked.
         assert mut_app.ground_gpu.env_mode == 2u8 && mut_app.ground_gpu.env_faces is .Some(_)
         assert mut_app.ground_gpu.env_faces_captures == 1u64 && mut_app.ground_gpu.env_faces_ms >= 0.0

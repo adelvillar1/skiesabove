@@ -498,9 +498,8 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         app.ground_gpu.loc_haze = true
         app.sky_gpu.bloom_strength_scale = parse_f64_or(env_or("SKY_BLOOM_SCALE", "0.45"), 0.45).to_f32()
         app.sky_gpu.bloom_threshold_add = parse_f64_or(env_or("SKY_BLOOM_THRESH", "0.08"), 0.08).to_f32()
-        // Dusk/Loop glass: SSR delta strength 0.8 → 0.6 so pane reflections
-        // stay a subtle sky/interior lift instead of smearing lit panes.
-        app.ground_gpu.ssr_strength = parse_f64_or(env_or("SKY_SSR_STRENGTH", "0.6"), 0.6).to_f32()
+        // Dusk/Loop glass: SSR strength 0.5 (gpu3d v0.15 recommended default).
+        app.ground_gpu.ssr_strength = parse_f64_or(env_or("SKY_SSR_STRENGTH", "0.5"), 0.5).to_f32()
         // Dusk window emissive: x0.85 keeps the lit-window glints <= 250 in
         // the Loop dusk capture (was 2 px >= 250 at 1.0) with panes readable.
         app.ground_gpu.emissive_scale = parse_f64_or(env_or("SKY_EMISSIVE_SCALE", "0.85"), 0.85).to_f32()
@@ -621,6 +620,41 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => v != "off",
         .None => true
     }
+    // Wave 12 Phase 4: light rig v12 (`SKY_LIGHT_RIG=v11` restores the v11
+    // rig), post-ACES Look (`SKY_GRADE=off` → `None` parity), exposure table
+    // (`SKY_EXPOSURE_TABLE=off`), env face size (`SKY_ENV_PX=128|256`) and SSR
+    // combination mode (`SKY_SSR_MODE=add|replace`).
+    let rig_v12 = match std.sys.Env.var_non_empty("SKY_LIGHT_RIG") {
+        .Some(v) => v != "v11",
+        .None => true
+    }
+    app.ground_gpu.light_v12 = rig_v12
+    app.sky_gpu.rig_v12 = rig_v12
+    app.sky_gpu.look_on = match std.sys.Env.var_non_empty("SKY_GRADE") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.sky_gpu.exposure_table_on = match std.sys.Env.var_non_empty("SKY_EXPOSURE_TABLE") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.ground_gpu.env_face_px = match std.sys.Env.var_non_empty("SKY_ENV_PX") {
+        .Some(v) => if v == "128" { sky.gpu.ENV_FACE_PX_FALLBACK } else { sky.gpu.ENV_FACE_PX_DEFAULT },
+        .None => sky.gpu.ENV_FACE_PX_DEFAULT
+    }
+    app.ground_gpu.ssr_mode = match std.sys.Env.var_non_empty("SKY_SSR_MODE") {
+        .Some(v) => if v == "replace" { 1u8 } else { 0u8 },
+        .None => 0u8
+    }
+    // Probe: flat magenta glass-receiver mask capture (glass hit/Sobel probes).
+    app.ground_gpu.glass_mask = match std.sys.Env.var_non_empty("SKY_GLASS_MASK") {
+        .Some(v) => if v == "upper" { 2u8 } else if v == "front" { 3u8 } else if v == "on" || v == "1" { 1u8 } else { 0u8 },
+        .None => 0u8
+    }
+    // Per-site exposure scale (spike 0L) + bounce ground albedo.
+    app.ground_gpu.ground_albedo = if site == "golden" { sky.gpu.GROUND_ALBEDO_DRY } else { sky.gpu.GROUND_ALBEDO_LAWN }
+    let ex_scale: f64 = if site == "golden" { 0.85 } else if site == "chicago_ind" { 0.92 } else { 1.0 }
+    app.sky_gpu.exposure_scale = ex_scale.to_f32()
     // Wave 8 Phase 3a.1: pre-baked facade tile PNGs (facade.main --tiles-dir)
     // under <assets>/facade_tiles; `SKY_FACADE_TILES=off` forces the runtime
     // generator (probe/tests), a path string overrides the directory.
@@ -733,7 +767,7 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
     // reflections show the actual scene (deterministic, 6 extra frames).
     let env_iter = 0u64
     while env_iter < 12u64 && app.ground_gpu.env_on && app.ground_gpu.env_mode == 2u8
-        && app.ground_gpu.env_scene_on && (app.ground_gpu.env_cap_pending || app.ground_gpu.env_faces_captures == 0u64) {
+        && (sky.gpu.env_capture_pending(app.ground_gpu) || app.ground_gpu.env_faces_captures == 0u64) {
         let ch2 = pump_ground(mut app, mut sh)
         if ch2 { ground_changed = true }
         env_iter += 1u64
@@ -1506,6 +1540,15 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
                 let _ = pump_view(mut qs.app, mut sh)
                 let _ = pump_art(mut qs.app, mut sh)
                 let _ = pump_ground(mut qs.app, mut sh)
+                // Wave 12 Phase 4: complete a deferred env face capture before
+                // the capture frame (0G static-capture bug: captures were
+                // analytic-only because the deferred capture never ran).
+                let env_it = 0u64
+                while env_it < 12u64 && qs.app.ground_gpu.env_on && qs.app.ground_gpu.env_mode == 2u8
+                    && (sky.gpu.env_capture_pending(qs.app.ground_gpu) || qs.app.ground_gpu.env_faces_captures == 0u64) {
+                    let _ = pump_ground(mut qs.app, mut sh)
+                    env_it += 1u64
+                }
                 // Captures are full headless renders of the current app state:
                 // direct QA state mutations (set_jd/look/toggles) bypass the
                 // normal msg-driven invalidation, so always invalidate here.

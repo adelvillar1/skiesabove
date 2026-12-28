@@ -118,6 +118,19 @@ pub struct SkyGpu {
     /// white veil across the canyon (defaults 1.0 / 0.0 = web parity).
     pub bloom_strength_scale: f32
     pub bloom_threshold_add: f32
+    /// Wave 12 Phase 4 rig v12 exposure/bloom table + post-ACES Look grade
+    /// (`SKY_GRADE=off` → `look_on = false` = exact v0.15 `None` parity).
+    pub rig_v12: bool
+    pub look_on: bool
+    pub look_contrast: f32
+    pub look_saturation: f32
+    pub look_split: f32
+    pub look_vignette: f32
+    /// Per-site exposure scale applied after the sun-altitude table
+    /// (golden 0.85, chicago_ind 0.92; 1.0 elsewhere).
+    pub exposure_scale: f32
+    /// `SKY_EXPOSURE_TABLE=off` → keep exposure 1.0 (A/B).
+    pub exposure_table_on: bool
     /// True when the last rendered frame ran the AO depth pre-pass + compute.
     pub ao_ran: bool
     pub ao_gpu_ms: f64
@@ -254,6 +267,14 @@ pub fn sky_gpu_new() -> SkyGpu {
         bloom_enabled: true,
         bloom_strength_scale: 1.0f32,
         bloom_threshold_add: 0.0f32,
+        rig_v12: true,
+        look_on: true,
+        look_contrast: 1.12f32,
+        look_saturation: 1.06f32,
+        look_split: 1.0f32,
+        look_vignette: 0.0f32,
+        exposure_scale: 1.0f32,
+        exposure_table_on: true,
         tex_loaded: false,
         tex_ms: 0.0,
         last_points: 0u64,
@@ -498,6 +519,11 @@ pub fn sky_hdr_pump(
         && g.r_cover_built == ground.cover_built && g.r_cover_grass_on == ground.cover_grass_on
         && g.r_cover_key == ground.cover_key
         && !ground.env_cap_pending
+        // Wave 12 Phase 4 (0G capture bug): a static-view dirty-key skip never
+        // starts a deferred env face capture — keep rendering while the first
+        // face-set capture (scene geometry or dome) is still incomplete.
+        && !(ground.env_on && ground.env_mode == 2u8 && ground.env_scene_on && ground.env_faces_captures == 0u64)
+        && !(ground.env_on && ground.env_mode == 2u8 && !ground.env_scene_on && (ground.env_faces_captures == 0u64 || env_capture_pending(ground)))
     if key_same {
         return false
     }
@@ -906,7 +932,7 @@ pub fn sky_hdr_pump(
     }
 
     // ---- uploads (cached handles — built above only when the cache key changed)
-    let light = ground_lighting(render_sun_alt_deg, coverage)
+    let light = rig_light(ground, render_sun_alt_deg, coverage)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     let moon_tex_opt = g.moon_tex
     let moon_mesh_opt = g.moon_mesh
@@ -1045,8 +1071,9 @@ pub fn sky_hdr_pump(
         match g.ssr_pass {
             .Some(sp) => {
                 let ok_ssr = try {
-                    sp.compute(hdr, cam, gpu3d.Ssr.new(
-                        ground.ssr_steps, SSR_MAX_DISTANCE_M, SSR_THICKNESS_M, ground.ssr_strength
+                    let ssr_mode = if ground.ssr_mode == 1u8 { gpu3d.SsrMode.ReplaceEnv } else { gpu3d.SsrMode.Add }
+                    sp.compute(hdr, cam, gpu3d.Ssr.new_mode(
+                        ground.ssr_steps, SSR_MAX_DISTANCE_M, SSR_THICKNESS_M, ground.ssr_strength, ssr_mode
                     ))?;
                     true
                 } catch { _ => false }
@@ -1060,7 +1087,7 @@ pub fn sky_hdr_pump(
         }
     }
 
-    // ---- post: UnrealBloom web defaults + exposure 1.0 + ACES -> Srgba8
+    // ---- post: UnrealBloom web defaults + exposure table + ACES + Look
     let post_ok = try {
         let ps = gpu3d.PostSettings.web_defaults()
         if !g.bloom_enabled {
@@ -1068,6 +1095,22 @@ pub fn sky_hdr_pump(
         }
         ps.bloom_strength = ps.bloom_strength * g.bloom_strength_scale
         ps.bloom_threshold = ps.bloom_threshold + g.bloom_threshold_add
+        if g.rig_v12 {
+            // Wave 12: exposure table by render sun altitude × per-site scale,
+            // bloom strength by altitude (×0.85 <15°) and threshold −0.04 <15°.
+            if g.exposure_table_on {
+                ps.exposure = (exposure_for_sun_alt(render_sun_alt_deg) * g.exposure_scale.to_f64()).to_f32()
+            }
+            let bs = bloom_strength_for_alt(render_sun_alt_deg).to_f32()
+            ps.bloom_strength = ps.bloom_strength * bs
+            if render_sun_alt_deg < 15.0 {
+                ps.bloom_threshold = ps.bloom_threshold - 0.04f32
+            }
+        }
+        if g.look_on {
+            // Wave 12 post-ACES Look grade (`SKY_GRADE=off` → `.None` parity).
+            ps.look = .Some(gpu3d.Look.wave12())
+        }
         if mut_ssr_ran {
             match mut_ssr_used {
                 .Some(sp) => {

@@ -150,7 +150,11 @@ pub struct LocCityStats {
     pub roof_tris: u64,
     pub pitched_tris: u64,
     pub gable_tris: u64,
-    pub extra_tris: u64
+    pub extra_tris: u64,
+    /// Wave 12 Phase 4: flat-roof `facade.roof_check.ok` tally over the built
+    /// buildings (v0.7.0 tolerance → `roof_ok == roof_checked`, ratio 1.0).
+    pub roof_checked: u64,
+    pub roof_ok: u64
 }
 
 pub fn loc_city_stats_new() -> LocCityStats {
@@ -168,7 +172,9 @@ pub fn loc_city_stats_new() -> LocCityStats {
         roof_tris: 0u64,
         pitched_tris: 0u64,
         gable_tris: 0u64,
-        extra_tris: 0u64
+        extra_tris: 0u64,
+        roof_checked: 0u64,
+        roof_ok: 0u64
     }
 }
 
@@ -298,12 +304,11 @@ pub fn loc_resolve_all(
     out
 }
 
-/// Wave 11 Phase 5.1: maximum overhang (m) an OBB-anchored facade extra may
-/// reach past the footprint ring and still be kept. Legitimate porches (slab
-/// 1.8 m, roof 1.9 m), loading docks / canopies (2.2 m + 0.08 posts) and eave
-/// fascia (0.45 m) stay inside; facade v0.6.0's warehouse parapet boxes (0.30
-/// × OBB length × 0.75 m at the OBB edge) on an irregular footprint put their
-/// long faces 5–20 m outside the wall and are dropped.
+/// Wave 11 Phase 5.1: maximum overhang (m) an extra may reach past the
+/// footprint ring and still be considered conformant (legitimate porches stay
+/// inside; Wave 12 Phase 4 deletes the app-side extras filter — facade v0.7.0
+/// anchors extras to the footprint ring, so every site reads 0 overhang and
+/// this constant is only the invariant bound used by tests / QA).
 pub const LOC_EXTRAS_MARGIN_M: f64 = 2.6
 
 /// Distance from a point to the nearest ring edge (m).
@@ -328,58 +333,6 @@ pub fn loc_ring_dist(x: f64, z: f64, ring: [facade.P2]) -> f64 {
     mut_d
 }
 
-/// Drops extras triangles with any vertex outside `ring` by more than
-/// `margin_m` (see `LOC_EXTRAS_MARGIN_M`). App-side workaround for facade
-/// v0.6.0 OBB extras on irregular footprints (the lib is not modified here).
-/// Returns `(filtered, kept_tris, dropped_tris)`.
-pub fn loc_filter_extras(mb: facade.MeshBuf, ring: [facade.P2], margin_m: f64) -> (facade.MeshBuf, u64, u64) {
-    let ntri = mb.indices.len() / 3u64
-    let nb = facade.mesh_new()
-    if ntri == 0u64 { return (nb, 0u64, 0u64) }
-    let mut_kept = 0u64
-    let mut_dropped = 0u64
-    let i = 0u64
-    while i < ntri {
-        let ia = mb.indices[i * 3u64].to_u64() * 3u64
-        let ib = mb.indices[i * 3u64 + 1u64].to_u64() * 3u64
-        let ic = mb.indices[i * 3u64 + 2u64].to_u64() * 3u64
-        let mut_in = true
-        for j in 0u64..3u64 {
-            let o = if j == 0u64 { ia } else if j == 1u64 { ib } else { ic }
-            let x = mb.positions[o].to_f64()
-            let z = mb.positions[o + 2u64].to_f64()
-            if !facade.point_in_ring(facade.P2.new(x, z), ring) && loc_ring_dist(x, z, ring) > margin_m {
-                mut_in = false
-            }
-        }
-        if mut_in {
-            let a = nb.vertex(
-                mb.positions[ia], mb.positions[ia + 1u64], mb.positions[ia + 2u64],
-                mb.normals[ia], mb.normals[ia + 1u64], mb.normals[ia + 2u64],
-                mb.uvs[ia / 3u64 * 2u64], mb.uvs[ia / 3u64 * 2u64 + 1u64]
-            )
-            let b = nb.vertex(
-                mb.positions[ib], mb.positions[ib + 1u64], mb.positions[ib + 2u64],
-                mb.normals[ib], mb.normals[ib + 1u64], mb.normals[ib + 2u64],
-                mb.uvs[ib / 3u64 * 2u64], mb.uvs[ib / 3u64 * 2u64 + 1u64]
-            )
-            let c = nb.vertex(
-                mb.positions[ic], mb.positions[ic + 1u64], mb.positions[ic + 2u64],
-                mb.normals[ic], mb.normals[ic + 1u64], mb.normals[ic + 2u64],
-                mb.uvs[ic / 3u64 * 2u64], mb.uvs[ic / 3u64 * 2u64 + 1u64]
-            )
-            nb.indices.push(a)
-            nb.indices.push(b)
-            nb.indices.push(c)
-            mut_kept += 1u64
-        } else {
-            mut_dropped += 1u64
-        }
-        i += 1u64
-    }
-    (nb, mut_kept, mut_dropped)
-}
-
 /// Roof audit for one built building (Wave 11 Phase 5.1 build invariant):
 /// `flat_checked` / `flat_ok` count the `facade.meshbuf_roof_check` on the
 /// ring-triangulated flat roof buffer (y0 = `PolyStats.h`); `overhang_m` is
@@ -394,12 +347,10 @@ pub struct LocRoofAudit {
     pub roof_tris: u64,
     pub y_min: f64,
     pub y_max: f64,
-    /// Structural roof validity: no triangle centroid outside the ring, no
-    /// crossings, no shared-edge height mismatch, no non-manifold edge and
-    /// area ratio 1 ± 0.001. (The lib's `roof_check` also compares f32 mesh
-    /// vertices against the f64 ring at 1e-5 m, which fails on ~300 m
-    /// buildings from f32 rounding alone — see the `open` boundary figure —
-    /// so `ok` ignores the boundary-length term.)
+    /// Structural roof validity from facade v0.7.0 `roof_check.ok` (machinery:
+    /// no triangle centroid outside the ring, no crossings, no shared-edge
+    /// height mismatch, no non-manifold edge, area ratio 1 ± 0.001 and the
+    /// f32-ulp boundary tolerance — 995/995 over the real rings).
     pub ok: bool
 }
 
@@ -429,15 +380,13 @@ pub fn loc_roof_audit_one(cm: facade.CityMesh, s: LocBldgSpec, st: facade.PolySt
             if st.roof_used == facade.ROOF_FLAT {
                 // `meshbuf_roof_check` needs the CCW ring orientation the
                 // facade cleaned internally (bundle rings are CW in (x, z)).
+                // facade v0.7.0: `rc.ok` includes the f32-ulp boundary
+                // tolerance — use the lib's verdict directly.
                 let (rc_ring, cst) = facade.clean_ring(ringv.view_of(), 0.10, 0.02)
                 let rc = facade.meshbuf_roof_check(rc_ring.view_of(), mb, st.h)
                 mut_fc += 1u64
-                let ar = rc.area_ratio
-                let structural = cst.ok && rc.outside == 0u64 && rc.crossings == 0u64
-                    && rc.height_bad == 0u64 && rc.nonmanifold == 0u64
-                    && ar >= 0.999 && ar <= 1.001
                 if rc.ok && cst.ok { mut_fo += 1u64 }
-                if !structural { mut_sok = false }
+                if !(rc.ok && cst.ok) { mut_sok = false }
             }
             let nv = mb.positions.len() / 3u64
             let k = 0u64
@@ -593,40 +542,9 @@ pub fn loc_build_one(mut cm: facade.CityMesh, s: LocBldgSpec) -> (facade.PolySta
     let rings = Vec.with_capacity<Vec<facade.P2>>(1u64)
     rings.push(ring.clone())
     let st = facade.add_building_polygon(mut cm, rings.view_of(), spec.clone())
-    // Wave 11 Phase 5.1: OBB-anchored extras (warehouse parapet / dock /
-    // canopy, near-band plinth) are box_obb on the min-area rect; on an
-    // irregular footprint (fill < 0.90) the rotated OBB puts them metres
-    // outside the walls — a floating gray slab over the notch (chicago_ind
-    // building 6c52f6b9: OBB 175.3 × 115.4 m rotated 1.33° against a 14,764 m²
-    // 25-point ring, fill 0.73, parapet faces 5–20 m outside the wall). Keep
-    // only extras triangles inside the footprint + `LOC_EXTRAS_MARGIN_M`, and
-    // drop the OBB plinth entirely on irregular footprints.
-    let mut_dropped = 0u64
-    let g = 0u64
-    while g < cm.extras.len() {
-        let bufm = cm.extras[g]
-        let nt = bufm.indices.len() / 3u64
-        if nt > 0u64 {
-            if g == facade.SLOT_PLINTH && s.fill < 0.90 {
-                cm.extras[g] = facade.mesh_new()
-                mut_dropped += nt
-            } else {
-                let (kept_mb, kept_n, dropped_n) = loc_filter_extras(bufm, ring.view_of(), LOC_EXTRAS_MARGIN_M)
-                if dropped_n > 0u64 {
-                    cm.extras[g] = kept_mb
-                    let _ = kept_n
-                    mut_dropped += dropped_n
-                }
-            }
-        }
-        g += 1u64
-    }
-    if mut_dropped > 0u64 {
-        let mut_st = st
-        mut_st.extra_tris = mut_st.extra_tris - mut_dropped
-        mut_st.total_tris = mut_st.total_tris - mut_dropped
-        return (mut_st, spec)
-    }
+    // Wave 12 Phase 4: facade v0.7.0 anchors extras to the footprint ring
+    // (0 extras > 2.6 m outside over the 995 real rings) — the Wave 11
+    // app-side `loc_filter_extras` + plinth-drop workaround is deleted.
     (st, spec)
 }
 
@@ -684,6 +602,9 @@ pub fn build_loc_ground(
             continue
         }
         let (base, fill) = terrain_building_base(hf, s.cx, s.cz, s.w, s.d)
+        let ra = loc_roof_audit_one(cm, s.clone(), st)
+        mut_stats.roof_checked += ra.flat_checked
+        mut_stats.roof_ok += ra.flat_ok
         for bg in city_mesh_groups_shifted(mut cm, s.variant, (GROUND_Y + base).to_f32()) {
             append_osm_group(mut groups, bg)
         }
@@ -792,7 +713,14 @@ pub fn loc_avoid_geometry(bldgs: [LocBldg], roads: [OsmRoadPath]) -> osmgeo.Geom
     osmgeo.Geometry { verts: verts, tris: tris }
 }
 
-/// One-line location-data summary for the status line / QA: resolution
+/// QA scalar: fraction of audited flat roofs passing `facade.roof_check.ok`
+/// (Wave 12 Phase 4: 1.0 for every bundled site; 0.0 when nothing checked).
+pub fn loc_roof_check_ok(s: LocCityStats) -> f64 {
+    if s.roof_checked == 0u64 { return 0.0 }
+    s.roof_ok.to_f64() / s.roof_checked.to_f64()
+}
+
+/// QA text: resolution
 /// `from_data` fraction and archetype / roof-form histograms over the bundle
 /// (same rule path as `build_loc_ground`; deterministic).
 pub fn loc_summary_text(bldgs: [LocBldg], region_name: str) -> str {

@@ -24,12 +24,13 @@ pub const GROUND_SLOT_RAW: u32 = 3u32
 /// inside the 250 k cap; `SKY_LOD_NEAR` / `SKY_LOD_MID` override the radii.
 pub const LOD_NEAR_DEFAULT_M: f64 = 130.0
 pub const LOD_MID_DEFAULT_M: f64 = 400.0
-/// Wave 11 Phase 5 SSR (gpu3d v0.14): 12-step default (gate <= +0.7 ms GPU
-/// day), `SKY_SSR=off` A/B, `SKY_SSR_STEPS=24|48` probe.
+/// Wave 12 Phase 4 SSR (gpu3d v0.15): 12-step default, 30 m max distance,
+/// 0.8 m thickness, 0.5 strength, depth-aware bilateral full-res upsample on;
+/// `SKY_SSR=off` A/B, `SKY_SSR_STEPS=24|48`, `SKY_SSR_MODE=add|replace`.
 pub const SSR_STEPS_DEFAULT: u64 = 12u64
 pub const SSR_MAX_DISTANCE_M: f32 = 30.0f32
-pub const SSR_THICKNESS_M: f32 = 0.5f32
-pub const SSR_STRENGTH: f32 = 0.8f32
+pub const SSR_THICKNESS_M: f32 = 0.8f32
+pub const SSR_STRENGTH: f32 = 0.5f32
 /// Facade wall detail parallax (gpu3d v0.14 `detail_parallax`, UV units;
 /// README caps facades at ~0.06, 8 taps default).
 pub const FACADE_PARALLAX: f32 = 0.06f32
@@ -382,6 +383,21 @@ pub struct GroundGpu {
     /// Wave 11 Phase 5: shadow-pass cutout LOD clamp (`SKY_DAPPLE=off` → −1.0
     /// restores the v0.13.1 sampler).
     pub cutout_lod_max: f32
+    /// Wave 12 Phase 4 rig v12 (`SKY_LIGHT_RIG=v11` → false), the site ground
+    /// albedo for the bounce hemi ground and the PCF softness the current
+    /// shadow map was built with.
+    pub light_v12: bool
+    pub ground_albedo: [f64; 3]
+    pub shadow_softness: f32
+    /// Wave 12 Phase 4 env face capture: face side in texels (`SKY_ENV_PX`
+    /// 256 default, 128 fallback) and the v0.15 deferred dome-only capture
+    /// state (`SKY_ENV_SCENE=off`).
+    pub env_face_px: u64
+    pub env_cap: Option<gpu3d.EnvCapture>,
+    /// Probe capture (`SKY_GLASS_MASK=on|upper|front`): draw only the selected
+    /// SSR receiver groups flat magenta (0 off, 1 all receivers, 2 upper glass,
+    /// 3 storefront strips) so glass-mask probes are reproducible.
+    pub glass_mask: u8,
     /// Wave 9 Phase 2b probe A/B switches (`SKY_ENV=off`, `SKY_A2C=off`,
     /// `SKY_TRANSLUCENCY=off`, Wave 9 Phase 3b `SKY_NORMAL=off`): isolate env
     /// reflections, alpha-to-coverage, foliage translucency and facade wall
@@ -419,8 +435,12 @@ pub struct GroundGpu {
     pub parallax_on: bool,
     pub ssr_on: bool,
     pub ssr_steps: u64,
-    /// Wave 11 Phase 5.1: SSR delta strength (default web-tuned `SSR_STRENGTH`
-    /// 0.8; loc city path uses 0.6 — see main.blood street clamp).
+    /// Wave 12 Phase 4 SSR combination mode (`SKY_SSR_MODE`): 0 `.Add`
+    /// (v0.14 delta), 1 `.ReplaceEnv` (hit emits the scene reflection, miss
+    /// the env term — legible glass).
+    pub ssr_mode: u8
+    /// Wave 11 Phase 5.1: SSR delta strength (default v0.15 `SSR_STRENGTH`
+    /// 0.5).
     pub ssr_strength: f32,
     /// Wave 11 Phase 5.1: multiplier on the facade emissive gains
     /// (`HDR_EMISSIVE_GAIN` × upper/front mult; default 1.0 = unchanged; loc
@@ -670,6 +690,12 @@ pub fn ground_gpu_new() -> GroundGpu {
         shadow_enabled: false,
         shadows_off: false,
         cutout_lod_max: SHADOW_CUTOUT_LOD_MAX,
+        light_v12: true,
+        ground_albedo: GROUND_ALBEDO_LAWN,
+        shadow_softness: 1.0f32,
+        env_face_px: ENV_FACE_PX_DEFAULT,
+        env_cap: .None,
+        glass_mask: 0u8,
         env_on: true,
         a2c_on: true,
         translucency_on: true,
@@ -688,6 +714,7 @@ pub fn ground_gpu_new() -> GroundGpu {
         parallax_on: true,
         ssr_on: true,
         ssr_steps: SSR_STEPS_DEFAULT,
+        ssr_mode: 0u8,
         ssr_strength: SSR_STRENGTH,
         emissive_scale: 1.0f32,
         shadow_sun_alt: 0.0,
@@ -1277,6 +1304,15 @@ priv fn ensure_terrain(
     true
 }
 
+/// Wave 12: select v12 (sun-elevation keyed) or v11 rig per `g.light_v12`.
+pub fn rig_light(g: GroundGpu, render_sun_alt_deg: f64, coverage: f64) -> GroundLight {
+    if g.light_v12 {
+        ground_lighting_v12(render_sun_alt_deg, coverage, g.ground_albedo)
+    } else {
+        ground_lighting(render_sun_alt_deg, coverage)
+    }
+}
+
 /// Updates the three 1×256 palette gradient textures when the day-phase
 /// inputs change (ridge far/near low..high, horizon rock..snow).
 priv fn ensure_gradients(mut g: GroundGpu, ctx: gpu3d.GpuContext, render_sun_alt: f64, coverage: f64) -> bool needs { gpu3d.GpuMetal } {
@@ -1285,7 +1321,7 @@ priv fn ensure_gradients(mut g: GroundGpu, ctx: gpu3d.GpuContext, render_sun_alt
     }
     // Wave 8 Phase 3a.2: aerial-perspective ridge/horizon gradients blended
     // toward the sky horizon (no dark navy stripe; see `aerial_gradients`).
-    let light = ground_lighting(render_sun_alt, coverage)
+    let light = rig_light(g, render_sun_alt, coverage)
     let far_t = gradient_texture(light.ridge_far_low, light.ridge_far_high)
     let near_t = gradient_texture(light.ridge_near_low, light.ridge_near_high)
     let hor_t = gradient_texture(light.horizon_low, light.horizon_high)
@@ -2725,9 +2761,11 @@ priv fn ensure_shadow(
     osm_on: bool,
     osm_rev: u64
 ) -> bool needs { gpu3d.GpuMetal } {
+    let soft_target = if g.light_v12 { shadow_softness_for(sun_alt_deg) } else { 1.0f32 }
     let sun_moved = !g.shadow_valid
         || std.f64.abs(g.shadow_sun_alt - sun_alt_deg) > SHADOW_SUN_MOVE_DEG
         || std.f64.abs(geom.shortest_arc(g.shadow_sun_az, sun_az_deg)) > SHADOW_SUN_MOVE_DEG
+        || std.f64.abs(g.shadow_softness.to_f64() - soft_target.to_f64()) > 0.01
     let casters_changed = !g.shadow_valid || g.shadow_terrain != terrain
         || g.shadow_osm != osm_on || (osm_on && g.shadow_osm_rev != osm_rev)
         || g.shadow_trees_key != g.trees_key
@@ -2748,10 +2786,14 @@ priv fn ensure_shadow(
             }
             .None => ()
         }
-        let cfg = shadow_config_lod(sun_dir_world(sun_alt_deg, sun_az_deg), g.cutout_lod_max)
+        let soft = soft_target
+        let cfg = shadow_config_v12(sun_dir_world(sun_alt_deg, sun_az_deg), g.cutout_lod_max, soft)
         let made: Option<gpu3d.ShadowMap> = try { .Some(ctx.shadow_map(cfg)?) } catch { _ => .None }
         match made {
-            .Some(sm) => g.shadow_map = .Some(sm),
+            .Some(sm) => {
+                g.shadow_map = .Some(sm)
+                g.shadow_softness = soft
+            }
             .None => {
                 g.shadow_valid = false
                 return false
@@ -2965,6 +3007,7 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.env_faces_bucket = -1000000i64
     g.env_faces_cov = -1.0
     g.env_cap_pending = false
+    g.env_cap = .None
     g.env_cap_face = 0u64
     g.env_cap_atlas = .None
     g.env_cap_rt = .None
@@ -3168,6 +3211,14 @@ pub fn ground_site_reset(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { 
     g.env_faces = .None
     g.env_faces_bucket = -1000000i64
     g.env_faces_cov = -1.0
+    let old_cap = std.mem.replace(mut g.env_cap, .None)
+    match old_cap {
+        .Some(c) => {
+            let mut_cc = c
+            mut_cc.cancel(ctx)
+        }
+        .None => ()
+    }
     g.env_cap_pending = false
     g.env_cap_face = 0u64
     g.env_cap_atlas = .None
@@ -3214,7 +3265,7 @@ pub const FACADE_ENV_BOOST: f32 = 2.8f32
 /// Wave 10 Phase 6 glass env boost: the glass style's dark ORM-metal albedo
 /// gives low F0 so 2.8× read weak on the blue tower (Phase 5 vision); glass
 /// upper walls use 4.0× (masonry keeps 2.8×).
-pub const FACADE_ENV_BOOST_GLASS: f32 = 4.0f32
+pub const FACADE_ENV_BOOST_GLASS: f32 = 4.5f32
 /// Wave 10 Phase 5 detail-normal tile (facade v0.5.0 512² 2.4 m brick detail
 /// tile, gpu3d v0.13.1 `detail_normal` mode): the merged per-style upper wall
 /// group's UV unit is one 1024² wall tile = 4 bays × 4 floors ≈ 12 m, so
@@ -3321,7 +3372,8 @@ priv fn draw_facade_groups(
     phase: u64,
     normal_on: bool,
     parallax_on: bool,
-    ssr_on: bool
+    ssr_on: bool,
+    mask: u8
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     let tris = 0u64
     let fill = facade_fill_for(light.day_amt)
@@ -3332,6 +3384,7 @@ priv fn draw_facade_groups(
         let take = phase == 0u64 || (phase == 1u64 && is_extra) || (phase == 2u64 && !is_extra)
         if take {
         if grp.kind == OSM_GROUP_EXTRA {
+            if mask == 0u8 {
             // Tint-only extras slot: no style textures needed.
             let o = gpu3d.MeshOpts.default()
             o.tint = facade.extra_tint(grp.slot)
@@ -3348,6 +3401,7 @@ priv fn draw_facade_groups(
             o.ao = ao
             rt.draw_mesh(grp.mesh, cam, o)?
             tris += grp.tris
+            }
         } else {
             let found = -1i64
             let i = 0u64
@@ -3404,7 +3458,12 @@ priv fn draw_facade_groups(
                 } else {
                     drawable = false
                 }
-                if drawable {
+                let is_upper_rx = grp.kind == OSM_GROUP_UPPER && grp.style == facade.STYLE_GLASS
+                let is_front_rx = grp.kind == OSM_GROUP_FRONT
+                let is_receiver = is_upper_rx || is_front_rx
+                let mask_take = mask == 0u8 || (mask == 1u8 && is_receiver)
+                    || (mask == 2u8 && is_upper_rx) || (mask == 3u8 && is_front_rx)
+                if drawable && mask_take {
                     o.sun_dir = sun_dir
                     o.sun_color = light.sun_color
                     o.ambient = add_rgb(light.ambient, fill)
@@ -3465,9 +3524,26 @@ priv fn draw_facade_groups(
                     // Wave 11 Phase 5 SSR receivers (gpu3d v0.14 `MeshOpts.ssr`):
                     // glass tower upper walls + every storefront glazing
                     // strip (they carry `env_reflect` and ORM roughness).
-                    if ssr_on && ((grp.kind == OSM_GROUP_UPPER && grp.style == facade.STYLE_GLASS)
-                        || grp.kind == OSM_GROUP_FRONT) {
+                    if ssr_on && is_receiver {
                         o.ssr = true
+                    }
+                    if mask != 0u8 {
+                        o.albedo = .None
+                        o.emissive_map = .None
+                        o.orm_texture = .None
+                        o.normal_texture = .None
+                        o.detail_texture = .None
+                        o.detail_normal = false
+                        o.detail_parallax = 0.0f32
+                        o.tint = [1.0f32, 0.0f32, 1.0f32]
+                        o.roughness = 1.0f32
+                        o.specular = 0.0f32
+                        o.env_reflect = 0.0f32
+                        o.metallic = 0.0f32
+                        o.ssr = false
+                        o.ao = false
+                        o.fog = .None
+                        o.emissive_strength = 0.0f32
                     }
                     rt.draw_mesh(grp.mesh, cam, o)?
                     tris += grp.tris
@@ -4228,7 +4304,11 @@ priv fn draw_roads(
 /// Sun-altitude bucket size (degrees) for the env face-set refresh (Decision
 /// 2: ≥ 5° step) + face resolution (128², 3×2 sharp/rough atlases 196,608 B).
 pub const ENV_BUCKET_DEG: f64 = 5.0
-pub const ENV_FACE_PX: u64 = 128u64
+/// Wave 12 Phase 4: env face-set resolution — 256² default (3×2 sharp/rough
+/// atlases 1536×1024 = 3,145,728 B) with the 128² v0.14 fallback
+/// (`SKY_ENV_PX=128`, byte-identical to v0.14).
+pub const ENV_FACE_PX_DEFAULT: u64 = 256u64
+pub const ENV_FACE_PX_FALLBACK: u64 = 128u64
 /// Env face capture starts at this pumped-frame index (frames 0–1 analytic)
 /// so the first frame is never blocked (Wave 11 Phase 5).
 pub const ENV_CAPTURE_MIN_FRAME: u64 = 2u64
@@ -4294,7 +4374,9 @@ priv fn env_scene_capture_step(
     }
     if !g.env_cap_pending {
         if !need { return true }
-        g.env_cap_atlas = .Some(gpu3d.env_atlas_new(ENV_FACE_PX, 16u64))
+        let px0 = g.env_face_px
+        let blur0 = if px0 / 8u64 < 1u64 { 1u64 } else { px0 / 8u64 }
+        g.env_cap_atlas = .Some(gpu3d.env_atlas_new(px0, blur0))
         g.env_cap_face = 0u64
         g.env_cap_bucket = bucket
         g.env_cap_cov = cov
@@ -4302,8 +4384,9 @@ priv fn env_scene_capture_step(
         g.env_cap_eye = camera_for_view(view).eye
         g.env_cap_pending = true
     }
+    let px = g.env_face_px
     if g.env_cap_rt is .None {
-        let made: Option<gpu3d.RenderTarget> = try { .Some(ctx.target(ENV_FACE_PX, ENV_FACE_PX)?) } catch { _ => .None }
+        let made: Option<gpu3d.RenderTarget> = try { .Some(ctx.target(px, px)?) } catch { _ => .None }
         match made {
             .Some(rt0) => g.env_cap_rt = .Some(rt0),
             .None => { g.env_cap_pending = false; g.env_cap_atlas = .None; return false }
@@ -4311,7 +4394,6 @@ priv fn env_scene_capture_step(
     }
     let rt0 = match g.env_cap_rt { .Some(r) => r, .None => return false }
     let face = g.env_cap_face
-    let px = ENV_FACE_PX
     let (fyaw, fpitch) = env_face_yp(face)
     let t_face = std.perf.now_ns()
     // face camera basis identical to the dome MSL camera columns.
@@ -4338,7 +4420,7 @@ priv fn env_scene_capture_step(
         sun_alt_deg, sun_az_deg, render_sun_alt_deg, cov,
         fyaw, fpitch, 90.0, px, px, 30.0, 0.38, 1.0, false
     )
-    let light = ground_lighting(render_sun_alt_deg, coverage)
+    let light = rig_light(g, render_sun_alt_deg, coverage)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
     let fog = if g.loc_haze {
@@ -4363,12 +4445,12 @@ priv fn env_scene_capture_step(
                 let _ = draw_flora_bark_inst(rt0, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_barks.view_of(), g.flora_bark_normals.view_of(), light, hemi, flora_fog, sun_dir, false, g.normal_on)?
                 let _ = draw_flora_cards_inst(rt0, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_atlases.view_of(), g.flora_orms.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.translucency_on, false, g.leaf_orm_on && g.leaf_transmission_on)?
             }
-            let _ = draw_facade_groups(rt0, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false)?
+            let _ = draw_facade_groups(rt0, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8)?
         }
         if osm_on {
             let _ = draw_roads(rt0, cam, g.roads_mesh, g.road_tex, light, hemi, fog, sun_dir, false, false)?
             let _ = draw_kerb_sidewalk(rt0, cam, g.kerb_mesh, g.kerb_tex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, false, false)?
-            let _ = draw_facade_groups(rt0, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false)?
+            let _ = draw_facade_groups(rt0, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8)?
         }
         rt0.end_frame()?
         .Some(rt0.readback_rgba8()?)
@@ -4380,12 +4462,14 @@ priv fn env_scene_capture_step(
     let a_opt = std.mem.replace(mut g.env_cap_atlas, .None)
     let mut_atlas = match a_opt { .Some(a) => a, .None => { g.env_cap_pending = false; return false } }
     gpu3d.env_atlas_add(mut mut_atlas, face, img)
+    // v0.15 O(1) per-face box blur spreads the rough-atlas CPU cost across
+    // the six capture frames (no one-frame 118–132 ms hitch).
+    gpu3d.env_atlas_blur_face(mut mut_atlas, face)
     g.env_cap_face += 1u64
     if g.env_cap_face < 6u64 {
         g.env_cap_atlas = .Some(mut_atlas)
         return true
     }
-    gpu3d.env_atlas_blur(mut mut_atlas)
     let set_opt: Option<gpu3d.EnvFaceSet> = try { .Some(ctx.env_faces_upload(mut_atlas)?) } catch { _ => .None }
     match set_opt {
         .Some(set) => {
@@ -4410,6 +4494,139 @@ priv fn env_scene_capture_step(
     g.env_cap_face = 0u64
     g.env_cap_ms_acc = 0.0
     true
+}
+
+/// Wave 12 Phase 4: deferred dome-only face-set capture via the v0.15
+/// `EnvCapture` API (`begin`/`step`/`upload`) — one face per frame from frame
+/// `env_min_frame`, `g.env_face_px` faces (256² default / 128² fallback),
+/// analytic `EnvSky` until complete, upload on the 6th face. Used by the
+/// `SKY_ENV_SCENE=off` path (the default building-inclusive capture is
+/// `env_scene_capture_step`).
+priv fn env_dome_capture_step(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    render_sun_alt_deg: f64,
+    coverage: f64,
+    sun_dir: geom.Vec3
+) -> bool needs { gpu3d.GpuMetal } {
+    let cov = clamp(coverage, 0.0, 1.0)
+    let bucket = env_bucket(render_sun_alt_deg)
+    let need = match g.env_faces {
+        .Some(_) => g.env_faces_bucket != bucket || g.env_faces_cov != cov,
+        .None => true
+    }
+    let cap_active = match g.env_cap {
+        .Some(_) => true,
+        .None => false
+    }
+    if !need && !cap_active {
+        match g.env_faces {
+            .Some(set) => { let _ = try { ctx.set_env_faces(set)?; true } catch { _ => false } }
+            .None => ()
+        }
+        return true
+    }
+    if !cap_active && g.frames_pumped < g.env_min_frame {
+        let env = env_sky_for(render_sun_alt_deg, cov, sun_dir)
+        let _ = try {
+            ctx.set_env(env.zenith, env.horizon, env.ground, env.sun_dir)?;
+            true
+        } catch { _ => false }
+        return true
+    }
+    if cap_active && (g.env_cap_bucket != bucket || g.env_cap_cov != cov) {
+        let old = std.mem.replace(mut g.env_cap, .None)
+        match old {
+            .Some(c) => {
+                let mut_cc = c
+                mut_cc.cancel(ctx)
+            }
+            .None => ()
+        }
+    }
+    let still = match g.env_cap {
+        .Some(_) => true,
+        .None => false
+    }
+    if !still {
+        if !need { return true }
+        let env = env_sky_for(render_sun_alt_deg, cov, sun_dir)
+        let made: Option<gpu3d.EnvCapture> = try { .Some(ctx.env_capture_begin(g.env_face_px)?) } catch { _ => .None }
+        match made {
+            .Some(cap) => {
+                g.env_cap = .Some(cap)
+                g.env_cap_bucket = bucket
+                g.env_cap_cov = cov
+                g.env_cap_ms_acc = 0.0
+                let _ = env
+            }
+            .None => {
+                let _ = try {
+                    ctx.set_env(env.zenith, env.horizon, env.ground, env.sun_dir)?;
+                    true
+                } catch { _ => false }
+                return true
+            }
+        }
+    }
+    let opt = std.mem.replace(mut g.env_cap, .None)
+    let mut_cap = match opt { .Some(c) => c, .None => return false }
+    let env = env_sky_for(render_sun_alt_deg, cov, sun_dir)
+    let t0 = std.perf.now_ns()
+    let st_opt: Option<gpu3d.EnvCaptureStatus> = try {
+        .Some(mut_cap.step(ctx, env.zenith, env.horizon, env.ground, env.sun_dir)?)
+    } catch { _ => .None }
+    let status = match st_opt {
+        .Some(s) => s,
+        .None => {
+            mut_cap.cancel(ctx)
+            return false
+        }
+    }
+    g.env_cap_ms_acc += (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    let complete = match status {
+        .Complete => true,
+        .Pending => false
+    }
+    if !complete {
+        g.env_cap = .Some(mut_cap)
+        return true
+    }
+    let set_opt: Option<gpu3d.EnvFaceSet> = try { .Some(mut_cap.upload(ctx)?) } catch { _ => .None }
+    match set_opt {
+        .Some(set) => {
+            match g.env_faces {
+                .Some(old) => {
+                    release_tex(.Some(old.sharp), ctx)
+                    release_tex(.Some(old.rough), ctx)
+                }
+                .None => ()
+            }
+            g.env_faces = .Some(set)
+            g.env_faces_bucket = bucket
+            g.env_faces_cov = cov
+            g.env_faces_ms = g.env_cap_ms_acc
+            g.env_faces_captures += 1u64
+            let _ = try { ctx.set_env_faces(set)?; true } catch { _ => false }
+        }
+        .None => ()
+    }
+    g.env_cap_ms_acc = 0.0
+    true
+}
+
+/// True while a deferred env face capture (scene or dome) still needs frames.
+pub fn env_capture_pending(g: GroundGpu) -> bool {
+    if g.env_cap_pending { return true }
+    match g.env_cap {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+/// True when a face-set env capture finished and is bound (QA `env_captured`).
+pub fn env_captured_ready(g: GroundGpu) -> bool {
+    g.env_faces_captures > 0u64 && !env_capture_pending(g)
 }
 
 pub fn env_bucket(render_sun_alt_deg: f64) -> i64 {
@@ -4458,7 +4675,7 @@ priv fn apply_env(
     if need {
         let env = env_sky_for(render_sun_alt_deg, cov, sun_dir)
         let cap: Option<(gpu3d.EnvFaceSet, f64)> = try {
-            .Some(gpu3d.capture_env_faces(ctx, env.zenith, env.horizon, env.ground, env.sun_dir, ENV_FACE_PX)?)
+            .Some(gpu3d.capture_env_faces(ctx, env.zenith, env.horizon, env.ground, env.sun_dir, g.env_face_px)?)
         } catch { _ => .None }
         match cap {
             .Some(pair) => {
@@ -4533,6 +4750,9 @@ pub fn ground_pump(
         && g.r_osm_rev == osm_rev && g.r_horizon_rev == horizon_rev
         && g.r_site_rev == g.site_rev
         && g.r_grad_sun == render_sun_alt_deg && g.r_grad_cov == coverage
+        // Wave 12 Phase 4: keep rendering while the deferred env face capture
+        // (scene or dome) is incomplete so static captures finish the face set.
+        && !(g.env_on && g.env_mode == 2u8 && (env_capture_pending(g) || g.env_faces_captures == 0u64))
     if key_same {
         return false
     }
@@ -4555,6 +4775,10 @@ pub fn ground_pump(
         .None => return false
     }
     let _ = try { ctx.set_time(if g.wind_on { g.wind_time } else { 0.0f32 })?; true } catch { _ => false }
+    let _ = try {
+        ctx.set_ssr_mode(if g.ssr_mode == 1u8 { gpu3d.SsrMode.ReplaceEnv } else { gpu3d.SsrMode.Add })?;
+        true
+    } catch { _ => false }
     // Wave 12 Phase 4.5: a site switch (app bumped `site_rev`) releases the
     // old site's GPU handles and forces a full rebuild before this frame.
     let site_changed = g.site_applied_rev != g.site_rev
@@ -4627,11 +4851,19 @@ pub fn ground_pump(
     g.build_ms = (b1 - b0).to_f64() / 1_000_000.0
     if site_changed { g.site_rebuild_ms = g.build_ms }
 
-    let light = ground_lighting(render_sun_alt_deg, coverage)
+    let light = rig_light(g, render_sun_alt_deg, coverage)
     let cam = camera_for_view(view)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     if g.env_on {
-        apply_env(mut g, ctx, render_sun_alt_deg, coverage, sun_dir)
+        if g.env_mode == 2u8 {
+            if g.env_scene_on {
+                let _ = env_scene_capture_step(mut g, ctx, view, sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage, daylight, terrain, osm_on)
+            } else {
+                let _ = env_dome_capture_step(mut g, ctx, render_sun_alt_deg, coverage, sun_dir)
+            }
+        } else {
+            apply_env(mut g, ctx, render_sun_alt_deg, coverage, sun_dir)
+        }
     } else {
         g.env_mode = 0u8
         let _ = try { ctx.clear_env_faces()?; true } catch { _ => false }
@@ -4706,7 +4938,7 @@ pub fn ground_pump(
                 mut_acc
             }
             tris += mut_ft_fl
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on)?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
             tris += ft_st
         }
         // 2. OSM roads (draped) + building aprons + buildings (facade albedo,
@@ -4721,13 +4953,13 @@ pub fn ground_pump(
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64, g.normal_on, g.parallax_on, g.ssr_on)?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64, g.normal_on, g.parallax_on, g.ssr_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
                     tris += ft
                 }
             }
@@ -4823,6 +5055,12 @@ pub fn ground_prepare(
         ground_forget(mut g)
         g.hdr_ctx_gen = ctx_gen
     }
+    // Wave 12: SSR combination mode before any scene draw (extra-flag bit 512
+    // on SSR-flagged glass/storefront draws for `.ReplaceEnv`).
+    let _ = try {
+        ctx.set_ssr_mode(if g.ssr_mode == 1u8 { gpu3d.SsrMode.ReplaceEnv } else { gpu3d.SsrMode.Add })?;
+        true
+    } catch { _ => false }
     // Wave 12 Phase 4.5: observer-switch rebuild (release old site handles).
     let site_changed = g.site_applied_rev != g.site_rev
     if site_changed {
@@ -4866,10 +5104,15 @@ pub fn ground_prepare(
     g.build_ms = (b1 - b0).to_f64() / 1_000_000.0
     if site_changed { g.site_rebuild_ms = g.build_ms }
     if g.env_on {
-        if g.env_mode == 2u8 && g.env_scene_on {
-            // Wave 11 Phase 6: 6-face env capture with the real scene geometry
-            // (one face per frame after `env_min_frame`; analytic until ready).
-            let _ = env_scene_capture_step(mut g, ctx, view, sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage, daylight, terrain, osm_on)
+        if g.env_mode == 2u8 {
+            if g.env_scene_on {
+                // Wave 11 Phase 6: 6-face env capture with the real scene
+                // geometry (one face per frame after `env_min_frame`).
+                let _ = env_scene_capture_step(mut g, ctx, view, sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage, daylight, terrain, osm_on)
+            } else {
+                // Wave 12: v0.15 EnvCapture deferred dome-only faces.
+                let _ = env_dome_capture_step(mut g, ctx, render_sun_alt_deg, coverage, sun_dir_world(sun_alt_deg, sun_az_deg))
+            }
         } else {
             apply_env(mut g, ctx, render_sun_alt_deg, coverage, sun_dir_world(sun_alt_deg, sun_az_deg))
         }
@@ -5196,7 +5439,7 @@ pub fn ground_draw_prepared(
     horizon_on: bool,
     ao: bool
 ) -> bool needs { gpu3d.GpuMetal } {
-    let light = ground_lighting(render_sun_alt_deg, coverage)
+    let light = rig_light(g, render_sun_alt_deg, coverage)
     let cam = camera_for_view(view)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     let map_view = view.eye_y_m > 50.0
@@ -5244,7 +5487,7 @@ pub fn ground_draw_prepared(
                 mut_acc
             }
             tris += mut_ft_fl
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on)?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
             tris += ft_st
         }
         if osm_on {
@@ -5257,13 +5500,13 @@ pub fn ground_draw_prepared(
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on)?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on, g.parallax_on, g.ssr_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
                     tris += ft
                 }
             }

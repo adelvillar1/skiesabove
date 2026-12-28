@@ -1,4 +1,52 @@
-# Skies Above — Blood app (v1.2.0 — Wave 11 closeout: gpu3d v0.14.0, facade v0.6.0, terrain v0.5.0, typology v0.1.0, flora v0.7.0, showcase v0.1.0, viewcard v0.1.1)
+# Skies Above — Blood app (v1.2.0 — Wave 12 Phase 4: gpu3d v0.15.0, facade v0.7.0, terrain v0.5.0, typology v0.1.0, flora v0.7.0, showcase v0.1.0, viewcard v0.1.1)
+
+## Wave 12 Phase 4 — light rig v12, Look, 256² env faces, SSR Add, facade v0.7 (2026-12-28)
+
+Pins bumped: **gpu3d v0.15.0** (`fd6e480`), **facade v0.7.0** (`0df7e32`);
+terrain v0.5.0 / flora v0.7.0 unchanged. No Plasma edits. Glass wall tiles
+re-baked (`data/assets/facade_tiles`, 171 manifest rows): `glass_v0_wall.png`
+and `glass_v1_wall.png` changed, `glass_v2_wall.png` / `glass_v3_wall.png` /
+`glass_wall.png` (alias = v0) added, `materials.tsv` glass roughness **0.080**;
+other 166 tiles byte-identical. `loc_filter_extras` deleted (v0.7.0 anchors
+extras to the ring); `loc_roof_audit_one` uses `facade.roof_check.ok`
+(`loc_roof_check_ok` = 1.0 at all four sites; `loc_tris` 28,972 → 29,808).
+
+- **Light rig v12** (`ground.blood`, `SKY_LIGHT_RIG=v12|v11` default v12):
+  sun colour `#ff9a3c`@0° → `#fff4e0`@≥50° (`w=(alt/50)^1.4`), Kasten–Young
+  extinction τ (0.12, 0.18, 0.28)·(1−0.65·cover), `SUN_CLEAR_GAIN_V12` 2.95,
+  `HEMI_CLEAR_SCALE_V12` 0.82, `AMBIENT_CLEAR_SCALE_V12` 0.60, gated on
+  `day_amt` 0.35–0.50 (dusk/night keep the literal v11 rig); low-sun fill
+  `HEMI_BOOST` 0.5 / `AMB_BOOST` 1.0 / floor 0.70·(1, 0.96, 0.90); zenith-weighted
+  hemisphere sky and site-albedo ground bounce (lawn / dry golden).
+- **Exposure & post**: table 1.00/0.94/0.87/0.79 (<15°/≥15°/≥25°/≥40°) × site
+  scale (golden 0.85, chicago_ind 0.92); bloom ×0.85 <15° (threshold −0.04) and
+  ×0.95 <30°; `ShadowConfig.softness = 1 + 0.8·clamp((30 − alt)/25)`; contact
+  AO stays opt-in OFF (`SKY_CONTACT=on`). `PostSettings.look = Look.wave12()`
+  (contrast 1.12, saturation 1.06, split-tone ±2 %, shoulder 0.96 = 245 DN);
+  `SKY_GRADE=off` → `look = None` (v0.15 parity). Hooks:
+  `SKY_LIGHT_RIG`, `SKY_GRADE`, `SKY_EXPOSURE_TABLE`, `SKY_ENV_PX`,
+  `SKY_SSR_MODE`, `SKY_GLASS_MASK` (probe).
+- **Dome keying**: `warmKey` warms `DOME_MSL` zenith/horizon toward dawn/dusk
+  (full ≤12°, zero ≥35° and ≤0°): top-frame sky R−B −59.5 day → +37.8 golden
+  hour (res); day captures unchanged.
+- **Env faces**: 256² default (`SKY_ENV_PX=128|256`), one face/frame from
+  frame ≥ 2, per-face blur, upload on 6th; static-view/QA captures now complete
+  the deferred capture (dirty keys keep rendering while incomplete; fixes the
+  0G analytic-only static capture bug); `SKY_ENV_SCENE=off` drives the v0.15
+  `EnvCapture` (begin/step/upload). `FACADE_ENV_BOOST_GLASS` 4.5 vs 2.8.
+- **SSR**: bilateral full-res upsample on; steps 12 / 30 m / thickness 0.8 /
+  strength 0.5; **default `.Add`** chosen by A/B on loop day+dusk (day hit
+  54.3 %, tower Sobel 2.68×, refl/albedo 3.01× vs ReplaceEnv 51.7 % / 1.59× /
+  1.76×; no px ≥ 250), `SKY_SSR_MODE=add|replace` switch.
+- **Night (D21a)**: rig gates off, gains kept (line bump 0.53 = +35.9 %);
+  band p50 26.4 over sky 9.2 (Δ17.1 DN), band p10 21.2, star coverage 0.048 %
+  (−0.4 % vs baseline), clip 0.
+- **Tests/QA**: `tests/wave12p4_tests.blood` (6), `tests/fixtures/phase18/qa_light.script`
+  (17/17), all 268 tests pass. Captures in `tests/fixtures/phase18/` and all
+  moved earlier fixtures regenerated (75 captures + 6 matrix re-pinned; see
+  `tests/fixtures/phase18/NOTES.md`). Bench: LOADED-host run (load1 2.7–3.4),
+  steady medians 3.3–7.1 ms wall, first frames 445–734 ms; re-run quiet for
+  the budget sign-off.
 
 ## Wave 12 Phase 4.5 — terrain follows the observer (owner bug fix) + constellation-line visibility (2026-12-28)
 
@@ -102,11 +150,11 @@ unchanged.
 ### Captures (HUD off, same elevated camera eye 30 m / yaw 100 / pitch −6, 15:00 CDT)
 
 - `tests/fixtures/phase17/loc_switch_golden.png` 1,227,294 B sha256
-  `7ec1f6faec2a131d9125b501745ca1337015831108f4d738fea481f4190ea644`
+  `ea9c67ec3484c18a541afbb849c4c7991a9671ce346e2a783372a8b36e656b58`
   — golden: bundled buildings, hazy east ridge rising behind them (DEM base
   1729.54 m); vision: hillside visible, status `site: golden (bundled)`.
 - `tests/fixtures/phase17/loc_switch_res.png` 1,255,562 B sha256
-  `90b60494fc76b6f576199ae02648dcb808475ad7fd1b182e640e1531b4506566`
+  `341a6848d9f4492d34d35fa68af388b5bd2e6ef030a5f9d9df3d57706fe37729`
   — chicago_res: flat to the horizon, houses/trees/blades; vision honest
   verdict: flat city, no hills; status `site: chicago_res (bundled)`.
 

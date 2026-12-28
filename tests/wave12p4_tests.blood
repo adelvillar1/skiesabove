@@ -1,0 +1,172 @@
+// Wave 12 Phase 4 tests — light rig v12, exposure table, PCF softness,
+// Look.wave12, 256² env faces + SSR mode flags, facade v0.7 roof_check.ok.
+
+priv fn w12p4_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn w12p4_luma(c: [f64; 3]) -> f64 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+test "w12p4 light rig v12: constants, sun colour by altitude, extinction, clear-day fill" {
+    assert sky.gpu.SUN_CLEAR_GAIN_V12 == 2.95
+    assert sky.gpu.HEMI_CLEAR_SCALE_V12 == 0.82
+    assert sky.gpu.AMBIENT_CLEAR_SCALE_V12 == 0.60
+    assert sky.gpu.HEMI_LOW_SUN_BOOST == 0.5 && sky.gpu.AMBIENT_LOW_SUN_BOOST == 1.0
+    assert sky.gpu.LOW_SUN_FLOOR == 0.70
+    assert sky.gpu.RIG_V12_GATE_LO == 0.35 && sky.gpu.RIG_V12_GATE_HI == 0.50
+    // Sun colour: #ff9a3c at 0° → #fff4e0 at ≥50°, linear w = (alt/50)^1.4.
+    let c0 = sky.gpu.sun_colour_v12(0.0)
+    assert w12p4_close(c0[0], 1.0, 0.01) && w12p4_close(c0[1], 0.322, 0.01) && w12p4_close(c0[2], 0.045, 0.01)
+    let chi = sky.gpu.sun_colour_v12(50.0)
+    let chi2 = sky.gpu.sun_colour_v12(90.0)
+    assert w12p4_close(chi[1], chi2[1], 1.0e-9) && w12p4_close(chi[2], chi2[2], 1.0e-9)
+    assert w12p4_close(chi[1], 0.905, 0.01) && w12p4_close(chi[2], 0.745, 0.01)
+    let c25 = sky.gpu.sun_colour_v12(25.0)
+    let w25 = std.f64.pow(0.5, 1.4)
+    assert w12p4_close(c25[2], 0.045 + (chi[2] - 0.045) * w25, 0.01)
+    // Warmth: 0° is redder than 50°.
+    assert c0[2] < c25[2] && c25[2] < chi[2]
+    // Kasten-Young airmass: 1 at zenith, ~5.6 at 10°, ~38 at 0°.
+    assert w12p4_close(sky.gpu.kasten_young_airmass(90.0), 1.0, 0.001)
+    assert w12p4_close(sky.gpu.kasten_young_airmass(10.0), 5.6, 0.2)
+    assert w12p4_close(sky.gpu.kasten_young_airmass(0.0), 37.9, 1.0)
+    // Extinction: 1 at zenith, stronger in blue than red, lighter under cloud.
+    let e90 = sky.gpu.sun_extinction_rgb(90.0, 0.0)
+    assert w12p4_close(e90[0], 1.0, 0.01) && w12p4_close(e90[2], 1.0, 0.01)
+    let e10 = sky.gpu.sun_extinction_rgb(10.0, 0.0)
+    assert e10[0] > e10[1] && e10[1] > e10[2] && e10[2] > 0.2
+    let e10c = sky.gpu.sun_extinction_rgb(10.0, 0.8)
+    assert e10c[1] > e10[1]
+    // Rig v12 vs literal v11: identical below the day_amt gate (night/dusk),
+    // clear-day sun brighter, hemisphere warmer/zenith-weighted.
+    let n11 = sky.gpu.ground_lighting(-15.0, 0.2)
+    let n12 = sky.gpu.ground_lighting_v12(-15.0, 0.2, sky.gpu.GROUND_ALBEDO_LAWN)
+    assert w12p4_close(n12.sun_color[0].to_f64(), n11.sun_color[0].to_f64(), 1.0e-9)
+    assert w12p4_close(n12.ambient[0].to_f64(), n11.ambient[0].to_f64(), 1.0e-9)
+    let d11 = sky.gpu.ground_lighting(50.0, 0.2)
+    let d12 = sky.gpu.ground_lighting_v12(50.0, 0.2, sky.gpu.GROUND_ALBEDO_LAWN)
+    assert d12.sun_color[0].to_f64() > d11.sun_color[0].to_f64()
+    // Sun:fill ratio rises (sun ×1.51 vs hemi ×1.41; zenith-weighted hemi).
+    let s11 = w12p4_luma([d11.sun_color[0].to_f64(), d11.sun_color[1].to_f64(), d11.sun_color[2].to_f64()])
+    let s12 = w12p4_luma([d12.sun_color[0].to_f64(), d12.sun_color[1].to_f64(), d12.sun_color[2].to_f64()])
+    let h11 = w12p4_luma([d11.hemi_sky[0].to_f64(), d11.hemi_sky[1].to_f64(), d11.hemi_sky[2].to_f64()])
+    let h12 = w12p4_luma([d12.hemi_sky[0].to_f64(), d12.hemi_sky[1].to_f64(), d12.hemi_sky[2].to_f64()])
+    assert s12 / s11 > 1.3
+    assert s12 / h12 > s11 / h11
+    // Low-sun floor: +LOW_SUN_FLOOR × lowsun × (1, 0.96, 0.90) over the legacy
+    // floor (lowsun = clamp((20 − alt)/15) = 0.667 at 10°).
+    let g11_10 = sky.gpu.ground_lighting(10.0, 0.2)
+    let g12 = sky.gpu.ground_lighting_v12(10.0, 0.2, sky.gpu.GROUND_ALBEDO_LAWN)
+    let lows = (20.0 - 10.0) / 15.0
+    assert w12p4_close(g12.floor[0].to_f64() - g11_10.floor[0].to_f64(), 0.70 * lows, 0.02)
+    assert w12p4_close(g12.floor[1].to_f64() - g11_10.floor[1].to_f64(), 0.70 * 0.96 * lows, 0.02)
+    assert w12p4_close(g12.floor[2].to_f64() - g11_10.floor[2].to_f64(), 0.70 * 0.90 * lows, 0.02)
+    assert g12.floor[0].to_f64() > g12.floor[2].to_f64()
+}
+
+test "w12p4 exposure table, per-site scale, PCF softness, bloom by altitude" {
+    assert sky.gpu.exposure_for_sun_alt(60.0) == 0.79
+    assert sky.gpu.exposure_for_sun_alt(40.0) == 0.79
+    assert sky.gpu.exposure_for_sun_alt(39.9) == 0.87
+    assert sky.gpu.exposure_for_sun_alt(25.0) == 0.87
+    assert sky.gpu.exposure_for_sun_alt(24.9) == 0.94
+    assert sky.gpu.exposure_for_sun_alt(15.0) == 0.94
+    assert sky.gpu.exposure_for_sun_alt(14.9) == 1.00
+    assert sky.gpu.exposure_for_sun_alt(10.0) == 1.00
+    assert sky.gpu.exposure_for_sun_alt(-10.0) == 1.00
+    // Per-site exposure scale (spike 0L): golden ×0.85, ind ×0.92, others 1.0.
+    assert w12p4_close(0.79 * 0.85, 0.6715, 1.0e-9)
+    assert w12p4_close(0.79 * 0.92, 0.7268, 1.0e-9)
+    // PCF Wide tap-spread: 1 + 0.8·clamp((30 − alt)/25).
+    assert sky.gpu.shadow_softness_for(30.0) == 1.0f32
+    assert sky.gpu.shadow_softness_for(40.0) == 1.0f32
+    assert sky.gpu.shadow_softness_for(5.0) == 1.8f32
+    assert w12p4_close(sky.gpu.shadow_softness_for(17.5).to_f64(), 1.4, 0.001)
+    // Bloom multiplier: ×0.85 <15°, ×0.95 <30°, ×1.0 ≥30°; threshold −0.04 <15°.
+    assert sky.gpu.bloom_strength_for_alt(10.0) == 0.85
+    assert sky.gpu.bloom_strength_for_alt(20.0) == 0.95
+    assert sky.gpu.bloom_strength_for_alt(35.0) == 1.0
+    // Shadow config: softness 1.0 reproduces the v0.14 literal cfg; 1.8 carries.
+    let c1 = sky.gpu.shadow_config_v12(sky.gpu.sun_dir_world(40.0, 200.0), 0.5f32, 1.0f32)
+    let c2 = sky.gpu.shadow_config_v12(sky.gpu.sun_dir_world(40.0, 200.0), 0.5f32, 1.8f32)
+    assert c1.softness == 1.0f32 && c2.softness == 1.8f32
+    assert sky.gpu.shadow_config_lod(sky.gpu.sun_dir_world(40.0, 200.0), 0.5f32).softness == 1.0f32
+}
+
+test "w12p4 Look.wave12 vs identity parity (PostSettings default look None)" {
+    let w = gpu3d.Look.wave12()
+    assert w.contrast == 1.12f32 && w.saturation == 1.06f32 && w.split_tone == 1.0f32
+    assert w.vignette == 0.0f32 && w.shoulder == 0.96f32
+    let id = gpu3d.Look.identity()
+    assert id.contrast == 1.0f32 && id.saturation == 1.0f32 && id.split_tone == 0.0f32
+    assert id.vignette == 0.0f32 && id.shoulder == 1.0f32
+    // Parity path: web defaults keep look = None (v0.14 exact output); app
+    // SKY_GRADE=off sets look_on false → PostSettings.look stays None.
+    let ps = gpu3d.PostSettings.web_defaults()
+    match ps.look {
+        .Some(_) => assert false,
+        .None => assert true
+    }
+    // v0.15 SSR: default full-res bilateral upsample on; Add default mode;
+    // ReplaceEnv selectable; new_mode preserves the full-res flag.
+    let s = gpu3d.Ssr.new(12u64, 30.0f32, 0.8f32, 0.5f32)
+    assert s.full_res_upsample && s.mode is gpu3d.SsrMode.Add
+    assert s.steps == 12u64 && s.thickness_m == 0.8f32 && s.strength == 0.5f32
+    let sr = gpu3d.Ssr.new_mode(12u64, 30.0f32, 0.8f32, 0.5f32, gpu3d.SsrMode.ReplaceEnv)
+    assert sr.full_res_upsample && sr.mode is gpu3d.SsrMode.ReplaceEnv
+}
+
+test "w12p4 ground gpu defaults: rig v12, 256² env faces, SSR Add 0.5, glass boost 4.5" {
+    let g = sky.gpu.ground_gpu_new()
+    assert g.light_v12
+    assert g.env_face_px == 256u64
+    assert sky.gpu.ENV_FACE_PX_DEFAULT == 256u64 && sky.gpu.ENV_FACE_PX_FALLBACK == 128u64
+    assert sky.gpu.ENV_CAPTURE_MIN_FRAME == 2u64
+    assert !sky.gpu.env_captured_ready(g)
+    assert g.ssr_mode == 0u8
+    assert sky.gpu.SSR_STEPS_DEFAULT == 12u64
+    assert sky.gpu.SSR_MAX_DISTANCE_M == 30.0f32
+    assert sky.gpu.SSR_THICKNESS_M == 0.8f32
+    assert sky.gpu.SSR_STRENGTH == 0.5f32
+    assert g.ssr_strength == 0.5f32
+    assert sky.gpu.FACADE_ENV_BOOST_GLASS == 4.5f32
+    assert g.shadow_softness == 1.0f32
+    assert g.glass_mask == 0u8
+    // App-side default SSR mode is Add (A/B: Add won glass hit 54.3 % / tower
+    // Sobel 2.68× / reflection 3.0× vs ReplaceEnv 51.7 % / 1.59× / 1.76×).
+    assert sky.gpu.exposure_for_sun_alt(57.7) == 0.79
+}
+
+test "w12p4 night sky gains kept (D21a): line bump 4.5 +35.9 %, star/dust/milky constants" {
+    // Wave 12 Phase 4.5 owner add-on kept as the Phase 4 starting point.
+    assert sky.gpu.LINE_HDR_DIM_GAIN == 0.53
+    assert sky.gpu.LINE_TWILIGHT_EXTRA == 0.40 && sky.gpu.LINE_TWILIGHT_SPAN_DEG == 12.0
+    assert sky.gpu.STAR_GAIN == 0.25
+    assert sky.gpu.DUST_GAIN == 0.20 && sky.gpu.DUST_MAX_ALPHA == 0.25
+    assert sky.gpu.MILKY_DUST_ALPHA == 0.032 && sky.gpu.MILKY_DUST_LANES == 3u64
+    assert sky.scene.MILKY_MAX_ALPHA == 0.30
+}
+
+test "w12p4 facade v0.7 roof_check.ok: roof_ok == roof_checked (1.0) at all 4 sites" {
+    provide { std.sys.Host } {
+    for site in ["chicago".clone(), "chicago_res".clone(), "chicago_ind".clone(), "golden".clone()] {
+        let ld = sky.data.load_loc("../tests/fixtures/loc".clone(), site.clone())
+        let .Loaded { bundle: b } = ld else { assert false; return }
+        let bldgs = sky.gpu.loc_bldgs_from(b.buildings.view_of())
+        let rn = sky.gpu.loc_region(site.clone())
+        let sum = sky.gpu.loc_roof_audit_site(bldgs.view_of(), rn.clone(), 130.0, 400.0, 1.0)
+        assert sum.buildings > 0u64
+        assert sum.flat_checked > 0u64
+        assert sum.bad_roof == 0u64
+        assert sum.flat_ok == sum.flat_checked
+        let st = sky.gpu.loc_city_stats_new()
+        let st2 = st
+        st2.roof_checked = sum.flat_checked
+        st2.roof_ok = sum.flat_ok
+        assert w12p4_close(sky.gpu.loc_roof_check_ok(st2), 1.0, 1.0e-9)
+        assert w12p4_close(sky.gpu.loc_roof_check_ok(st), 0.0, 1.0e-9)
+    }
+    }
+}
