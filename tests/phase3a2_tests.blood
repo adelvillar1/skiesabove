@@ -141,8 +141,11 @@ test "p3a2 sun vs fill rebalance: constants, pure linear ratios, facade/warm tin
         let fg = p32_mean_luma(city_day, 80u64, 720u64, 800u64, 860u64)
         assert fg >= 100.0 && fg <= 175.0
         // Wave 11 Phase 7 terrain material v4: band 79.4 vs sunlit 156.1.
-        assert band >= 25.0 && band <= 100.0
-        assert band / fg < 0.60 && band / fg > 0.25
+        // Wave 12 Phase 7 fix A (env faces vertical basis): terrain/grass env
+        // reflection now samples the real sky (sky bounce on shadowed lawn)
+        // → band 106.7 vs sunlit 165.2 (ratio 0.65, still a visible shadow).
+        assert band >= 25.0 && band <= 140.0
+        assert band / fg < 0.75 && band / fg > 0.25
     }
 }
 
@@ -290,16 +293,17 @@ test "p3a2 night ground floor + storefront spill pools: pure gating/texture + ca
 
 test "p3a2 constellation lines: attenuated night/dusk energy + twilight fade" {
     provide { std.sys.Host } {
-        assert p32_close(sky.gpu.LINE_HDR_DIM_GAIN, 0.53, 1.0e-12)
+        assert p32_close(sky.gpu.LINE_HDR_DIM_GAIN, 0.95, 1.0e-12)
         assert sky.gpu.line_hdr_dim(71.49) == 1.0
         assert sky.gpu.line_hdr_dim(0.0) == 1.0
-        assert p32_close(sky.gpu.line_hdr_dim(-71.49), 0.53, 1.0e-12)
-        assert p32_close(sky.gpu.line_hdr_dim(-12.0), 0.53, 1.0e-12)
+        assert p32_close(sky.gpu.line_hdr_dim(-71.49), 0.95, 1.0e-12)
+        assert p32_close(sky.gpu.line_hdr_dim(-12.0), 0.95, 1.0e-12)
         let d4 = sky.gpu.line_hdr_dim(-4.0)
         let d1 = sky.gpu.line_hdr_dim(-1.0)
         // Wave 9 Phase 5: multiplied by star_visibility (smoothstep 0..−11°,
-        // 0.309 at −4°) → 0.1168 at the shared dusk instant (Wave 12 gain 0.53).
-        assert d4 > 0.09 && d4 < 0.13
+        // 0.309 at −4°) → 0.2094 at the shared dusk instant (Wave 12 Phase 7
+        // gain 0.95).
+        assert d4 > 0.17 && d4 < 0.24
         assert d1 < d4
         // Wave 8 Phase 3c: LINE_HDR_DIM_GAIN 0.53 (Wave 12: was 0.39), 42 prominent constellations
         // only, 5 altitude bands fading to the horizon, PLUS per-segment
@@ -327,9 +331,12 @@ test "p3a2 constellation lines: attenuated night/dusk energy + twilight fade" {
             }
             y += 1u64
         }
-        assert npx >= 1200u64 && npx <= 2600u64
-        assert ne >= 38000.0 && ne <= 46000.0
-        assert ne < 37001.0 * 1.25
+        // Wave 12 Phase 7 fix B (night-only owner report): gain 0.53 → 0.95
+        // plus ×2.0 below-horizon ribbon alpha (day path unchanged) —
+        // measured 2,979 px / 66,317 energy on city_night (was 2,479 / 43,110).
+        assert npx >= 2400u64 && npx <= 3600u64
+        assert ne >= 56000.0 && ne <= 78000.0
+        assert ne < 80000.0
         let dusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_dusk.png")?)?;
         // Wave 12 Phase 4: the Look grade (saturation 1.06, split-tone, contrast)
         // saturates the twilight sky blue below the glow band, so the blue-excess

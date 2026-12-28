@@ -1,4 +1,152 @@
-# Skies Above — Blood app (Wave 12 Phase 5c: weather v0.1.1 pin, cloud re-captures + status pill, planet zoom framing, SCT shader iteration; pins: gpu3d v0.15.0, facade v0.7.0, terrain v0.6.0, flora v0.8.0, weather v0.1.1 `077ac14`, typology v0.1.0; version 1.3.0, DMG 1.3.0 unchanged — rebuilt in Phase 7)
+# Skies Above — Blood app (Wave 12 Phase 7 closeout — COMPLETE 2026-12-28; pins: gpu3d v0.15.0 `fd6e480`, facade v0.7.0 `0df7e32`, terrain v0.6.0 `caa0ada`, flora v0.8.0 `2df6827`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`, plasma root `830e159`; version 1.3.0, DMG `dist/SkiesAbove-1.3.0.dmg` 133,364,311 B sha256 `2cb2697c…`; 292 tests, selftest 97)
+
+## Wave 12 Phase 7 — closeout: version 1.3.0, DMG rebuilt + verified, owner fixes A/B, full recapture, quiet-bench NOT QUALIFIED (2026-12-28)
+
+Wave 12 is **COMPLETE**. Final pins: **gpu3d v0.15.0** `fd6e480`, **facade
+v0.7.0** `0df7e32`, **terrain v0.6.0** `caa0ada`, **flora v0.8.0** `2df6827`,
+**weather v0.1.1** `077ac14`, **typology v0.1.0** `974d9d3`; plasma root
+`830e159`; app version **1.3.0**.
+
+### Wave 12 delivered (what the wave shipped)
+
+- **Lighting / look:** light rig v12 (sun colour by altitude, Kasten–Young,
+  low fills, exposure by sun alt × site), `PostSettings.look = Look.wave12()`
+  (`SKY_GRADE=off` restores `None`), `ShadowConfig.softness` (1.32 @10°,
+  extent 280 m golden hour), dome keying (full ≤ 12°, zero ≥ 35°; golden-hour
+  top-sky R−B +38/+21/+40/+44), SSR bilateral full-res upsample +
+  `SsrMode.Add/ReplaceEnv` research (`Add` default, 54.3 % → 66.4 % hit after
+  glass retune, Sobel 2.07×), env faces **256²** with the static-view capture
+  fix. Owner fix A: env-face capture camera basis + X-mirror — upper glass
+  reflects sky/ground correctly (no grass on upper glass).
+- **Terrain v0.6:** clustered junctions (**junction∩junction 0.0, strip∩junction
+  0.0, loop trim 0.0** on all four sites), **ambientCG Grass004** CC0 lawn tile
+  (G−R +29.5 DN with tone; day ground pixel (174,200,94)), KI-33 altitude-rule
+  fix + snow test, KI-34 mip-footprint bake fix, far ring 2048×512 opt-in
+  (`SKY_FAR=hires`, default OFF), far-LOD pitched roof prisms.
+- **Flora v0.8:** crown C (broadleaf gap 24.2 % / 10,042 tris, maple 26.1 %,
+  conifer 17.4 %), 16-triangle clump sward (res 1,394 clumps / 22,304 tris;
+  golden scrub view 4,902 / 78,432), dry-shrub atlas + scrub cells (308
+  shrubs within 80 m at the scrub view), soft-gated trees (res 369 / golden
+  418).
+- **Facade v0.7:** ring-conformant extras (341 → 0 > 2.6 m), `roof_check.ok`
+  995/995 (`loc_filter_extras` deleted), saw-tooth glazing bands, glass
+  roughness 0.08 / boost 2.8, far-LOD roof prisms.
+- **Weather v0.1.1 + clouds path A + sky:** METAR (AWC) + Open-Meteo fixtures
+  (5 pairs) + `SKY_WEATHER=off|live|fixture|fixture:<name>`, cloud deck path A
+  in the dome `CustomShader` (1024×512 equirect, 2.0 MiB, bake 38/31 ms),
+  cloud occlusion of stars/Milky Way/line ribbons (D21b), cloud light coupling
+  (`ground.sky_occ`), lit-disc planets (Venus/Jupiter/Mars/Saturn, Moon sphere
+  path) + Saturn ring halves, `clouds:` status line in a dark pill. Owner fix
+  B (night-only): `LINE_HDR_DIM_GAIN` 0.53 → **0.95** plus a ×2.0
+  below-horizon ribbon alpha scale (`line_hdr_alpha_scale`, 1.0 for sun alt
+  ≥ 0 — day path byte-identical); night line-core mean luma ×1.88–1.98 vs
+  0.53 (hdr_night 27.54 → 54.57, city_night 26.78 → 50.24), line max
+  212–213 < star cap 245, sky clip 0.
+- **Pure-sky viewing (D22):** Layers panel **WEATHER** toggle (default ON;
+  OFF = no deck, `clouds: off`, occlusion off) and **VEGETATION** toggle
+  (default ON; OFF = no trees/sward/shrubs/shadows/env contribution, ground
+  stays) — 12 toggles, click-routing + `layer_weather` / `layer_vegetation` /
+  `ground_vegetation_on` QA verbs, drawer capture.
+- **Packaging (D15/D23/D24):** bundle carries real sites/DEM/weather/phase3
+  runtime data, discovery paths, `SKY_SITE=auto` (bundled chicago at boot),
+  SITE selector chips (AUTO SYN LOOP / RES IND GOLDEN, click-routed to
+  `Msg.SetSite`), About card **Version 1.3.0** with all 7 attribution lines.
+
+### Owner fixes A/B — probes (Phase 7)
+
+- **A (grass on glass):** env-face camera basis matched to
+  `g3d_env_face_sample` (+ X-mirror); new QA verbs `env_face_rgb` /
+  `env_face_luma` / `env_face_lr`; chicago_res day face luma 0..5 =
+  173.94 / 161.49 / **154.84 (sky rgb 119,160,208)** / **77.14 (ground rgb
+  78,77,75)** / 144.28 / 142.46. Side effect (sky bounce on terrain/lawn):
+  `city_day` shadow 79.4 → 106.7 vs sunlit 165.2 (ratio 0.65); `trees_day`
+  shadow 104.6 vs 173.9 (0.60). Vision: `glass_closeup` 3/5, no grass on
+  upper glass; residual smear on the blue tower.
+- **B (night lines):** table
+
+  | capture | 0.53 (HEAD) | 0.95 gain only | 0.95 + α×2.0 |
+  | --- | ---: | ---: | ---: |
+  | `hdr_night.png` line-core mean luma | 27.54 | 38.07 (1.38×) | **54.57 (1.98×)** |
+  | `city_night.png` line-core mean luma | 26.78 | 36.14 (1.35×) | **50.24 (1.88×)** |
+  | city_night right-sky px / energy | 2,479 / 43,110 | — | **2,979 / 66,317** |
+
+  Day path (`line_alpha` floor 0.05, above-horizon α scale 1.0) unchanged.
+
+### Fixture consistency (Phase 7)
+
+**105 tracked PNGs re-captured** (env faces + `clouds:` status strip +
+night/dusk lines), all hashes/sizes/NOTES/tests refreshed mechanically (0
+stale refs); `phase14/trees_day.png` re-captured with the Wave 10 Phase 6
+reframe and the stale phase14 NOTES reproduction corrected; matrix
+**re-pinned once** (6/6) and self-compare `bytes_identical=true`; new
+`tests/wave12p7_tests.blood` (3 tests) → **292 tests** (`289 + 3`).
+
+### Testing (Phase 7 fresh rsync copy, release, no verdict cache)
+
+- `blood check` ok; **292/292 tests** (`--release`,
+  `BLOOD_NO_VERDICT_CACHE=1`); selftest **97/97 ×2** (repeat-safe).
+- 19 QA scripts green: 50/16/18/18/60/54/34/48/20/30/48/32/6/59/39/17/29/21/
+  21/84 (`qa_bundle_site` 41/41 + `qa_bundle_weather` 9/9 on the copied-out
+  DMG bundle); golden matrix **6/6**; capture reproducibility `diff -rq
+  tests/fixtures` empty.
+
+### Bench (quiet-host protocol — **NOT QUALIFIED**: host LOADED, load1 5.4–6.7)
+
+3 runs/block, steady min/median wall ms / GPU ms; first = median first-frame ms
+(loaded host; StorageManagementService + Hermes renderer kept load1 3.7–15.4,
+never < 2.0 in the 15-min window).
+
+| Site | tris | day wall | dusk wall | night wall | day GPU | dusk GPU | night GPU | first d/d/n ms |
+| --- | ---: | --- | --- | --- | --- | --- | --- | --- |
+| synthetic | 520,040 | 7.1/9.6 | 13.9/17.0 | 10.1/14.4 | 3.0/3.3 | 7.0/10.1 | 6.5/9.3 | 1363 / 1427 / 1646 |
+| `chicago` | 356,166 | 14.4/15.4 | 6.6/6.9 | 11.7/13.1 | 4.6/5.5 | 4.0/4.1 | 7.1/7.5 | 1644 / 1367 / 1581 |
+| `chicago_res` | 1,035,718 | 7.2/11.9 | 13.0/15.2 | 11.0/14.4 | 3.2/4.0 | 8.9/8.9 | 6.1/8.9 | 1365 / 1913 / 1596 |
+| `chicago_ind` | 308,486 | 6.9/15.7 | 9.2/12.8 | 8.6/9.1 | 2.8/6.8 | 5.7/6.2 | 5.3/6.0 | 985 / 921 / 975 |
+| `golden` | 1,202,414 | 9.2/9.6 | 8.0/12.9 | 9.5/12.0 | 4.2/4.2 | 3.8/5.0 | 5.5/8.4 | 1597 / 1393 / 1471 |
+| bundle auto→chicago | 340,753 | 6.6/8.7 | 6.3/8.8 | 8.2/11.8 | 2.3/3.4 | 2.8/3.5 | 4.0/6.7 | 1318 / 1297 / 1522 |
+
+Day ≤ 8.0 / dusk ≤ 15 / night ≤ 13 targets and first-frame gates (≤ 0.9 s
+fixtures / ≤ 1.1 s loc) are **NOT QUALIFIED** on this loaded host; the hard
+16 ms gate passes on every block except two loaded median outliers (synthetic
+dusk 17.0, cloud-off night 16.5; block minima 13.9 / 12.2). Cloud on/off ABBA
+(`chicago_res`, SCT fixture): GPU medians off 4.6/5.0, 7.4/5.3, 6.8/9.1 vs
+SCT 4.1/4.0, 6.6/8.8, 9.0/7.4 (day/dusk/night) — same-mode spread 1.6–2.3 ms
+≫ +0.3 ms target → delta **NOT QUALIFIED**.
+
+### DMG 1.3.0 (rebuilt at final HEAD)
+
+`scripts/package_dmg.sh 1.3.0` → `dist/SkiesAbove-1.3.0.dmg`
+**133,364,311 B** (127.2 MiB), sha256
+`2cb2697c5e46cf42b9889b2a4085ff683e109dab635f1e03f0df8d057f5f6118` (supersedes
+the Phase 6 `368e0a8a…` at `87bd444`). `hdiutil verify` **VALID** (CRC32
+`$EFA28431`); mounted volume `Skies Above 1.3.0`, `plutil -lint` OK
+(`com.alejandrodelvillar.skiesabove`, 1.3.0 both keys), `AppIcon.icns` ==
+`packaging/AppIcon.icns`, adhoc codesign valid, binary 6,009,424 B
+`5fbd22d5…`, detach clean. Copied-out bundle: boot auto→chicago (192 b,
+base 181.29, `site: chicago (bundled)`, no `procedural terrain (no DEM)`),
+SCT weather fixture from the bundle (`clouds: 50 % SCT ... (METAR KMDW
+281153Z)`), GOLDEN chip capture, About `Version 1.3.0` — all vision-checked.
+
+### Known limits (honest — against the high-end CG bar)
+
+- Bench sign-off **NOT QUALIFIED** (host never quiet): budgets, first-frame
+  gates, cloud GPU delta unqualified.
+- Realism is **REVIEW / passed-with-KI** against the high-end bar: day
+  lighting Q6 3/5 / Q1 2/5; golden hour 2.5/5 (weak long shadows); glass Q7
+  3/5 (smeared reflections, highlight rims); sward/trees 4/5 only at close
+  framing; golden scrub 2/5; terrain far-ring KI-36 pale seam (far hires
+  default OFF); SCT cloud probe 72.44 % (>5 DN) outside the 25–55 % band and
+  SCT vision 3–4/5 (deck morphology/resolution at 1024×512); night sky ok;
+  planets simple renders (no ring shadow/translucency); live weather fetch
+  untested; bundled building clip radius ~350–450 m; HUD long debug footer
+  legibility.
+- Handed to Wave 13: light transport (RT hardware spike / GI / irradiance
+  probes — 0L-B deferred), glass reflection legibility + highlight rims,
+  golden-hour shadow strength, lawn saturation / terrain material at distance
+  / KI-36 far-ring seam, crown/grass art depth at true close-up, cloud deck
+  morphology at 1024×512, simple planet renders, live weather fetch,
+  clip radius, HUD footer, quiet-host bench; Wave 11 residuals unchanged
+  (interior parallax, weathered materials, scrub biome ground).
 
 ## Wave 12 Phase 5c — weather v0.1.1 pin + cloud re-captures + status pill, planet zoom framing, SCT shader iteration (2026-12-28)
 
@@ -23,7 +171,7 @@ SCT cover 0.4997 FNV `3123953426293582032`, OVC cover 1.0 FNV
 - **Vision (honest)**: `clouds_sct` **3/5** (from 2.5; gate 3.5 NOT met after
   2 shader rounds — residual = v0.1.1 deck morphology: broad smooth cirrus
   bands, uniform rounded cumulus bubbles); `clouds_ovc` **5/5** (≥4 gate);
-  `clouds_clear` 4/5 byte-identical (`b192a808…`); `clouds_night_ovc` stars
+  `clouds_clear` 4/5 byte-identical (`d2dfed11…`); `clouds_night_ovc` stars
   hidden + `clouds:` line legible on a dark pill; `saturn_zoom` 3/5 (globe +
   tilted ring + gap clean, no shards); `planets_zoom` 3/5 (crescent fills 42 %
   width).
@@ -43,11 +191,11 @@ SCT cover 0.4997 FNV `3123953426293582032`, OVC cover 1.0 FNV
   >0 98.85 %); night OVC 100 % of 8,146 star-like px attenuated (31.7 % below
   half-threshold); night SCT 46.4 % affected (18.4 % hidden + 28.0 % dimmed).
 - **Captures**: `phase18/clouds_clear.png` unchanged; `clouds_sct.png`
-  1,733,077 B `45d80ef5…`; `clouds_ovc.png` 1,595,131 B `cb1246c5…`;
-  `clouds_night_ovc.png` 1,161,986 B `ccc172d7…`; `planets_zoom.png` 88,507 B
+  1,733,534 B `c47aff8b…`; `clouds_ovc.png` 1,594,906 B `04a1f2bc…`;
+  `clouds_night_ovc.png` 1,160,595 B `cd67a2e1…`; `planets_zoom.png` 88,507 B
   `af72fc2d…`; `saturn_zoom.png` 62,660 B `c1d8528b…`; pill re-captured
-  `phase17/loc_switch_golden.png` (1,412,218 B `e61a6399…`) and
-  `loc_switch_res.png` (1,410,149 B `b73fee1c…`) — only the status text rows
+  `phase17/loc_switch_golden.png` (1,414,041 B `4540419a…`) and
+  `loc_switch_res.png` (1,409,905 B `b1320598…`) — only the status text rows
   moved; no other committed PNG changed. Full table/commands in
   `tests/fixtures/phase18/NOTES.md` §Wave 12 Phase 5c.
 - **Tests / QA / verify**: `wave12p5b_tests` pins the v0.1.1 deck FNV/cover;
@@ -528,14 +676,14 @@ unchanged.
 
 ### Captures (HUD off, same elevated camera eye 30 m / yaw 100 / pitch −6, 15:00 CDT)
 
-- `tests/fixtures/phase17/loc_switch_golden.png` 1,412,218 B sha256
-  `e61a639920c68073f083535061ebcb34364542b2967f4fd55d8cf8ccd309bc71`
+- `tests/fixtures/phase17/loc_switch_golden.png` 1,414,041 B sha256
+  `4540419a6779620aa160e95d48a8cdd38ff2b1984b910419ba778fa7608837a1`
   — golden: bundled buildings, hazy east ridge rising behind them (DEM base
   1729.54 m); vision: hillside visible, status `site: golden (bundled)`.
   (Re-captured in Wave 12 Phase 5c: the `clouds:` status line now sits on a
   dark pill — text rows shifted, scene unchanged.)
-- `tests/fixtures/phase17/loc_switch_res.png` 1,410,149 B sha256
-  `b73fee1c8511982e8652fbae23cdad19237940be4bfb4b5903450dabd6e272d0`
+- `tests/fixtures/phase17/loc_switch_res.png` 1,409,905 B sha256
+  `b13205980d1e6833aa7ab64d256cc52f4b4589af401bec922381063bd293be88`
   — chicago_res: flat to the horizon, houses/trees/blades; vision honest
   verdict: flat city, no hills; status `site: chicago_res (bundled)`.
 

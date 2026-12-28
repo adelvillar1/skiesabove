@@ -1,0 +1,129 @@
+// Wave 12 Phase 7 tests — owner bug fixes A (env face capture orientation:
+// grass reflected on upper glass) and B (night constellation lines too faint).
+
+priv fn w12p7_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0]
+    ]
+}
+
+test "w12p7 fix A env face camera: forward = +N, up = -V, camera right = -U (mirror -> +U)" {
+    // g3d_env_face_sample basis: face order 0 +X, 1 -X, 2 +Y, 3 -Y, 4 +Z, 5 -Z
+    // with d = N + cu*U + cv*V (U right, V down). The physical face camera
+    // must look along +N (face 2 up = sky, face 3 down = ground — the Phase 4
+    // capture looked DOWN for face 2, the owner-reported grass-on-glass root
+    // cause) with up = -V; its screen right is -U, mirrored horizontally into
+    // the sampler's +U.
+    let i = 0u64
+    while i < 6u64 {
+        let (n, u, v) = gpu3d.env_face_basis(i)
+        let (fwd, up) = sky.gpu.env_face_camera(i)
+        let j = 0u64
+        while j < 3u64 {
+            assert std.f64.abs(fwd[j] - n[j].to_f64()) < 1.0e-9
+            assert std.f64.abs(up[j] + v[j].to_f64()) < 1.0e-9
+            j += 1u64
+        }
+        // Camera right = forward x up = -U (horizontal mirror gives +U).
+        let r = w12p7_cross(fwd, up)
+        let k = 0u64
+        while k < 3u64 {
+            assert std.f64.abs(r[k] + u[k].to_f64()) < 1.0e-9
+            k += 1u64
+        }
+        i += 1u64
+    }
+    // Explicit vertical faces: face 2 looks up (+Y), face 3 looks down (-Y).
+    let (f2, _) = sky.gpu.env_face_camera(2u64)
+    assert f2[1] > 0.999 && std.f64.abs(f2[0]) < 1.0e-9 && std.f64.abs(f2[2]) < 1.0e-9
+    let (f3, _) = sky.gpu.env_face_camera(3u64)
+    assert f3[1] < -0.999 && std.f64.abs(f3[0]) < 1.0e-9 && std.f64.abs(f3[2]) < 1.0e-9
+    // Side faces look outward: 0 +X, 1 -X, 4 +Z, 5 -Z.
+    assert sky.gpu.env_face_camera(0u64).0[0] > 0.999
+    assert sky.gpu.env_face_camera(1u64).0[0] < -0.999
+    assert sky.gpu.env_face_camera(4u64).0[2] > 0.999
+    assert sky.gpu.env_face_camera(5u64).0[2] < -0.999
+}
+
+test "w12p7 fix A env face stats accessors + QA expect parser" {
+    let g = sky.gpu.ground_gpu_new()
+    assert g.env_face_rgb.len() == 18u64 && g.env_face_lhalf.len() == 6u64 && g.env_face_rhalf.len() == 6u64
+    assert sky.gpu.env_face_rgb_get(g, 2u64, 0u64) == 0.0
+    assert sky.gpu.env_face_luma_get(g, 2u64) == 0.0
+    // Out-of-range faces are zero, never a trap.
+    assert sky.gpu.env_face_rgb_get(g, 9u64, 0u64) == 0.0 && sky.gpu.env_face_luma_get(g, 9u64) == 0.0
+    assert sky.gpu.env_face_lr_get(g, 9u64, false) == 0.0
+    g.env_face_rgb[6u64] = 90.0
+    g.env_face_rgb[7u64] = 150.0
+    g.env_face_rgb[8u64] = 240.0
+    g.env_face_lhalf[2u64] = 120.0
+    g.env_face_rhalf[2u64] = 160.0
+    assert sky.gpu.env_face_rgb_get(g, 2u64, 0u64) == 90.0
+    assert sky.gpu.env_face_rgb_get(g, 2u64, 2u64) == 240.0
+    let l = sky.gpu.env_face_luma_get(g, 2u64)
+    assert std.f64.abs(l - (0.2126 * 90.0 + 0.7152 * 150.0 + 0.0722 * 240.0)) < 1.0e-9
+    assert sky.gpu.env_face_lr_get(g, 2u64, false) == 120.0
+    assert sky.gpu.env_face_lr_get(g, 2u64, true) == 160.0
+    let text = "expect env_face_rgb 2 90 150 240 3\nexpect env_face_luma 2 138.6 2\nexpect env_face_lr 2 120 160 1\n"
+    let s = sky.app.parse_script(text)
+    assert s.errors.len() == 0u64 && s.steps.len() == 3u64
+    match s.steps[0u64].kind {
+        .Expect(e) => match e {
+            .EnvFaceRgb(f, r, gg, b, t) => assert f == 2u64 && r == 90.0 && gg == 150.0 && b == 240.0 && t == 3.0,
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[1u64].kind {
+        .Expect(e) => match e {
+            .EnvFaceLuma(f, v, t) => assert f == 2u64 && v == 138.6 && t == 2.0,
+            _ => assert false
+        },
+        _ => assert false
+    }
+    match s.steps[2u64].kind {
+        .Expect(e) => match e {
+            .EnvFaceLr(f, lv, rv, t) => assert f == 2u64 && lv == 120.0 && rv == 160.0 && t == 1.0,
+            _ => assert false
+        },
+        _ => assert false
+    }
+    let bad = sky.app.parse_script("expect env_face_rgb 2 90 150\nexpect env_face_luma 2\nexpect env_face_lr 2 1\n")
+    assert bad.errors.len() >= 3u64
+}
+
+test "w12p7 fix B constellation lines: night gain 0.95, day path byte-identical" {
+    // Night/dusk only: line_hdr_dim stays 1.0 for sun alt >= 0, so day
+    // captures (and the web-parity day opacity floor) are untouched.
+    assert sky.gpu.LINE_HDR_DIM_GAIN == 0.95
+    assert sky.gpu.line_hdr_dim(90.0) == 1.0
+    assert sky.gpu.line_hdr_dim(0.0) == 1.0
+    assert sky.gpu.LINE_TWILIGHT_EXTRA == 0.40 && sky.gpu.LINE_TWILIGHT_SPAN_DEG == 12.0
+    // Astronomical night (-12° and deeper): full gain 0.95 (+79 % vs 0.53).
+    assert std.f64.abs(sky.gpu.line_hdr_dim(-12.0) - 0.95) < 1.0e-12
+    assert std.f64.abs(sky.gpu.line_hdr_dim(-71.4) - 0.95) < 1.0e-12
+    // Shared dusk instant (-4°): 0.95 × 0.733 × 0.309 ≈ 0.2094 (was 0.1168).
+    let d4 = sky.gpu.line_hdr_dim(-4.0)
+    assert d4 > 0.205 && d4 < 0.214
+    assert d4 < 0.95 && d4 > 0.95 * 0.2 && d4 < 0.95 * 0.25
+    // Daylight/above-horizon opacity path completely untouched (byte
+    // identical day captures): alpha scale is 1.0 for sun alt >= 0.
+    assert sky.gpu.LINE_NIGHT_ALPHA_SCALE == 2.0
+    assert sky.gpu.line_hdr_alpha_scale(90.0) == 1.0
+    assert sky.gpu.line_hdr_alpha_scale(0.0) == 1.0
+    assert sky.gpu.line_hdr_alpha_scale(-0.01) == 2.0
+    assert sky.gpu.line_hdr_alpha_scale(-71.4) == 2.0
+    // Day opacity floor kept at the web 0.05 (owner clarified the report is
+    // night-only): 0.42 × 0.05 = 0.021.
+    assert std.f64.abs(sky.scene.line_alpha(71.49) - 0.42 * 0.05) < 1.0e-12
+    assert std.f64.abs(sky.scene.line_alpha(-71.4) - 0.42) < 1.0e-12
+    // HDR compensation gate unchanged: day opacity is the uncompensated web
+    // colour; night alpha 0.42 is the full pre-compensated colour.
+    let base = sky.gpu.line_colour_linear()
+    let dayc = sky.gpu.line_colour_hdr_linear(0.021)
+    assert dayc[0] == base[0] && dayc[1] == base[1] && dayc[2] == base[2]
+    let nightc = sky.gpu.line_colour_hdr_linear(0.42)
+    assert std.f64.abs(nightc[1] - base[1] * sky.gpu.LINE_HDR_COMP_G) < 1.0e-12
+}

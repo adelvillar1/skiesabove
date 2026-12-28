@@ -374,6 +374,11 @@ pub enum QaExpect {
     LightLookOn(bool),
     EnvPx(u64),
     EnvCaptured(bool),
+    /// Wave 12 Phase 7 fix A env face-set probes: mean RGB / luma / left-
+    /// right half luma of face `face` (0..5).
+    EnvFaceRgb(u64, f64, f64, f64, f64),
+    EnvFaceLuma(u64, f64, f64),
+    EnvFaceLr(u64, f64, f64, f64),
     SsrMode(str),
     LocRoofCheckOk(f64, f64),
     // Wave 12 Phase 5b: weather / data-driven clouds / lit-disc planets /
@@ -1632,6 +1637,30 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         let b = parse_bool(ws[2u64]) ?? return .None
         return .Some(QaExpect.EnvCaptured(b))
     }
+    if f == "env_face_rgb" {
+        if ws.len() < 6u64 { return .None }
+        let face = parse_u64(ws[2u64]) ?? return .None
+        let r = parse_f64(ws[3u64]) ?? return .None
+        let g = parse_f64(ws[4u64]) ?? return .None
+        let b = parse_f64(ws[5u64]) ?? return .None
+        let tol: f64 = if ws.len() > 6u64 { parse_f64(ws[6u64]) ?? 2.0 } else { 2.0 }
+        return .Some(QaExpect.EnvFaceRgb(face, r, g, b, tol))
+    }
+    if f == "env_face_luma" {
+        if ws.len() < 4u64 { return .None }
+        let face = parse_u64(ws[2u64]) ?? return .None
+        let v = parse_f64(ws[3u64]) ?? return .None
+        let tol: f64 = if ws.len() > 4u64 { parse_f64(ws[4u64]) ?? 2.0 } else { 2.0 }
+        return .Some(QaExpect.EnvFaceLuma(face, v, tol))
+    }
+    if f == "env_face_lr" {
+        if ws.len() < 5u64 { return .None }
+        let face = parse_u64(ws[2u64]) ?? return .None
+        let l = parse_f64(ws[3u64]) ?? return .None
+        let r = parse_f64(ws[4u64]) ?? return .None
+        let tol: f64 = if ws.len() > 5u64 { parse_f64(ws[5u64]) ?? 2.0 } else { 2.0 }
+        return .Some(QaExpect.EnvFaceLr(face, l, r, tol))
+    }
     if f == "ssr_mode" { return .Some(QaExpect.SsrMode(expected.clone())) }
     if f == "loc_roof_check_ok" {
         match expect_num(ws, 0.001) { .Some((v, t)) => return .Some(QaExpect.LocRoofCheckOk(v, t)), .None => return .None }
@@ -2044,6 +2073,26 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .LightLookOn(b) => bool_result(line, "light_look_on", r.app.sky_gpu.look_on, b),
         .EnvPx(v) => count_result(line, "env_px", r.app.ground_gpu.env_face_px, v),
         .EnvCaptured(b) => bool_result(line, "env_captured", sky.gpu.env_captured_ready(r.app.ground_gpu), b),
+        .EnvFaceRgb(face, wr, wg, wb, tol) => {
+            let gr = sky.gpu.env_face_rgb_get(r.app.ground_gpu, face, 0u64)
+            let gg = sky.gpu.env_face_rgb_get(r.app.ground_gpu, face, 1u64)
+            let gb = sky.gpu.env_face_rgb_get(r.app.ground_gpu, face, 2u64)
+            if approx(gr, wr, tol) && approx(gg, wg, tol) && approx(gb, wb, tol) {
+                QaResult { line: line, ok: true, detail: "env_face_rgb[${face}]=${f4(gr)},${f4(gg)},${f4(gb)}" }
+            } else {
+                QaResult { line: line, ok: false, detail: "env_face_rgb[${face}] expected ${f4(wr)},${f4(wg)},${f4(wb)} +- ${f4(tol)} got ${f4(gr)},${f4(gg)},${f4(gb)}" }
+            }
+        }
+        .EnvFaceLuma(face, w, tol) => num_result(line, "env_face_luma[${face}]", sky.gpu.env_face_luma_get(r.app.ground_gpu, face), w, tol),
+        .EnvFaceLr(face, wl, wr, tol) => {
+            let gl = sky.gpu.env_face_lr_get(r.app.ground_gpu, face, false)
+            let gr = sky.gpu.env_face_lr_get(r.app.ground_gpu, face, true)
+            if approx(gl, wl, tol) && approx(gr, wr, tol) {
+                QaResult { line: line, ok: true, detail: "env_face_lr[${face}]=${f4(gl)},${f4(gr)}" }
+            } else {
+                QaResult { line: line, ok: false, detail: "env_face_lr[${face}] expected ${f4(wl)},${f4(wr)} +- ${f4(tol)} got ${f4(gl)},${f4(gr)}" }
+            }
+        }
         .SsrMode(want) => {
             let got = if r.app.ground_gpu.ssr_mode == 1u8 { "replace".clone() } else { "add".clone() }
             text_result(line, "ssr_mode", got, want)

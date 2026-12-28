@@ -36,6 +36,25 @@ priv fn p5_bright_count(img: png.Image, x0: u64, x1: u64, y0: u64, y1: u64, thr:
     n
 }
 
+// Bright-star count excluding blue-dominant constellation-line pixels
+// (Wave 12 Phase 7 fix B: night lines are now readable above luma 80, so the
+// star gate probe counts only non-line pixels, b <= max(r,g)+8).
+priv fn p5_star_bright_count(img: png.Image, x0: u64, x1: u64, y0: u64, y1: u64, thr: f64) -> u64 {
+    let n = 0u64
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let p = p5_px(img, x, y)
+            let mg = if p.0 > p.1 { p.0 } else { p.1 }
+            if p5_luma(p.0, p.1, p.2) > thr && p.2 <= mg + 8u8 { n += 1u64 }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    n
+}
+
 // Max R and count of near-white pixels (min channel ≥ 230) in a rectangle.
 priv fn p5_hot_region(img: png.Image, x0: u64, x1: u64, y0: u64, y1: u64) -> (u64, u64) {
     let maxr = 0u64
@@ -76,11 +95,11 @@ test "p5 star-field altitude gate: visibility curve, cloud scaling, sparse dusk 
         let mv4 = sky.gpu.milky_visibility(-4.0)
         assert mv4 > 0.20 && mv4 < 0.32
         // Lines follow the same gate: day/night exact; dusk with Wave 12
-        // gain 0.53 = 0.53×0.733×0.301 ≈ 0.117 (was 0.086 at 0.39).
+        // Phase 7 gain 0.95 = 0.95×0.733×0.301 ≈ 0.2094 (was 0.1168 at 0.53).
         assert sky.gpu.line_hdr_dim(0.0) == 1.0 && sky.gpu.line_hdr_dim(30.0) == 1.0
         assert p5_close(sky.gpu.line_hdr_dim(-12.0), sky.gpu.LINE_HDR_DIM_GAIN, 1.0e-12)
         assert p5_close(sky.gpu.line_hdr_dim(-71.4), sky.gpu.LINE_HDR_DIM_GAIN, 1.0e-12)
-        assert p5_close(sky.gpu.line_hdr_dim(-4.0), 0.1168, 0.002)
+        assert p5_close(sky.gpu.line_hdr_dim(-4.0), 0.2094, 0.004)
         assert sky.gpu.line_hdr_dim(-4.0) < sky.gpu.line_hdr_dim(-6.0)
         assert sky.gpu.line_hdr_dim(-6.0) < sky.gpu.line_hdr_dim(-9.0)
         // Cloud scaling on the real night scene: night (−71.4°) and daylight
@@ -127,12 +146,15 @@ test "p5 star-field altitude gate: visibility curve, cloud scaling, sparse dusk 
         let night = png.decode(std.sys.Fs.read("../tests/fixtures/phase11/hdr_night.png")?)?;
         let d80 = p5_bright_count(dusk, 10u64, 1270u64, 10u64, 420u64, 80.0)
         let d140 = p5_bright_count(dusk, 10u64, 1270u64, 10u64, 420u64, 140.0)
-        let n80 = p5_bright_count(night, 10u64, 1270u64, 10u64, 420u64, 80.0)
-        let n140 = p5_bright_count(night, 10u64, 1270u64, 10u64, 420u64, 140.0)
+        // Wave 12 Phase 7 fix B: night lines now pass luma 80 (readable), so
+        // the star gate counts non-line pixels (b <= max(r,g)+8): 204 px > 80
+        // and 188 px > 140 on hdr_night (was 229 / 205 before the line boost).
+        let n80 = p5_star_bright_count(night, 10u64, 1270u64, 10u64, 420u64, 80.0)
+        let n140 = p5_star_bright_count(night, 10u64, 1270u64, 10u64, 420u64, 140.0)
         assert d80 >= 5u64 && d80 <= 60u64
         assert d140 >= 1u64 && d140 <= 12u64
-        assert n80 >= 180u64 && n80 <= 330u64
-        assert n140 >= 150u64 && n140 <= 260u64
+        assert n80 >= 150u64 && n80 <= 330u64
+        assert n140 >= 140u64 && n140 <= 260u64
         let cdusk = png.decode(std.sys.Fs.read("../tests/fixtures/phase13/city_dusk.png")?)?;
         let c80 = p5_bright_count(cdusk, 10u64, 1270u64, 10u64, 420u64, 80.0)
         assert c80 >= 5u64 && c80 <= 60u64

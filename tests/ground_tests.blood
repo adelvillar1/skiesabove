@@ -630,6 +630,26 @@ priv fn gt_sat_count(img: png.Image) -> u64 {
     n
 }
 
+// Any channel >= 250 outside the bottom-left status-text block (Wave 12
+// Phase 7: the weather status line + pill live there; their white glyphs
+// (colour 0.97/0.98/1.0) can hit 250/251 and are UI, not clipped render).
+priv fn gt_sat_count_scene(img: png.Image) -> u64 {
+    let n = 0u64
+    let y = 0u64
+    while y < img.h {
+        let x = 0u64
+        while x < img.w {
+            if !(x <= 900u64 && y >= 730u64) {
+                let at = (y * img.w + x) * 4u64
+                if img.rgba[at] >= 250u8 || img.rgba[at + 1u64] >= 250u8 || img.rgba[at + 2u64] >= 250u8 { n += 1u64 }
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    n
+}
+
 priv fn gt_road_grey_count(img: png.Image) -> u64 {
     let n = 0u64
     let i = 0u64
@@ -1087,15 +1107,15 @@ test "phase10 captures: hashes/notes, textured terrain, window lights day vs nig
             "../tests/fixtures/phase10/qa_ground_night_plain.png"
         ]
         let shas: [str; 9] = [
-            "1f4a7cd6632c91e5bd3ebc3949d7eef3dc79c8c80d85daf0c85eb97ae0cfdcea",
-            "5ab20007bb52cb3b2f0a41bbdf329a5ae68a9694d4f6bba28bb5d7cd546cb68c",
-            "17a378d673a434f1ce8497e84f338f6c29a48e71b0c7f7fb651ed6726e56d53a",
-            "8417dd406a744eb55b9ecb6038936de1b39a482229f81e16fab85babfa6eba5a",
-            "7b620cd03336fd1bc02c5aa37175d846342c5ea09e496339560b2f4cc3a3c0a5",
-            "b9cfbff9b502fee2ce3931931c984829556f20bcd42029366bac6e2b3fc96398",
-            "e9d431c6fd945ccf79ab0c0c911bd351b7af3217edcd1eac012eac37b4194261",
-            "27742f47e9aaeed35f21dee0ae41fb686565ee8457c488c78d09fe4ba144660c",
-            "7ff44a3f7862207e6c4329f2da76c438dbd3665cc0dcd8e734a5875ab81c662c"
+            "35bd56ff9cadc384759dcbf029cdd985bf6e6a43c83cf237ab277c482a6b3bf7",
+            "468a5c2f15461f99460a164f0ed62e32e94ba81d71568cef2d32f60fca00107a",
+            "ab4a6a1f65e923c17e4f2d1042d3af6c16b09b2b37ed9a4e4c94e078c12b4586",
+            "249165e6836fec3a26e7f0bdb060f3f0c36fee0b30405375688670c486cfd320",
+            "78ab2210e256d80c03da28244ab0162ee704b26fefac8e2f4813be2c34dddc38",
+            "346c074342539c45838bee1aee660deee38f6cd6aacb16bca3672cdea908e75e",
+            "4e2febb6f0f7f84c63bb0710ecbbc92a6740c380eee286d1160e0b8a2081eff6",
+            "e776a004d48d1f75867b77722a0866283f947e4aaf721941edce9a9cc6bc2ef5",
+            "6fa4d08622342f2b7c44f72af4e04c14fa9a6bf616656d58f75e2fc222cb5a39"
         ]
         let i = 0u64
         while i < 9u64 {
@@ -1452,12 +1472,12 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
             "../tests/fixtures/phase13/city_closeup.png"
         ]
         let shas: [str; 4] = [
-            "89dd22fa2759bfd84ad3cec2b42c3d1a973d86f3164c664628cb929fa58dc419",
-            "c6fcec9cb24df0f2b8f7af1635779daf60179b117db83d2d73f28d1e0a71d19a",
-            "9315a8cd62d8b48b5105e3eb5f49c8ba484b30cc72b9496439e6a38f71640c39",
-            "6492652e2168917e2344b16293a176de938edb7fe986f7c4f752e76316f2ba86"
+            "346fb88f96191d30ba67722958fa1a2ea872006e599e765f3648dc624068626b",
+            "16c360325c4088a68a669da0b811492dac5db970d8f810f52620fb2371ccfa78",
+            "1d0f3ef373b7b1fe9ad8cb09d5c0fd3791f9e64fe2f762d9c36cbc8998b73181",
+            "9ac86a72172f55995911c3be43645f86237edc6d25865ea2b56d222714d8e049"
         ]
-        let sizes: [u64; 4] = [1478246, 1141873, 1028182, 1784632]
+        let sizes: [u64; 4] = [1551711, 1137921, 1028281, 1780360]
         let fi = 0u64
         while fi < 4u64 {
             let bytes = std.sys.Fs.read(files[fi].clone())?
@@ -1494,8 +1514,13 @@ test "phase13 test city fixture: 25 buildings, six styles, counts, deterministic
         // Wave 10 Phase 6: lamp lens/tail-light gains tuned clip-safe (≤250);
         // only the pre-existing 2 blue-white (242,244,250) window glints at
         // dusk/night and 1 in closeup remain at B=250, none ≥251.
-        assert gt_sat_count(day) == 0u64 && gt_sat_count(close) <= 1u64
-        assert gt_sat_count(dusk) <= 2u64 && gt_sat_count(night) <= 2u64
+        // Wave 12 Phase 7: scene pixels (outside the bottom-left status-text
+        // block) have zero >=250; the status strip's weather line/pill glyph
+        // adds 1-3 white text pixels at exactly 250/251 (UI, not render clip).
+        assert gt_sat_count_scene(day) == 0u64 && gt_sat_count_scene(close) == 0u64
+        assert gt_sat_count_scene(dusk) == 0u64 && gt_sat_count_scene(night) == 0u64
+        assert gt_sat_count(day) <= 6u64 && gt_sat_count(close) <= 6u64
+        assert gt_sat_count(dusk) <= 6u64 && gt_sat_count(night) <= 6u64
         // QA script parses and pins the phase13 counters.
         let qtext = std.sys.Fs.read_text("../tests/fixtures/phase13/qa_city.script")?
         let qscript = sky.app.parse_script(qtext)

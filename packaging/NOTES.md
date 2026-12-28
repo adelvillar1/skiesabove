@@ -119,32 +119,33 @@
   app runs the synthetic path (`SKY_SITE` unset). `SKY_QA=selftest` needs the
   repo fixtures (dev harness, not a shipping path).
 
-## Release artifact — 1.3.0 (Wave 12 Phase 6, 2026-12-28)
+## Release artifact — 1.3.0 (Wave 12 closeout, 2026-12-28; rebuilt at final HEAD)
 
-- **Build command:** `scripts/package_dmg.sh 1.3.0` (default VERSION is now
-  1.3.0; `sky.hud.APP_VERSION = "1.3.0"` mirrors it and feeds the About card).
-  No Plasma pin changes this phase (weather stays v0.1.0 `cd638b1`; Phase 5c
-  pins v0.1.1 and re-captures clouds).
-- **Artifact:** `dist/SkiesAbove-1.3.0.dmg` — **134,338,006 bytes** (128.1 MiB;
+- **Build command:** `scripts/package_dmg.sh 1.3.0` (VERSION default 1.3.0;
+  `sky.hud.APP_VERSION = "1.3.0"` mirrors it and feeds the About card).
+  **Rebuilt in Phase 7 at final HEAD** (fix A env-face basis + fix B night
+  lines + 105 re-pinned fixture PNGs); final pins: gpu3d v0.15.0 `fd6e480`,
+  facade v0.7.0 `0df7e32`, terrain v0.6.0 `caa0ada`, flora v0.8.0 `2df6827`,
+  weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`, plasma root `830e159`.
+  Supersedes the Phase 6 build at `87bd444` (134,338,006 B sha
+  `368e0a8a05e009821e2bb76d3e9c083d8a998d7eb8a985d40c30e4c839d1b3e0`).
+- **Artifact:** `dist/SkiesAbove-1.3.0.dmg` — **133,364,311 bytes** (127.2 MiB;
   ceiling ≤ 150 MB), sha256
-  `368e0a8a05e009821e2bb76d3e9c083d8a998d7eb8a985d40c30e4c839d1b3e0`
-  (1.2.0 was 118,039,017 B; delta +16,298,989 B). `dist/` is gitignored;
-  rebuild from the closeout commit.
-- **Bundle:** `SkiesAbove.app` 135,604 KiB (data/ 128,128 KiB; binary
-  `Contents/MacOS/SkiesAbove-bin` **5,976,544 bytes**, sha256
-  `b55d83aa3a350a92db49ec2d61de61f5dd183c69de16e4c6c5adc1220ac6ca99`,
-  arm64 Mach-O release, Blood 0.0.19). Data now carries the real data:
-  `data/sites/{chicago,chicago_res,chicago_ind,golden}/` 20 files /
-  2,394,651 B (`site.json`, `buildings.json`, `roads.json`, `veg_density.json`,
-  `SOURCES.md`); `data/dem/{same 4}/` 56 z14 tiles / 3,495,135 B (chicago 12,
-  res 16, ind 12, golden 16); `data/weather/` 21 files / 655,065 B (5 fixture
+  `2cb2697c5e46cf42b9889b2a4085ff683e109dab635f1e03f0df8d057f5f6118`
+  (1.2.0 was 118,039,017 B; delta +15,325,294 B; −973,695 B vs the Phase 6
+  build). `dist/` is gitignored; rebuild from the closeout commit.
+- **Bundle:** `SkiesAbove.app` 135,636 KiB (data/ 128,128 KiB; binary
+  `Contents/MacOS/SkiesAbove-bin` **6,009,424 bytes**, sha256
+  `5fbd22d54db7f65ebc948e616cbcc43240cc45bcd0bc9a9ab97a12d2f221610a`,
+  arm64 Mach-O release, Blood 0.0.19). Data carries the real data:
+  `data/sites/{chicago,chicago_res,chicago_ind,golden}/` 20 files;
+  `data/dem/{same 4}/` 56 z14 tiles; `data/weather/` 21 files (5 fixture
   pairs + `SOURCES.md` + `raw/` provenance); `data/fixtures/phase3/` 10 files
-  / 15,683 B (`overpass_chicago.json` + 9 `terrain/` tiles — runtime only, the
-  1.1 MB capture PNG and NOTES are NOT bundled). **Raw data added:
-  6,560,534 B (6.26 MiB), 107 files.** `Contents/Resources/NOTICE.md`
-  is bundled (now with ambientCG Grass004 CC0, Open-Meteo CC BY 4.0, AWC
-  METAR public domain + weather fixture provenance); README is not bundled.
-- **DMG verify:** `hdiutil verify` → checksum VALID (CRC32 `0566E683`);
+  (`overpass_chicago.json` + 9 `terrain/` tiles — runtime only, the 1.1 MB
+  capture PNG and NOTES are NOT bundled). `Contents/Resources/NOTICE.md`
+  is bundled (with ambientCG Grass004 CC0, Open-Meteo CC BY 4.0, AWC METAR
+  public domain + weather fixture provenance); README is not bundled.
+- **DMG verify:** `hdiutil verify` → checksum **VALID** (CRC32 `$EFA28431`);
   `hdiutil attach -nobrowse -readonly` → mounted at a scratch mountpoint
   (volume `Skies Above 1.3.0`, `Applications` symlink + `SkiesAbove.app`);
   `hdiutil detach` clean (`disk4 ejected`, 0 leftover 1.3.0 volumes).
@@ -160,8 +161,8 @@
   - `codesign -dv --verbose=2` → `Identifier=com.alejandrodelvillar.skiesabove`,
     `Format=app bundle with generic`, `Signature=adhoc`, `TeamIdentifier=not
     set`; `codesign --verify --deep --strict` passed at build.
-  - Copied-out binary byte-identical to the build tree (5,976,544 B, same
-    sha256).
+  - Copied-out binary byte-identical to the build tree (6,009,424 B, same
+    sha256 `5fbd22d5…`).
 - **Copied-out bundle runs** (cwd `…/Copied/SkiesAbove.app/Contents/Resources`,
   `SKY_OFFLINE=1`, scratch store):
   - **Default boot, no `SKY_SITE`** → `auto` resolves bundled `chicago`:
@@ -174,15 +175,15 @@
     Boulder → `golden`, New York → `synthetic` fallback with
     `site: 40.7128,-74.0060 (no bundled site; offline)`.
   - **Day capture** (`SKY_HUD=1 SKY_CAPTURE_JD=2461213.25`): 1280×880 PNG
-    **1,121,304 B**, sha256
-    `82c5eba31d57fcf8a9b139ea02543980d85ae95e69410209b2032a6a37f0b6a0`;
+    **1,121,048 B**, sha256
+    `5366e5ade6cad3bb7b00accdea4704455ed0852b137b7c04df25e8f1b239dd8f`;
     `status_osm=loc: 192 buildings, 400 cells (chicago, fixture)`, no
     `procedural terrain (no DEM)`; vision: observer **Chicago**, status
     `loc: 192 buildings, 400 cells (chicago, fixture)`, no procedural line.
   - **GOLDEN chip click** (scratch script `msg set_jd 2461213.25`, `msg
-    set_site golden`, `SKY_HUD_PANELS=sky`): 3/3 steps; capture 1280×880
-    **1,257,405 B**, sha256
-    `50679dd73587716a9c390c70fb942d2e4f8dd2ba260b297cf20cb23ddcf9554f`;
+    set_site golden`, `SKY_HUD_PANELS=sky`): 1/1 steps; capture 1280×880
+    **1,257,100 B**, sha256
+    `c68eba6e4e6c9b0876a68cca803bc88fcb8bf66b12f57af2b4fd4b231b29108e`;
     vision: SITE section `AUTO SYN LOOP` / `RES IND GOLDEN` with **GOLDEN**
     highlighted, `effective: golden`, status
     `loc: 233 buildings, 400 cells (golden, fixture) · from_data 97.4 %`, no
@@ -195,8 +196,8 @@
     `clouds_draw=on`, `clouds_occlude_on=on`, `layer_weather=on` (deck bound
     from `data/weather/sct_kmdw_281153Z.*`).
   - **About-on capture** (`SKY_HUD=1 SKY_HUD_ABOUT=1 SKY_ABOUT=1
-    SKY_CAPTURE_JD=2461213.25`): 1280×880 **1,011,324 B**, sha256
-    `cb7cd4a77d10fd16415012397e0c2ae0719e9e4478f316940c23122195a551a8`;
+    SKY_CAPTURE_JD=2461213.25`): 1280×880 **1,011,300 B**, sha256
+    `fa185e67a6c5126460ad5b109f8b27f895370dd7f0f660c5947deb2d8c743e0f`;
     vision read: **`Version 1.3.0`** + all 7 attribution lines (OSM, Overture,
     Mapzen, Poly Haven, ambientCG Grass004, NOAA/NWS AWC METAR + Open-Meteo,
     Built with Plasma), none clipped/overlapping.

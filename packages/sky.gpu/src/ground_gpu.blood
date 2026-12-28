@@ -204,6 +204,14 @@ pub struct GroundGpu {
     pub env_faces_cov: f64,
     pub env_faces_ms: f64,
     pub env_faces_captures: u64,
+    /// Wave 12 Phase 7 fix A: per-face mean RGB (18 = 6 faces × R,G,B,
+    /// 0..255), left/right-half mean luma (6 each) of the last captured
+    /// face-set AFTER the horizontal mirror that maps the physical face view
+    /// onto the `g3d_env_face_sample` convention (fill on the 6th face; QA
+    /// `env_face_rgb` / `env_face_luma` / `env_face_lr`).
+    pub env_face_rgb: Vec<f64>,
+    pub env_face_lhalf: Vec<f64>,
+    pub env_face_rhalf: Vec<f64>,
     /// Wave 11 Phase 6: env capture WITH scene geometry (terrain, roads,
     /// buildings, tree bark/cards) — 6 faces rendered one per frame after
     /// `env_min_frame` (never the first frame), each with the dome sky shader
@@ -611,6 +619,9 @@ pub fn ground_gpu_new() -> GroundGpu {
         env_faces_cov: -1.0,
         env_faces_ms: 0.0,
         env_faces_captures: 0u64,
+        env_face_rgb: env_stats_zeros(18u64),
+        env_face_lhalf: env_stats_zeros(6u64),
+        env_face_rhalf: env_stats_zeros(6u64),
         env_scene_on: true,
         env_cap_pending: false,
         env_cap_face: 0u64,
@@ -3184,6 +3195,7 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.env_faces_cov = -1.0
     g.env_faces_ms = 0.0
     g.env_faces_captures = 0u64
+    env_stats_reset(mut g)
     g.facade_details = none_textures(facade.STYLE_COUNT)
     g.facade_detail_png = 0u64
     g.ground_mesh = .None
@@ -3393,6 +3405,7 @@ pub fn ground_site_reset(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { 
     g.env_cap_bucket = -1000000i64
     g.env_cap_cov = -1.0
     g.env_cap_ms_acc = 0.0
+    env_stats_reset(mut g)
     g.loc_stats = loc_city_stats_new()
     g.r_valid = false
     g.site_applied_rev = g.site_rev
@@ -4483,17 +4496,159 @@ pub const ENV_FACE_PX_FALLBACK: u64 = 128u64
 /// so the first frame is never blocked (Wave 11 Phase 5).
 pub const ENV_CAPTURE_MIN_FRAME: u64 = 2u64
 
-/// Face `yaw`/`pitch` degrees matching `gpu3d.env_face_basis` + the dome MSL
-/// camera basis (face order 0 +X, 1 −X, 2 +Y, 3 −Y, 4 +Z, 5 −Z).
+/// Zero-filled f64 vector (Wave 12 Phase 7 env face stats).
+priv fn env_stats_zeros(n: u64) -> Vec<f64> {
+    let v = Vec.with_capacity<f64>(n)
+    let i = 0u64
+    while i < n {
+        v.push(0.0)
+        i += 1u64
+    }
+    v
+}
+
+/// Clears the per-face stats (site rebuild / new capture).
+priv fn env_stats_reset(mut g: GroundGpu) -> () {
+    let i = 0u64
+    while i < g.env_face_rgb.len() {
+        g.env_face_rgb[i] = 0.0
+        i += 1u64
+    }
+    let j = 0u64
+    while j < g.env_face_lhalf.len() {
+        g.env_face_lhalf[j] = 0.0
+        g.env_face_rhalf[j] = 0.0
+        j += 1u64
+    }
+}
+
+/// QA accessor: mean channel `ch` (0 R, 1 G, 2 B) of face `face` (0..5).
+pub fn env_face_rgb_get(g: GroundGpu, face: u64, ch: u64) -> f64 {
+    if face >= 6u64 || ch >= 3u64 { return 0.0 }
+    let i = face * 3u64 + ch
+    if i < g.env_face_rgb.len() { g.env_face_rgb[i] } else { 0.0 }
+}
+
+/// QA accessor: mean Rec.709 luma of face `face` from its mean RGB.
+pub fn env_face_luma_get(g: GroundGpu, face: u64) -> f64 {
+    0.2126 * env_face_rgb_get(g, face, 0u64) + 0.7152 * env_face_rgb_get(g, face, 1u64) + 0.0722 * env_face_rgb_get(g, face, 2u64)
+}
+
+/// QA accessor: left/right-half mean luma of face `face` (texture x < w/2
+/// vs >= w/2 after the sampler-orientation mirror).
+pub fn env_face_lr_get(g: GroundGpu, face: u64, right: bool) -> f64 {
+    if face >= 6u64 { return 0.0 }
+    if right {
+        if face < g.env_face_rhalf.len() { g.env_face_rhalf[face] } else { 0.0 }
+    } else {
+        if face < g.env_face_lhalf.len() { g.env_face_lhalf[face] } else { 0.0 }
+    }
+}
+
+/// Face `yaw`/`pitch` degrees for the dome MSL background of each env face.
+///
+/// Wave 12 Phase 7 fix A (owner 2026-12-28: "grass is being shown reflected on
+/// glass where there shouldn't be any"): the previous table (`(90,0),
+/// (-90,0), (0,89.5), (0,-89.5), (180,0), (0,0)`) was inverted relative to the
+/// sampler — face 2 (+Y, sky) was captured looking DOWN and the side faces
+/// 180° off. These values give the dome basis (col0 right, col1 up, forward =
+/// -col2) equal to the physical env camera view: `right = -U`, `up = -V`,
+/// `forward = +N` for `gpu3d.env_face_basis(face)` (face order 0 +X, 1 −X,
+/// 2 +Y, 3 −Y, 4 +Z, 5 −Z). The captured image is then mirrored horizontally
+/// (`env_mirror_x`) so texture u->+U and v->+V, matching `g3d_env_face_sample`.
 priv fn env_face_yp(face: u64) -> (f64, f64) {
     match face {
         0u64 => (90.0, 0.0),
         1u64 => (-90.0, 0.0),
-        2u64 => (0.0, 89.5),
-        3u64 => (0.0, -89.5),
+        2u64 => (180.0, 90.0),
+        3u64 => (180.0, -90.0),
         4u64 => (180.0, 0.0),
         _ => (0.0, 0.0)
     }
+}
+
+/// Camera (forward, up) for face `face` derived from `env_face_yp`: the dome
+/// MSL basis at (yaw, pitch) has right = -U, up = -V, forward = +N for
+/// `gpu3d.env_face_basis(face)` (the physical view whose horizontal mirror is
+/// the sampler's u -> +U, v -> +V convention). Pure — regression-tested.
+pub fn env_face_camera(face: u64) -> ([f64; 3], [f64; 3]) {
+    let (fyaw, fpitch) = env_face_yp(face)
+    let fy = fyaw * sky.scene.DEG
+    let fp = fpitch * sky.scene.DEG
+    let cy_f = std.f64.cos(fy)
+    let sy_f = std.f64.sin(fy)
+    let cp_f = std.f64.cos(fp)
+    let sp_f = std.f64.sin(fp)
+    ([sy_f * cp_f, sp_f, -cy_f * cp_f], [-sy_f * sp_f, cp_f, cy_f * sp_f])
+}
+
+/// Horizontal mirror of a face image (x -> w-1-x): converts the physical
+/// right-handed face camera view (screen right = -U for `env_face_basis`)
+/// into the left-handed cube-face convention `g3d_env_face_sample` and the
+/// analytic `capture_env_atlas` reference use (u -> +U, v -> +V).
+priv fn env_mirror_x(img: png.Image) -> png.Image {
+    let n = img.w * img.h * 4u64
+    let out = Vec.with_capacity<u8>(n)
+    let y = 0u64
+    while y < img.h {
+        let x = 0u64
+        while x < img.w {
+            let sx = img.w - 1u64 - x
+            let s = (y * img.w + sx) * 4u64
+            out.push(img.rgba[s])
+            out.push(img.rgba[s + 1u64])
+            out.push(img.rgba[s + 2u64])
+            out.push(img.rgba[s + 3u64])
+            x += 1u64
+        }
+        y += 1u64
+    }
+    png.Image { w: img.w, h: img.h, rgba: out }
+}
+
+/// Records per-face mean RGB + left/right-half mean luma from the mirrored
+/// face image (QA `env_face_rgb` / `env_face_luma` / `env_face_lr`).
+priv fn env_stats_record(mut g: GroundGpu, face: u64, img: png.Image) -> () {
+    if face >= 6u64 || img.w == 0u64 || img.h == 0u64 { return }
+    let half = img.w / 2u64
+    let mut_r: f64 = 0.0
+    let mut_g: f64 = 0.0
+    let mut_b: f64 = 0.0
+    let mut_l: f64 = 0.0
+    let mut_rr: f64 = 0.0
+    let mut_n: f64 = 0.0
+    let mut_nl: f64 = 0.0
+    let mut_nr: f64 = 0.0
+    let y = 0u64
+    while y < img.h {
+        let x = 0u64
+        while x < img.w {
+            let o = (y * img.w + x) * 4u64
+            let r = img.rgba[o].to_f64()
+            let gg = img.rgba[o + 1u64].to_f64()
+            let b = img.rgba[o + 2u64].to_f64()
+            mut_r += r
+            mut_g += gg
+            mut_b += b
+            let luma = 0.2126 * r + 0.7152 * gg + 0.0722 * b
+            mut_n += 1.0
+            if x < half {
+                mut_l += luma
+                mut_nl += 1.0
+            } else {
+                mut_rr += luma
+                mut_nr += 1.0
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let i = face * 3u64
+    g.env_face_rgb[i] = mut_r / mut_n
+    g.env_face_rgb[i + 1u64] = mut_g / mut_n
+    g.env_face_rgb[i + 2u64] = mut_b / mut_n
+    if mut_nl > 0.0 { g.env_face_lhalf[face] = mut_l / mut_nl }
+    if mut_nr > 0.0 { g.env_face_rhalf[face] = mut_rr / mut_nr }
 }
 
 /// Wave 11 Phase 6: renders ONE cube face of the reflection environment with
@@ -4566,21 +4721,14 @@ priv fn env_scene_capture_step(
     let face = g.env_cap_face
     let (fyaw, fpitch) = env_face_yp(face)
     let t_face = std.perf.now_ns()
-    // face camera basis identical to the dome MSL camera columns.
-    let fy = fyaw * sky.scene.DEG
-    let fp = fpitch * sky.scene.DEG
-    let c0x = std.f64.cos(fy)
-    let s0y = std.f64.sin(fy)
-    let c1x = -s0y * std.f64.sin(fp)
-    let c1y = std.f64.cos(fp)
-    let c1z = c0x * std.f64.sin(fp)
-    let c2x = -s0y * std.f64.cos(fp)
-    let c2y = -std.f64.sin(fp)
-    let c2z = c0x * std.f64.cos(fp)
+    // Wave 12 Phase 7 fix A: the dome MSL basis (col0 right, col1 up, col2
+    // backward) at (fyaw, fpitch) equals the physical face camera view
+    // right = -U, up = -V, forward = +N(face); camera forward = -col2.
+    let (fwd, upv) = env_face_camera(face)
     let eye = g.env_cap_eye
-    let target = geom.Vec3.new(eye.x + c2x * 100.0, eye.y + c2y * 100.0, eye.z + c2z * 100.0)
-    let up = geom.Vec3.new(c1x, c1y, c1z)
-    let fov_rad: f32 = std.f64.sin(0.5).to_f32() * 0.0f32 + 1.5707963267948966f64.to_f32()
+    let target = geom.Vec3.new(eye.x + fwd[0] * 100.0, eye.y + fwd[1] * 100.0, eye.z + fwd[2] * 100.0)
+    let up = geom.Vec3.new(upv[0], upv[1], upv[2])
+    let fov_rad: f32 = 1.5707963267948966f64.to_f32()
     let cam = gpu3d.Camera.new(eye, target, up, fov_rad, 0.5f32, 4000.0f32)
     let sh_opt: Option<gpu3d.CustomShader> = try {
         .Some(ctx.custom_shader(DOME_MSL, DOME_UNIFORM_FLOATS)?)
@@ -4636,7 +4784,9 @@ priv fn env_scene_capture_step(
     g.env_cap_ms_acc += face_ms
     let a_opt = std.mem.replace(mut g.env_cap_atlas, .None)
     let mut_atlas = match a_opt { .Some(a) => a, .None => { g.env_cap_pending = false; return false } }
-    gpu3d.env_atlas_add(mut mut_atlas, face, img)
+    let mimg = env_mirror_x(img)
+    env_stats_record(mut g, face, mimg)
+    gpu3d.env_atlas_add(mut mut_atlas, face, mimg)
     // v0.15 O(1) per-face box blur spreads the rough-atlas CPU cost across
     // the six capture frames (no one-frame 118–132 ms hitch).
     gpu3d.env_atlas_blur_face(mut mut_atlas, face)
