@@ -1,4 +1,97 @@
-# Skies Above — Blood app (v1.1.0 — Wave 11 Phase 5: gpu3d v0.14.0, facade v0.6.0, terrain v0.4.0, typology v0.1.0, flora v0.6.0 (v0.7.0 in Phase 6), showcase v0.1.0, viewcard v0.1.1)
+# Skies Above — Blood app (v1.1.0 — Wave 11 Phase 5.2: gpu3d v0.14.0, facade v0.6.0, terrain v0.5.0, typology v0.1.0, flora v0.6.0 (v0.7.0 in Phase 6), showcase v0.1.0, viewcard v0.1.1)
+
+## Wave 11 Phase 5.2 — app road network on terrain v0.5.0 (2026-12-28)
+
+**Pins:** terrain **v0.4.0 → v0.5.0** (`f14611c`, commit `b01e88c`);
+gpu3d v0.14.0, facade v0.6.0, typology v0.1.0, flora v0.6.0 unchanged.
+`sky.gpu` v0.12.0. Full record, per-site probe tables, junction capture
+verdicts and limits: `tests/fixtures/phase17/NOTES.md` §"Wave 11 Phase 5.2".
+
+The per-way draped road ribbons (overlapping at junctions, lane paint and
+kerbs running through cross roads, uniform widths, grazing-angle paint moiré)
+are replaced by the terrain v0.5.0 road-network helpers:
+
+- **New `packages/sky.gpu/src/roads_net.blood`:** `road_ways_from_paths`
+  (OSM `highway` → `LANE_CLASS_*`, footways/paths skipped, `width_m` hint
+  clamped to the class range, `oneway` carried), `chain_road_ways` (OSM way
+  splits that meet end-to-end are stitched — two ends within 0.5 m, no third
+  end at the joint, same class/width/oneway; chicago_res 148 → 121 nodes,
+  73 → 0 m² strip∩junction overlap), `build_road_net` → `junction_polygons`
+  → `trimmed_road_strips` + `drape_polygon_mesh` per ring = **one asphalt
+  mesh** (lift `ROAD_LIFT_M` 0.08, UV 8 m) → one `trimmed_kerb_sidewalk` call
+  (kerb 0.18×0.12 m, sidewalk 2.0 m + 2 cm crown, fillet arcs at corners,
+  dropped-kerb zones 0.02 m over ±2.2 m at the zebra approaches, closed loops
+  stop at junction mouths) → one `road_markings_trimmed` call (centre dashes
+  3 m / 6 m gap / 0.12 m wide, edge lines 0.12 m inset, stop bars 0.4 m at
+  1.0 m on every approach, zebra bars 0.5 m / 0.6 m gaps max 4 bars at 2.0 m
+  on the 2 widest approaches of the junction nearest the observer, `clip_m`
+  6.0 m so dashes never land on the zebra band) → `RoadNetStats` +
+  `road_surface_overlap_area` (strip∩junction and junction∩junction via
+  `terrain.tri_overlap_area_xz`). `road_avoid_geometry` returns
+  `Surface.Road` corridor quads that `loc_avoid_geometry(bldgs, roads)` adds
+  so the flora scatter keeps trees off the carriageway (golden/ind junction
+  close-ups).
+- **Textures/materials:** `build_road_texture` is carriageway-only and
+  tileable (periodic `road_pnoise`, 512², bytes 29..59, mean 36.8, wrap step
+  1.40/255 — no painted kerb band, no lines); `build_paint_texture` 64²
+  (bytes 190..207, mean 198.75) for the marking mesh drawn by
+  `draw_road_markings` (tint 0.45 → linear albedo ≈ 0.26 ≤
+  `ROAD_PAINT_LINEAR_MAX` 0.29 ≤ terrain `ROAD_PAINT_ALBEDO_MAX` 0.34; lift
+  `ROAD_PAINT_LIFT_M` 0.02; roughness 0.82; same day/night scalar, three-light
+  rig, floor, fog, shadows, AO as asphalt; 8× aniso + mips). Grazing A/B:
+  geometry dashes + tileable texture no longer beat into moiré stripes (they
+  compress to isolated 1–2 px marks at the horizon).
+- **Loc path (`sky.data.loc` / `state.blood`):** `LocRoad.lane_class`,
+  `LocRoad.oneway`; width/oneway hints passed through; `build_loc_ground`
+  returns the network meshes (`OsmGround.roads` / `road_kerb` /
+  `road_sidewalk` / `road_markings` + tri counts + `road_stats`).
+- **`roads.json` schema v2** (`tools/loc_bake/extract_roads.py`, re-baked all
+  4 sites deterministically, `--from-raw` re-bake flag): per way `id, class
+  (raw OSM highway tag), lane_class (terrain code 0..7), oneway, name, width_m,
+  width_source ("tag" | "class"), points_xz`; top-level `lane_class` map,
+  `width_hint_m` (== `road_width_for_class`), `counts{roads, by_class, points,
+  oneway, width_tag}`. Width tags parsed from OSM `width` (feet-inches/metres/
+  ft) else class default; `oneway` yes/true/1/-1. Junction matching needs no
+  node ids (Overpass `out geom` has none; shared OSM nodes are
+  coordinate-identical and terrain clusters vertices within 0.5 m).
+- **QA verbs (11+):** `ground_junction_count`, `ground_road_overlap_area`
+  (tol 1e-6), `ground_road_junction_overlap_area` (tol arg),
+  `ground_road_overlap_pairs`, `ground_road_junction_overlap_pairs`,
+  `ground_road_nodes`, `ground_road_half_ways`, `ground_road_junctions`,
+  `ground_road_strip_tris`, `ground_road_junction_tris`,
+  `ground_road_marking_tris`, `ground_kerb_arc_count`, `ground_kerb_loops`,
+  `ground_zebra_count`, `ground_zebra_approaches`, `ground_dropped_kerbs`,
+  `ground_road_stop_bars`, `ground_road_center_dashes`,
+  `ground_road_edge_lines`, `ground_road_junction_area`. Existing
+  `ground_road_tris` / `ground_kerb_tris` / `ground_sidewalk_tris` now count
+  the network meshes (chicago_res 38,548 / 123,114 / 82,076 + 18,746 paint).
+  `qa_loc.script` 27/27.
+- **Measured (probe, procedural hf):** chicago_res — 121 nodes, 78 junctions
+  ≥3, 155 half-ways, 121 junction polygons, 228 corner arcs, 26 closed kerb
+  loops, 8 zebra bars on 2 approaches, 4 dropped kerbs; strip∩junction
+  **0.0 m²**; junction∩junction 594.36 m² (9 pairs, terrain KI-27);
+  chicago / chicago_ind / golden each list their own residual overlap
+  (terrain KI-27 adjacent junctions not merged; KI-28 narrow-angle fork trims
+  18–28 m; a closed-loop service way on chicago_ind → 59.7 m trim) — recorded
+  in phase17 NOTES, not hidden.
+- **Captures:** 4 new junction close-ups (`phase17/junction_loop|res|ind|
+  golden.png`, eye 3.0 m, pitch −10, FOV 60); 33 Phase 3–17 captures that
+  draw roads regenerated (commands verified byte-exactly against a `07b96f7`
+  × terrain v0.4.0 worktree); hashes/sizes in NOTES + tests. Synthetic
+  beauty captures without OSM (phase2, phase6–9, phase12, matrix baselines)
+  untouched.
+- **Tests/bench:** `tests/wave11p52_tests.blood` (+5 → 250/250);
+  `qa_ground` 48/48, `qa_city` 48/48, `qa_terrain` 32/32, `qa_hdr` 20/20,
+  `qa_about` 5/5, `qa_loc` 27/27. Bench (HDR, 1280×880, release, loaded host
+  load1 2.3–2.9 annotated): chicago 383,956 tris (day 5.6/2.3 ms),
+  chicago_res 515,573 (5.3/2.3), chicago_ind 346,759 (5.9/2.4), golden
+  500,532 (5.1/2.2), synthetic 329,723 (4.8/2.1); first frames 393–654 ms.
+- **Limits:** no turn lanes / islands / bridges / parking bays (terrain
+  v0.5.0 contract), no footway bands, dropped kerbs only the library's 0.10 m
+  flattening (no tactile paving); residuals above need a terrain patch
+  (junction union, trim clamp by half-way length, loop-way junctions); locale
+  trees stay clear of carriageways via road avoid quads (crowns may still
+  overhang sidewalks).
 
 ## Wave 11 Phase 5 — real-data city path, facade v0.6 tiles, SSR, deferred env capture (2026-12-27)
 

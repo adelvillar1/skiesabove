@@ -454,7 +454,9 @@ pub fn load_osm_data(mut app: AppState, cfg: DataConfig) -> () needs { std.sys.F
             }
             let rpaths = Vec.with_capacity<sky.gpu.OsmRoadPath>(road_paths.len())
             for rp in move road_paths {
-                rpaths.push(sky.gpu.OsmRoadPath { class: rp.class, points_xz: rp.points_xz })
+                // Phase 3 fixture roads carry no width/oneway hints: terrain
+                // class defaults apply (width_m 0 → class default).
+                rpaths.push(sky.gpu.OsmRoadPath { class: rp.class, points_xz: rp.points_xz, width_m: 0.0, oneway: false })
             }
             app.osm = OsmLoad.Ready {
                 geometry: geometry,
@@ -553,7 +555,7 @@ pub fn apply_loc_site(
                         i += 1u64
                     }
                 }
-                roads.push(sky.gpu.OsmRoadPath { class: r.class.clone(), points_xz: pts })
+                roads.push(sky.gpu.OsmRoadPath { class: r.class.clone(), points_xz: pts, width_m: r.width_m, oneway: r.oneway })
             }
             app.loc_roads = roads
             app.ground_gpu.loc_bldgs = bldgs
@@ -1836,7 +1838,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
         let need_tree_build = !app.ground_gpu.trees_built || app.ground_gpu.trees_key != tree_key
         let osm_avoid: Option<osmgeo.Geometry> = if need_tree_build && osm_ready {
             if app.loc_on {
-                .Some(sky.gpu.loc_avoid_geometry(app.ground_gpu.loc_bldgs.view_of()))
+                .Some(sky.gpu.loc_avoid_geometry(app.ground_gpu.loc_bldgs.view_of(), app.loc_roads.view_of()))
             } else {
                 match app.osm {
                     .Ready { geometry, .. } => .Some(geometry.clone()),
@@ -1948,7 +1950,7 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
     let need_tree_build = !app.ground_gpu.trees_built || app.ground_gpu.trees_key != tree_key
     let osm_avoid: Option<osmgeo.Geometry> = if need_tree_build && osm_ready {
         if app.loc_on {
-            .Some(sky.gpu.loc_avoid_geometry(app.ground_gpu.loc_bldgs.view_of()))
+            .Some(sky.gpu.loc_avoid_geometry(app.ground_gpu.loc_bldgs.view_of(), app.loc_roads.view_of()))
         } else {
             match app.osm {
                 .Ready { geometry, .. } => .Some(geometry.clone()),

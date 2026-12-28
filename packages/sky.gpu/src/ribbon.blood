@@ -1,127 +1,49 @@
-/// Wave 10 Phase 6: kerb + sidewalk ribbons along the OSM road polylines
-/// (terrain v0.3.0 `offset_polyline` / `kerb_ribbon_mesh` /
-/// `sidewalk_ribbon_mesh`). Pure builders only (no GPU/IO); the runtime
-/// uploads and draws them in `ground_gpu.blood`. Streetscape props/cars/
-/// crossings were removed from the app (out of scope); the kerb and sidewalk
-/// ribbons stay because they are part of the road surface.
+/// Wave 10 Phase 6 / Wave 11 Phase 5.2: road-edge kerb + sidewalk helpers.
+/// Since Phase 5.2 the kerb and sidewalk meshes come from the terrain v0.5.0
+/// road network (`build_road_net` → `trimmed_kerb_sidewalk`: loops that stop
+/// at junction mouths, follow the corner arcs and flatten at the dropped-kerb
+/// zones). This file keeps the kerb cross-section constants, the kerb
+/// concrete texture and thin wrappers for callers that only need one part —
+/// `build_road_net` in `roads_net.blood` is the builder. Streetscape
+/// props/cars/crossings stay out of scope.
 namespace sky.gpu
 
-/// Kerb cross-section (0.2 m wide × 0.12 m high) along each road edge; the
-/// sidewalk ribbon (1.8 m, lift 0.12 m, 2 cm crown) begins at the kerb's outer
-/// edge and fills the 2.0 m road shoulder band so the painted kerb/sidewalk
-/// texture band is removed from the asphalt map entirely.
-pub const KERB_WIDTH_M: f64 = 0.20
+/// Kerb cross-section (0.18 m wide × 0.12 m high; terrain clamp ranges
+/// 0.15–0.30 m / 0.02–0.50 m). Mirrors `ROAD_KERB_WIDTH_M` /
+/// `ROAD_KERB_HEIGHT_M`.
+pub const KERB_WIDTH_M: f64 = 0.18
 pub const KERB_HEIGHT_M: f64 = 0.12
-pub const SIDEWALK_WIDTH_M: f64 = 1.80
+/// Sidewalk band beside the kerb (2.0 m wide, terrain clamp 1.7–2.2 m) with
+/// a 2 cm crown; the band's inner edge joins the kerb top flush at
+/// `lift + kerb height` (`SIDEWALK_LIFT_M` = the kerb height above the road
+/// base lift).
+pub const SIDEWALK_WIDTH_M: f64 = 2.0
 pub const SIDEWALK_LIFT_M: f64 = 0.12
 pub const SIDEWALK_CROWN_M: f64 = 0.02
-/// Sidewalk paver texture world tile (m) — reuses `build_pavement_texture`.
-pub const SIDEWALK_TILE_M: f64 = 2.4
-/// Kerb ribbon UV tile length (m) — matches `terrain.KERB_UV_TILE_M`.
-pub const KERB_TILE_M: f64 = 8.0
 
-/// Appends a terrain `RibbonMesh` into a ground-pass `MeshBuf`, translating
-/// every vertex y by `GROUND_Y` and remapping UVs for the sidewalk paver
-/// texture (`remap_uv = true`: u across width -> tiles of `SIDEWALK_TILE_M`).
-priv fn append_ribbon(mut out: MeshBuf, rm: terrain.RibbonMesh, remap_uv: bool) -> u64 {
-    let nt = rm.tris
-    if nt == 0u64 {
-        return 0u64
-    }
-    let base = (out.positions.len() / 3u64).to_u32()
-    let nv = rm.positions.len() / 3u64
-    let dy = GROUND_Y.to_f32()
-    let i = 0u64
-    while i < nv {
-        out.positions.push(rm.positions[i * 3u64])
-        out.positions.push(rm.positions[i * 3u64 + 1u64] + dy)
-        out.positions.push(rm.positions[i * 3u64 + 2u64])
-        i += 1u64
-    }
-    let ni = 0u64
-    while ni < rm.normals.len() {
-        out.normals.push(rm.normals[ni])
-        ni += 1u64
-    }
-    let uk = (SIDEWALK_WIDTH_M / SIDEWALK_TILE_M).to_f32()
-    let vk = (KERB_TILE_M / SIDEWALK_TILE_M).to_f32()
-    let ui = 0u64
-    while ui + 1u64 < rm.uvs.len() {
-        if remap_uv {
-            out.uvs.push(rm.uvs[ui] * uk)
-            out.uvs.push(rm.uvs[ui + 1u64] * vk)
-        } else {
-            out.uvs.push(rm.uvs[ui])
-            out.uvs.push(rm.uvs[ui + 1u64])
-        }
-        ui += 2u64
-    }
-    let ii = 0u64
-    while ii < rm.indices.len() {
-        out.indices.push(rm.indices[ii] + base)
-        ii += 1u64
-    }
-    nt
-}
-
-/// Draped kerb ribbons along both sides of every OSM road: for each side the
-/// road-edge polyline is offset `car_half` (or `-(car_half + kerb_w)` on the
-/// negative side so the kerb spans back to the carriageway edge) with
-/// `terrain.offset_polyline`, then extruded with `terrain.kerb_ribbon_mesh`
-/// (0.2 m × 0.12 m). Per-road lift step avoids coplanar z-fighting at
-/// junctions. Returns the merged ground-pass mesh; `tris()` is the count.
+/// Kerb mesh of the road network (kerb L-prisms along the road-edge loops
+/// that stop at junction mouths, follow the corner arcs and flatten at the
+/// dropped-kerb zones). Wrapper over `build_road_net` for tests/callers that
+/// only need the kerb part.
 pub fn build_kerb_mesh(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> MeshBuf {
-    let out = MeshBuf.new()
-    if paths.len() == 0u64 {
-        return out
-    }
-    let policy = osmgeo.RoadPolicy.default()
-    let pi = 0u64
-    for p in paths {
-        if p.points_xz.len() < 4u64 {
-            continue
-        }
-        let half = app_road_width(policy, p.class) * 0.5
-        let lift = TERRAIN_ROAD_LIFT_M + pi.to_f64() * 0.004
-        let offp = terrain.offset_polyline(p.points_xz.view_of(), half)
-        let rm_p = terrain.kerb_ribbon_mesh(hf, offp.view_of(), KERB_WIDTH_M, KERB_HEIGHT_M, lift)
-        let _ = append_ribbon(mut out, rm_p, false)
-        let offn = terrain.offset_polyline(p.points_xz.view_of(), -(half + KERB_WIDTH_M))
-        let rm_n = terrain.kerb_ribbon_mesh(hf, offn.view_of(), KERB_WIDTH_M, KERB_HEIGHT_M, lift)
-        let _ = append_ribbon(mut out, rm_n, false)
-        pi += 1u64
-    }
-    out
+    let RoadNetMeshes { surface, kerb, sidewalk, markings, stats } = build_road_net(hf, paths)
+    let _ = surface
+    let _ = sidewalk
+    let _ = markings
+    let _ = stats
+    kerb
 }
 
-/// Draped sidewalk ribbons beside every kerb: offset polyline at
-/// `car_half + kerb_w` (+ side) or `-(car_half + kerb_w + sidewalk_w)`
-/// (- side, the ribbon's offsets run +side toward the kerb), then
-/// `terrain.sidewalk_ribbon_mesh` (1.8 m wide, lift 0.12 m flush with the kerb
-/// top, 2 cm crown) with UVs remapped for the `build_pavement_texture` paver
-/// tile (2.4 m).
+/// Sidewalk mesh of the road network (2.0 m paver band outside the kerb,
+/// UVs remapped for the `build_pavement_texture` paver tile: u across 0..2 m
+/// → `SIDEWALK_TILE_M` 2.4 m, v = arc / 2.4 m). Wrapper over `build_road_net`.
 pub fn build_sidewalk_mesh(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> MeshBuf {
-    let out = MeshBuf.new()
-    if paths.len() == 0u64 {
-        return out
-    }
-    let policy = osmgeo.RoadPolicy.default()
-    let pi = 0u64
-    for p in paths {
-        if p.points_xz.len() < 4u64 {
-            continue
-        }
-        let half = app_road_width(policy, p.class) * 0.5
-        let lift = TERRAIN_ROAD_LIFT_M + pi.to_f64() * 0.004 + SIDEWALK_LIFT_M
-        let offp = terrain.offset_polyline(p.points_xz.view_of(), half + KERB_WIDTH_M)
-        let rm_p = terrain.sidewalk_ribbon_mesh(hf, offp.view_of(), SIDEWALK_WIDTH_M, lift, SIDEWALK_CROWN_M)
-        let _ = append_ribbon(mut out, rm_p, true)
-        let offn = terrain.offset_polyline(p.points_xz.view_of(), -(half + KERB_WIDTH_M + SIDEWALK_WIDTH_M))
-        let rm_n = terrain.sidewalk_ribbon_mesh(hf, offn.view_of(), SIDEWALK_WIDTH_M, lift, SIDEWALK_CROWN_M)
-        let _ = append_ribbon(mut out, rm_n, true)
-        pi += 1u64
-    }
-    out
+    let RoadNetMeshes { surface, kerb, sidewalk, markings, stats } = build_road_net(hf, paths)
+    let _ = surface
+    let _ = kerb
+    let _ = markings
+    let _ = stats
+    sidewalk
 }
 
 /// Procedural kerb-stone texture (64², sRGB): light grey concrete with a

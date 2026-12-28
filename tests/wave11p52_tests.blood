@@ -1,0 +1,338 @@
+// Wave 11 Phase 5.2 tests — app road network on terrain v0.5.0.
+// Covers: roads.json schema (id/class/lane_class/oneway/name/width_m/
+// width_source/points_xz), way chaining (end-to-end splits stitched, junction
+// ends kept, class/width/oneway/loop guards), the network build from real
+// data (chicago_res: 121 nodes / 78 degree>=3 junctions / 155 half-ways /
+// 121 junction polygons, strip-vs-junction overlap 0.0, kerb arcs 228,
+// 26 closed loops, 8 zebra bars on 2 approaches, 4 dropped kerbs, 18,746
+// paint tris), a synthesised X junction (arcs 4, zebra at 2 approaches,
+// markings clipped out of the junction rings, footways skipped), the paint
+// budget (albedo <= 0.29 linear <= terrain 0.34, lift 0.02, rough 0.82),
+// road avoidance quads for the flora scatter, the QA verb parse and script
+// counters, and determinism (two builds identical).
+
+priv fn w11p52_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+/// App road paths from a loc bundle's roads.
+priv fn w11p52_paths(roads: Vec<sky.data.LocRoad>) -> Vec<sky.gpu.OsmRoadPath> {
+    let paths = Vec.with_capacity<sky.gpu.OsmRoadPath>(roads.len())
+    for r in roads.view_of() {
+        let pts = Vec.with_capacity<f64>(r.points_xz.len())
+        let i = 0u64
+        while i < r.points_xz.len() {
+            pts.push(r.points_xz[i])
+            i += 1u64
+        }
+        paths.push(sky.gpu.OsmRoadPath { class: r.class.clone(), points_xz: pts, width_m: r.width_m, oneway: r.oneway })
+    }
+    paths
+}
+
+priv fn w11p52_way(pts: [f64], class: u64, oneway: bool) -> terrain.RoadWay {
+    terrain.road_way_width(pts, class, 0.0, oneway)
+}
+
+priv fn w11p52_path(class: str, pts: [f64], width_m: f64, oneway: bool) -> sky.gpu.OsmRoadPath {
+    sky.gpu.OsmRoadPath {
+        class: class.clone(),
+        points_xz: sky.gpu.clone_f64_slice(pts),
+        width_m: width_m,
+        oneway: oneway
+    }
+}
+
+test "w11p52 roads.json schema + road paths from real bundles" {
+    provide { std.sys.Host } {
+        let lr = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_res".clone())
+        let .Loaded { bundle: r } = lr else { assert false; return }
+        assert r.roads.len() == 303u64
+        // Lane class codes (terrain LANE_CLASS_*): residential 2, service 1,
+        // secondary 5, tertiary 4, footway 7.
+        let cls = [2u64, 1u64, 5u64, 4u64, 7u64]
+        let mut_c = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        let mut_oneway = 0u64
+        let mut_footway = 0u64
+        for rd in r.roads.view_of() {
+            assert rd.lane_class < 8u64
+            assert rd.lane_class == sky.gpu.lane_class_for_highway(rd.class.clone())
+            mut_c[rd.lane_class] += 1u64
+            if rd.oneway { mut_oneway += 1u64 }
+            if rd.class == "footway".clone() { mut_footway += 1u64 }
+        }
+        assert cls[0u64] == 2u64
+        // chicago_res: 23 residential, 49 service, 22 secondary, 5 tertiary,
+        // 204 footway; 24 oneway ways.
+        assert mut_c[2u64] == 23u64 && mut_c[1u64] == 49u64 && mut_c[5u64] == 22u64 && mut_c[4u64] == 5u64
+        assert mut_c[7u64] == 204u64 && mut_footway == 204u64 && mut_oneway == 24u64
+        // Way/4388625 (N Hermitage Ave): residential, 7.0 m class default, oneway.
+        let w0 = r.roads[0u64]
+        assert w0.id == "way/4388625".clone() && w0.class == "residential".clone()
+        assert w0.lane_class == 2u64 && w0.oneway && w11p52_close(w0.width_m, 7.0, 1e-9)
+        // Width tags (golden: Washington Avenue tertiary 12 m; chicago:
+        // South Federal Street tertiary 7.92 m from 26'0").
+        let lg = sky.data.load_loc("../tests/fixtures/loc".clone(), "golden".clone())
+        let .Loaded { bundle: g } = lg else { assert false; return }
+        let mut_tagged = 0u64
+        for rd in g.roads.view_of() {
+            if rd.id == "way/823159314".clone() {
+                assert w11p52_close(rd.width_m, 12.0, 1e-9) && rd.class == "tertiary".clone()
+                mut_tagged += 1u64
+            }
+        }
+        assert mut_tagged == 1u64
+        let lc = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago".clone())
+        let .Loaded { bundle: c } = lc else { assert false; return }
+        let mut_fed = 0u64
+        for rd in c.roads.view_of() {
+            if rd.id == "way/59410419".clone() {
+                assert w11p52_close(rd.width_m, 7.92, 1e-9)
+                mut_fed += 1u64
+            }
+        }
+        assert mut_fed == 1u64
+        // road_ways_from_paths: footways skipped, all other classes kept.
+        let paths = w11p52_paths(r.roads.clone())
+        let ways = sky.gpu.road_ways_from_paths(paths.view_of())
+        assert ways.len() > 0u64 && ways.len() < 99u64
+        for w in ways.view_of() {
+            assert !terrain.road_is_path_class(w.class)
+        }
+    }
+}
+
+test "w11p52 way chaining: end-to-end joints stitch, junctions stay, guards" {
+    let pa: [f64; 4] = [0.0, 0.0, 0.0, 40.0]
+    let pb: [f64; 4] = [0.0, 40.0, 0.0, 80.0]
+    let pbr: [f64; 4] = [0.0, 80.0, 0.0, 40.0]
+    let pc: [f64; 4] = [0.0, 40.0, 30.0, 40.0]
+    let pfar: [f64; 4] = [0.0, 40.6, 0.0, 80.0]
+    let ploop: [f64; 8] = [0.0, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 0.0]
+    let a = w11p52_way(pa, terrain.LANE_CLASS_RESIDENTIAL, false)
+    let b = w11p52_way(pb, terrain.LANE_CLASS_RESIDENTIAL, false)
+    let ab = Vec.with_capacity<terrain.RoadWay>(2u64)
+    ab.push(a.clone())
+    ab.push(b.clone())
+    let chained = sky.gpu.chain_road_ways(ab)
+    assert chained.len() == 1u64 && chained[0u64].points_xz.len() == 6u64
+    assert w11p52_close(chained[0u64].points_xz[0u64], 0.0, 1e-9) && w11p52_close(chained[0u64].points_xz[5u64], 80.0, 1e-9)
+    // Reversed second way (joint at its start) stitches too, same orientation.
+    let b_rev = w11p52_way(pbr, terrain.LANE_CLASS_RESIDENTIAL, false)
+    let ab2 = Vec.with_capacity<terrain.RoadWay>(2u64)
+    ab2.push(a.clone())
+    ab2.push(b_rev)
+    let ch2 = sky.gpu.chain_road_ways(ab2)
+    assert ch2.len() == 1u64 && ch2[0u64].points_xz.len() == 6u64
+    assert w11p52_close(ch2[0u64].points_xz[4u64], 0.0, 1e-9) && w11p52_close(ch2[0u64].points_xz[5u64], 80.0, 1e-9)
+    // A third way ending at the joint blocks chaining (real T junction).
+    let c = w11p52_way(pc, terrain.LANE_CLASS_RESIDENTIAL, false)
+    let abc = Vec.with_capacity<terrain.RoadWay>(3u64)
+    abc.push(a.clone())
+    abc.push(b.clone())
+    abc.push(c)
+    assert sky.gpu.chain_road_ways(abc).len() == 3u64
+    // Different class / oneway / far joint do not chain.
+    let d = w11p52_way(pb, terrain.LANE_CLASS_SERVICE, false)
+    let ad = Vec.with_capacity<terrain.RoadWay>(2u64)
+    ad.push(a.clone())
+    ad.push(d)
+    assert sky.gpu.chain_road_ways(ad).len() == 2u64
+    let e = w11p52_way(pb, terrain.LANE_CLASS_RESIDENTIAL, true)
+    let ae = Vec.with_capacity<terrain.RoadWay>(2u64)
+    ae.push(a.clone())
+    ae.push(e)
+    assert sky.gpu.chain_road_ways(ae).len() == 2u64
+    let far = w11p52_way(pfar, terrain.LANE_CLASS_RESIDENTIAL, false)
+    let af = Vec.with_capacity<terrain.RoadWay>(2u64)
+    af.push(a.clone())
+    af.push(far)
+    assert sky.gpu.chain_road_ways(af).len() == 2u64
+    // Closed loops are never chained.
+    let loop1 = w11p52_way(ploop, terrain.LANE_CLASS_RESIDENTIAL, false)
+    let l1 = Vec.with_capacity<terrain.RoadWay>(1u64)
+    l1.push(loop1)
+    assert sky.gpu.chain_road_ways(l1).len() == 1u64
+}
+
+test "w11p52 chicago_res network: junctions, overlap 0, arcs, zebra, dropped kerbs, determinism" {
+    provide { std.sys.Host } {
+        let lr = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_res".clone())
+        let .Loaded { bundle: r } = lr else { assert false; return }
+        let paths = w11p52_paths(r.roads.clone())
+        let hf = sky.gpu.app_terrain_heightfield()
+        let net = sky.gpu.build_road_net(hf, paths.view_of())
+        let st = net.stats
+        // Way-chained network of the 99 drivable ways: 121 nodes, 78
+        // degree>=3 junctions, 155 half-ways, 121 junction polygons (strips +
+        // dead-end caps + junction rings).
+        assert st.nodes == 121u64 && st.junctions == 78u64 && st.half_ways == 155u64
+        assert st.junction_count == 121u64
+        // One watertight asphalt mesh: trimmed strips 35,826 tris + 2,722
+        // junction/ear-clip tris (draped at ROAD_LIFT_M).
+        assert st.strip_tris == 35826u64 && st.junction_tris == 2722u64 && st.surface_tris == 38548u64
+        assert net.surface.tris() == 38548u64
+        // Kerb + sidewalk loops stop at junction mouths: 26 closed loops,
+        // 228 corner fillet arcs, 4 dropped-kerb zones (both sides of the 2
+        // zebra approaches), 123,114 kerb + 82,076 sidewalk tris.
+        assert st.closed_loops == 26u64 && st.kerb_arcs == 228u64 && st.dropped_kerbs == 4u64
+        assert st.kerb_tris == 123114u64 && st.sidewalk_tris == 82076u64
+        assert net.kerb.tris() == 123114u64 && net.sidewalk.tris() == 82076u64
+        // Lane markings as geometry: 893 centre dashes, 260 edge-line runs,
+        // 218 stop bars, 8 zebra bars on 2 approaches, 18,746 paint tris.
+        assert st.center_dashes == 893u64 && st.edge_lines == 260u64 && st.stop_bars == 218u64
+        assert st.zebra_bars == 8u64 && st.zebra_approaches == 2u64
+        assert st.marking_tris == 18746u64 && net.markings.tris() == 18746u64
+        // Strip-vs-junction overlap 0.0 (shared seam vertices bit-for-bit, no
+        // junction polygon reaches into a strip). Adjacent junction polygons
+        // of near-coincident OSM nodes (closer than their trim sum) are not
+        // merged by terrain (KI-27): 9 pairs share 594.36 m2 on this site —
+        // recorded, not counted in overlap_area_m2.
+        assert st.overlap_area_m2 == 0.0 && st.overlap_sj_pairs == 0u64
+        assert w11p52_close(st.junction_overlap_m2, 594.3587, 0.01) && st.overlap_jj_pairs == 9u64
+        assert w11p52_close(st.junction_area_m2, 14014.7056, 0.001)
+        // Markings never sit inside a junction ring (clipped 6 m before the
+        // seam: ROAD_MARKING_CLIP_M).
+        let net_only = terrain.road_network_from_polylines(sky.gpu.road_ways_from_paths(paths.view_of()))
+        let junctions = terrain.junction_polygons(net_only, terrain.JunctionOpts.default())
+        let mut_inside = 0u64
+        let vi = 0u64
+        while vi < net.markings.positions.len() / 3u64 {
+            let x = net.markings.positions[vi * 3u64].to_f64()
+            let z = net.markings.positions[vi * 3u64 + 2u64].to_f64()
+            let j = 0u64
+            while j < junctions.len() {
+                if terrain.ring_contains_xz(junctions[j].ring_xz.view_of(), x, z) { mut_inside += 1u64 }
+                j += 1u64
+            }
+            vi += 1u64
+        }
+        assert mut_inside == 0u64
+        // Determinism: a second build gives identical stats and mesh sums.
+        let net2 = sky.gpu.build_road_net(hf, paths.view_of())
+        assert net2.stats.surface_tris == st.surface_tris && net2.stats.kerb_tris == st.kerb_tris
+        assert net2.stats.sidewalk_tris == st.sidewalk_tris && net2.stats.marking_tris == st.marking_tris
+        assert net2.surface.positions.len() == net.surface.positions.len()
+        assert net2.markings.positions.len() == net.markings.positions.len()
+        let mut_s1 = 0.0
+        let mut_s2 = 0.0
+        let k = 0u64
+        while k < net.surface.positions.len() {
+            mut_s1 += net.surface.positions[k].to_f64()
+            mut_s2 += net2.surface.positions[k].to_f64()
+            k += 1u64
+        }
+        assert w11p52_close(mut_s1, mut_s2, 1e-6)
+        // Road avoidance geometry: building Roof quads + road corridor Road
+        // quads (building_id 0) so the flora scatter keeps trees off roads.
+        let av_bldgs = sky.gpu.loc_bldgs_from(r.buildings.view_of())
+        let avoid = sky.gpu.loc_avoid_geometry(av_bldgs.view_of(), paths.view_of())
+        assert avoid.tris.len() > 493u64 * 2u64
+        let mut_road_quads = 0u64
+        let mut_roof_quads = 0u64
+        for t in avoid.tris.view_of() {
+            match t.surface {
+                .Road => { assert t.building_id == 0i64; mut_road_quads += 1u64 }
+                .Roof => { mut_roof_quads += 1u64 }
+                _ => {}
+            }
+        }
+        assert mut_roof_quads == 493u64 * 2u64 && mut_road_quads > 100u64 && mut_road_quads % 2u64 == 0u64
+        assert avoid.verts.len() == 493u64 * 4u64 + mut_road_quads / 2u64 * 4u64
+    }
+}
+
+test "w11p52 synthetic X junction: 4 arcs, zebra at 2 approaches, clips, footway skipped" {
+    let hf = sky.gpu.app_terrain_heightfield()
+    let ew = w11p52_path("residential".clone(), [-40.0, 0.0, 0.0, 0.0, 40.0, 0.0], 0.0, false)
+    let ns = w11p52_path("residential".clone(), [0.0, -40.0, 0.0, 0.0, 0.0, 40.0], 0.0, false)
+    let paths: [sky.gpu.OsmRoadPath; 2] = [ew, ns]
+    let net = sky.gpu.build_road_net(hf, paths)
+    let st = net.stats
+    assert st.nodes == 5u64 && st.junctions == 1u64 && st.junction_count == 5u64 && st.dead_ends == 4u64
+    assert st.half_ways == 4u64
+    // One 4-way junction ring with a fillet arc on each of the 4 corners.
+    assert st.kerb_arcs == 4u64 && st.closed_loops == 1u64
+    // Zebra on the 2 widest approaches (8 bars), dropped kerbs on both kerb
+    // loops at each approach (4 zones), a stop bar at every junction approach.
+    assert st.zebra_bars == 8u64 && st.zebra_approaches == 2u64 && st.dropped_kerbs == 4u64
+    assert st.stop_bars == 4u64
+    assert st.overlap_area_m2 == 0.0 && st.junction_overlap_m2 == 0.0
+    assert st.surface_tris > 0u64 && st.kerb_tris > 0u64 && st.sidewalk_tris > 0u64 && st.marking_tris > 0u64
+    assert net.surface.tris() == st.surface_tris && net.kerb.tris() == st.kerb_tris
+    // Paint stays out of the junction ring (clip 6 m before the seam) and off
+    // the dead-end caps: no marking vertex inside a junction ring.
+    let net_only = terrain.road_network_from_polylines(sky.gpu.road_ways_from_paths(paths))
+    let junctions = terrain.junction_polygons(net_only, terrain.JunctionOpts.default())
+    assert junctions.len() == 5u64
+    let mut_inside = 0u64
+    let vi = 0u64
+    while vi < net.markings.positions.len() / 3u64 {
+        let x = net.markings.positions[vi * 3u64].to_f64()
+        let z = net.markings.positions[vi * 3u64 + 2u64].to_f64()
+        let j = 0u64
+        while j < junctions.len() {
+            if terrain.ring_contains_xz(junctions[j].ring_xz.view_of(), x, z) { mut_inside += 1u64 }
+            j += 1u64
+        }
+        vi += 1u64
+    }
+    assert mut_inside == 0u64
+    // Footways are not carriageways: adding a footway way changes nothing.
+    let fw = w11p52_path("footway".clone(), [-30.0, 20.0, 0.0, 20.0, 30.0, 20.0], 0.0, false)
+    let paths3: [sky.gpu.OsmRoadPath; 3] = [w11p52_path("residential".clone(), [-40.0, 0.0, 0.0, 0.0, 40.0, 0.0], 0.0, false), w11p52_path("residential".clone(), [0.0, -40.0, 0.0, 0.0, 0.0, 40.0], 0.0, false), fw]
+    let net3 = sky.gpu.build_road_net(hf, paths3)
+    assert net3.stats.half_ways == st.half_ways && net3.stats.surface_tris == st.surface_tris
+    assert net3.stats.kerb_tris == st.kerb_tris && net3.stats.marking_tris == st.marking_tris
+    // Footways alone build nothing.
+    let fw_only: [sky.gpu.OsmRoadPath; 1] = [w11p52_path("footway".clone(), [-30.0, 20.0, 0.0, 20.0, 30.0, 20.0], 0.0, false)]
+    let net_fw = sky.gpu.build_road_net(hf, fw_only)
+    assert net_fw.stats.junction_count == 0u64 && net_fw.surface.tris() == 0u64 && net_fw.markings.tris() == 0u64
+    // Width: a 12 m residential hint clamps to the class max; 0 uses the
+    // class default (7.0 m); a wider road gives a larger junction ring area.
+    assert w11p52_close(terrain.road_width_clamped(terrain.LANE_CLASS_RESIDENTIAL, 0.0), 7.0, 1e-9)
+    assert w11p52_close(terrain.road_width_clamped(terrain.LANE_CLASS_RESIDENTIAL, 40.0), terrain.road_class_max_width(terrain.LANE_CLASS_RESIDENTIAL), 1e-9)
+    let wide = w11p52_path("residential".clone(), [-40.0, 0.0, 0.0, 0.0, 40.0, 0.0], 20.0, false)
+    let wide2 = w11p52_path("residential".clone(), [0.0, -40.0, 0.0, 0.0, 0.0, 40.0], 20.0, false)
+    let wpaths: [sky.gpu.OsmRoadPath; 2] = [wide, wide2]
+    let wnet = sky.gpu.build_road_net(hf, wpaths)
+    assert wnet.stats.junction_area_m2 > st.junction_area_m2 && wnet.stats.overlap_area_m2 == 0.0
+}
+
+test "w11p52 paint budget, constants, QA verbs parse and script counters" {
+  provide { std.sys.Host } {
+    // Paint: 64² sRGB texture (bytes 190..207, mean 198.75 → 0.779), tint 0.45
+    // → linear albedo ~0.260 (0.78^2.2 × 0.45) ≤ ROAD_PAINT_LINEAR_MAX 0.29
+    // ≤ terrain ROAD_PAINT_ALBEDO_MAX 0.34; lift 0.02, roughness 0.82.
+    assert sky.gpu.ROAD_PAINT_LINEAR_MAX <= terrain.ROAD_PAINT_ALBEDO_MAX
+    assert sky.gpu.ROAD_PAINT_LINEAR_MAX == 0.29 && terrain.ROAD_PAINT_ALBEDO_MAX == 0.34
+    assert sky.gpu.ROAD_PAINT_TINT == 0.45f32 && sky.gpu.ROAD_PAINT_ROUGHNESS == 0.82f32
+    assert sky.gpu.ROAD_LIFT_M == 0.08 && terrain.ROAD_PAINT_LIFT_M == 0.02
+    assert sky.gpu.ROAD_MARKING_CLIP_M == 6.0 && sky.gpu.ROAD_ZEBRA_OFFSET_M == 2.0
+    let lin = 0.45 * std.f64.pow(0.78, 2.2)
+    assert lin <= sky.gpu.ROAD_PAINT_LINEAR_MAX && lin > 0.24
+    let tex = sky.gpu.build_paint_texture()
+    let mut_s = 0u64
+    let i = 0u64
+    while i < tex.rgba.len() {
+        mut_s += tex.rgba[i].to_u64()
+        i += 4u64
+    }
+    let mean = mut_s.to_f64() / (tex.rgba.len() / 4u64).to_f64()
+    assert w11p52_close(mean, 198.75, 0.5)
+    assert sky.gpu.ROAD_PAINT_TINT.to_f64() * std.f64.pow(mean / 255.0, 2.2) <= sky.gpu.ROAD_PAINT_LINEAR_MAX
+    // QA verbs (Wave 11 Phase 5.2) parse in a QA script.
+    let qsrc = "expect ground_junction_count 121\nexpect ground_road_overlap_area 0.0\nexpect ground_road_junction_overlap_area 594.3587 0.01\nexpect ground_kerb_arc_count 228\nexpect ground_zebra_count 8\nexpect ground_dropped_kerbs 4\nexpect ground_road_marking_tris 18746\nexpect ground_road_strip_tris 35826\nexpect ground_road_junction_tris 2722\n".clone()
+    let script = sky.app.parse_script(qsrc)
+    assert script.errors.len() == 0u64 && script.steps.len() == 9u64
+    // phase17 qa_loc.script pins the network counters.
+    let qtext = std.sys.Fs.read_text("../tests/fixtures/phase17/qa_loc.script")?
+    assert qtext.contains("expect ground_road_tris 38548") && qtext.contains("expect ground_road_strip_tris 35826")
+    assert qtext.contains("expect ground_road_junction_tris 2722") && qtext.contains("expect ground_road_marking_tris 18746")
+    assert qtext.contains("expect ground_junction_count 121") && qtext.contains("expect ground_road_overlap_area 0.0")
+    assert qtext.contains("expect ground_road_junction_overlap_area 594.3587 0.01")
+    assert qtext.contains("expect ground_kerb_arc_count 228") && qtext.contains("expect ground_zebra_count 8")
+    assert qtext.contains("expect ground_dropped_kerbs 4") && qtext.contains("expect ground_kerb_loops 26")
+    assert qtext.contains("expect ground_road_nodes 121") && qtext.contains("expect ground_road_half_ways 155")
+  }
+}

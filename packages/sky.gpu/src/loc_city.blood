@@ -713,14 +713,17 @@ pub fn build_loc_ground(
     mut_stats.pitched_tris = total_pitched
     mut_stats.gable_tris = total_gable
     mut_stats.extra_tris = total_extra
-    let roads = build_road_mesh(hf, road_paths)
-    let road_tris = roads.indices.len() / 3u64
+    // Wave 11 Phase 5.2: road network from the site's `roads.json` ways —
+    // trimmed strips + junction polygons (asphalt), kerb + sidewalk loops,
+    // trimmed markings.
+    let RoadNetMeshes { surface, kerb, sidewalk, markings, stats } = build_road_net(hf, road_paths)
+    let road_tris = surface.tris()
     let pavement = build_aprons(recs.view_of(), .Some(clone_heightfield(hf)))
     let pavement_tris = pavement.indices.len() / 3u64
     (OsmGround {
         groups: groups,
         styles: styles,
-        roads: roads,
+        roads: surface,
         spills: spills,
         pavement: pavement,
         pavement_tris: pavement_tris,
@@ -730,14 +733,24 @@ pub fn build_loc_ground(
         pitched_tris: total_pitched,
         gable_tris: total_gable,
         extra_tris: total_extra,
-        road_tris: road_tris
+        road_tris: road_tris,
+        road_kerb: kerb,
+        road_sidewalk: sidewalk,
+        road_markings: markings,
+        road_kerb_tris: stats.kerb_tris,
+        road_sidewalk_tris: stats.sidewalk_tris,
+        road_marking_tris: stats.marking_tris,
+        road_stats: stats
     }, mut_stats)
 }
 
 /// Minimal avoidance geometry for tree/road clearance in location mode: one
 /// axis-aligned `Roof` quad (2 tris, building_id = ordinal + 1) per building
-/// ring bounds so `build_flora_layout_terrain` keeps trees out of footprints.
-pub fn loc_avoid_geometry(bldgs: [LocBldg]) -> osmgeo.Geometry {
+/// ring bounds so `build_flora_layout_terrain` keeps trees out of footprints,
+/// plus one `Road`-surface corridor quad per carriageway segment of the road
+/// network (Wave 11 Phase 5.2 — trees stay off carriageways, kerbs, sidewalks
+/// and zebra crossings; footways are skipped).
+pub fn loc_avoid_geometry(bldgs: [LocBldg], roads: [OsmRoadPath]) -> osmgeo.Geometry {
     let verts = Vec.with_capacity<geom.Vec3>(bldgs.len() * 4u64)
     let tris = Vec.with_capacity<osmgeo.Tri>(bldgs.len() * 2u64)
     let bi = 0u64
@@ -767,6 +780,14 @@ pub fn loc_avoid_geometry(bldgs: [LocBldg]) -> osmgeo.Geometry {
         tris.push(osmgeo.Tri { a: base, b: base + 1u32, c: base + 2u32, tint: 0u32, surface: osmgeo.Surface.Roof, building_id: id })
         tris.push(osmgeo.Tri { a: base, b: base + 2u32, c: base + 3u32, tint: 0u32, surface: osmgeo.Surface.Roof, building_id: id })
         bi += 1u64
+    }
+    let rgeo = road_avoid_geometry(roads)
+    let rv_base = verts.len().to_u32()
+    for v in rgeo.verts.view_of() {
+        verts.push(v.clone())
+    }
+    for t in rgeo.tris.view_of() {
+        tris.push(osmgeo.Tri { a: t.a + rv_base, b: t.b + rv_base, c: t.c + rv_base, tint: 0u32, surface: osmgeo.Surface.Road, building_id: 0i64 })
     }
     osmgeo.Geometry { verts: verts, tris: tris }
 }

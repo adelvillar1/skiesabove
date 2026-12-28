@@ -61,12 +61,51 @@ test "p10p6 flora v0.6.0: wind specs, backlight floor, grass clump scatter + rec
     // Deterministic.
     let cl2 = sky.gpu.build_grass_clumps(ev.view_of(), et.view_of(), sites.view_of(), .Some(sky.gpu.clone_heightfield(hf)))
     assert cl2.count == cl.count && cl2.records == cl.records
-    // Road texture no longer paints a bright kerb/sidewalk band.
+    // Wave 11 Phase 5.2: carriageway-only tileable asphalt (no painted
+    // kerb/sidewalk band, no lane lines — markings are geometry now) and a
+    // separate 64² paint texture for the marking mesh.
     let tex = sky.gpu.build_road_texture()
-    let shoulder = tex.rgba[(300u64 * 512u64 + 60u64) * 4u64]
-    let gutter = tex.rgba[(300u64 * 512u64 + 120u64) * 4u64]
-    let edge = tex.rgba[(300u64 * 512u64 + 146u64) * 4u64]
-    assert shoulder <= 70u8 && gutter < shoulder && edge > 180u8
+    assert tex.w == 512u64 && tex.h == 512u64
+    let mut_tmn = 255u64
+    let mut_tmx = 0u64
+    let mut_tsum = 0u64
+    let ti = 0u64
+    while ti < tex.rgba.len() {
+        let v = tex.rgba[ti].to_u64()
+        if v < mut_tmn { mut_tmn = v }
+        if v > mut_tmx { mut_tmx = v }
+        mut_tsum += v
+        ti += 4u64
+    }
+    let tmean = mut_tsum.to_f64() / (tex.rgba.len() / 4u64).to_f64()
+    assert mut_tmn >= 26u64 && mut_tmx <= 62u64 && tmean > 34.0 && tmean < 40.0
+    // Tileable: wrap-around column / row step is grain level (< 3 / 255).
+    let mut_csum = 0.0
+    let mut_c = 0u64
+    while mut_c < 512u64 {
+        let mut_ch = 0u64
+        while mut_ch < 4u64 {
+            let a = tex.rgba[(512u64 * mut_c) * 4u64 + mut_ch].to_u64().to_f64()
+            let b = tex.rgba[(512u64 * mut_c + 511u64) * 4u64 + mut_ch].to_u64().to_f64()
+            mut_csum += if a > b { a - b } else { b - a }
+            mut_ch += 1u64
+        }
+        mut_c += 1u64
+    }
+    assert mut_csum / (512.0 * 4.0) < 3.0
+    let ptex = sky.gpu.build_paint_texture()
+    assert ptex.w == 64u64 && ptex.h == 64u64
+    let pmn = ptex.rgba[0u64].to_u64()
+    let mut_pmx = 0u64
+    let mut_psum = 0u64
+    let pi = 0u64
+    while pi < ptex.rgba.len() {
+        let v = ptex.rgba[pi].to_u64()
+        if v > mut_pmx { mut_pmx = v }
+        mut_psum += v
+        pi += 4u64
+    }
+    assert pmn >= 180u64 && mut_pmx <= 212u64 && mut_psum.to_f64() / (ptex.rgba.len() / 4u64).to_f64() > 195.0
     let ktex = sky.gpu.build_kerb_texture()
     assert ktex.w == 64u64 && ktex.h == 64u64
     let kv = ktex.rgba[(300u64 * 64u64 * 4u64) % ktex.rgba.len()]
@@ -78,19 +117,23 @@ test "p10p6 kerb/sidewalk ribbons flush on the terrain + Golden DEM site heightf
     // Kerb + sidewalk ribbon flush heights on the Chicago terrain.
     let hf = sky.gpu.app_terrain_heightfield()
     let pts: [f64; 8] = [-60.0, 30.0, -20.0, 30.0, 20.0, 30.0, 60.0, 30.0]
-    let path = sky.gpu.OsmRoadPath { class: "residential".clone(), points_xz: sky.gpu.clone_f64_slice(pts) }
+    let path = sky.gpu.OsmRoadPath { class: "residential".clone(), points_xz: sky.gpu.clone_f64_slice(pts), width_m: 0.0, oneway: false }
     let paths: [sky.gpu.OsmRoadPath; 1] = [path]
-    let kerbs = sky.gpu.build_kerb_mesh(hf, paths)
-    let walks = sky.gpu.build_sidewalk_mesh(hf, paths)
+    let net = sky.gpu.build_road_net(hf, paths)
+    let kerbs = net.kerb
+    let walks = net.sidewalk
     assert kerbs.tris() > 0u64 && walks.tris() > 0u64
-    // Both sides: 120 m road at 2 m steps = 60 segments × 6 tris × 2 sides kerbs;
-    // sidewalk 4 tris × 60 × 2 sides.
+    // 120 m residential road, dead-end caps at both ends: kerb and sidewalk
+    // are closed loops around the carriageway (151 m of perimeter) at 2 m
+    // stations — kerb 852 tris, sidewalk 568 tris (terrain v0.5.0 strips
+    // stop at the dead-end cap discs, 0 fillet arcs, 1 closed loop).
     assert kerbs.tris() >= 720u64 && kerbs.tris() % 12u64 == 0u64 && walks.tris() >= 480u64 && walks.tris() % 8u64 == 0u64
+    assert net.stats.nodes == 2u64 && net.stats.junction_count == 2u64 && net.stats.closed_loops == 1u64
     let policy = osmgeo.RoadPolicy.default()
     let half = sky.gpu.app_road_width(policy, "residential") * 0.5
     assert p106_close(half, 3.5, 1e-9)
-    // Kerb mesh vertices sit at terrain + road lift .. + kerb height (0.12).
-    let expected_lift = sky.gpu.TERRAIN_ROAD_LIFT_M
+    // Kerb mesh vertices sit at terrain + road base lift .. + kerb height (0.12).
+    let expected_lift = sky.gpu.ROAD_LIFT_M
     let mut_max = -1000.0
     let vi = 0u64
     while vi < kerbs.positions.len() / 3u64 {
@@ -102,8 +145,9 @@ test "p10p6 kerb/sidewalk ribbons flush on the terrain + Golden DEM site heightf
         vi += 1u64
     }
     assert p106_close(mut_max, sky.gpu.KERB_HEIGHT_M, 0.02)
-    // Sidewalk top reaches walk lift + crown, outer edge flush with kerb top.
+    // Sidewalk top reaches kerb height + crown, outer edge flush with kerb top.
     let mut_smax = -1000.0
+    let mut_smin = 1000.0
     let wi = 0u64
     while wi < walks.positions.len() / 3u64 {
         let x = walks.positions[wi * 3u64].to_f64()
@@ -111,9 +155,11 @@ test "p10p6 kerb/sidewalk ribbons flush on the terrain + Golden DEM site heightf
         let z = walks.positions[wi * 3u64 + 2u64].to_f64()
         let d = y - (sky.gpu.GROUND_Y + terrain.height_at(hf, x, z) + expected_lift)
         if d > mut_smax { mut_smax = d }
+        if d < mut_smin { mut_smin = d }
         wi += 1u64
     }
     assert p106_close(mut_smax, sky.gpu.SIDEWALK_LIFT_M + sky.gpu.SIDEWALK_CROWN_M, 0.02)
+    assert p106_close(mut_smin, sky.gpu.SIDEWALK_LIFT_M, 0.02)
     // Golden CO real DEM fixture: app heightfield matches the fixture grid
     // (< 0.01 m error), relief > 300 m (546 m full DEM), fixture JSON present.
     let gcenter = geodesy.LatLon.new(39.7555, -105.2211)
@@ -277,7 +323,7 @@ test "p10p6 GPU: kerb/sidewalk ribbon draws on phase13 city (no streetscape prop
                 }
                 let rpaths = Vec.with_capacity<sky.gpu.OsmRoadPath>(road_paths.len())
                 for rp in move road_paths {
-                    rpaths.push(sky.gpu.OsmRoadPath { class: rp.class, points_xz: rp.points_xz })
+                    rpaths.push(sky.gpu.OsmRoadPath { class: rp.class, points_xz: rp.points_xz, width_m: 0.0, oneway: false })
                 }
                 mut_app.osm = sky.app.OsmLoad.Ready { geometry: geometry, kinds: hints, road_paths: rpaths, buildings: buildings, roads: roads, from_cache: from_cache }
             }

@@ -924,7 +924,7 @@ licence, so this derived bundle stays ODbL and is attributed in NOTICE.
 **Layers actually in the fixture.**
 `buildings.json` (Overture `building` rows + `building_part` rows + OSM fill-in): Overture fields `class, subtype, height, num_floors (JSON key levels), min_height, roof_shape, has_parts`, the footprint `rings`/`holes`, `parts` (kind/rings/height/min_height/num_floors), the containing OSM `landuse` tag, and the linked OSM tags (`osm`: building, levels, height, roof_shape, material, roof_material, name); `source` = `overture|overture+osm|osm`; `osm_id` kept for traceability. Not present in the data: Overture `roof_shape` and `min_height` are null on every building at all four sites (measured, spike 0c), `has_parts` is true on the Loop only.
 `veg_density.json` (OSM polygons/points + ESA WorldCover class fractions): `{{cell_m, origin_x, origin_z, nx, nz, index, rules, cells[], tree_points[], tree_rows[], hedge_m, hedges[]}}`; each cell `{{trees_per_ha, veg_fraction, dominant_class, mean_crown_m, class_fracs: {{tree, shrub, grass, water, built, bare}}, source, points_per_ha, cover_per_ha, wc_tree_frac, osm_veg_cover, osm_fracs, osm_points, osm_tree_row_m, osm_hedge_m, crown_source}}`. OSM tree tags are near-empty (`crown_diameter` 0 %, `species` 0 %, `height` 0.07 %) so `mean_crown_m` is a class prior (tree 6.5 m, shrub 2.0 m) on nearly every cell. `tree_points` rows are `[x, z, crown_m, height_m, species, leaf_type?]` — the first five are the contract tuple; the 6th (`leaf_type`) is an **optional** element kept for the species-mix resolver (present on ~10 % of Chicago trees, absent elsewhere; `null` when untagged).
-`site.json`: `{{name, lat, lon, radius_m, dem_zoom, frame, bake: {{tool, overture_release, overpass_server, overpass_timestamp, esa_layer, ran_at}}, counts}}`. `roads.json` (Wave 11 Phase 5, `extract_roads.py`): `{{site, radius_m, frame, class_order, width_hint_m, counts, overpass, roads[]}}`; each road `{{id ("way/<osm id>"), class (highway tag), name, width_m (class hint), points_xz (flat [x0,z0,...] local metres, ways sorted by OSM id)}}. DEM tiles ship separately under `tests/fixtures/dem/{site}/` (`<z>_<x>_<y>.png`).
+`site.json`: `{{name, lat, lon, radius_m, dem_zoom, frame, bake: {{tool, overture_release, overpass_server, overpass_timestamp, esa_layer, ran_at}}, counts}}`. `roads.json` (Wave 11 Phase 5.2, `extract_roads.py`): `{{site, radius_m, frame, class_order, width_hint_m, lane_class, counts, overpass, roads[]}}`; each road `{{id ("way/<osm id>"), class (highway tag), lane_class (terrain LANE_CLASS_* 0..7), oneway (bool), name, width_m (hint: OSM width tag when present else terrain class default), width_source ("tag"|"class"), points_xz (flat [x0,z0,...] local metres, ways sorted by OSM id)}}`; shared OSM junction vertices project to identical coordinates, so the app road network joins by shared vertices (no node ids in `out geom`). DEM tiles ship separately under `tests/fixtures/dem/{site}/` (`<z>_<x>_<y>.png`).
 
 **Not included (validation only, never in this bundle):** GlobalBuildingAtlas
 `GBA.LoD1` / `GBA.Height` (CC BY-NC 4.0) — `gba_validate.py` / `gba_compare.py` are
@@ -967,19 +967,9 @@ def main():
         if os.path.exists(roads_raw_p):
             rd = json.load(open(roads_raw_p))
             import extract_roads as _er
-            roads = _er.build_roads(site, rd["data"])
-            roads_counts = {"roads": len(roads), "by_class": _er.class_counts(roads),
-                            "points": sum(len(r["points_xz"]) // 2 for r in roads)}
             roads_meta = rd.get("meta") or {}
-            roads_bundle = {
-                "site": site, "radius_m": sites.RADIUS_M,
-                "frame": "osmgeo local metres (x east, z south)",
-                "class_order": _er.CLASS_ORDER, "width_hint_m": _er.WIDTH_HINT,
-                "counts": roads_counts,
-                "overpass": {"endpoint": roads_meta.get("endpoint"),
-                             "timestamp_osm_base": ((rd["data"].get("osm3s") or {}).get("timestamp_osm_base"))},
-                "roads": roads,
-            }
+            roads_bundle = _er.bundle_for(site, rd["data"], roads_meta.get("endpoint"))
+            roads_counts = roads_bundle["counts"]
 
         t0 = time.time()
         records, bstats = build_buildings(site, osm, osm_meta)

@@ -186,11 +186,12 @@ test "roads: draped ribbon lift above terrain, shoulders, marking texture" {
         pts.push(pair[1])
     }
     let paths = Vec.with_capacity<sky.gpu.OsmRoadPath>(1u64)
-    paths.push(sky.gpu.OsmRoadPath { class: "residential".clone(), points_xz: pts })
+    paths.push(sky.gpu.OsmRoadPath { class: "residential".clone(), points_xz: pts, width_m: 0.0, oneway: false })
     let roads = sky.gpu.build_road_mesh(hf, paths.view_of())
-    assert roads.tris() > 1000u64 && roads.positions.len() >= 15u64 * 3u64
-    // Every road vertex sits above the heightfield surface: lift 0.20 + crown
-    // 0.03, shoulder drop 0.10 → offset in [+0.05, +0.40] m at all columns.
+    // Wave 11 Phase 5.2: the asphalt surface is the network's trimmed strips +
+    // draped junction polygons at a uniform lift (`ROAD_LIFT_M` 0.08) — no
+    // crown, no shoulder drop (the drape follows the heightfield).
+    assert roads.tris() > 60u64 && roads.positions.len() >= 8u64 * 3u64
     let min_d = 100.0
     let max_d = -100.0
     let vi = 0u64
@@ -203,29 +204,23 @@ test "roads: draped ribbon lift above terrain, shoulders, marking texture" {
         if d > max_d { max_d = d }
         vi += 1u64
     }
-    assert min_d >= 0.05 && max_d <= 0.45 && max_d > 0.15
-    // Procedural asphalt texture (Wave 9 Phase 4b: 512², three U bands —
-    // 0.3 m kerb, 1.7 m concrete-paver sidewalk, carriageway with edge lines
-    // at u 0.2697–0.2985 / 0.7015–0.7303 and dashed centre line u 0.472–0.528
-    // at v < 0.42).
+    assert tt_close(min_d, sky.gpu.ROAD_LIFT_M, 1e-3) && tt_close(max_d, sky.gpu.ROAD_LIFT_M, 1e-3)
+    // Carriageway-only tileable asphalt texture (512²): no painted kerb band,
+    // no lane lines — markings are a separate mesh over the paint texture.
     let tex = sky.gpu.build_road_texture()
     assert tex.w == 512u64 && tex.h == 512u64 && tex.rgba.len() == 512u64 * 512u64 * 4u64
-    // Wave 10 Phase 6: painted kerb/sidewalk band removed — the outer quarter
-    // is an asphalt shoulder edge tone with a darker gutter next to the lane
-    // (real kerb + sidewalk ribbons are separate draped meshes now).
-    let gutter = tt_px(tex, 120u64, 300u64)
-    let shoulder = tt_px(tex, 60u64, 300u64)
-    let asphalt = tt_px(tex, 200u64, 300u64)
-    assert shoulder.0 <= 70u8 && gutter.0 <= 70u8 && asphalt.0 <= 70u8
-    assert gutter.0 < shoulder.0
-    let edge = tt_px(tex, 146u64, 300u64)
-    let dash = tt_px(tex, 256u64, 50u64)
-    let gap = tt_px(tex, 256u64, 300u64)
-    assert edge.0 > 180u8 && edge.1 > 180u8 && edge.2 > 180u8
-    assert dash.0 > 170u8 && dash.1 > 170u8 && dash.2 > 160u8
-    assert gap.0 < 150u8 && gap.1 < 150u8 && gap.2 < 160u8
-    // Asphalt sanity: dark-grey neutral, alpha opaque.
-    assert asphalt.3 == 255u8 && asphalt.0 < 150u8
+    let mid = tt_px(tex, 256u64, 256u64)
+    let corner = tt_px(tex, 0u64, 0u64)
+    assert mid.0 <= 70u8 && corner.0 <= 70u8 && mid.3 == 255u8 && mid.0 < 150u8
+    // The road network: 2 dead-end-cap junctions (no fillet arcs), 0 overlap
+    // between strips and junction polygons, lane markings as geometry.
+    let net = sky.gpu.build_road_net(hf, paths.view_of())
+    let st = net.stats
+    assert st.nodes == 2u64 && st.half_ways == 1u64 && st.junction_count == 2u64
+    assert st.junctions == 0u64 && st.kerb_arcs == 0u64 && st.overlap_area_m2 == 0.0
+    assert net.markings.tris() > 0u64 && st.stop_bars == 0u64 && st.zebra_bars == 0u64
+    let ptex = sky.gpu.build_paint_texture()
+    assert ptex.w == 64u64 && ptex.h == 64u64 && ptex.rgba[0u64] >= 180u8 && ptex.rgba[0u64] <= 212u8
 }
 
 test "phase15 terrain captures: hashes/sizes/NOTES/capture commands/QA script" {
@@ -241,15 +236,15 @@ test "phase15 terrain captures: hashes/sizes/NOTES/capture commands/QA script" {
         "../tests/fixtures/phase15/qa_terrain.script"
     ]
     let shas: [str; 7] = [
-            "6054166b3c9af4148f76b1eb9d3326a11a9e4e7c3a7f82d1255dff8ad028627b",
-            "17798947ec2ab538f1d3c2076eb0d5e74b515b57962074a5c571a419d5637240",
-            "f60ab7039626f14a47ae94592219e98c86868d518838846fad3cd290a6a7464f",
-            "24e87f8a8f9c905b1922266d10cb4ce541db672889d34b9da6b55c8b7e377211",
-            "5f278b13c65e02f15235cf3e8cef899d00c6d6a63284a7ddf9a63d70c89b1fa7",
-            "968ee12e7afb3a5fa91fdabaa4992da3b51c7e63a5e6f3750995e499928b9b6f",
-            "72003f2ae7d3fb9703fba1b32ef5a10c1aa836b21244acfaa2514bcaac3f2946"
+            "1150e6af22d1406e7d93cf4eee147cd5fe47016fd0b81386d71a00d9120ad849",
+            "7e02c97b7bd0a012a84faff40f272298acc8054d0459f0d0549163718d9ee7b7",
+            "4e49b369534076c018e588127bfa0fd6f989333a8549a2db70e4d2fe43858529",
+            "acd867f6c551e4291768da9f82e5a499fbdf875c88c4cea1a6848f63a13b36c6",
+            "82aad2ab04cb958d6d122da0595cc9ea326d2f149acf3c691b06af2e570ab8c2",
+            "8e27b873dfda28fbe5fa85e9bb49c9582344ef35269b306fae66bb863d48010e",
+            "0e6819a12a26793873b9b50fc34b2db68f0a44061933711011d31a731420c988"
         ]
-    let sizes: [u64; 7] = [1788506, 1711359, 1841524, 1889563, 1213163, 1186095, 1773]
+    let sizes: [u64; 7] = [1787494, 1710367, 1840418, 1888352, 1212450, 1185889, 1773]
     let i = 0u64
     while i < 7u64 {
         let bytes = std.sys.Fs.read(files[i].clone())?

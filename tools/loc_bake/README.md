@@ -186,3 +186,57 @@ no `gba` key exists in any bundle.
 - **ESA WorldCover 10 m v100 (2020)** — CC BY 4.0.
 - **Mapzen terrarium DEM** — Mapzen/OpenStreetMap attribution.
 - **GlobalBuildingAtlas** — CC BY-NC 4.0, validation only, excluded.
+
+## roads.json (Wave 11 Phase 5 / 5.2)
+
+`extract_roads.py` writes `tests/fixtures/loc/<site>/roads.json` from the raw
+Overpass extract (`way["highway"~(residential|tertiary|secondary|primary|
+service|unclassified|footway|living_street)](around:350); out tags geom;`,
+projected to local metres with `sites.project`; raw kept under
+`raw/<site>/roads.json`, gitignored). Schema v2:
+
+    {
+      "site": "chicago_res",
+      "radius_m": 350.0,
+      "frame": "osmgeo local metres (x east, z south)",
+      "class_order": ["primary","secondary","tertiary","residential",
+                      "unclassified","living_street","service","footway"],
+      "width_hint_m": { "primary": 14.0, "secondary": 11.0, "tertiary": 8.5,
+                        "residential": 7.0, "unclassified": 6.5,
+                        "living_street": 6.0, "service": 5.0, "footway": 0.0 },
+      "lane_class": { "unclassified": 0, "service": 1, "residential": 2,
+                      "living_street": 3, "tertiary": 4, "secondary": 5,
+                      "primary": 6, "footway": 7 },
+      "counts": { "roads": 303, "by_class": { ... }, "points": 1361,
+                  "oneway": 24, "width_tag": 0 },
+      "overpass": { "endpoint": "...", "timestamp_osm_base": "..." },
+      "roads": [
+        { "id": "way/4388625", "class": "residential", "lane_class": 2,
+          "oneway": true, "name": "North Hermitage Avenue",
+          "width_m": 7.0, "width_source": "class",
+          "points_xz": [x0, z0, x1, z1, ...] },
+        ...
+      ]
+    }
+
+- `class` — raw OSM `highway` value; `lane_class` — terrain `LANE_CLASS_*`
+  code (`road_is_path_class(7)` on footways/paths: the app draws no
+  carriageway, junction or paint for them).
+- `width_m` — parsed OSM `width` tag (feet-inches `26'0"`, metres `12`,
+  `12.5 m`, `26 ft`; `width_source: "tag"`) clamped to the terrain class range
+  by `road_way_width`, else the class default `road_width_for_class`
+  (`width_source: "class"`). Class defaults: primary 14.0, secondary 11.0,
+  tertiary 8.5, residential 7.0, unclassified 6.5, living_street 6.0,
+  service 5.0, footway 0.0.
+- `oneway` — OSM `oneway` (`yes`/`true`/`1`/`-1` → true; `reversible` stays
+  false).
+- Ways sorted by OSM id; points in the osmgeo local frame; content
+  deterministic (no timestamps besides the Overpass base time). Re-bake all
+  sites from the raw extracts without network:
+  `python3 tools/loc_bake/extract_roads.py --from-raw` (per-site stats:
+  chicago 777 ways / 139 oneway / 9 width tags; chicago_res 303 / 24 / 0;
+  chicago_ind 51 / 2 / 0; golden 448 / 42 / 2).
+- No node ids: Overpass `out geom` carries none; shared OSM junction vertices
+  are coordinate-identical and the terrain network clusters vertices within
+  0.5 m.
+

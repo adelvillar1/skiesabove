@@ -1546,10 +1546,16 @@ pub fn standin_buildings() -> Vec<StandinBuilding> {
 
 /// One OSM road centreline for draped terrain roads (Wave 9 Phase 2b, from
 /// `sky.data.OsmRoadPath`): `points_xz` flat `[x0, z0, x1, z1, ...]` world
-/// metres (x east, z south), `class` the `highway` tag for carriageway width.
+/// metres (x east, z south), `class` the `highway` tag for carriageway width,
+/// `width_m` the width hint in metres from `roads.json` (<= 0 → terrain class
+/// default; clamped to the class range by the network builder) and `oneway`
+/// the OSM oneway flag (carried on the network, geometry-neutral per terrain
+/// KI-27).
 pub struct OsmRoadPath {
     pub class: str
     pub points_xz: Vec<f64>
+    pub width_m: f64
+    pub oneway: bool
 }
 
 /// Building-tag hint from the OSM load: way id plus its `building` tag value.
@@ -1900,7 +1906,19 @@ pub struct OsmGround {
     pub pitched_tris: u64
     pub gable_tris: u64
     pub extra_tris: u64
+    /// Asphalt surface triangles (Wave 11 Phase 5.2: trimmed strips +
+    /// junction polygons, `RoadNetMeshes.surface`).
     pub road_tris: u64
+    /// Wave 11 Phase 5.2 road-network parts: kerb and sidewalk loops (arcs at
+    /// junctions, dropped-kerb zones) and the paint mesh (centre dashes, edge
+    /// lines, stop bars, zebra bars), plus the network counters.
+    pub road_kerb: MeshBuf
+    pub road_sidewalk: MeshBuf
+    pub road_markings: MeshBuf
+    pub road_kerb_tris: u64
+    pub road_sidewalk_tris: u64
+    pub road_marking_tris: u64
+    pub road_stats: RoadNetStats
 }
 
 /// Copies a `facade.MeshBuf` into the ground-pass `MeshBuf`, translating every
@@ -2279,7 +2297,14 @@ pub fn build_standin_ground() -> OsmGround {
         pitched_tris: total_pitched,
         gable_tris: total_gable,
         extra_tris: total_extra,
-        road_tris: 0u64
+        road_tris: 0u64,
+        road_kerb: MeshBuf.new(),
+        road_sidewalk: MeshBuf.new(),
+        road_markings: MeshBuf.new(),
+        road_kerb_tris: 0u64,
+        road_sidewalk_tris: 0u64,
+        road_marking_tris: 0u64,
+        road_stats: road_net_stats_new()
     }
 }
 
@@ -2359,7 +2384,14 @@ pub fn build_osm_ground(g: osmgeo.Geometry, kinds: [OsmBuildingHint]) -> OsmGrou
         pitched_tris: total_pitched,
         gable_tris: total_gable,
         extra_tris: total_extra,
-        road_tris: road_tris
+        road_tris: road_tris,
+        road_kerb: MeshBuf.new(),
+        road_sidewalk: MeshBuf.new(),
+        road_markings: MeshBuf.new(),
+        road_kerb_tris: 0u64,
+        road_sidewalk_tris: 0u64,
+        road_marking_tris: 0u64,
+        road_stats: road_net_stats_new()
     }
 }
 
@@ -2566,19 +2598,39 @@ pub fn env_sky_for(render_sun_alt_deg: f64, coverage: f64, sun_dir: geom.Vec3) -
 
 // ---------------------------------------------------------------- Wave 9 Phase 2b terrain support
 
-/// Wave 9 Phase 2b.1 asphalt road texture (256×256 RGBA8 sRGB): 17 % gravel
-/// shoulders on each outer edge, darker worn asphalt carriageway with
-/// low-frequency wear patches + aggregate grain, bright solid edge lines just
-/// inside the carriageway edges and a wider dashed centre line (3 m dash /
-/// 5 m gap over the 8 m `v` tile) — markings come from `terrain.drape_road`
-/// UVs (`u` across the full ribbon, `v = d / 8 m`).
-/// Road ribbon albedo texture (512², sRGB): three U bands matching the
-/// remapped UVs `build_road_mesh` assigns — left shoulder [0, 0.25] (kerb +
-/// pavement), carriageway [0.25, 0.75] (asphalt with solid edge lines and a
-/// dashed centre line) and mirrored right shoulder [0.75, 1]. The 2.0 m
-/// draped shoulder band of every OSM road ribbon is textured as a 0.3 m
-/// light-grey kerb + 1.7 m concrete-paver sidewalk (Wave 9 Phase 4b: kerb /
-/// sidewalk strips along OSM roads; the ribbon already drapes on terrain).
+/// Tileable periodic value noise for the world-anchored road/paint textures
+/// (lattice wraps every `period` cells so the 8 m world-UV tile has no seam).
+fn road_pnoise(x: f64, y: f64, period: f64, seed: f64) -> f64 {
+    let xi = std.f64.floor(x)
+    let yi = std.f64.floor(y)
+    let fx = x - xi
+    let fy = y - yi
+    let ux = fx * fx * (3.0 - 2.0 * fx)
+    let uy = fy * fy * (3.0 - 2.0 * fy)
+    let p = period
+    let x0 = xi - p * std.f64.floor(xi / p)
+    let y0 = yi - p * std.f64.floor(yi / p)
+    let x1 = x0 + 1.0
+    let y1 = y0 + 1.0
+    let x1w = if x1 >= p { x1 - p } else { x1 }
+    let y1w = if y1 >= p { y1 - p } else { y1 }
+    let h00 = hash2(x0 + seed * 17.0, y0 + seed * 31.0)
+    let h10 = hash2(x1w + seed * 17.0, y0 + seed * 31.0)
+    let h01 = hash2(x0 + seed * 17.0, y1w + seed * 31.0)
+    let h11 = hash2(x1w + seed * 17.0, y1w + seed * 31.0)
+    let a = h00 + (h10 - h00) * ux
+    let b = h01 + (h11 - h01) * ux
+    a + (b - a) * uy
+}
+
+/// Wave 11 Phase 5.2 asphalt road texture (512², tileable, sRGB): carriageway
+/// ONLY — no painted kerb/sidewalk band and NO painted lines (lane markings
+/// are real geometry from `terrain.road_markings_trimmed`; kerb + sidewalk are
+/// meshes). World-anchored UVs repeat every 8 m (`ROAD_UV_TILE_M`), so every
+/// noise octave is periodic (`road_pnoise` lattice wrap): worn dark asphalt
+/// (sRGB bytes ~22..70, same byte range as the old carriageway band) with
+/// low-frequency wear patches, pattern breakup, aggregate grain and sparse
+/// aggregate specks.
 pub fn build_road_texture() -> TexRgba {
     let n = 512u64
     let rgba = Vec.with_capacity<u8>(n * n * 4u64)
@@ -2588,49 +2640,51 @@ pub fn build_road_texture() -> TexRgba {
         let x = 0u64
         while x < n {
             let u = (x.to_f64() + 0.5) / n.to_f64()
-            let grain = vnoise2(x.to_f64() * 0.09, y.to_f64() * 0.09) * 0.65
-                + hash2(x.to_f64() * 0.37, y.to_f64() * 0.37) * 0.35
-            let wear = vnoise2(x.to_f64() * 0.024 + 11.0, y.to_f64() * 0.019 + 3.0)
-            let pat = vnoise2(x.to_f64() * 0.055 + 5.0, y.to_f64() * 0.047 + 7.0)
-            let mut_r = 0.0
-            let mut_g = 0.0
-            let mut_b = 0.0
-            if u < 0.25 || u > 0.75 {
-                // Wave 10 Phase 6: the painted kerb/sidewalk band is REMOVED —
-                // sidewalk + kerb are real draped ribbon meshes now; the outer
-                // quarter is only a slightly lighter asphalt shoulder edge tone
-                // (gutter shadow next to the lane + worn edge grain).
-                let side = if u < 0.25 { 0.25 - u } else { u - 0.75 }
-                let m = side * 8.0
-                let gutter = if m < 0.16 { 0.86 } else { 1.0 }
-                let a = (0.094 + grain * 0.050 + wear * 0.036 + pat * 0.024) * gutter
-                mut_r = a
-                mut_g = a + 0.004
-                mut_b = a + 0.012
-            } else {
-                let stone = if hash2(x.to_f64() * 0.91 + 5.0, y.to_f64() * 0.91) > 0.92 { 0.045 } else { 0.0 }
-                // Wave 9 Phase 4c: darker asphalt carriageway so the solid
-                // edge lines and dashed centre line read clearly.
-                let a = 0.088 + grain * 0.048 + wear * 0.040 + pat * 0.026 + stone
-                mut_r = a
-                mut_g = a + 0.004
-                mut_b = a + 0.014
-                // Edge lines (solid, just inside the carriageway edges) +
-                // dashed centre line, relative layout preserved from the old
-                // [0.17, 0.83] carriageway band.
-                let edge_l = u >= 0.2697 && u <= 0.2985
-                let edge_r = u >= 0.7015 && u <= 0.7303
-                let center = u >= 0.472 && u <= 0.528 && v < 0.42
-                if edge_l || edge_r || center {
-                    let w = 0.84 + grain * 0.10
-                    mut_r = w + 0.01
-                    mut_g = w - 0.01
-                    mut_b = w - 0.045
-                }
-            }
-            rgba.push(byte_from_unit(clamp(mut_r, 0.0, 1.0)))
-            rgba.push(byte_from_unit(clamp(mut_g, 0.0, 1.0)))
-            rgba.push(byte_from_unit(clamp(mut_b, 0.0, 1.0)))
+            let grain = road_pnoise(u * 128.0, v * 128.0, 128.0, 1.0) * 0.60
+                + hash2(x.to_f64() * 0.37, y.to_f64() * 0.37) * 0.40
+            let wear = road_pnoise(u * 3.0 + 11.0, v * 3.0 + 3.0, 3.0, 2.0)
+            let pat = road_pnoise(u * 5.0 + 5.0, v * 5.0 + 7.0, 5.0, 3.0)
+            let stone = if hash2(x.to_f64() * 0.91 + 5.0, y.to_f64() * 0.91) > 0.985 { 0.05 } else { 0.0 }
+            let a = 0.086 + grain * 0.046 + wear * 0.038 + pat * 0.024 + stone
+            let r = a
+            let g = a + 0.004
+            let b = a + 0.013
+            rgba.push(byte_from_unit(clamp(r, 0.0, 1.0)))
+            rgba.push(byte_from_unit(clamp(g, 0.0, 1.0)))
+            rgba.push(byte_from_unit(clamp(b, 0.0, 1.0)))
+            rgba.push(255u8)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    TexRgba { w: n, h: n, rgba: rgba }
+}
+
+/// Wave 11 Phase 5.2 road paint texture (64², tileable, sRGB): worn white
+/// road paint grain — sRGB bytes 186..208 (linear <= 0.63) with subtle
+/// longitudinal wear streaks and periodic grain. Drawn with `ROAD_PAINT_TINT`
+/// 0.45 → effective linear albedo <= 0.285 (`ROAD_PAINT_LINEAR_MAX`,
+/// <= `terrain.ROAD_PAINT_ALBEDO_MAX` 0.34) so sunlit paint never clips and
+/// the far/grazing paint contrast (the old texture's moiré source) is halved.
+/// Markings use world-anchored UVs (`(x, z) / 8 m`), so the noise is periodic.
+pub fn build_paint_texture() -> TexRgba {
+    let n = 64u64
+    let rgba = Vec.with_capacity<u8>(n * n * 4u64)
+    let y = 0u64
+    while y < n {
+        let v = (y.to_f64() + 0.5) / n.to_f64()
+        let x = 0u64
+        while x < n {
+            let u = (x.to_f64() + 0.5) / n.to_f64()
+            let grain = road_pnoise(u * 32.0, v * 32.0, 32.0, 4.0)
+            let wear = road_pnoise(u * 2.0 + 3.0, v * 4.0 + 1.0, 4.0, 5.0)
+            let base = 0.730 + grain * 0.055 + wear * 0.035
+            let r = base + 0.004
+            let g = base
+            let b = base - 0.020
+            rgba.push(byte_from_unit(clamp(r, 0.0, 1.0)))
+            rgba.push(byte_from_unit(clamp(g, 0.0, 1.0)))
+            rgba.push(byte_from_unit(clamp(b, 0.0, 1.0)))
             rgba.push(255u8)
             x += 1u64
         }
@@ -2641,7 +2695,9 @@ pub fn build_road_texture() -> TexRgba {
 
 /// App carriageway width: widens narrow residential/service lanes to
 /// `TERRAIN_ROAD_MIN_NARROW_M` (7 m) while wider classes keep the feed's
-/// `osmgeo.RoadPolicy` width.
+/// `osmgeo.RoadPolicy` width. (Kept for the legacy `drape_road` helpers and
+/// tests; the v0.5.0 road network uses the terrain class widths / `width_m`
+/// hints from `roads.json` instead.)
 pub fn app_road_width(policy: osmgeo.RoadPolicy, class: str) -> f64 {
     let w = policy.width_for(class)
     let narrow = class == "residential" || class == "unclassified"
@@ -2653,74 +2709,17 @@ pub fn app_road_width(policy: osmgeo.RoadPolicy, class: str) -> f64 {
     }
 }
 
-/// Drapes every OSM road centreline on the app heightfield with
-/// `terrain.drape_road` (width from `osmgeo.RoadPolicy.width_for(class)`,
-/// `terrain_road_opts()` lift/crown/shoulders) and merges them into one
-/// ground-pass `MeshBuf` with `GROUND_Y` applied and the lib's ribbon UVs
-/// (u across, v = distance / 8 m) preserved for the road texture/markings.
+/// Wave 11 Phase 5.2: asphalt surface of the road network (trimmed strips +
+/// junction polygons, one `MeshBuf`, world UV metres / 8 m). Convenience
+/// wrapper over `build_road_net` for tests/tools that only need the surface;
+/// the ground builders call `build_road_net` once and use all four meshes.
 pub fn build_road_mesh(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> MeshBuf {
-    let out = MeshBuf.new()
-    if paths.len() == 0u64 {
-        return out
-    }
-    let policy = osmgeo.RoadPolicy.default()
-    let pi = 0u64
-    for p in paths {
-        if p.points_xz.len() < 4u64 {
-            continue
-        }
-        let opts = terrain_road_opts()
-        // Slight per-road lift step avoids coplanar z-fighting where two
-        // ribbons cross at an OSM junction (0.004 m per road index).
-        opts.lift_m = TERRAIN_ROAD_LIFT_M + pi.to_f64() * 0.004
-        let width = app_road_width(policy, p.class)
-        let rm = terrain.drape_road(hf, p.points_xz.view_of(), width, opts)
-        if rm.tris == 0u64 {
-            continue
-        }
-        let base = (out.positions.len() / 3u64).to_u32()
-        let nv = rm.positions.len() / 3u64
-        let i = 0u64
-        while i < nv {
-            out.positions.push(rm.positions[i * 3u64])
-            out.positions.push(rm.positions[i * 3u64 + 1u64] + GROUND_Y.to_f32())
-            out.positions.push(rm.positions[i * 3u64 + 2u64])
-            i += 1u64
-        }
-        let ni = 0u64
-        while ni < rm.normals.len() {
-            out.normals.push(rm.normals[ni])
-            ni += 1u64
-        }
-        let sh = TERRAIN_ROAD_SHOULDER_M
-        let half_total = rm.width_m * 0.5
-        let hw = if half_total > sh + 0.1 { half_total - sh } else { 0.1 }
-        let ui = 0u64
-        while ui + 1u64 < rm.uvs.len() {
-            // Remap the across-ribbon u so the 2.0 m shoulder band always
-            // occupies the outer quarter (kerb 0.3 m + 1.7 m pavement texture)
-            // and the carriageway the middle half, for every road width.
-            let un = rm.uvs[ui].to_f64()
-            let o = un * 2.0 * half_total - half_total
-            let unew = if o > hw {
-                0.75 + 0.25 * ((o - hw) / sh)
-            } else if o < -hw {
-                0.25 - 0.25 * ((-o - hw) / sh)
-            } else {
-                0.5 + 0.5 * (o / hw)
-            }
-            out.uvs.push(unew.to_f32())
-            out.uvs.push(rm.uvs[ui + 1u64])
-            ui += 2u64
-        }
-        let ii = 0u64
-        while ii < rm.indices.len() {
-            out.indices.push(rm.indices[ii] + base)
-            ii += 1u64
-        }
-        pi += 1u64
-    }
-    out
+    let RoadNetMeshes { surface, kerb, sidewalk, markings, stats } = build_road_net(hf, paths)
+    let _ = kerb
+    let _ = sidewalk
+    let _ = markings
+    let _ = stats
+    surface
 }
 
 /// Appends a facade `MeshBuf` into a ground-pass `MeshBuf`, translating every
@@ -2924,14 +2923,16 @@ pub fn build_osm_ground_terrain(
     }
     let styles = facade_set_tally_styles(mut_tally)
     let (total_wall, total_roof, total_pitched, total_gable, total_extra) = facade_group_totals(groups.view_of())
-    let roads = build_road_mesh(hf, road_paths)
-    let road_tris = roads.indices.len() / 3u64
+    // Wave 11 Phase 5.2: road network (strips + junction polygons, kerb +
+    // sidewalk loops, trimmed markings) on the same heightfield.
+    let RoadNetMeshes { surface, kerb, sidewalk, markings, stats } = build_road_net(hf, road_paths)
+    let road_tris = surface.tris()
     let pavement = build_aprons(recs.view_of(), .Some(clone_heightfield(hf)))
     let pavement_tris = pavement.indices.len() / 3u64
     OsmGround {
         groups: groups,
         styles: styles,
-        roads: roads,
+        roads: surface,
         spills: spills,
         pavement: pavement,
         pavement_tris: pavement_tris,
@@ -2941,7 +2942,14 @@ pub fn build_osm_ground_terrain(
         pitched_tris: total_pitched,
         gable_tris: total_gable,
         extra_tris: total_extra,
-        road_tris: road_tris
+        road_tris: road_tris,
+        road_kerb: kerb,
+        road_sidewalk: sidewalk,
+        road_markings: markings,
+        road_kerb_tris: stats.kerb_tris,
+        road_sidewalk_tris: stats.sidewalk_tris,
+        road_marking_tris: stats.marking_tris,
+        road_stats: stats
     }
 }
 
@@ -2990,6 +2998,13 @@ pub fn build_standin_ground_terrain(hf: terrain.Heightfield) -> OsmGround {
         pitched_tris: total_pitched,
         gable_tris: total_gable,
         extra_tris: total_extra,
-        road_tris: 0u64
+        road_tris: 0u64,
+        road_kerb: MeshBuf.new(),
+        road_sidewalk: MeshBuf.new(),
+        road_markings: MeshBuf.new(),
+        road_kerb_tris: 0u64,
+        road_sidewalk_tris: 0u64,
+        road_marking_tris: 0u64,
+        road_stats: road_net_stats_new()
     }
 }

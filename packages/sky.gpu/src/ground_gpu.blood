@@ -273,13 +273,42 @@ pub struct GroundGpu {
     /// Wave 10 Phase 6 wind (`GpuContext.set_time`) time in seconds + switch.
     pub wind_time: f32,
     pub wind_on: bool,
-    /// Wave 10 Phase 6 kerb + sidewalk ribbon meshes along OSM roads + kerb
-    /// texture (pavement texture reused for sidewalks).
+    /// Wave 10 Phase 6 / Wave 11 Phase 5.2 road network parts: kerb +
+    /// sidewalk loop meshes (built by `build_road_net` from
+    /// `trimmed_kerb_sidewalk`: arcs at junction corners, dropped-kerb zones),
+    /// the kerb concrete texture (pavement texture reused for sidewalks) and
+    /// the separate paint mesh (trimmed centre dashes, edge lines, stop bars,
+    /// zebra bars) with its worn-paint texture.
     pub kerb_mesh: Option<gpu3d.Mesh>,
     pub sidewalk_mesh: Option<gpu3d.Mesh>,
+    pub road_markings_mesh: Option<gpu3d.Mesh>,
     pub kerb_tex: Option<gpu3d.Texture>,
+    pub paint_tex: Option<gpu3d.Texture>,
     pub kerb_tris: u64,
     pub sidewalk_tris: u64,
+    pub road_marking_tris: u64,
+    /// Wave 11 Phase 5.2 road-network QA counters (from `RoadNetStats`).
+    pub road_nodes: u64,
+    pub road_half_ways: u64,
+    pub road_junctions: u64,
+    pub road_junction_count: u64,
+    pub road_strips: u64,
+    pub road_strip_tris: u64,
+    pub road_junction_tris: u64,
+    pub road_center_dashes: u64,
+    pub road_edge_lines: u64,
+    pub road_stop_bars: u64,
+    pub road_zebra_bars: u64,
+    pub road_zebra_approaches: u64,
+    pub kerb_paths: u64,
+    pub kerb_loops: u64,
+    pub kerb_arc_count: u64,
+    pub dropped_kerbs: u64,
+    pub road_junction_area: f64,
+    pub road_overlap_area: f64,
+    pub road_junction_overlap: f64,
+    pub road_overlap_sj_pairs: u64,
+    pub road_overlap_jj_pairs: u64,
     /// Building apron pavement mesh + concrete-paver texture (OSM buildings).
     pub pavement_mesh: Option<gpu3d.Mesh>,
     pub pavement_tex: Option<gpu3d.Texture>,
@@ -521,9 +550,33 @@ pub fn ground_gpu_new() -> GroundGpu {
         wind_on: true,
         kerb_mesh: .None,
         sidewalk_mesh: .None,
+        road_markings_mesh: .None,
         kerb_tex: .None,
+        paint_tex: .None,
         kerb_tris: 0u64,
         sidewalk_tris: 0u64,
+        road_marking_tris: 0u64,
+        road_nodes: 0u64,
+        road_half_ways: 0u64,
+        road_junctions: 0u64,
+        road_junction_count: 0u64,
+        road_strips: 0u64,
+        road_strip_tris: 0u64,
+        road_junction_tris: 0u64,
+        road_center_dashes: 0u64,
+        road_edge_lines: 0u64,
+        road_stop_bars: 0u64,
+        road_zebra_bars: 0u64,
+        road_zebra_approaches: 0u64,
+        kerb_paths: 0u64,
+        kerb_loops: 0u64,
+        kerb_arc_count: 0u64,
+        dropped_kerbs: 0u64,
+        road_junction_area: 0.0,
+        road_overlap_area: 0.0,
+        road_junction_overlap: 0.0,
+        road_overlap_sj_pairs: 0u64,
+        road_overlap_jj_pairs: 0u64,
         pavement_mesh: .None,
         pavement_tex: .None,
         pavement_tex_bytes: 0u64,
@@ -753,6 +806,9 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
             release_mesh(g.ridge_far_mesh, c)
             release_mesh(g.ridge_near_mesh, c)
             release_mesh(g.roads_mesh, c)
+            // Wave 11 Phase 5.2: kerb/sidewalk/markings meshes + kerb/paint
+            // textures (previously the kerb/sidewalk handles leaked here).
+            release_ribbons(mut g, c)
             release_mesh(g.horizon_mesh, c)
             for grp in g.facade_groups.view_of() {
                 release_mesh(.Some(grp.mesh), c)
@@ -842,9 +898,33 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     g.clump_tri_each = Vec.new<u64>()
     g.kerb_mesh = .None
     g.sidewalk_mesh = .None
+    g.road_markings_mesh = .None
     g.kerb_tex = .None
+    g.paint_tex = .None
     g.kerb_tris = 0u64
     g.sidewalk_tris = 0u64
+    g.road_marking_tris = 0u64
+    g.road_nodes = 0u64
+    g.road_half_ways = 0u64
+    g.road_junctions = 0u64
+    g.road_junction_count = 0u64
+    g.road_strips = 0u64
+    g.road_strip_tris = 0u64
+    g.road_junction_tris = 0u64
+    g.road_center_dashes = 0u64
+    g.road_edge_lines = 0u64
+    g.road_stop_bars = 0u64
+    g.road_zebra_bars = 0u64
+    g.road_zebra_approaches = 0u64
+    g.kerb_paths = 0u64
+    g.kerb_loops = 0u64
+    g.kerb_arc_count = 0u64
+    g.dropped_kerbs = 0u64
+    g.road_junction_area = 0.0
+    g.road_overlap_area = 0.0
+    g.road_junction_overlap = 0.0
+    g.road_overlap_sj_pairs = 0u64
+    g.road_overlap_jj_pairs = 0u64
     g.pavement_mesh = .None
     g.pavement_tex = .None
     g.pavement_tris = 0u64
@@ -2187,6 +2267,7 @@ priv fn ensure_osm(
     }
     g.pavement_tris = 0u64
     release_ribbons(mut g, ctx)
+    reset_road_counters(mut g)
     g.building_count = 0u64
     g.wall_tris = 0u64
     g.roof_tris = 0u64
@@ -2247,9 +2328,38 @@ priv fn apply_osm_ground(
     g.extra_tris = og.extra_tris
     g.road_tris = og.road_tris
     let road_mb = og.roads
+    let kerb_mb = og.road_kerb
+    let sidewalk_mb = og.road_sidewalk
+    let markings_mb = og.road_markings
+    let rst = og.road_stats
     let pav_mb = og.pavement
     let group_list = og.groups
     let style_list = og.styles
+    // Wave 11 Phase 5.2 road-network counters (from the single network build).
+    g.kerb_tris = og.road_kerb_tris
+    g.sidewalk_tris = og.road_sidewalk_tris
+    g.road_marking_tris = og.road_marking_tris
+    g.road_nodes = rst.nodes
+    g.road_half_ways = rst.half_ways
+    g.road_junctions = rst.junctions
+    g.road_junction_count = rst.junction_count
+    g.road_strips = rst.strips
+    g.road_strip_tris = rst.strip_tris
+    g.road_junction_tris = rst.junction_tris
+    g.road_center_dashes = rst.center_dashes
+    g.road_edge_lines = rst.edge_lines
+    g.road_stop_bars = rst.stop_bars
+    g.road_zebra_bars = rst.zebra_bars
+    g.road_zebra_approaches = rst.zebra_approaches
+    g.kerb_paths = rst.kerb_paths
+    g.kerb_loops = rst.closed_loops
+    g.kerb_arc_count = rst.kerb_arcs
+    g.dropped_kerbs = rst.dropped_kerbs
+    g.road_junction_area = rst.junction_area_m2
+    g.road_overlap_area = rst.overlap_area_m2
+    g.road_junction_overlap = rst.junction_overlap_m2
+    g.road_overlap_sj_pairs = rst.overlap_sj_pairs
+    g.road_overlap_jj_pairs = rst.overlap_jj_pairs
     if road_mb.tris() > 0u64 {
         match upload_mesh(ctx, road_mb) {
             .Some(m) => g.roads_mesh = .Some(m),
@@ -2284,16 +2394,13 @@ priv fn apply_osm_ground(
     if !ensure_facade_styles(mut g, ctx, tiles_dir) {
         return false
     }
-    // Wave 10 Phase 6: kerb + sidewalk ribbons along the same OSM road
-    // polylines (terrain heightfield).
-    match hf_opt {
-        .Some(hf0) => {
-            let hf = clone_heightfield(hf0)
-            if !ensure_ribbons(mut g, ctx, road_paths, hf) {
-                return false
-            }
-        }
-        .None => ()
+    // Wave 11 Phase 5.2: kerb + sidewalk loops and the trimmed paint mesh come
+    // from the same `build_road_net` pass that built the asphalt surface
+    // (uploaded from the `OsmGround` parts; no second network build).
+    let _ = road_paths
+    let _ = hf_opt
+    if !upload_road_parts(mut g, ctx, kerb_mb, sidewalk_mb, markings_mb) {
+        return false
     }
     true
 }
@@ -3933,6 +4040,7 @@ pub fn ground_pump(
         if osm_on {
             let _ = draw_roads(rt, cam, g.roads_mesh, g.road_tex, light, hemi, fog, sun_dir, shadows_on, false)?
             tris += g.road_tris
+            tris += draw_road_markings(rt, cam, g.road_markings_mesh, g.paint_tex, g.road_marking_tris, light, hemi, fog, sun_dir, shadows_on, false)?
             tris += draw_kerb_sidewalk(rt, cam, g.kerb_mesh, g.kerb_tex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, shadows_on, false)?
             let _ = draw_pavement(rt, cam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, shadows_on, false)?
             tris += g.pavement_tris
@@ -4454,6 +4562,7 @@ pub fn ground_draw_prepared(
         if osm_on {
             let _ = draw_roads(rt, cam, g.roads_mesh, g.road_tex, light, hemi, fog, sun_dir, shadows_on, ao)?
             tris += g.road_tris
+            tris += draw_road_markings(rt, cam, g.road_markings_mesh, g.paint_tex, g.road_marking_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
             tris += draw_kerb_sidewalk(rt, cam, g.kerb_mesh, g.kerb_tex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
             let _ = draw_pavement(rt, cam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
             tris += g.pavement_tris
@@ -4516,61 +4625,96 @@ pub fn ground_draw_prepared(
 }
 
 
-// ---------------------------------------------------------------- Wave 10 Phase 6 ribbons
+// ---------------------------------------------------------------- Wave 11 Phase 5.2 road network parts
 
-/// Releases the Wave 10 Phase 6 kerb/sidewalk ribbon GPU handles (kerb mesh,
-/// sidewalk mesh, kerb texture) and zeroes their counters.
+/// Releases the road-network kerb / sidewalk / markings GPU handles (meshes,
+/// kerb + paint textures). Counters are reset separately (`reset_road_counters`)
+/// so re-uploading inside `apply_osm_ground` keeps the freshly built counts.
 priv fn release_ribbons(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu3d.GpuMetal } {
     release_mesh(g.kerb_mesh, ctx)
     release_mesh(g.sidewalk_mesh, ctx)
+    release_mesh(g.road_markings_mesh, ctx)
     release_tex(g.kerb_tex, ctx)
+    release_tex(g.paint_tex, ctx)
     g.kerb_mesh = .None
     g.sidewalk_mesh = .None
+    g.road_markings_mesh = .None
     g.kerb_tex = .None
-    g.kerb_tris = 0u64
-    g.sidewalk_tris = 0u64
+    g.paint_tex = .None
 }
 
-/// Builds + uploads the kerb/sidewalk ribbons along the OSM roads (terrain
-/// heightfield `hf`): kerb mesh + kerb texture, sidewalk mesh (pavement
-/// texture reuse). Streetscape props/cars/crossings were removed from the app
-/// (out of scope); the ribbons stay because they are part of the road surface.
-priv fn ensure_ribbons(
+/// Zeroes every road-network counter (called when the OSM/road build is
+/// invalidated, before a rebuild).
+priv fn reset_road_counters(mut g: GroundGpu) -> () {
+    g.kerb_tris = 0u64
+    g.sidewalk_tris = 0u64
+    g.road_marking_tris = 0u64
+    g.road_nodes = 0u64
+    g.road_half_ways = 0u64
+    g.road_junctions = 0u64
+    g.road_junction_count = 0u64
+    g.road_strips = 0u64
+    g.road_strip_tris = 0u64
+    g.road_junction_tris = 0u64
+    g.road_center_dashes = 0u64
+    g.road_edge_lines = 0u64
+    g.road_stop_bars = 0u64
+    g.road_zebra_bars = 0u64
+    g.road_zebra_approaches = 0u64
+    g.kerb_paths = 0u64
+    g.kerb_loops = 0u64
+    g.kerb_arc_count = 0u64
+    g.dropped_kerbs = 0u64
+    g.road_junction_area = 0.0
+    g.road_overlap_area = 0.0
+    g.road_junction_overlap = 0.0
+    g.road_overlap_sj_pairs = 0u64
+    g.road_overlap_jj_pairs = 0u64
+}
+
+/// Uploads the kerb / sidewalk / markings meshes and their textures (kerb
+/// concrete `build_kerb_texture`, worn paint `build_paint_texture`) from the
+/// road-network build (`OsmGround.road_kerb/road_sidewalk/road_markings`).
+/// Both textures are mipmapped + 8× anisotropic (`upload_tex_mip`) so the
+/// thin paint quads filter cleanly at grazing angles (no dash moiré).
+priv fn upload_road_parts(
     mut g: GroundGpu,
     ctx: gpu3d.GpuContext,
-    paths: [OsmRoadPath],
-    hf: terrain.Heightfield
+    kerb_mb: MeshBuf,
+    sidewalk_mb: MeshBuf,
+    markings_mb: MeshBuf
 ) -> bool needs { gpu3d.GpuMetal } {
     release_ribbons(mut g, ctx)
-    if paths.len() == 0u64 {
-        return true
-    }
-    let km = build_kerb_mesh(hf, paths)
-    let kt = km.tris()
-    if kt > 0u64 {
-        match upload_mesh(ctx, km) {
+    if kerb_mb.tris() > 0u64 {
+        match upload_mesh(ctx, kerb_mb) {
             .Some(m) => g.kerb_mesh = .Some(m),
             .None => return false
         }
     }
-    g.kerb_tris = kt
-    let sm = build_sidewalk_mesh(hf, paths)
-    let st = sm.tris()
-    if st > 0u64 {
-        match upload_mesh(ctx, sm) {
+    if sidewalk_mb.tris() > 0u64 {
+        match upload_mesh(ctx, sidewalk_mb) {
             .Some(m) => g.sidewalk_mesh = .Some(m),
             .None => return false
         }
     }
-    g.sidewalk_tris = st
+    if markings_mb.tris() > 0u64 {
+        match upload_mesh(ctx, markings_mb) {
+            .Some(m) => g.road_markings_mesh = .Some(m),
+            .None => return false
+        }
+    }
     let kt_tex = build_kerb_texture()
     match upload_tex_mip(ctx, kt_tex, true, true) {
         .Some(t) => g.kerb_tex = .Some(t),
         .None => return false
     }
+    let p_tex = build_paint_texture()
+    match upload_tex_mip(ctx, p_tex, true, true) {
+        .Some(t) => g.paint_tex = .Some(t),
+        .None => return false
+    }
     true
 }
-
 
 /// Draws the kerb + sidewalk ribbon meshes (kerb: `kerb_tex`, concrete paver
 /// ribbon; sidewalk: `pavement_tex` reused with the remapped 2.4 m paver UVs):
@@ -4641,4 +4785,53 @@ priv fn draw_kerb_sidewalk(
         .None => ()
     }
     tris
+}
+
+/// Wave 11 Phase 5.2: draws the road-network paint mesh (trimmed centre
+/// dashes, clipped edge lines, stop bars, zebra bars) with the worn-paint
+/// texture (`build_paint_texture`, mipmapped Aniso8 sRGB repeat):
+/// `ROAD_PAINT_TINT` 0.45 × texture linear <= 0.63 → effective linear albedo
+/// <= 0.285 (`ROAD_PAINT_LINEAR_MAX`, terrain `ROAD_PAINT_ALBEDO_MAX` 0.34),
+/// scalar roughness 0.82, the same day/night `rk` scalar tint as the asphalt
+/// (`0.12 + 0.88·day·dim`), shared three-light rig + floor, pre-light OSM
+/// fog, sun shadows and AO.
+priv fn draw_road_markings(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    mesh_opt: Option<gpu3d.Mesh>,
+    paint_tex_opt: Option<gpu3d.Texture>,
+    paint_tris: u64,
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    shadows_on: bool,
+    ao: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    match mesh_opt {
+        .Some(m) => match paint_tex_opt {
+            .Some(tex) => {
+                let rk = (0.12 + 0.88 * light.day_amt * light.dim).to_f32()
+                let p = ROAD_PAINT_TINT * rk
+                let o = gpu3d.MeshOpts.default()
+                o.albedo = .Some(tex)
+                o.tint = [p, p, p]
+                o.roughness = ROAD_PAINT_ROUGHNESS
+                o.specular = ROAD_PAINT_SPECULAR
+                o.env_reflect = ROAD_PAINT_ENV_REFLECT
+                o.sun_dir = sun_dir
+                o.sun_color = light.sun_color
+                o.ambient = add_rgb(light.ambient, light.floor)
+                o.hemi = .Some(hemi)
+                o.fog = .Some(fog)
+                o.receive_shadow = shadows_on
+                o.cull_back = false
+                o.ao = ao
+                rt.draw_mesh(m, cam, o)?
+                paint_tris
+            }
+            .None => 0u64
+        }
+        .None => 0u64
+    }
 }

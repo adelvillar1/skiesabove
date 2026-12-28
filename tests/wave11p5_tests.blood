@@ -117,8 +117,10 @@ test "w11p5 typology → facade polygon geometry: chicago_res counts, LOD bands,
         assert og2.groups.len() == og.groups.len() && og2.extra_tris == og.extra_tris
         assert st2.tris == st.tris && st2.lod_hist[1u64] == st.lod_hist[1u64]
         assert st2.style_hist[0u64] == st.style_hist[0u64] && st2.style_hist[1u64] == st.style_hist[1u64]
-        // Avoid geometry: one 2-tri Roof quad per building.
-        let av = sky.gpu.loc_avoid_geometry(bldgs.view_of())
+        // Avoid geometry: one 2-tri Roof quad per building (+ road corridor
+        // quads from the Phase 5.2 network; none with empty road list).
+        let empty_roads: Vec<sky.gpu.OsmRoadPath> = Vec.new<sky.gpu.OsmRoadPath>()
+        let av = sky.gpu.loc_avoid_geometry(bldgs.view_of(), empty_roads.view_of())
         assert av.tris.len() == 493u64 * 2u64 && av.verts.len() == 493u64 * 4u64
     }
 }
@@ -287,37 +289,49 @@ test "w11p5 phase17 captures: hashes/sizes/NOTES, SSR A/B identity + active, qa_
         let notes = std.sys.Fs.read_text("fixtures/phase17/NOTES.md")?
         assert notes.contains("Overture Buildings release **2026-12-16.0**")
         assert notes.contains("ODbL 1.0")
-        assert notes.contains("qa_loc.script") && notes.contains("15/15 passed")
+        assert notes.contains("qa_loc.script") && notes.contains("27/27 passed")
         // Phase 5.1 sections: framing table, exposure probes, roof audit,
         // LOD radii, HUD-off, dusk SSR, road defects.
         assert notes.contains("Wave 11 Phase 5.1 — orchestrator-vision fix round")
-        assert notes.contains("`loop_day.png` | 1847466")
+        assert notes.contains("`loop_day.png` | 1849270")
         assert notes.contains("near 46, mid 447, far 0")
         assert notes.contains("`6c52f6b9-8c7f-48dd-b6f8-dbbdde43473f`")
         assert notes.contains("SKY_STATUS=off") && notes.contains("SKY_CAPTURE_VIEW_X")
         assert notes.contains("7,920 px changed (0.70 %)")
         assert notes.contains("Lane paint crosses the junction mouth")
-        let files: [str; 7] = [
+        // Wave 11 Phase 5.2 section: road network record + junction captures.
+        assert notes.contains("Wave 11 Phase 5.2 — app road network (terrain v0.5.0)")
+        assert notes.contains("ground_road_overlap_area") && notes.contains("594.3587")
+        assert notes.contains("junction_loop.png") && notes.contains("junction_golden.png")
+        let files: [str; 11] = [
             "fixtures/phase17/loop_day.png",
             "fixtures/phase17/res_dev_day.png",
             "fixtures/phase17/ind_day.png",
             "fixtures/phase17/golden_day.png",
             "fixtures/phase17/loop_dusk.png",
             "fixtures/phase17/loop_ssr_off.png",
-            "fixtures/phase17/res_dev_ssr_off.png"
+            "fixtures/phase17/res_dev_ssr_off.png",
+            "fixtures/phase17/junction_loop.png",
+            "fixtures/phase17/junction_res.png",
+            "fixtures/phase17/junction_ind.png",
+            "fixtures/phase17/junction_golden.png"
         ]
-        let shas: [str; 7] = [
-            "010f4eb154f0d1dc9d1a992df01416e2dfbb56d6cf4039fc44dac3dafd5b12eb",
-            "c6131050988a2dbcb6b070759e84ff83e0d5befc54fccf87186a77ef84b7cd02",
-            "4e04e499e6d093f1dda1a9dd6518a6bef99cbfed5e447e49edd0540be4b785bd",
-            "f7f875029f50c29bcb7650efe211dc96484d6509987beda5e75e7554a31f2634",
-            "8fafc25500e18d5184559a94e0bbf12a058359cc0567267b73bcdf956ef2ca16",
-            "7d9acab5b1dce00590bf40689f56dc9787a108e20a3bf6c38a7273e4877aee52",
-            "419a6f73f593eaf59b79daf6929bb9b5e1ee729b1a3ed6230bb0d9f420b69152"
+        let shas: [str; 11] = [
+            "1cc3351d024d20dca2d967b0f41cff4f9176430da30c45a17646422fe460bba5",
+            "99e0dbe133b3609134c9ef388ab4e39f77b9fdac719dbbaa87cb730efa262e6b",
+            "19619ba756293fbaa0a49f68c6343d4f3514853578f2b2716615eb4be8327569",
+            "ae4597dc309c2aba873b7f49fbaa14d9719ed35f89353da2ea0f1a2e1749ea65",
+            "02dfa08987e151bcc2c5725acfefe201d3d4f5e0fee2f09bd879c55bf3d1e58d",
+            "4342482935ad64ac2420474e811bfc061e746fde77f7f6c412733247627bf2ee",
+            "610cad128626576de73eb139598827fae92dedd72ede42ce338e6c94409cfc5e",
+            "0f79dff7239f2e589e73d6cf087593a3e267ba3873fa95a4d55eb5b1e89a3999",
+            "990cf501fb9c37e8c8be058d831e8503b0532c56917ff07026789a68d4299c88",
+            "564066e7a42a1c5b2872b5849b808676f6b734c3adc49d5dedc53c76eeb87df7",
+            "a37c50dd6ca22eef0c3b81b57b90bb44e77fd7d9eeb23c1f1d8bde5be0cdac56"
         ]
-        let sizes: [u64; 7] = [1847466, 1242768, 1659929, 1350452, 1739837, 1737995, 1242668]
+        let sizes: [u64; 11] = [1849270, 1139803, 1540357, 1304977, 1734850, 1733000, 1139651, 1463658, 1474958, 1515585, 1446130]
         let i = 0u64
-        while i < 7u64 {
+        while i < 11u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?
             assert bytes.len() == sizes[i]
             let sha = w11p5_hex(bytes.view_of())
@@ -343,7 +357,10 @@ test "w11p5 phase17 captures: hashes/sizes/NOTES, SSR A/B identity + active, qa_
         assert qtext.contains("expect loc_roofs flat 176, gable 96, hip 77, saw 0, mansard 4, df_hip 140")
         assert qtext.contains("expect loc_lod_counts near 46, mid 447, far 0")
         assert qtext.contains("expect loc_tris 28972") && qtext.contains("expect ground_buildings 493")
-        assert qtext.contains("expect ground_road_tris 85360") && qtext.contains("expect ground_kerb_tris 120126")
-        assert qtext.contains("expect ground_sidewalk_tris 80144") && qtext.contains("expect ssr_ran on")
+        // Wave 11 Phase 5.2 counters (terrain v0.5.0 road network).
+        assert qtext.contains("expect ground_road_tris 38548") && qtext.contains("expect ground_kerb_tris 123114")
+        assert qtext.contains("expect ground_sidewalk_tris 82076") && qtext.contains("expect ground_road_marking_tris 18746")
+        assert qtext.contains("expect ground_junction_count 121") && qtext.contains("expect ground_road_overlap_area 0.0")
+        assert qtext.contains("expect ssr_ran on")
     }
 }

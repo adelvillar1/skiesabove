@@ -5,7 +5,8 @@ and pure sampling/camera/pose math for the Galaxy Atlas (ten galaxies), Milky
 Way and Solar System view cards, the Wave 5c on-sky constellation ART
 overlay, or the Wave 6b enhanced ground pass.
 
-Status: **v0.11.0** (Wave 10 Phase 6.1: **streetscape removed** — no
+Status: **v0.12.0** (Wave 11 Phase 5.2: **road network on terrain v0.5.0** —
+see "Wave 11 Phase 5.2" below; Wave 10 Phase 6.1: **streetscape removed** — no
 `streetscape` dep, `street.blood` deleted, streetscape draw/glow/spill/car/
 crossing code + `SKY_STREETSCAPE` gone; grass clumps opt-in
 (`SKY_GROUND_COVER=grass`, darker/smaller 0.70–1.15, seat 0.04 m, tint
@@ -62,6 +63,76 @@ ART/ground geometry) (`ffi.symbols: ["gpu3d_*", "plasma_decode_*"]`; headless
 usage also provides `gpu3d.GpuMetal` + `imaging.ImageIO`, `std.sys.Fs`, and
 `ui.WindowHost`/`ui.MacUnsafeHost` for `art_pump`/`ground_pump`/`sky_hdr_pump`
 presentation). No window creation, no app state, no `pkg/ui` drawing.
+
+## Wave 11 Phase 5.2 — road network on terrain v0.5.0 (`v0.12.0`)
+
+`src/roads_net.blood` (new) replaces the per-way draped road ribbons
+(`src/ground.blood` `build_road_mesh` is now a thin wrapper over it;
+`src/ribbon.blood` keeps the kerb constants/texture and `build_kerb_mesh` /
+`build_sidewalk_mesh` wrappers). Pins: terrain **v0.5.0** (`f14611c`),
+gpu3d v0.14.0, facade v0.6.0, typology v0.1.0, flora v0.6.0.
+
+- Constants: `ROAD_LIFT_M` 0.08, `ROAD_UV_TILE_M` 8.0, `ROAD_KERB_WIDTH_M`
+  0.18, `ROAD_KERB_HEIGHT_M` 0.12, `ROAD_SIDEWALK_WIDTH_M` 2.0,
+  `ROAD_SIDEWALK_CROWN_M` 0.02, `ROAD_DROPPED_HEIGHT_M` 0.02,
+  `ROAD_DROPPED_RAMP_M` 1.0, `ROAD_KERB_ZONE_HALF_LEN_M` 2.2,
+  `ROAD_ZEBRA_OFFSET_M` 2.0, `ROAD_ZEBRA_ZONE_ALONG_M` 3.9,
+  `ROAD_MARKING_CLIP_M` 6.0, `ROAD_PAINT_TINT` 0.45, `ROAD_PAINT_ROUGHNESS`
+  0.82, `ROAD_PAINT_SPECULAR` 0.03, `ROAD_PAINT_ENV_REFLECT` 0.02,
+  `ROAD_PAINT_LINEAR_MAX` 0.29, `SIDEWALK_TILE_M` 2.4, `KERB_TILE_M` 8.0.
+- `lane_class_for_highway` (OSM `highway` → `terrain.LANE_CLASS_*`; footway
+  and path classes → `LANE_CLASS_FOOTWAY`), `road_ways_from_paths`
+  (footways skipped, `width_m` hint, `oneway`), `chain_road_ways` (end-to-end
+  OSM way splits stitched: two ends ≤ 0.5 m, no third end at the joint, same
+  class / effective width ±0.01 m / oneway, open polylines; deterministic),
+  `way_eff_width`, `RoadNetMeshes {surface, kerb, sidewalk, markings, stats}`,
+  `RoadNetStats` (28 fields: nodes, junctions, dead_ends, pass_through,
+  half_ways, path_half_ways, junction_count, strips, strip_tris,
+  junction_tris, surface_tris, kerb_tris, sidewalk_tris, marking_tris,
+  center_dashes, edge_lines, stop_bars, zebra_bars, zebra_approaches,
+  kerb_paths, closed_loops, kerb_arcs, dropped_kerbs, junction_area_m2,
+  overlap_area_m2, junction_overlap_m2, overlap_sj_pairs, overlap_jj_pairs).
+- `build_road_net(hf, paths)`: network → `junction_polygons` → 
+  `trimmed_road_strips` + `drape_polygon_mesh` per ring appended into **one
+  asphalt MeshBuf** (lift 0.08, UV 8 m, flat normals up) → one
+  `trimmed_kerb_sidewalk` call with a `DroppedKerb` zone at each zebra
+  approach on both kerb loops (`kerb_opts_add_zone`, `junction_arcs = true`)
+  → one `road_markings_trimmed` call with `marking_opts_add_zebra` on the 2
+  widest approaches of the junction nearest the origin and `clip_m` 6.0 →
+  `road_surface_overlap_area` (16 m grid buckets; strip tris × junction rings
+  and junction ring pairs via `terrain.tri_overlap_area_xz`).
+- `road_surface_overlap_area(junctions, jtris, strips) -> RoadOverlap {sj_m2,
+  jj_m2, sj_pairs, jj_pairs}` (private; surfaced as `overlap_area_m2`,
+  `junction_overlap_m2`, `overlap_sj_pairs`, `overlap_jj_pairs`).
+- `road_avoid_geometry(paths) -> osmgeo.Geometry`: two `Surface.Road` tris per
+  network segment (corridor quads) for `build_flora_layout_terrain`'s
+  `build_avoid`; `loc_city.loc_avoid_geometry(bldgs, roads)` merges them with
+  the building `Roof` quads.
+- Textures: `build_road_texture()` carriageway-only tileable asphalt (512²,
+  bytes 29..59, mean 36.8, wrap step 1.40/255) and `build_paint_texture()`
+  (64², bytes 190..207, mean 198.75).
+- `ground_gpu.blood`: `GroundGpu.road_markings_mesh / paint_tex /
+  road_marking_tris` + network counters (`road_nodes`, `road_half_ways`,
+  `road_junctions`, `road_junction_count`, `road_strips`, `road_strip_tris`,
+  `road_junction_tris`, `road_center_dashes`, `road_edge_lines`,
+  `road_stop_bars`, `road_zebra_bars`, `road_zebra_approaches`, `kerb_paths`,
+  `kerb_loops`, `kerb_arc_count`, `dropped_kerbs`, `road_junction_area`,
+  `road_overlap_area`, `road_junction_overlap`, `road_overlap_sj_pairs`,
+  `road_overlap_jj_pairs`); `upload_road_parts` / `release_ribbons`;
+  `draw_road_markings` (same lighting contract as `draw_kerb_sidewalk`,
+  drawn after it in both the legacy and the HDR ground paths); `tris_last`
+  includes the paint mesh.
+- `loc_city.build_loc_ground` fills `OsmGround.roads` (asphalt), `road_kerb`,
+  `road_sidewalk`, `road_markings`, `road_kerb_tris`, `road_sidewalk_tris`,
+  `road_marking_tris`, `road_stats`.
+- Measured (chicago_res): 121 nodes / 78 junctions ≥3 / 155 half-ways /
+  121 junction polygons; asphalt 38,548 tris (strips 35,826 + junctions
+  2,722), kerb 123,114, sidewalk 82,076, paint 18,746; strip∩junction
+  overlap 0.0; junction∩junction 594.36 m² (9 pairs, terrain KI-27).
+- Limits: terrain v0.5.0 contract — no turn lanes/islands/medians/bridges/
+  parking bays; adjacent junction polygons not merged (KI-27) and narrow-angle
+  fork trims to 18–28 m (KI-28); loop service ways produce a 59.7 m trim
+  junction; footways not drawn. Recorded in tests/fixtures/phase17/NOTES.md.
 
 ## Views Stage B — showcase scene adapters + animation (v0.9.0)
 

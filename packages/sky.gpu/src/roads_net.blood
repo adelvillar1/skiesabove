@@ -1,0 +1,878 @@
+/// Wave 11 Phase 5.2: road rendering on the terrain v0.5.0 road network.
+///
+/// Replaces the per-way draped ribbons (which overlapped at junctions, ran
+/// lane paint and kerb/sidewalk bands straight through cross roads and used
+/// one width for every class) with one network built by
+/// `terrain.road_network_from_polylines` → `junction_polygons` →
+/// `trimmed_road_strips` + `drape_polygon_mesh` (one watertight asphalt
+/// surface: trimmed carriageway strips + ear-clipped junction polygons with
+/// shared seam vertices), `trimmed_kerb_sidewalk` (kerb + sidewalk loops that
+/// stop at junction mouths and follow quarter-circle corner arcs, with
+/// dropped-kerb zones at the zebra approaches) and `road_markings_trimmed`
+/// (class-gated centre dashes, clipped edge lines, stop bars and zebra bars —
+/// separate paint geometry, world-anchored metre UVs, paint albedo <= 0.34
+/// linear).
+///
+/// Pure builders (no GPU/IO): `ground_gpu.blood` uploads and draws the
+/// returned `MeshBuf`s (asphalt texture `build_road_texture`, paint texture
+/// `build_paint_texture`, kerb texture `build_kerb_texture`, sidewalk paver
+/// `build_pavement_texture`). All coordinates are world metres (x east,
+/// z south); every vertex y is `height_at + lift + GROUND_Y` so the meshes
+/// drop straight into the ground pass.
+namespace sky.gpu
+
+/// World-anchored UV tile (m) of the asphalt surface, kerb and paint meshes
+/// (matches the terrain library default: `(x, z) / 8 m`).
+pub const ROAD_UV_TILE_M: f64 = 8.0
+/// Uniform road surface lift above `height_at` (m). Terrain's default is
+/// 0.02 m; the app keeps 0.08 m so the coarse terrain chunk mesh (4.9 m
+/// heightfield cell interpolated linearly by the rings) never pokes through
+/// the asphalt at grazing angles. The kerb/sidewalk base lift and the
+/// marking `surface_lift_m` match it (paint stays `ROAD_PAINT_LIFT_M` above
+/// the asphalt).
+pub const ROAD_LIFT_M: f64 = 0.08
+/// Kerb cross-section (terrain clamp ranges: width 0.15–0.30 m, height
+/// 0.02–0.50 m).
+pub const ROAD_KERB_WIDTH_M: f64 = 0.18
+pub const ROAD_KERB_HEIGHT_M: f64 = 0.12
+/// Sidewalk band width (terrain clamps 1.7–2.2 m) and crown (m).
+pub const ROAD_SIDEWALK_WIDTH_M: f64 = 2.0
+pub const ROAD_SIDEWALK_CROWN_M: f64 = 0.02
+/// Dropped-kerb zone: flattened kerb height above the base lift (m), linear
+/// ramp back to full height (m) and zone half-length along the kerb (m).
+pub const ROAD_DROPPED_HEIGHT_M: f64 = 0.02
+pub const ROAD_DROPPED_RAMP_M: f64 = 1.0
+pub const ROAD_KERB_ZONE_HALF_LEN_M: f64 = 2.2
+/// Zebra bars start this far beyond the junction seam (terrain
+/// `MarkingOpts.zebra_offset_m` default 2.0 m); the dropped-kerb zone centre
+/// sits mid-band: 4 bars at 0.5 m + 0.6 m gap starting at 2.0 m span
+/// 2.0..5.8 m, mid 3.9 m.
+pub const ROAD_ZEBRA_OFFSET_M: f64 = 2.0
+pub const ROAD_ZEBRA_ZONE_ALONG_M: f64 = 3.9
+/// Marking clip distance before every junction seam (terrain
+/// `MarkingOpts.clip_m`, default 2.0 m): centre dashes and edge lines start
+/// / stop 6.0 m before the seam so a centre dash never lands on a zebra band
+/// (bars span 2.0..5.8 m beyond the seam).
+pub const ROAD_MARKING_CLIP_M: f64 = 6.0
+/// Paint material: scalar roughness 0.82; the linear paint albedo is
+/// `build_paint_texture()` (sRGB bytes <= 208, linear <= 0.63) times
+/// `ROAD_PAINT_TINT` 0.45 → effective linear albedo <= 0.285 (terrain
+/// `ROAD_PAINT_ALBEDO_MAX` = 0.34). Lower than the old 0.67-linear painted
+/// road-texture lines: no sunlit clipping and far less grazing-angle moiré.
+pub const ROAD_PAINT_ROUGHNESS: f32 = 0.82
+pub const ROAD_PAINT_SPECULAR: f32 = 0.03
+pub const ROAD_PAINT_ENV_REFLECT: f32 = 0.02
+pub const ROAD_PAINT_TINT: f32 = 0.45
+/// Maximum effective linear paint albedo the paint material can produce
+/// (probe/test pin; <= `terrain.ROAD_PAINT_ALBEDO_MAX`).
+pub const ROAD_PAINT_LINEAR_MAX: f64 = 0.29
+/// Sidewalk paver texture world tile (m) — reuses `build_pavement_texture`.
+pub const SIDEWALK_TILE_M: f64 = 2.4
+/// Kerb texture UV tile along the kerb (m) — `terrain.KERB_UV_TILE_M`.
+pub const KERB_TILE_M: f64 = 8.0
+
+/// OSM `highway` tag -> terrain `LANE_CLASS_*` code (unknown tags fall back to
+/// unclassified; path-like tags map to the footway path class).
+pub fn lane_class_for_highway(class: str) -> u64 {
+    if class == "service" { return terrain.LANE_CLASS_SERVICE }
+    if class == "residential" { return terrain.LANE_CLASS_RESIDENTIAL }
+    if class == "living_street" { return terrain.LANE_CLASS_LIVING_STREET }
+    if class == "tertiary" { return terrain.LANE_CLASS_TERTIARY }
+    if class == "secondary" { return terrain.LANE_CLASS_SECONDARY }
+    if class == "primary" { return terrain.LANE_CLASS_PRIMARY }
+    if class == "footway" || class == "path" || class == "pedestrian" || class == "cycleway" || class == "steps" {
+        return terrain.LANE_CLASS_FOOTWAY
+    }
+    terrain.LANE_CLASS_UNCLASSIFIED
+}
+
+/// Network + mesh counters for QA (`ground_junction_count`,
+/// `ground_road_overlap_area`, `ground_kerb_arc_count`, `ground_road_tris`,
+/// `ground_zebra_count`, `ground_dropped_kerbs`, …). All zero for an empty
+/// network.
+pub struct RoadNetStats {
+    /// Graph nodes (shared vertices + snapped T nodes).
+    pub nodes: u64
+    /// Carriageway junctions (degree >= 3) from `terrain.network_stats`.
+    pub junctions: u64
+    pub dead_ends: u64
+    pub pass_through: u64
+    pub half_ways: u64
+    pub path_half_ways: u64
+    /// Junction polygons built (one per node with a carriageway approach).
+    pub junction_count: u64
+    /// Carriageway quad strips kept (skipped when available length < 0.5 m).
+    pub strips: u64
+    pub strip_tris: u64
+    pub junction_tris: u64
+    /// Asphalt surface triangles = strip_tris + junction_tris.
+    pub surface_tris: u64
+    pub kerb_tris: u64
+    pub sidewalk_tris: u64
+    pub marking_tris: u64
+    pub center_dashes: u64
+    pub edge_lines: u64
+    pub stop_bars: u64
+    pub zebra_bars: u64
+    pub zebra_approaches: u64
+    pub kerb_paths: u64
+    pub closed_loops: u64
+    pub kerb_arcs: u64
+    pub dropped_kerbs: u64
+    /// Total 2D junction polygon area (m²).
+    pub junction_area_m2: f64
+    /// 2D area (m²) where a carriageway strip triangle double-covers a
+    /// junction polygon (the old per-way-ribbon defect: ribbons overlapping
+    /// the junction mouth). 0 for a clean network — terrain shares the seam
+    /// vertices bit-for-bit.
+    pub overlap_area_m2: f64
+    /// 2D area (m²) shared by pairs of junction polygons (terrain KI-27:
+    /// adjacent junction polygons are not merged, so a half-way shorter than
+    /// its two `trim_m` values drops its strip and its junction rings can
+    /// overlap). Reported, not counted in `overlap_area_m2`.
+    pub junction_overlap_m2: f64
+    /// Number of strip-triangle × junction-polygon pairs with overlap area
+    /// > 1e-4 m² (diagnostic for `overlap_area_m2`).
+    pub overlap_sj_pairs: u64
+    /// Number of junction polygon pairs with overlap area > 1e-4 m².
+    pub overlap_jj_pairs: u64
+}
+
+/// Zeroed `RoadNetStats`.
+pub fn road_net_stats_new() -> RoadNetStats {
+    RoadNetStats {
+        nodes: 0u64,
+        junctions: 0u64,
+        dead_ends: 0u64,
+        pass_through: 0u64,
+        half_ways: 0u64,
+        path_half_ways: 0u64,
+        junction_count: 0u64,
+        strips: 0u64,
+        strip_tris: 0u64,
+        junction_tris: 0u64,
+        surface_tris: 0u64,
+        kerb_tris: 0u64,
+        sidewalk_tris: 0u64,
+        marking_tris: 0u64,
+        center_dashes: 0u64,
+        edge_lines: 0u64,
+        stop_bars: 0u64,
+        zebra_bars: 0u64,
+        zebra_approaches: 0u64,
+        kerb_paths: 0u64,
+        closed_loops: 0u64,
+        kerb_arcs: 0u64,
+        dropped_kerbs: 0u64,
+        junction_area_m2: 0.0,
+        overlap_area_m2: 0.0,
+        junction_overlap_m2: 0.0,
+        overlap_sj_pairs: 0u64,
+        overlap_jj_pairs: 0u64
+    }
+}
+
+/// Road network meshes built in one pass (`build_road_net`): one asphalt
+/// surface (strips + junction polygons), kerb, sidewalk and paint meshes
+/// (each a ground-pass `MeshBuf` with `GROUND_Y` applied), plus stats.
+pub struct RoadNetMeshes {
+    pub surface: MeshBuf
+    pub kerb: MeshBuf
+    pub sidewalk: MeshBuf
+    pub markings: MeshBuf
+    pub stats: RoadNetStats
+}
+
+/// Effective carriageway width of one way (class default when the hint is
+/// <= 0, clamped to the class range like the network builder does).
+priv fn way_eff_width(class: u64, width_m: f64) -> f64 {
+    let w = if width_m > 0.0 { width_m } else { 0.0 }
+    terrain.road_width_clamped(class, w)
+}
+
+/// Squared distance between two polyline endpoints.
+priv fn end_dist2(pts: [f64], i_end: bool, q: [f64], q_end: bool) -> f64 {
+    let ni = pts.len() / 2u64
+    let nq = q.len() / 2u64
+    if ni == 0u64 || nq == 0u64 { return 1.0e30 }
+    let ix = if i_end { pts[(ni - 1u64) * 2u64] } else { pts[0u64] }
+    let iz = if i_end { pts[(ni - 1u64) * 2u64 + 1u64] } else { pts[1u64] }
+    let qx = if q_end { q[(nq - 1u64) * 2u64] } else { q[0u64] }
+    let qz = if q_end { q[(nq - 1u64) * 2u64 + 1u64] } else { q[1u64] }
+    let dx = ix - qx
+    let dz = iz - qz
+    dx * dx + dz * dz
+}
+
+/// True when a polyline starts and ends at the same point (closed loop).
+priv fn way_closed(pts: [f64]) -> bool {
+    let n = pts.len() / 2u64
+    if n < 2u64 { return true }
+    let dx = pts[0u64] - pts[(n - 1u64) * 2u64]
+    let dz = pts[1u64] - pts[(n - 1u64) * 2u64 + 1u64]
+    dx * dx + dz * dz < 0.25
+}
+
+/// Stitches road ways that meet end-to-end at a shared vertex (OSM splits a
+/// street into several ways at tag/relation boundaries; the network builder
+/// treats every shared vertex as a node, so an un-stitched joint becomes a
+/// spurious 7×7 m box junction polygon mid-street — which also overlaps the
+/// junction polygon of a real crossing nearby, terrain KI-27). Two ways are
+/// chained when one end of each lies within 0.5 m of the other, no third way
+/// end sits within 0.5 m of that joint, both are open polylines with the same
+/// `LANE_CLASS_*`, effective width (±0.01 m) and `oneway` flag. Deterministic
+/// (ways processed in input order, absorbed into the lower index).
+pub fn chain_road_ways(ways: Vec<terrain.RoadWay>) -> Vec<terrain.RoadWay> {
+    let n = ways.len()
+    let pts = Vec.with_capacity<Vec<f64>>(n)
+    let cls = Vec.with_capacity<u64>(n)
+    let wid = Vec.with_capacity<f64>(n)
+    let ow = Vec.with_capacity<bool>(n)
+    let alive = Vec.with_capacity<bool>(n)
+    for w in ways.view_of() {
+        pts.push(w.points_xz.clone())
+        cls.push(w.class)
+        wid.push(w.width_m)
+        ow.push(w.oneway)
+        alive.push(true)
+    }
+    let changed = true
+    let mut_guard = 0u64
+    while changed && mut_guard < n {
+        mut_guard += 1u64
+        let mut_changed = false
+        let i = 0u64
+        while i < n && !mut_changed {
+            if !alive[i] || way_closed(pts[i].view_of()) {
+                i += 1u64
+                continue
+            }
+            let j = i + 1u64
+            while j < n && !mut_changed {
+                if !alive[j] || way_closed(pts[j].view_of())
+                    || cls[i] != cls[j] || ow[i] != ow[j]
+                    || std.f64.abs(way_eff_width(cls[i], wid[i]) - way_eff_width(cls[j], wid[j])) > 0.01 {
+                    j += 1u64
+                    continue
+                }
+                // endpoint pairing: (i.from-j.from) (i.from-j.to) (i.to-j.from) (i.to-j.to)
+                let mut_i_end = false
+                let mut_j_end = false
+                let mut_hit = false
+                if end_dist2(pts[i].view_of(), false, pts[j].view_of(), false) < 0.25 { mut_hit = true; mut_i_end = false; mut_j_end = false }
+                else if end_dist2(pts[i].view_of(), false, pts[j].view_of(), true) < 0.25 { mut_hit = true; mut_i_end = false; mut_j_end = true }
+                else if end_dist2(pts[i].view_of(), true, pts[j].view_of(), false) < 0.25 { mut_hit = true; mut_i_end = true; mut_j_end = false }
+                else if end_dist2(pts[i].view_of(), true, pts[j].view_of(), true) < 0.25 { mut_hit = true; mut_i_end = true; mut_j_end = true }
+                if !mut_hit {
+                    j += 1u64
+                    continue
+                }
+                // joint point = the i endpoint; reject when a third way end is
+                // within 0.5 m (that is a real junction, not a chain joint).
+                let ni = pts[i].len() / 2u64
+                let jx = if mut_i_end { pts[i][(ni - 1u64) * 2u64] } else { pts[i][0u64] }
+                let jz = if mut_i_end { pts[i][(ni - 1u64) * 2u64 + 1u64] } else { pts[i][1u64] }
+                let mut_third = false
+                let k = 0u64
+                while k < n {
+                    if alive[k] && k != i && k != j {
+                        let qn = pts[k].len() / 2u64
+                        let dx0 = pts[k][0u64] - jx
+                        let dz0 = pts[k][1u64] - jz
+                        if dx0 * dx0 + dz0 * dz0 < 0.25 { mut_third = true }
+                        let dx1 = pts[k][(qn - 1u64) * 2u64] - jx
+                        let dz1 = pts[k][(qn - 1u64) * 2u64 + 1u64] - jz
+                        if dx1 * dx1 + dz1 * dz1 < 0.25 { mut_third = true }
+                    }
+                    k += 1u64
+                }
+                if mut_third {
+                    j += 1u64
+                    continue
+                }
+                // Merge: orient i so its `to` end is the joint, j so its `from`
+                // end is the joint, then concatenate (dropping j's first point).
+                let a = Vec.with_capacity<f64>(pts[i].len() + pts[j].len())
+                let nia = pts[i].len() / 2u64
+                if mut_i_end {
+                    let p = 0u64
+                    while p < nia {
+                        a.push(pts[i][p * 2u64])
+                        a.push(pts[i][p * 2u64 + 1u64])
+                        p += 1u64
+                    }
+                } else {
+                    let p = 0u64
+                    while p < nia {
+                        let q = nia - 1u64 - p
+                        a.push(pts[i][q * 2u64])
+                        a.push(pts[i][q * 2u64 + 1u64])
+                        p += 1u64
+                    }
+                }
+                let nj2 = pts[j].len() / 2u64
+                let p = 0u64
+                while p < nj2 {
+                    // skip j's joint end point (duplicate of a's last point)
+                    let take = p > 0u64
+                    if take {
+                        let q = if mut_j_end { nj2 - 1u64 - p } else { p }
+                        let qx = pts[j][q * 2u64]
+                        let qz = pts[j][q * 2u64 + 1u64]
+                        let an = a.len() / 2u64
+                        let dxq = qx - a[(an - 1u64) * 2u64]
+                        let dzq = qz - a[(an - 1u64) * 2u64 + 1u64]
+                        if dxq * dxq + dzq * dzq > 1.0e-12 {
+                            a.push(qx)
+                            a.push(qz)
+                        }
+                    }
+                    p += 1u64
+                }
+                pts[i] = a
+                alive[j] = false
+                mut_changed = true
+            }
+            i += 1u64
+        }
+        changed = mut_changed
+    }
+    let out = Vec.with_capacity<terrain.RoadWay>(n)
+    let m = 0u64
+    while m < n {
+        if alive[m] {
+            out.push(terrain.road_way_width(pts[m].view_of(), cls[m], wid[m], ow[m]))
+        }
+        m += 1u64
+    }
+    out
+}
+
+/// Road-corridor avoidance geometry (`Surface.Road`, `building_id` 0): one
+/// quad (2 tris) per carriageway segment of the network ways of `paths`
+/// (chained, clamped widths, footways/paths skipped). For
+/// `build_flora_layout_terrain` (`build_avoid` turns `.Road` triangles into
+/// clearance edges; trunks stay `FLORA_ROAD_CLEAR_M` off them), so tree
+/// crowns and shrubs never sit on a carriageway, kerb, sidewalk or zebra.
+pub fn road_avoid_geometry(paths: [OsmRoadPath]) -> osmgeo.Geometry {
+    let ways = road_ways_from_paths(paths)
+    let verts = Vec.with_capacity<geom.Vec3>(ways.len() * 8u64)
+    let tris = Vec.with_capacity<osmgeo.Tri>(ways.len() * 4u64)
+    for w in ways.view_of() {
+        let n = w.points_xz.len() / 2u64
+        if n < 2u64 { continue }
+        let hw = way_eff_width(w.class, w.width_m) * 0.5
+        let s = 0u64
+        while s + 1u64 < n {
+            let ax = w.points_xz[s * 2u64]
+            let az = w.points_xz[s * 2u64 + 1u64]
+            let bx = w.points_xz[(s + 1u64) * 2u64]
+            let bz = w.points_xz[(s + 1u64) * 2u64 + 1u64]
+            let dx = bx - ax
+            let dz = bz - az
+            let l = std.f64.hypot(dx, dz)
+            if l > 1.0e-6 {
+                let nx = -dz / l * hw
+                let nz = dx / l * hw
+                let base = verts.len().to_u32()
+                verts.push(geom.Vec3.new(ax + nx, 0.0, az + nz))
+                verts.push(geom.Vec3.new(bx + nx, 0.0, bz + nz))
+                verts.push(geom.Vec3.new(bx - nx, 0.0, bz - nz))
+                verts.push(geom.Vec3.new(ax - nx, 0.0, az - nz))
+                tris.push(osmgeo.Tri { a: base, b: base + 1u32, c: base + 2u32, tint: 0u32, surface: osmgeo.Surface.Road, building_id: 0i64 })
+                tris.push(osmgeo.Tri { a: base, b: base + 2u32, c: base + 3u32, tint: 0u32, surface: osmgeo.Surface.Road, building_id: 0i64 })
+            }
+            s += 1u64
+        }
+    }
+    osmgeo.Geometry { verts: verts, tris: tris }
+}
+
+/// Builds the `terrain.RoadWay` list for the network from app road paths:
+/// path classes (footway / path / pedestrian / cycleway / steps) are skipped
+/// (no carriageway, no junction polygon, no markings), the OSM `highway` tag
+/// maps to a `LANE_CLASS_*` code, a positive `width_m` is the width hint
+/// (clamped to the class range by terrain) and `oneway` is carried through.
+/// End-to-end way joints are stitched first (`chain_road_ways`) so OSM way
+/// splits do not become box junctions.
+pub fn road_ways_from_paths(paths: [OsmRoadPath]) -> Vec<terrain.RoadWay> {
+    let ways = Vec.with_capacity<terrain.RoadWay>(paths.len())
+    for p in paths {
+        if p.points_xz.len() < 4u64 { continue }
+        let lc = lane_class_for_highway(p.class.clone())
+        if terrain.road_is_path_class(lc) { continue }
+        let w = if p.width_m > 0.0 { p.width_m } else { 0.0 }
+        ways.push(terrain.road_way_width(p.points_xz.view_of(), lc, w, p.oneway))
+    }
+    chain_road_ways(ways)
+}
+
+/// One zebra crossing pick: the marking requests (`ZebraApproach` per
+/// half-way end), the dropped-kerb zone centres (`[x, z, half_len_m]`, both
+/// kerb sides of each crossing band) and the node id of the chosen junction.
+pub struct ZebraPick {
+    pub approaches: Vec<terrain.ZebraApproach>
+    pub zones: Vec<[f64; 3]>
+    pub junction_node: u64
+}
+
+/// Deterministic zebra-crossing pick from a junction list: the junction of
+/// degree >= 3 nearest the observer origin (0, 0) in the app's shifted
+/// frame, and its two widest carriageway approaches (ties: lower approach
+/// index). Zones sit at the kerb line on both sides of each crossing band
+/// (mid-band 3.9 m beyond the seam, ±(width/2 + kerb/2)). Returns an empty
+/// pick when no junction of degree >= 3 exists.
+pub fn pick_zebra(junctions: Vec<terrain.Junction>) -> ZebraPick {
+    let approaches = Vec.with_capacity<terrain.ZebraApproach>(2u64)
+    let zones = Vec.with_capacity<[f64; 3]>(4u64)
+    let mut_best = -1i64
+    let mut_best_d = 1.0e300
+    let i = 0u64
+    while i < junctions.len() {
+        if junctions[i].degree >= 3u64 {
+            let d = junctions[i].x * junctions[i].x + junctions[i].z * junctions[i].z
+            if d < mut_best_d {
+                mut_best_d = d
+                mut_best = i.to_i64()
+            }
+        }
+        i += 1u64
+    }
+    if mut_best < 0i64 {
+        return ZebraPick { approaches: approaches, zones: zones, junction_node: 0u64 }
+    }
+    let bi = mut_best.to_u64()
+    let na = junctions[bi].approaches.len()
+    let mut_w0 = -1.0
+    let mut_w1 = -1.0
+    let mut_k0 = 0u64
+    let mut_k1 = 0u64
+    let k = 0u64
+    while k < na {
+        let ap = junctions[bi].approaches[k]
+        if !terrain.road_is_path_class(ap.class) {
+            if ap.width_m > mut_w0 {
+                mut_w1 = mut_w0
+                mut_k1 = mut_k0
+                mut_w0 = ap.width_m
+                mut_k0 = k
+            } else if ap.width_m > mut_w1 {
+                mut_w1 = ap.width_m
+                mut_k1 = k
+            }
+        }
+        k += 1u64
+    }
+    let chosen = Vec.with_capacity<u64>(2u64)
+    if mut_w0 > 0.0 { chosen.push(mut_k0) }
+    if mut_w1 > 0.0 { chosen.push(mut_k1) }
+    let ci = 0u64
+    while ci < chosen.len() {
+        let ap = junctions[bi].approaches[chosen[ci]]
+        approaches.push(terrain.ZebraApproach { half_id: ap.half_id, at_from: ap.at_from })
+        let cx = ap.trim_x + ap.dir_x * ROAD_ZEBRA_ZONE_ALONG_M
+        let cz = ap.trim_z + ap.dir_z * ROAD_ZEBRA_ZONE_ALONG_M
+        let lat = ap.width_m * 0.5 + ROAD_KERB_WIDTH_M * 0.5
+        let px = -ap.dir_z
+        let pz = ap.dir_x
+        zones.push([cx + px * lat, cz + pz * lat, ROAD_KERB_ZONE_HALF_LEN_M])
+        zones.push([cx - px * lat, cz - pz * lat, ROAD_KERB_ZONE_HALF_LEN_M])
+        ci += 1u64
+    }
+    ZebraPick { approaches: approaches, zones: zones, junction_node: junctions[bi].node_id }
+}
+
+/// Appends one terrain mesh buffer (`positions` xyz + `normals` + `uvs` +
+/// `indices`) into a ground-pass `MeshBuf`, translating y by `GROUND_Y`,
+/// scaling UVs by `(u_scale, v_scale)` and rebasing indices. Returns the
+/// appended triangle count (`indices.len() / 3`).
+priv fn append_road_mesh(
+    mut out: MeshBuf,
+    pos: [f32],
+    nrm: [f32],
+    uv: [f32],
+    idx: [u32],
+    u_scale: f32,
+    v_scale: f32
+) -> u64 {
+    let base = (out.positions.len() / 3u64).to_u32()
+    let dy = GROUND_Y.to_f32()
+    let nv = pos.len() / 3u64
+    let i = 0u64
+    while i < nv {
+        out.positions.push(pos[i * 3u64])
+        out.positions.push(pos[i * 3u64 + 1u64] + dy)
+        out.positions.push(pos[i * 3u64 + 2u64])
+        i += 1u64
+    }
+    let ni = 0u64
+    while ni < nrm.len() {
+        out.normals.push(nrm[ni])
+        ni += 1u64
+    }
+    let ui = 0u64
+    while ui + 1u64 < uv.len() {
+        out.uvs.push(uv[ui] * u_scale)
+        out.uvs.push(uv[ui + 1u64] * v_scale)
+        ui += 2u64
+    }
+    let ii = 0u64
+    while ii < idx.len() {
+        out.indices.push(idx[ii] + base)
+        ii += 1u64
+    }
+    idx.len() / 3u64
+}
+
+/// Three-vertex triangle bbox test (`[minx, minz, maxx, maxz]` arrays).
+priv fn bbox_overlap(a: [f64; 4], b: [f64; 4]) -> bool {
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
+}
+
+/// Overlap probe result: strip-vs-junction area + pairs, junction-vs-junction
+/// area + pairs (`road_surface_overlap_area`).
+pub struct RoadOverlap {
+    pub sj_m2: f64
+    pub jj_m2: f64
+    pub sj_pairs: u64
+    pub jj_pairs: u64
+}
+
+/// Total 2D (x, z) overlap areas (m²) among the asphalt surface triangles:
+/// every carriageway strip triangle clipped against the junction polygons
+/// whose bbox it touches (`sj_*`), and every junction polygon pair (all
+/// triangle pairs of bbox-overlapping rings, `jj_*`). Uses
+/// `terrain.tri_overlap_area_xz` (convex clip). A correct network shares seam
+/// vertices bit-for-bit, so the strip-vs-junction sum is ~0; adjacent
+/// junction polygons that overlap because a half-way is shorter than its trim
+/// sum (terrain KI-27) or a junction polygon reaching into another road's
+/// strip show up in the totals (pair counts with area > 1e-4 m²).
+priv fn road_surface_overlap_area(
+    junctions: Vec<terrain.Junction>,
+    jtris: Vec<Vec<f64>>,
+    strips: terrain.RoadStripMesh
+) -> RoadOverlap {
+    let nj = junctions.len()
+    let mut_sj_pairs = 0u64
+    let mut_jj_pairs = 0u64
+    if nj == 0u64 {
+        return RoadOverlap { sj_m2: 0.0, jj_m2: 0.0, sj_pairs: 0u64, jj_pairs: 0u64 }
+    }
+    let jbox = Vec.with_capacity<[f64; 4]>(nj)
+    let mut_min_x = 1.0e30
+    let mut_max_x = -1.0e30
+    let mut_min_z = 1.0e30
+    let mut_max_z = -1.0e30
+    let j0 = 0u64
+    while j0 < nj {
+        let t = jtris[j0]
+        let mut_b: [f64; 4] = [1.0e30, 1.0e30, -1.0e30, -1.0e30]
+        let k = 0u64
+        while k + 6u64 <= t.len() {
+            let ax = t[k]
+            let az = t[k + 1u64]
+            let bx = t[k + 2u64]
+            let bz = t[k + 3u64]
+            let cx = t[k + 4u64]
+            let cz = t[k + 5u64]
+            if ax < mut_b[0] { mut_b[0] = ax }
+            if bx < mut_b[0] { mut_b[0] = bx }
+            if cx < mut_b[0] { mut_b[0] = cx }
+            if az < mut_b[1] { mut_b[1] = az }
+            if bz < mut_b[1] { mut_b[1] = bz }
+            if cz < mut_b[1] { mut_b[1] = cz }
+            if ax > mut_b[2] { mut_b[2] = ax }
+            if bx > mut_b[2] { mut_b[2] = bx }
+            if cx > mut_b[2] { mut_b[2] = cx }
+            if az > mut_b[3] { mut_b[3] = az }
+            if bz > mut_b[3] { mut_b[3] = bz }
+            if cz > mut_b[3] { mut_b[3] = cz }
+            k += 6u64
+        }
+        jbox.push(mut_b)
+        if mut_b[0] < mut_min_x { mut_min_x = mut_b[0] }
+        if mut_b[2] > mut_max_x { mut_max_x = mut_b[2] }
+        if mut_b[1] < mut_min_z { mut_min_z = mut_b[1] }
+        if mut_b[3] > mut_max_z { mut_max_z = mut_b[3] }
+        j0 += 1u64
+    }
+    let mut_ov: f64 = 0.0
+    let mut_jj: f64 = 0.0
+    // 1. junction polygon pairs.
+    let ja = 0u64
+    while ja < nj {
+        let ta = jtris[ja]
+        let jb = ja + 1u64
+        while jb < nj {
+            if bbox_overlap(jbox[ja], jbox[jb]) {
+                let tb = jtris[jb]
+                let mut_pair = 0.0
+                let ia = 0u64
+                while ia + 6u64 <= ta.len() {
+                    let tri_a: [f64; 6] = [ta[ia], ta[ia + 1u64], ta[ia + 2u64], ta[ia + 3u64], ta[ia + 4u64], ta[ia + 5u64]]
+                    let ib = 0u64
+                    while ib + 6u64 <= tb.len() {
+                        let tri_b: [f64; 6] = [tb[ib], tb[ib + 1u64], tb[ib + 2u64], tb[ib + 3u64], tb[ib + 4u64], tb[ib + 5u64]]
+                        mut_pair += terrain.tri_overlap_area_xz(tri_a, tri_b)
+                        ib += 6u64
+                    }
+                    ia += 6u64
+                }
+                if mut_pair > 1.0e-4 {
+                    mut_jj += mut_pair
+                    mut_jj_pairs += 1u64
+                }
+            }
+            jb += 1u64
+        }
+        ja += 1u64
+    }
+    // 2. strip triangles against junction polygons, bucketed on a 16 m grid.
+    if strips.indices.len() == 0u64 || nj == 0u64 {
+        return RoadOverlap { sj_m2: mut_ov, jj_m2: mut_jj, sj_pairs: mut_sj_pairs, jj_pairs: mut_jj_pairs }
+    }
+    let cell = 16.0
+    let span_x = (mut_max_x - mut_min_x) / cell
+    let span_z = (mut_max_z - mut_min_z) / cell
+    let nx = if span_x < 1.0 { 1u64 } else if span_x > 250.0 { 250u64 } else { span_x.to_u64() + 1u64 }
+    let nz = if span_z < 1.0 { 1u64 } else if span_z > 250.0 { 250u64 } else { span_z.to_u64() + 1u64 }
+    let cells = Vec.with_capacity<Vec<u64>>(nx * nz)
+    let ci0 = 0u64
+    while ci0 < nx * nz {
+        cells.push(Vec.with_capacity<u64>(0u64))
+        ci0 += 1u64
+    }
+    let jj0 = 0u64
+    while jj0 < nj {
+        let b = jbox[jj0]
+        let ix0 = clamp(std.f64.floor((b[0] - mut_min_x) / cell), 0.0, (nx - 1u64).to_f64()).to_u64()
+        let ix1 = clamp(std.f64.floor((b[2] - mut_min_x) / cell), 0.0, (nx - 1u64).to_f64()).to_u64()
+        let iz0 = clamp(std.f64.floor((b[1] - mut_min_z) / cell), 0.0, (nz - 1u64).to_f64()).to_u64()
+        let iz1 = clamp(std.f64.floor((b[3] - mut_min_z) / cell), 0.0, (nz - 1u64).to_f64()).to_u64()
+        let iz = iz0
+        while iz <= iz1 {
+            let ix = ix0
+            while ix <= ix1 {
+                cells[iz * nx + ix].push(jj0)
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        jj0 += 1u64
+    }
+    let si = 0u64
+    while si + 2u64 < strips.indices.len() {
+        let i0 = strips.indices[si].to_u64()
+        let i1 = strips.indices[si + 1u64].to_u64()
+        let i2 = strips.indices[si + 2u64].to_u64()
+        let ax = strips.positions[i0 * 3u64].to_f64()
+        let az = strips.positions[i0 * 3u64 + 2u64].to_f64()
+        let bx = strips.positions[i1 * 3u64].to_f64()
+        let bz = strips.positions[i1 * 3u64 + 2u64].to_f64()
+        let cx = strips.positions[i2 * 3u64].to_f64()
+        let cz = strips.positions[i2 * 3u64 + 2u64].to_f64()
+        let mut_sb = [ax, az, ax, az]
+        if bx < mut_sb[0] { mut_sb[0] = bx }
+        if cx < mut_sb[0] { mut_sb[0] = cx }
+        if bz < mut_sb[1] { mut_sb[1] = bz }
+        if cz < mut_sb[1] { mut_sb[1] = cz }
+        if bx > mut_sb[2] { mut_sb[2] = bx }
+        if cx > mut_sb[2] { mut_sb[2] = cx }
+        if bz > mut_sb[3] { mut_sb[3] = bz }
+        if cz > mut_sb[3] { mut_sb[3] = cz }
+        let ix0 = clamp(std.f64.floor((mut_sb[0] - mut_min_x) / cell), 0.0, (nx - 1u64).to_f64()).to_u64()
+        let ix1 = clamp(std.f64.floor((mut_sb[2] - mut_min_x) / cell), 0.0, (nx - 1u64).to_f64()).to_u64()
+        let iz0 = clamp(std.f64.floor((mut_sb[1] - mut_min_z) / cell), 0.0, (nz - 1u64).to_f64()).to_u64()
+        let iz1 = clamp(std.f64.floor((mut_sb[3] - mut_min_z) / cell), 0.0, (nz - 1u64).to_f64()).to_u64()
+        let tri_s: [f64; 6] = [ax, az, bx, bz, cx, cz]
+        let iz = iz0
+        while iz <= iz1 {
+            let ix = ix0
+            while ix <= ix1 {
+                let list = cells[iz * nx + ix]
+                let q = 0u64
+                while q < list.len() {
+                    let jid = list[q]
+                    if bbox_overlap(mut_sb, jbox[jid]) {
+                        let t = jtris[jid]
+                        let mut_pair = 0.0
+                        let ib = 0u64
+                        while ib + 6u64 <= t.len() {
+                            let tri_b: [f64; 6] = [t[ib], t[ib + 1u64], t[ib + 2u64], t[ib + 3u64], t[ib + 4u64], t[ib + 5u64]]
+                            mut_pair += terrain.tri_overlap_area_xz(tri_s, tri_b)
+                            ib += 6u64
+                        }
+                        if mut_pair > 1.0e-4 {
+                            mut_ov += mut_pair
+                            mut_sj_pairs += 1u64
+                        }
+                    }
+                    q += 1u64
+                }
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        si += 3u64
+    }
+    RoadOverlap { sj_m2: mut_ov, jj_m2: mut_jj, sj_pairs: mut_sj_pairs, jj_pairs: mut_jj_pairs }
+}
+
+/// Builds the full road-network meshes for one heightfield + road-path list:
+/// network graph → junction polygons → trimmed strips + draped junction
+/// surfaces (one asphalt mesh) → kerb + sidewalk loops (arcs at corners,
+/// dropped-kerb zones at the zebra approaches) → trimmed markings (centre
+/// dashes, edge lines, stop bars, zebra bars). Empty paths return empty
+/// meshes and zero stats. Deterministic for the same input.
+pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetMeshes {
+    let surface = MeshBuf.new()
+    let kerb_m = MeshBuf.new()
+    let sidewalk_m = MeshBuf.new()
+    let markings_m = MeshBuf.new()
+    let mut_stats = road_net_stats_new()
+    let ways = road_ways_from_paths(paths)
+    if ways.len() == 0u64 {
+        return RoadNetMeshes { surface: surface, kerb: kerb_m, sidewalk: sidewalk_m, markings: markings_m, stats: mut_stats }
+    }
+    let net = terrain.road_network_from_polylines(ways)
+    let ns = terrain.network_stats(net)
+    mut_stats.nodes = ns.nodes
+    mut_stats.junctions = ns.junctions
+    mut_stats.dead_ends = ns.dead_ends
+    mut_stats.pass_through = ns.pass_through
+    mut_stats.half_ways = ns.half_ways
+    mut_stats.path_half_ways = ns.path_half_ways
+
+    let junctions = terrain.junction_polygons(net, terrain.JunctionOpts.default())
+    mut_stats.junction_count = junctions.len()
+
+    // 1. Trimmed carriageway strips (shared seam vertices with junction rings).
+    let strip_opts = terrain.RoadStripOpts.default()
+    strip_opts.lift_m = ROAD_LIFT_M
+    strip_opts.step_m = 2.0
+    strip_opts.uv_tile_m = ROAD_UV_TILE_M
+    strip_opts.smooth = true
+    let strips = terrain.trimmed_road_strips(hf, net, junctions, strip_opts)
+    let strip_tris = append_road_mesh(
+        mut surface, strips.positions.view_of(), strips.normals.view_of(),
+        strips.uvs.view_of(), strips.indices.view_of(), 1.0f32, 1.0f32
+    )
+    mut_stats.strips = strips.strips
+    mut_stats.strip_tris = strip_tris
+
+    // 2. Draped junction polygons, ear-clipped per ring and appended to the
+    // same asphalt mesh; keep each ring's xz triangles for the overlap probe.
+    let jtris = Vec.with_capacity<Vec<f64>>(junctions.len())
+    let mut_jtris = 0u64
+    let mut_area = 0.0
+    let j = 0u64
+    while j < junctions.len() {
+        let p = terrain.drape_polygon_mesh(hf, junctions[j].ring_xz.view_of(), ROAD_LIFT_M, ROAD_UV_TILE_M)
+        let nt = append_road_mesh(
+            mut surface, p.positions.view_of(), p.normals.view_of(),
+            p.uvs.view_of(), p.indices.view_of(), 1.0f32, 1.0f32
+        )
+        mut_jtris += nt
+        mut_area += junctions[j].area_m2
+        let tl = Vec.with_capacity<f64>(p.indices.len() * 2u64)
+        let k = 0u64
+        while k + 2u64 < p.indices.len() {
+            let a = p.indices[k].to_u64()
+            let b = p.indices[k + 1u64].to_u64()
+            let c = p.indices[k + 2u64].to_u64()
+            tl.push(p.positions[a * 3u64].to_f64())
+            tl.push(p.positions[a * 3u64 + 2u64].to_f64())
+            tl.push(p.positions[b * 3u64].to_f64())
+            tl.push(p.positions[b * 3u64 + 2u64].to_f64())
+            tl.push(p.positions[c * 3u64].to_f64())
+            tl.push(p.positions[c * 3u64 + 2u64].to_f64())
+            k += 3u64
+        }
+        jtris.push(tl)
+        j += 1u64
+    }
+    mut_stats.junction_tris = mut_jtris
+    mut_stats.surface_tris = strip_tris + mut_jtris
+    mut_stats.junction_area_m2 = mut_area
+
+    // 3. Zebra crossings (two approaches of the nearest main junction) and
+    // the dropped-kerb zones at both kerb sides of each crossing band.
+    let pick = pick_zebra(junctions)
+    mut_stats.zebra_approaches = pick.approaches.len()
+
+    let mut_mo = terrain.MarkingOpts.default()
+    mut_mo.surface_lift_m = ROAD_LIFT_M
+    mut_mo.paint_lift_m = terrain.ROAD_PAINT_LIFT_M
+    mut_mo.uv_tile_m = ROAD_UV_TILE_M
+    mut_mo.zebra_offset_m = ROAD_ZEBRA_OFFSET_M
+    mut_mo.clip_m = ROAD_MARKING_CLIP_M
+    let zi = 0u64
+    while zi < pick.approaches.len() {
+        let za = pick.approaches[zi]
+        terrain.marking_opts_add_zebra(mut mut_mo, za.half_id, za.at_from)
+        zi += 1u64
+    }
+    let mk = terrain.road_markings_trimmed(hf, net, junctions, mut_mo)
+    let marking_tris = append_road_mesh(
+        mut markings_m, mk.positions.view_of(), mk.normals.view_of(),
+        mk.uvs.view_of(), mk.indices.view_of(), 1.0f32, 1.0f32
+    )
+    mut_stats.marking_tris = marking_tris
+    mut_stats.center_dashes = mk.center_dashes
+    mut_stats.edge_lines = mk.edge_lines
+    mut_stats.stop_bars = mk.stop_bars
+    mut_stats.zebra_bars = mk.zebra_bars
+
+    // 4. Kerb + sidewalk loops that stop at the junction mouths, wrap the
+    // corner arcs and flatten at the dropped-kerb zones.
+    let mut_ko = terrain.KerbSidewalkOpts.default()
+    mut_ko.kerb_width_m = ROAD_KERB_WIDTH_M
+    mut_ko.kerb_height_m = ROAD_KERB_HEIGHT_M
+    mut_ko.sidewalk_width_m = ROAD_SIDEWALK_WIDTH_M
+    mut_ko.crown_m = ROAD_SIDEWALK_CROWN_M
+    mut_ko.lift_m = ROAD_LIFT_M
+    mut_ko.dropped_height_m = ROAD_DROPPED_HEIGHT_M
+    mut_ko.dropped_ramp_m = ROAD_DROPPED_RAMP_M
+    mut_ko.junction_arcs = true
+    let zi2 = 0u64
+    while zi2 < pick.zones.len() {
+        let z = pick.zones[zi2]
+        terrain.kerb_opts_add_zone(mut mut_ko, z[0], z[1], z[2])
+        zi2 += 1u64
+    }
+    let ks = terrain.trimmed_kerb_sidewalk(hf, net, junctions, mut_ko)
+    // Kerb: u = arc / 8 m (identity); sidewalk: u across 0..1 → 2.0 m paver
+    // tile, v = arc / 8 m → SIDEWALK_TILE_M paver tile.
+    let kerb_tris = append_road_mesh(
+        mut kerb_m, ks.kerb.positions.view_of(), ks.kerb.normals.view_of(),
+        ks.kerb.uvs.view_of(), ks.kerb.indices.view_of(), 1.0f32, 1.0f32
+    )
+    let su = (ROAD_SIDEWALK_WIDTH_M / SIDEWALK_TILE_M).to_f32()
+    let sv = (ROAD_UV_TILE_M / SIDEWALK_TILE_M).to_f32()
+    let sidewalk_tris = append_road_mesh(
+        mut sidewalk_m, ks.sidewalk.positions.view_of(), ks.sidewalk.normals.view_of(),
+        ks.sidewalk.uvs.view_of(), ks.sidewalk.indices.view_of(), su, sv
+    )
+    mut_stats.kerb_tris = kerb_tris
+    mut_stats.sidewalk_tris = sidewalk_tris
+    mut_stats.kerb_paths = ks.paths
+    mut_stats.closed_loops = ks.closed_loops
+    mut_stats.kerb_arcs = ks.corner_arcs
+    mut_stats.dropped_kerbs = ks.dropped_kerbs
+
+    // 5. Overlap probe: strip ∩ junction (must be 0) and junction ∩ junction
+    // (terrain KI-27 short half-way limit, reported separately).
+    let ov = road_surface_overlap_area(junctions, jtris, strips)
+    mut_stats.overlap_area_m2 = ov.sj_m2
+    mut_stats.junction_overlap_m2 = ov.jj_m2
+    mut_stats.overlap_sj_pairs = ov.sj_pairs
+    mut_stats.overlap_jj_pairs = ov.jj_pairs
+
+    RoadNetMeshes {
+        surface: surface,
+        kerb: kerb_m,
+        sidewalk: sidewalk_m,
+        markings: markings_m,
+        stats: mut_stats
+    }
+}
