@@ -1,0 +1,565 @@
+/// Location bundles (Wave 11 Phase 2): runtime loader for the committed
+/// `tests/fixtures/loc/<site>/{site,buildings,veg_density}.json` files baked
+/// by `tools/loc_bake`, plus the `SKY_DATA_SRC` / `SKY_SITE` parse helpers and
+/// the status strings. Pure JSON parsing over `std.json.Cursor`; the only
+/// effects are file reads (`std.sys.Fs`).
+namespace sky.data
+
+/// Data-source mode (`SKY_DATA_SRC=fixture|live|off`). `fixture` reads the
+/// committed site bundle; `live` reads a pre-baked bundle in the app-support
+/// store (same tool, no in-app network); `off` skips location data and the
+/// caller falls back to the seeded typology with a visible status note.
+@derive(Copy, Eq)
+pub enum DataSrc {
+    Fixture
+    Live
+    Off
+}
+
+/// `fixture` | `live` | `off`.
+pub fn DataSrc.name(mode: DataSrc) -> str {
+    match mode {
+        DataSrc.Fixture => "fixture",
+        DataSrc.Live => "live",
+        DataSrc.Off => "off"
+    }
+}
+
+/// Default when `SKY_DATA_SRC` is unset: the committed site bundle.
+pub fn default_data_src() -> DataSrc { DataSrc.Fixture }
+
+/// Parses `SKY_DATA_SRC` (`fixture` | `live` | `off`, exact lowercase).
+/// `.None` for any other value (the caller keeps `default_data_src()`).
+pub fn parse_data_src(raw: str) -> Option<DataSrc> {
+    if raw == "fixture" {
+        return .Some(DataSrc.Fixture)
+    }
+    if raw == "live" {
+        return .Some(DataSrc.Live)
+    }
+    if raw == "off" {
+        return .Some(DataSrc.Off)
+    }
+    .None
+}
+
+/// The four baked site names (`chicago`, `chicago_res`, `chicago_ind`, `golden`).
+pub fn loc_sites() -> [str; 4] {
+    ["chicago", "chicago_res", "chicago_ind", "golden"]
+}
+
+/// True when `raw` names a baked site.
+pub fn is_loc_site(raw: str) -> bool {
+    raw == "chicago" || raw == "chicago_res" || raw == "chicago_ind" || raw == "golden"
+}
+
+/// Parses `SKY_SITE` for location data: `.Some(name)` when `raw` is one of the
+/// four baked sites, `.None` otherwise (the caller keeps the default site).
+pub fn parse_sky_site(raw: str) -> Option<str> {
+    if is_loc_site(raw) {
+        return .Some(raw.clone())
+    }
+    .None
+}
+
+/// A footprint vertex in local metres (x east, z south — the `osmgeo` frame).
+@derive(Copy, Eq)
+pub struct LocPoint {
+    pub x: f64
+    pub z: f64
+}
+
+/// Linked OSM tags for one building (the `osm` object of `buildings.json`).
+@derive(Eq)
+pub struct LocOsmTags {
+    pub building: Option<str>
+    pub levels: Option<u32>
+    pub height: Option<f64>
+    pub roof_shape: Option<str>
+    pub material: Option<str>
+}
+
+/// One Overture `building_part` row attached to a building (`parts` array).
+/// `kind` is the bake-time derivation: `"tower"` (height >= 0.8 x building),
+/// `"podium"` (<= 0.35 x), else `"part"`.
+@derive(Eq)
+pub struct LocPart {
+    pub kind: str
+    pub height_m: Option<f64>
+    pub min_height_m: Option<f64>
+    pub num_floors: Option<u32>
+}
+
+/// One building record from `buildings.json`. `footprint` is the outer ring of
+/// the first polygon (`rings[0][0]`); holes and extra rings are not loaded
+/// (never present at the four sites). `levels` is the JSON `levels` field
+/// (Overture `num_floors`); `floors` is the same value under the contract name.
+@derive(Eq)
+pub struct LocBuilding {
+    pub id: str
+    pub footprint: Vec<LocPoint>
+    pub class: Option<str>
+    pub subtype: Option<str>
+    pub levels: Option<u32>
+    pub floors: Option<u32>
+    pub height_m: Option<f64>
+    pub min_height_m: Option<f64>
+    pub roof_shape: Option<str>
+    pub has_parts: bool
+    pub parts: Vec<LocPart>
+    pub landuse: Option<str>
+    pub osm: Option<LocOsmTags>
+    pub source: str
+    pub osm_id: Option<str>
+}
+
+/// Per-cell vegetation class fractions (ESA WorldCover 10 m v100 classes:
+/// tree, shrub, grass, water, built, bare).
+@derive(Copy, Eq)
+pub struct VegClassFracs {
+    pub tree: f64
+    pub shrub: f64
+    pub grass: f64
+    pub water: f64
+    pub built: f64
+    pub bare: f64
+}
+
+/// One 250 m vegetation-density cell (`veg_density.json` `cells[]` entry, in
+/// `iz*nx+ix` order; `cell` is that index, `ix = cell % nx`, `iz = cell / nx`,
+/// `iz = 0` is the north row). `mean_crown_m` is the class prior (tree 6.5 m,
+/// shrub 2.0 m) on nearly every cell — OSM crown tags are near-empty.
+@derive(Eq)
+pub struct VegCell {
+    pub cell: u64
+    pub ix: u32
+    pub iz: u32
+    pub trees_per_ha: f64
+    pub veg_fraction: f64
+    pub dominant_class: str
+    pub mean_crown_m: f64
+    pub class_fracs: VegClassFracs
+    pub source: str
+}
+
+/// The 20 x 20 vegetation grid over the +-2.5 km square of a site.
+@derive(Eq)
+pub struct VegGrid {
+    pub cell_m: f64
+    pub origin_x: f64
+    pub origin_z: f64
+    pub nx: u32
+    pub nz: u32
+    pub cells: Vec<VegCell>
+}
+
+/// Parsed `site.json` (centre, bake metadata, counts).
+@derive(Eq)
+pub struct LocSite {
+    pub name: str
+    pub lat: f64
+    pub lon: f64
+    pub radius_m: f64
+    pub dem_zoom: u32
+    pub frame: str
+    pub buildings: u64
+    pub building_parts: u64
+    pub veg_cells: u64
+    pub tree_points: u64
+    pub dem_tiles: u64
+    pub bake_tool: str
+    pub overture_release: str
+    pub ran_at: str
+}
+
+/// One site bundle: `site.json` + `buildings.json` + `veg_density.json`.
+@derive(Eq)
+pub struct LocBundle {
+    pub site: LocSite
+    pub buildings: Vec<LocBuilding>
+    pub veg: VegGrid
+}
+
+/// Clean failure reasons for a missing/invalid bundle directory.
+pub enum LocError {
+    MissingDir { path: str }
+    MissingFile { path: str }
+    BadJson { path: str }
+}
+
+/// Human-readable message for a `LocError`.
+pub fn LocError.message(e: LocError) -> str {
+    match e {
+        LocError.MissingDir { path } => "loc: missing directory ${path}",
+        LocError.MissingFile { path } => "loc: missing fixture file ${path}",
+        LocError.BadJson { path } => "loc: malformed JSON in ${path}"
+    }
+}
+
+/// Result of loading one site bundle.
+pub enum LocLoad {
+    Loaded { bundle: LocBundle }
+    Failed { error: LocError }
+}
+
+/// Result of seeding the committed loc fixtures into a store directory.
+@derive(Copy, Eq)
+pub struct LocSeed {
+    pub sites: u64
+    pub files: u64
+    pub bytes: u64
+}
+
+priv fn s_or(c: std.json.Cursor, key: str, fallback: str) -> str fails { std.json.Bad } {
+    let v = c.opt_str(key)?
+    v ?? fallback
+}
+
+priv fn u32_or_none(c: std.json.Cursor, key: str) -> Option<u32> fails { std.json.Bad } {
+    let v = c.opt_u64(key)?
+    match v {
+        .Some(x) => .Some(x.to_u32()),
+        .None => .None
+    }
+}
+
+/// Parses `site.json`.
+pub fn parse_loc_site_json(text: str) -> LocSite fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let bld = 0u64
+    let parts = 0u64
+    let cells = 0u64
+    let trees = 0u64
+    let dem = 0u64
+    let counts_opt = root.opt_field("counts")?
+    if counts_opt is .Some(c) {
+        bld = c.opt_u64("buildings")? ?? 0u64
+        parts = c.opt_u64("building_parts")? ?? 0u64
+        cells = c.opt_u64("veg_cells")? ?? 0u64
+        trees = c.opt_u64("tree_points")? ?? 0u64
+        dem = c.opt_u64("dem_tiles")? ?? 0u64
+    }
+    let tool = ""
+    let release = ""
+    let ran_at = ""
+    let bake_opt = root.opt_field("bake")?
+    if bake_opt is .Some(b) {
+        tool = s_or(b, "tool", "")?
+        release = s_or(b, "overture_release", "")?
+        ran_at = s_or(b, "ran_at", "")?
+    }
+    let zoom = u32_or_none(root, "dem_zoom")? ?? 14u32
+    LocSite {
+        name: s_or(root, "name", "")?,
+        lat: root.opt_f64("lat")? ?? 0.0,
+        lon: root.opt_f64("lon")? ?? 0.0,
+        radius_m: root.opt_f64("radius_m")? ?? 350.0,
+        dem_zoom: zoom,
+        frame: s_or(root, "frame", "osmgeo")?,
+        buildings: bld,
+        building_parts: parts,
+        veg_cells: cells,
+        tree_points: trees,
+        dem_tiles: dem,
+        bake_tool: tool,
+        overture_release: release,
+        ran_at: ran_at
+    }
+}
+
+priv fn parse_ring(mut ring: std.json.Cursor) -> Vec<LocPoint> fails { std.json.Bad } {
+    let out = Vec.with_capacity<LocPoint>(8u64)
+    let more = true
+    while more {
+        let p = ring.next_elem()?
+        if p is .Some(pt) {
+            let x = pt.index(0)?.as_f64()?
+            let z = pt.index(1)?.as_f64()?
+            out.push(LocPoint { x: x, z: z })
+        } else {
+            more = false
+        }
+    }
+    out
+}
+
+/// Parses `buildings.json` (an array sorted by `id`). Loads the outer ring of
+/// the first polygon as `footprint`, the `parts` scalars (not their rings),
+/// the `osm` tag block and the remaining scalar fields. Unknown fields are
+/// skipped by the cursor.
+pub fn parse_loc_buildings_json(text: str) -> Vec<LocBuilding> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let arr = std.json.Cursor.new(bytes)
+    let out = Vec.with_capacity<LocBuilding>(64u64)
+    let more = true
+    while more {
+        let nxt = arr.next_elem()?
+        if nxt is .Some(el) {
+            let fp = Vec.with_capacity<LocPoint>(8u64)
+            let rings_opt = el.opt_field("rings")?
+            if rings_opt is .Some(rings) {
+                let first = rings.next_elem()?
+                if first is .Some(ring) {
+                    let rcur = ring.clone()
+                    fp = parse_ring(mut rcur)?
+                }
+            }
+            let parts = Vec.with_capacity<LocPart>(0u64)
+            let parts_opt = el.opt_field("parts")?
+            if parts_opt is .Some(pc) {
+                let more_p = true
+                while more_p {
+                    let np = pc.next_elem()?
+                    if np is .Some(part) {
+                        parts.push(LocPart {
+                            kind: s_or(part, "kind", "part")?,
+                            height_m: part.opt_f64("height_m")?,
+                            min_height_m: part.opt_f64("min_height_m")?,
+                            num_floors: u32_or_none(part, "num_floors")?
+                        })
+                    } else {
+                        more_p = false
+                    }
+                }
+            }
+            let osm_val: Option<LocOsmTags> = .None
+            let osm_opt = el.opt_field("osm")?
+            if osm_opt is .Some(o) {
+                osm_val = .Some(LocOsmTags {
+                    building: o.opt_str("building")?,
+                    levels: u32_or_none(o, "levels")?,
+                    height: o.opt_f64("height")?,
+                    roof_shape: o.opt_str("roof_shape")?,
+                    material: o.opt_str("material")?
+                })
+            }
+            let lv = u32_or_none(el, "levels")?
+            out.push(LocBuilding {
+                id: s_or(el, "id", "")?,
+                footprint: fp,
+                class: el.opt_str("class")?,
+                subtype: el.opt_str("subtype")?,
+                levels: lv,
+                floors: lv,
+                height_m: el.opt_f64("height_m")?,
+                min_height_m: el.opt_f64("min_height_m")?,
+                roof_shape: el.opt_str("roof_shape")?,
+                has_parts: el.opt_bool("has_parts")? ?? false,
+                parts: parts,
+                landuse: el.opt_str("landuse")?,
+                osm: osm_val,
+                source: s_or(el, "source", "overture")?,
+                osm_id: el.opt_str("osm_id")?
+            })
+        } else {
+            more = false
+        }
+    }
+    out
+}
+
+/// Parses `veg_density.json` into the 20 x 20 `VegGrid`. Reads `cell_m`,
+/// `origin_x`, `origin_z`, `nx`, `nz` and `cells[]`; `tree_points`,
+/// `tree_rows`, `hedges`, `rules` and the per-cell diagnostics are skipped.
+pub fn parse_loc_veg_json(text: str) -> VegGrid fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let cell_m = 250.0
+    let origin_x = -2500.0
+    let origin_z = -2500.0
+    let nx = 20u32
+    let nz = 20u32
+    let cells = Vec.with_capacity<VegCell>(400u64)
+    let more = true
+    while more {
+        let f_opt = root.next_field()?
+        if f_opt is .Some(f) {
+            let k = f.key_str()?
+            if k == "cell_m" {
+                cell_m = f.value.as_f64()?
+            } else if k == "origin_x" {
+                origin_x = f.value.as_f64()?
+            } else if k == "origin_z" {
+                origin_z = f.value.as_f64()?
+            } else if k == "nx" {
+                nx = f.value.as_u64()?.to_u32()
+            } else if k == "nz" {
+                nz = f.value.as_u64()?.to_u32()
+            } else if k == "cells" {
+                let more_c = true
+                let cur = f.value
+                while more_c {
+                    let nc = cur.next_elem()?
+                    if nc is .Some(c) {
+                        let fr_tree = 0.0
+                        let fr_shrub = 0.0
+                        let fr_grass = 0.0
+                        let fr_water = 0.0
+                        let fr_built = 0.0
+                        let fr_bare = 0.0
+                        let fr_opt = c.opt_field("class_fracs")?
+                        if fr_opt is .Some(fr) {
+                            fr_tree = fr.opt_f64("tree")? ?? 0.0
+                            fr_shrub = fr.opt_f64("shrub")? ?? 0.0
+                            fr_grass = fr.opt_f64("grass")? ?? 0.0
+                            fr_water = fr.opt_f64("water")? ?? 0.0
+                            fr_built = fr.opt_f64("built")? ?? 0.0
+                            fr_bare = fr.opt_f64("bare")? ?? 0.0
+                        }
+                        let idx = cells.len()
+                        let ix = if nx > 0u32 { (idx % nx.to_u64()).to_u32() } else { 0u32 }
+                        let iz = if nx > 0u32 { (idx / nx.to_u64()).to_u32() } else { 0u32 }
+                        cells.push(VegCell {
+                            cell: idx,
+                            ix: ix,
+                            iz: iz,
+                            trees_per_ha: c.opt_f64("trees_per_ha")? ?? 0.0,
+                            veg_fraction: c.opt_f64("veg_fraction")? ?? 0.0,
+                            dominant_class: s_or(c, "dominant_class", "none")?,
+                            mean_crown_m: c.opt_f64("mean_crown_m")? ?? 0.0,
+                            class_fracs: VegClassFracs {
+                                tree: fr_tree,
+                                shrub: fr_shrub,
+                                grass: fr_grass,
+                                water: fr_water,
+                                built: fr_built,
+                                bare: fr_bare
+                            },
+                            source: s_or(c, "source", "osm+worldcover")?
+                        })
+                    } else {
+                        more_c = false
+                    }
+                }
+            }
+        } else {
+            more = false
+        }
+    }
+    VegGrid { cell_m: cell_m, origin_x: origin_x, origin_z: origin_z, nx: nx, nz: nz, cells: cells }
+}
+
+/// Loads one site bundle from `<fixtures_dir>/<site>/`: reads `site.json`,
+/// `buildings.json` and `veg_density.json`, parses them and returns the
+/// `LocBundle`. Missing directory/file and malformed JSON come back as a typed
+/// `LocError` (never panics); the string fields of `LocBundle` are owned copies.
+pub fn load_loc_dir(dir: str) -> LocLoad needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(dir.clone()) ?? false
+    if !exists {
+        return LocLoad.Failed { error: LocError.MissingDir { path: dir.clone() } }
+    }
+    let sp = std.path.join(dir.clone(), "site.json".clone())
+    let bp = std.path.join(dir.clone(), "buildings.json".clone())
+    let vp = std.path.join(dir.clone(), "veg_density.json".clone())
+    for p in [sp.clone(), bp.clone(), vp.clone()] {
+        let e = std.sys.Fs.exists(p.clone()) ?? false
+        if !e {
+            return LocLoad.Failed { error: LocError.MissingFile { path: p.clone() } }
+        }
+    }
+    let site_text = try { std.sys.Fs.read_text(sp.clone())? } catch {
+        std.sys.IoError { .. } => return LocLoad.Failed { error: LocError.MissingFile { path: sp.clone() } },
+        std.Malformed { .. } => return LocLoad.Failed { error: LocError.BadJson { path: sp.clone() } }
+    }
+    let b_text = try { std.sys.Fs.read_text(bp.clone())? } catch {
+        std.sys.IoError { .. } => return LocLoad.Failed { error: LocError.MissingFile { path: bp.clone() } },
+        std.Malformed { .. } => return LocLoad.Failed { error: LocError.BadJson { path: bp.clone() } }
+    }
+    let v_text = try { std.sys.Fs.read_text(vp.clone())? } catch {
+        std.sys.IoError { .. } => return LocLoad.Failed { error: LocError.MissingFile { path: vp.clone() } },
+        std.Malformed { .. } => return LocLoad.Failed { error: LocError.BadJson { path: vp.clone() } }
+    }
+    let site = try { parse_loc_site_json(site_text)? } catch {
+        std.json.Bad { .. } => return LocLoad.Failed { error: LocError.BadJson { path: sp.clone() } }
+    }
+    let buildings = try { parse_loc_buildings_json(b_text)? } catch {
+        std.json.Bad { .. } => return LocLoad.Failed { error: LocError.BadJson { path: bp.clone() } }
+    }
+    let veg = try { parse_loc_veg_json(v_text)? } catch {
+        std.json.Bad { .. } => return LocLoad.Failed { error: LocError.BadJson { path: vp.clone() } }
+    }
+    LocLoad.Loaded { bundle: LocBundle { site: site, buildings: buildings, veg: veg } }
+}
+
+/// Loads the committed fixture bundle for `site` from `<fixtures_dir>/<site>`.
+/// Unknown site names fail cleanly with `MissingDir`.
+pub fn load_loc(fixtures_dir: str, site: str) -> LocLoad needs { std.sys.Fs } {
+    let dir = std.path.join(fixtures_dir, site.clone())
+    load_loc_dir(dir)
+}
+
+/// Copies the committed loc fixture files into `<store_dir>/loc/<site>/` like
+/// the other seed helpers (`contents`: `site.json`, `buildings.json`,
+/// `veg_density.json`, `SOURCES.md`). Missing fixture dirs/files are skipped;
+/// returns the number of sites and files written plus the bytes copied.
+/// Never fails or panics.
+pub fn seed_loc_fixtures(store_dir: str, fixtures_dir: str) -> LocSeed needs { std.sys.Fs, std.sys.Clock } {
+    let sites_done = 0u64
+    let files_done = 0u64
+    let bytes_done = 0u64
+    for site in loc_sites() {
+        let src_dir = std.path.join(fixtures_dir.clone(), site.clone())
+        let src_ok = std.sys.Fs.exists(src_dir.clone()) ?? false
+        if !src_ok {
+            continue
+        }
+        let dst_dir = std.path.join(std.path.join(store_dir.clone(), "loc".clone()), site.clone())
+        let mk = try { std.sys.Fs.make_dir_all(dst_dir.clone())?; true } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mk {
+            continue
+        }
+        let site_files = 0u64
+        for name in ["site.json", "buildings.json", "veg_density.json", "SOURCES.md"] {
+            let src = std.path.join(src_dir.clone(), name.clone())
+            let ok = std.sys.Fs.exists(src.clone()) ?? false
+            if !ok {
+                continue
+            }
+            let raw = try { std.sys.Fs.read(src.clone())? } catch {
+                std.sys.IoError { .. } => []
+            }
+            if raw.len() == 0u64 {
+                continue
+            }
+            let dst = std.path.join(dst_dir.clone(), name.clone())
+            let wrote = try { std.sys.Fs.write_atomic(dst.clone(), raw.view_of())?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            if wrote {
+                files_done += 1u64
+                site_files += 1u64
+                bytes_done += raw.len()
+            }
+        }
+        if site_files > 0u64 {
+            sites_done += 1u64
+        }
+    }
+    LocSeed { sites: sites_done, files: files_done, bytes: bytes_done }
+}
+
+/// Status line for a loaded bundle: `loc: <n> buildings, <m> cells (<site>, fixture)`
+/// (mode label `fixture` | `live`).
+pub fn loc_status(n_buildings: u64, n_cells: u64, site: str, mode: DataSrc) -> str {
+    "loc: ${n_buildings} buildings, ${n_cells} cells (${site}, ${DataSrc.name(mode)})"
+}
+
+/// Status line when no bundle is loaded (or `SKY_DATA_SRC=off`).
+pub fn loc_status_fallback() -> str {
+    "no location data (seeded fallback)"
+}
+
+/// Status line for a `LocLoad`: the loaded counts when `Loaded` and the mode
+/// is not `off`, else the seeded-fallback line.
+pub fn load_status(load: LocLoad, mode: DataSrc) -> str {
+    if mode is DataSrc.Off {
+        return loc_status_fallback()
+    }
+    if load is LocLoad.Loaded { bundle } {
+        return loc_status(bundle.buildings.len(), bundle.veg.cells.len(), bundle.site.name.clone(), mode)
+    }
+    loc_status_fallback()
+}

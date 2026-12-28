@@ -1,0 +1,302 @@
+// Wave 11 Phase 2 tests — location bundles (tools/loc_bake fixtures) +
+// sky.data.loc loader: four sites (chicago, chicago_res, chicago_ind re-centred
+// 41.83070,-87.71857, golden), counts/sha256 pinned to tests/fixtures/loc/NOTES.md,
+// determinism, missing dir/file clean errors, SKY_DATA_SRC / SKY_SITE parse and
+// status strings, seed_loc_fixtures, no GBA (NC) field in any bundle, and the
+// two new Chicago DEM tile sets decoded.
+
+priv fn w11p2_hex(b: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+priv fn w11p2_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn w11p2_count_site(load: sky.data.LocLoad) -> (u64, u64, u64, u64) {
+    if load is sky.data.LocLoad.Loaded { bundle } {
+        return (bundle.buildings.len(), bundle.veg.cells.len(), bundle.site.buildings, bundle.site.veg_cells)
+    }
+    (0u64, 0u64, 0u64, 0u64)
+}
+
+test "w11p2 loc loader: four sites parse with counts, sha256 and fields pinned to NOTES" {
+    provide { std.sys.Host } {
+        // chicago — Loop: 192 buildings, 44 parts, 14,211 trees, 12 DEM tiles.
+        let lc = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago".clone())
+        let .Loaded { bundle: c } = lc else { assert false; return }
+        assert c.site.name == "chicago" && w11p2_close(c.site.lat, 41.8781, 1e-9) && w11p2_close(c.site.lon, -87.6298, 1e-9)
+        assert c.site.radius_m == 350.0 && c.site.dem_zoom == 14u32 && c.site.frame == "osmgeo"
+        assert c.site.buildings == 192u64 && c.site.building_parts == 44u64 && c.site.veg_cells == 400u64
+        assert c.site.tree_points == 14211u64 && c.site.dem_tiles == 12u64
+        assert c.site.bake_tool == "loc_bake/0.1" && c.site.overture_release == "2026-12-16.0"
+        assert c.buildings.len() == 192u64 && c.veg.cells.len() == 400u64
+        assert c.veg.cell_m == 250.0 && c.veg.origin_x == -2500.0 && c.veg.origin_z == -2500.0
+        assert c.veg.nx == 20u32 && c.veg.nz == 20u32
+        // first building (sorted by id): id, footprint ring, class/subtype/levels/height, osm block
+        let b0 = c.buildings[0u64]
+        assert b0.id == "00634166-04e7-4e75-bece-2df097fbd7e4"
+        assert b0.footprint.len() == 6u64
+        assert w11p2_close(b0.footprint[0u64].x, -45.06, 1e-6) && w11p2_close(b0.footprint[0u64].z, -279.86, 1e-6)
+        assert b0.class == .Some("commercial".clone()) && b0.subtype == .Some("commercial".clone())
+        assert b0.levels == .Some(5u32) && b0.floors == .Some(5u32)
+        let .Some(hv) = b0.height_m else { assert false; return }
+        assert w11p2_close(hv, 15.3, 1e-9)
+        assert b0.source == "overture+osm" && b0.osm_id == .Some("way/124865478".clone())
+        assert b0.landuse == .Some("commercial".clone())
+        let .Some(ot) = b0.osm else { assert false; return }
+        assert ot.building == .Some("commercial".clone()) && ot.levels == .Some(5u32)
+        // parts exist on the Loop (44 total; first building has none — find one with parts)
+        let parts_total = 0u64
+        let with_parts = 0u64
+        let tower_parts = 0u64
+        let podium_parts = 0u64
+        for b in c.buildings {
+            if b.has_parts {
+                with_parts += 1u64
+            }
+            parts_total += b.parts.len()
+            for p in b.parts {
+                if p.kind == "tower" {
+                    tower_parts += 1u64
+                }
+                if p.kind == "podium" {
+                    podium_parts += 1u64
+                }
+            }
+        }
+        assert parts_total == 44u64 && with_parts == 8u64
+        assert tower_parts == 22u64 && podium_parts == 8u64
+        // veg cell 0 (iz=0,ix=0 — north-west corner): per-cell schema fields
+        let v0 = c.veg.cells[0u64]
+        assert v0.cell == 0u64 && v0.ix == 0u32 && v0.iz == 0u32
+        assert w11p2_close(v0.trees_per_ha, 2.7, 1e-9) && w11p2_close(v0.veg_fraction, 0.061, 1e-9)
+        assert v0.dominant_class == "built" && v0.source == "osm+worldcover"
+        assert w11p2_close(v0.class_fracs.built, 0.8318, 1e-9) && w11p2_close(v0.class_fracs.tree, 0.027, 1e-9)
+        // last cell index/ix/iz consistency (iz = cell / nx)
+        let v_last = c.veg.cells[399u64]
+        assert v_last.cell == 399u64 && v_last.ix == 19u32 && v_last.iz == 19u32
+
+        // chicago_res — 493 buildings, 0 parts, 3,643 trees, 16 DEM tiles; crown prior 6.5 m on tree cells.
+        let lr = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_res".clone())
+        let .Loaded { bundle: r } = lr else { assert false; return }
+        assert r.site.buildings == 493u64 && r.site.building_parts == 0u64 && r.site.veg_cells == 400u64
+        assert r.site.tree_points == 3643u64 && r.site.dem_tiles == 16u64
+        assert r.buildings.len() == 493u64 && r.veg.cells.len() == 400u64
+        assert w11p2_close(r.site.lat, 41.968, 1e-9) && w11p2_close(r.site.lon, -87.675, 1e-9)
+        let tree_crowns = 0u64
+        for vc in r.veg.cells {
+            if vc.dominant_class == "tree" && w11p2_close(vc.mean_crown_m, 6.5, 1e-9) {
+                tree_crowns += 1u64
+            }
+        }
+        assert tree_crowns > 100u64
+        let rr = r.buildings[0u64]
+        assert rr.id == "0009c43b-0f39-48a8-8092-e36c626de700"
+        assert rr.class == .None && rr.levels == .Some(3u32) && rr.landuse == .Some("residential".clone())
+        assert rr.footprint.len() == 12u64
+        let .Some(rot) = rr.osm else { assert false; return }
+        assert rot.building == .Some("yes".clone()) && rot.levels == .Some(3u32)
+
+        // chicago_ind — re-centred 41.83070,-87.71857: 70 buildings, 0 parts, 57 trees, 12 DEM tiles.
+        let li = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_ind".clone())
+        let .Loaded { bundle: i } = li else { assert false; return }
+        assert w11p2_close(i.site.lat, 41.8307, 1e-9) && w11p2_close(i.site.lon, -87.71857, 1e-9)
+        assert i.site.buildings == 70u64 && i.site.building_parts == 0u64 && i.site.veg_cells == 400u64
+        assert i.site.tree_points == 57u64 && i.site.dem_tiles == 12u64
+        assert i.buildings.len() == 70u64 && i.veg.cells.len() == 400u64
+        let wh = 0u64
+        let ind_lu = 0u64
+        for b in i.buildings {
+            if b.class == .Some("warehouse".clone()) {
+                wh += 1u64
+            }
+            if b.landuse == .Some("industrial".clone()) {
+                ind_lu += 1u64
+            }
+        }
+        assert wh == 1u64 && ind_lu == 41u64
+
+        // golden — 233 buildings, 5,636 trees, 16 DEM tiles.
+        let lg = sky.data.load_loc("../tests/fixtures/loc".clone(), "golden".clone())
+        let .Loaded { bundle: g } = lg else { assert false; return }
+        assert w11p2_close(g.site.lat, 39.7555, 1e-9) && w11p2_close(g.site.lon, -105.2211, 1e-9)
+        assert g.site.buildings == 233u64 && g.site.building_parts == 0u64 && g.site.veg_cells == 400u64
+        assert g.site.tree_points == 5636u64 && g.site.dem_tiles == 16u64
+        assert g.buildings.len() == 233u64 && g.veg.cells.len() == 400u64
+        assert g.buildings[0u64].id == "0091e7fa-b076-4b1e-99d3-c5f629322f6e"
+
+        let s = w11p2_count_site(lc)
+        assert s.0 == 192u64 && s.1 == 400u64 && s.2 == 192u64 && s.3 == 400u64
+    }
+}
+
+test "w11p2 loc loader: fixture sha256 pinned (determinism) + no GBA field in any bundle" {
+    provide { std.sys.Host } {
+        let names: [str; 4] = ["chicago", "chicago_res", "chicago_ind", "golden"]
+        let bsha: [str; 4] = [
+            "d7bf6032cda448c9b6596712813c999b464fc817ce0dce52abba01de8aeafd60",
+            "13b45f4e48b38bbe0a20b589fd0dc2d4f488255e12b300f8b9498a60da55092f",
+            "70854ede17bb180321015c3213c3215c09f9f36dbe3114b2cfcf56a7e39785dc",
+            "4e02ef91d2def536bcde8f817c7370cfa7fb8f9924760311997d996b0e9daa1f"
+        ]
+        let vsha: [str; 4] = [
+            "f834b97c38443380348060b2d5e2e87e00f8a93ee25e409301e0f5fbd70afa4a",
+            "ea49480917798eca67ec2a6eb7b679e000ba30f69c9c6f680054d6fb67f127a0",
+            "fca2a1e08a8d28bf40289bdf6edd5df98c4718772a9c975735d72de6c7b5c16c",
+            "e7d714e5fec94297f50406f9ecc562fd1b6b9639e14262cc6b03d7b93846d454"
+        ]
+        let sizes: [u64; 4] = [122953u64, 252064u64, 34524u64, 119506u64]
+        let k = 0u64
+        while k < 4u64 {
+            let dir = std.path.join("../tests/fixtures/loc".clone(), names[k].clone())
+            let bp = std.path.join(dir.clone(), "buildings.json".clone())
+            let vp = std.path.join(dir.clone(), "veg_density.json".clone())
+            let braw = std.sys.Fs.read(bp.clone())?
+            let vraw = std.sys.Fs.read(vp.clone())?
+            assert w11p2_hex(braw.view_of()) == bsha[k]
+            assert w11p2_hex(vraw.view_of()) == vsha[k]
+            assert braw.len() == sizes[k]
+            // NC GBA (CC BY-NC 4.0) must never appear in a shipped bundle.
+            let btxt = std.sys.Fs.read_text(bp.clone())?
+            let vtxt = std.sys.Fs.read_text(vp.clone())?
+            let has_gba = try { let _i = std.text.find(btxt.clone(), "gba".clone())?; true } catch {
+                std.NotFound { .. } => false
+            }
+            assert !has_gba
+            let has_gba_v = try { let _i = std.text.find(vtxt.clone(), "gba".clone())?; true } catch {
+                std.NotFound { .. } => false
+            }
+            assert !has_gba_v
+            k += 1u64
+        }
+        // Determinism: two loads of the same site give equal bundles.
+        let a = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_ind".clone())
+        let b = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_ind".clone())
+        let .Loaded { bundle: ba } = a else { assert false; return }
+        let .Loaded { bundle: bb } = b else { assert false; return }
+        assert ba == bb
+        assert ba.buildings == bb.buildings && ba.veg.cells == bb.veg.cells
+        // Manifest names the same four sites and the ODbL-1.0 licence note.
+        let mtxt = std.sys.Fs.read_text("../tests/fixtures/loc/bake_manifest.json".clone())?
+        assert try { let _i = std.text.find(mtxt.clone(), "ODbL-1.0".clone())?; true } catch {
+            std.NotFound { .. } => false
+        }
+        assert try { let _i = std.text.find(mtxt.clone(), "41.8307".clone())?; true } catch {
+            std.NotFound { .. } => false
+        }
+    }
+}
+
+test "w11p2 loc loader: missing dir / missing file clean errors, off mode + status strings" {
+    provide { std.sys.Host } {
+        // Unknown site → MissingDir with a readable message.
+        let bad = sky.data.load_loc("../tests/fixtures/loc".clone(), "atlantis".clone())
+        let .Failed { error: e1 } = bad else { assert false; return }
+        let is_missing_dir = match e1 {
+            sky.data.LocError.MissingDir { .. } => true,
+            _ => false
+        }
+        assert is_missing_dir
+        let msg1 = sky.data.LocError.message(e1)
+        assert try { let _i = std.text.find(msg1.clone(), "missing directory".clone())?; true } catch {
+            std.NotFound { .. } => false
+        }
+        // A directory without bundle files → MissingFile (site.json).
+        let partial = sky.data.load_loc_dir("../tests/fixtures/loc".clone())
+        let .Failed { error: e2 } = partial else { assert false; return }
+        let is_missing_file = match e2 {
+            sky.data.LocError.MissingFile { .. } => true,
+            _ => false
+        }
+        assert is_missing_file
+        let msg2 = sky.data.LocError.message(e2)
+        assert try { let _i = std.text.find(msg2.clone(), "site.json".clone())?; true } catch {
+            std.NotFound { .. } => false
+        }
+        // SKY_DATA_SRC parse: fixture | live | off; unknown → None; default fixture.
+        assert sky.data.parse_data_src("fixture".clone()) == .Some(sky.data.DataSrc.Fixture)
+        assert sky.data.parse_data_src("live".clone()) == .Some(sky.data.DataSrc.Live)
+        assert sky.data.parse_data_src("off".clone()) == .Some(sky.data.DataSrc.Off)
+        assert sky.data.parse_data_src("bogus".clone()) == .None
+        assert sky.data.parse_data_src("".clone()) == .None
+        assert sky.data.default_data_src() == sky.data.DataSrc.Fixture
+        assert sky.data.DataSrc.name(sky.data.DataSrc.Fixture) == "fixture"
+        assert sky.data.DataSrc.name(sky.data.DataSrc.Live) == "live"
+        assert sky.data.DataSrc.name(sky.data.DataSrc.Off) == "off"
+        // SKY_SITE names: the four baked sites only.
+        assert sky.data.is_loc_site("chicago".clone())
+        assert sky.data.is_loc_site("chicago_res".clone())
+        assert sky.data.is_loc_site("chicago_ind".clone())
+        assert sky.data.is_loc_site("golden".clone())
+        assert !sky.data.is_loc_site("paris".clone())
+        assert sky.data.parse_sky_site("chicago_ind".clone()) == .Some("chicago_ind".clone())
+        assert sky.data.parse_sky_site("paris".clone()) == .None
+        // Status strings.
+        assert sky.data.loc_status(192u64, 400u64, "chicago".clone(), sky.data.DataSrc.Fixture) == "loc: 192 buildings, 400 cells (chicago, fixture)"
+        assert sky.data.loc_status(70u64, 400u64, "chicago_ind".clone(), sky.data.DataSrc.Live) == "loc: 70 buildings, 400 cells (chicago_ind, live)"
+        assert sky.data.loc_status_fallback() == "no location data (seeded fallback)"
+        // load_status: Loaded + fixture → counts line; off → fallback; Failed → fallback.
+        let lc = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago".clone())
+        assert sky.data.load_status(lc.clone(), sky.data.DataSrc.Fixture) == "loc: 192 buildings, 400 cells (chicago, fixture)"
+        assert sky.data.load_status(lc.clone(), sky.data.DataSrc.Off) == "no location data (seeded fallback)"
+        assert sky.data.load_status(bad, sky.data.DataSrc.Fixture) == "no location data (seeded fallback)"
+    }
+}
+
+test "w11p2 loc loader: seed_loc_fixtures copies the four bundles into the store and they reload" {
+    provide { std.sys.Host } {
+        let store = "../.blood/w11p2_seed_store".clone()
+        let _ = try { std.sys.Fs.remove_tree(store.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let seed = sky.data.seed_loc_fixtures(store.clone(), "../tests/fixtures/loc".clone())
+        assert seed.sites == 4u64 && seed.files == 16u64 && seed.bytes > 2_000_000u64
+        let seeded_dir = std.path.join(store.clone(), "loc".clone())
+        let lr = sky.data.load_loc_dir(std.path.join(seeded_dir.clone(), "chicago_res".clone()))
+        let .Loaded { bundle: r } = lr else { assert false; return }
+        assert r.site.name == "chicago_res" && r.buildings.len() == 493u64 && r.veg.cells.len() == 400u64
+        let lg = sky.data.load_loc_dir(std.path.join(seeded_dir.clone(), "golden".clone()))
+        let .Loaded { bundle: g } = lg else { assert false; return }
+        assert g.site.name == "golden" && g.buildings.len() == 233u64
+        // Re-seed is idempotent (same counts).
+        let seed2 = sky.data.seed_loc_fixtures(store.clone(), "../tests/fixtures/loc".clone())
+        assert seed2.sites == seed.sites && seed2.files == seed.files && seed2.bytes == seed.bytes
+        let _ = try { std.sys.Fs.remove_tree(store.clone())?; true } catch { std.sys.IoError { .. } => false }
+    }
+}
+
+test "w11p2 DEM: new Chicago sites decode (chicago_res 16 tiles, chicago_ind 12 tiles, flat ~180 m)" {
+    provide { std.sys.Host } {
+        let rc = geodesy.LatLon.new(41.968, -87.675)
+        let lr = sky.data.load_dem_grid_from_dir(rc, "../tests/fixtures/dem/chicago_res".clone(), 14u32, 2500.0, 1024u64)
+        let .Some(dr) = lr else { assert false; return }
+        assert dr.tiles_used == 16u64 && dr.grid.heights.len() == 1024u64 * 1024u64
+        assert w11p2_close(dr.base_elev_m, 182.71, 0.6)
+        let rmin = dr.grid.heights[0u64]
+        let rmax = dr.grid.heights[0u64]
+        for h in dr.grid.heights {
+            if h < rmin {
+                rmin = h
+            }
+            if h > rmax {
+                rmax = h
+            }
+        }
+        assert rmax - rmin > 8.0 && rmax - rmin < 22.0
+        let ic = geodesy.LatLon.new(41.83070, -87.71857)
+        let li = sky.data.load_dem_grid_from_dir(ic, "../tests/fixtures/dem/chicago_ind".clone(), 14u32, 2500.0, 1024u64)
+        let .Some(di) = li else { assert false; return }
+        assert di.tiles_used == 12u64 && di.grid.heights.len() == 1024u64 * 1024u64
+        assert w11p2_close(di.base_elev_m, 179.62, 0.6)
+        let imin = di.grid.heights[0u64]
+        let imax = di.grid.heights[0u64]
+        for h in di.grid.heights {
+            if h < imin {
+                imin = h
+            }
+            if h > imax {
+                imax = h
+            }
+        }
+        assert imax - imin > 8.0 && imax - imin < 26.0
+    }
+}

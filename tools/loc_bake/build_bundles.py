@@ -1,0 +1,1028 @@
+#!/usr/bin/env python3
+"""Build the four Wave 11 location bundles from the raw extracts (stdlib only).
+
+Reads raw/<site>/{overture_buildings,overture_parts,osm,worldcover_cells,dem_tiles}.json
+and writes out/<site>/{buildings.json, veg_density.json, site.json, SOURCES.md}
+plus out/bake_manifest.json and out/bake_report.json.
+
+Frame (plan Data-bake contract): local metres x east, z south,
+    x = (lon - lon0) * 111320 * cos(lat0), z = (lat0 - lat) * 111320.
+"""
+import collections
+import hashlib
+import json
+import math
+import os
+import sys
+import time
+
+import sites
+import wkb
+
+# ---- veg grid rules (plan A6 / references/osm-vegetation-density.md) --------
+CLASS_FACTOR = {"wood": 1.0, "scrub": 0.6, "garden": 0.4, "park": 0.35, "grass": 0.2, "pitch": 0.05}
+CLASS_PRIORITY = {"wood": 6, "scrub": 5, "garden": 4, "park": 3, "grass": 2, "pitch": 1}
+BASE_DENSITY_PER_HA = 100.0          # closed canopy (factor 1.0) = 10 m x 10 m spacing
+CROWN_PRIOR = {"tree": 6.5, "shrub": 2.0, "grass": 0.0, "built": 0.0, "water": 0.0, "bare": 0.0}
+WC_KEYS = ["tree", "shrub", "grass", "water", "built", "bare"]
+
+SUB_N = int(round(2 * sites.HALF_EXTENT_M / sites.SUB_M))   # 200
+SUBS_PER_CELL = int(round(sites.CELL_M / sites.SUB_M))      # 10
+
+
+# ---------------------------------------------------------------- geometry ---
+def ring_area(ring):
+    a = 0.0
+    n = len(ring)
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % n]
+        a += x1 * y2 - x2 * y1
+    return a / 2.0
+
+
+def ring_centroid(ring):
+    a = 0.0
+    cx = 0.0
+    cz = 0.0
+    n = len(ring)
+    for i in range(n):
+        x1, y1 = ring[i]
+        x2, y2 = ring[(i + 1) % n]
+        cr = x1 * y2 - x2 * y1
+        a += cr
+        cx += (x1 + x2) * cr
+        cz += (y1 + y2) * cr
+    if abs(a) < 1e-9:
+        xs = [p[0] for p in ring]
+        zs = [p[1] for p in ring]
+        return (sum(xs) / len(xs), sum(zs) / len(zs))
+    return (cx / (3.0 * a), cz / (3.0 * a))
+
+
+def point_in_rings(px, pz, rings):
+    """Even-odd test across all rings (outer + holes)."""
+    inside = False
+    for ring in rings:
+        n = len(ring)
+        j = n - 1
+        for i in range(n):
+            xi, zi = ring[i]
+            xj, zj = ring[j]
+            if (zi > pz) != (zj > pz):
+                xint = xi + (pz - zi) * (xj - xi) / (zj - zi)
+                if px < xint:
+                    inside = not inside
+            j = i
+    return inside
+
+
+def rings_bbox(rings):
+    xs = [p[0] for r in rings for p in r]
+    zs = [p[1] for r in rings for p in r]
+    return min(xs), min(zs), max(xs), max(zs)
+
+
+def project_ring(site, ll_ring):
+    out = []
+    for lon, lat in ll_ring:
+        x, z = sites.project(site, lat, lon)
+        out.append([round(x, 2), round(z, 2)])
+    return out
+
+
+# --------------------------------------------------------------- osm parse ---
+def osm_way_ring(geom):
+    """Overpass `out geom` way -> list of (lon, lat); drops a closing repeat."""
+    pts = [(g["lon"], g["lat"]) for g in geom]
+    if len(pts) > 1 and pts[0] == pts[-1]:
+        pts = pts[:-1]
+    return pts
+
+
+def is_closed(geom):
+    if len(geom) < 4:
+        return False
+    return geom[0]["lat"] == geom[-1]["lat"] and geom[0]["lon"] == geom[-1]["lon"]
+
+
+def relation_rings(el):
+    """Multipolygon relation -> (outer_rings, hole_rings) as [(lon,lat)] lists."""
+    outers, inners = [], []
+    for m in el.get("members", []):
+        g = m.get("geometry")
+        if not g or len(g) < 2:
+            continue
+        pts = [(p["lon"], p["lat"]) for p in g]
+        if pts[0] == pts[-1]:
+            pts = pts[:-1]
+        (outers if m.get("role") == "outer" else inners).append(pts)
+    # stitch open outer pieces (rare; closed member ways already complete)
+    def stitch(pieces):
+        if not pieces:
+            return []
+        pieces = [list(p) for p in pieces]
+        rings = []
+        while pieces:
+            cur = pieces.pop(0)
+            changed = True
+            while changed and cur[0] != cur[-1]:
+                changed = False
+                for i, p in enumerate(pieces):
+                    if not p:
+                        continue
+                    if p[0] == cur[-1]:
+                        cur += p[1:]
+                        pieces.pop(i)
+                        changed = True
+                        break
+                    if p[-1] == cur[-1]:
+                        cur += list(reversed(p))[1:]
+                        pieces.pop(i)
+                        changed = True
+                        break
+                    if p[-1] == cur[0]:
+                        cur = p[:-1] + cur
+                        pieces.pop(i)
+                        changed = True
+                        break
+                    if p[0] == cur[0]:
+                        cur = list(reversed(p))[:-1] + cur
+                        pieces.pop(i)
+                        changed = True
+                        break
+            rings.append(cur)
+        return rings
+    return stitch(outers), stitch(inners)
+
+
+def parse_float(v):
+    if v is None:
+        return None
+    try:
+        return float(str(v).lower().replace("m", "").strip())
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def parse_int(v):
+    f = parse_float(v)
+    if f is None:
+        return None
+    try:
+        return int(round(f))
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def veg_class_from_tags(tg):
+    """Deterministic OSM veg class (wood|scrub|garden|park|grass|pitch) or None."""
+    nat = tg.get("natural", "")
+    lc = tg.get("landcover", "")
+    lu = tg.get("landuse", "")
+    le = tg.get("leisure", "")
+    if nat == "wood" or lc == "trees" or lu == "forest":
+        return "wood"
+    if nat == "scrub" or lc in ("scrub", "shrubbery"):
+        return "scrub"
+    if le == "garden":
+        return "garden"
+    if le == "park" or le == "golf_course" or le == "nature_reserve":
+        return "park"
+    if le == "pitch":
+        return "pitch"
+    if nat in ("grassland", "heath", "wetland", "shrubbery"):
+        return "grass"
+    if lc == "grass":
+        return "grass"
+    if lu in ("meadow", "grass", "farmland", "recreation_ground", "village_green", "orchard", "vineyard", "cemetery"):
+        return "grass"
+    return None
+
+
+def load_osm(site):
+    d = json.load(open(os.path.join(sites.RAW, site, "osm.json")))
+    els = d["data"]["elements"]
+    b = {"buildings": [], "trees": [], "tree_rows": [], "hedges": [], "veg_polys": [], "landuse_polys": []}
+    for e in els:
+        tg = e.get("tags", {})
+        t = e["type"]
+        if t == "way" and "building" in tg:
+            b["buildings"].append(e)
+            continue
+        if t == "node" and tg.get("natural") == "tree":
+            b["trees"].append(e)
+            continue
+        if tg.get("natural") == "tree_row":
+            if t == "way" and e.get("geometry"):
+                b["tree_rows"].append(e)
+            continue
+        if tg.get("barrier") == "hedge":
+            if t == "way" and e.get("geometry"):
+                b["hedges"].append(e)
+            continue
+        if "landuse" in tg:
+            b["landuse_polys"].append(e)
+        vc = veg_class_from_tags(tg)
+        if vc is not None:
+            b["veg_polys"].append((vc, e))
+    return b, d["meta"]
+
+
+# ------------------------------------------------------------- overture parse -
+def overture_osm_ref(src_json):
+    """Overture sources -> (osm_ref 'way/123', dataset list)."""
+    if not src_json:
+        return None, []
+    try:
+        srcs = json.loads(src_json) if isinstance(src_json, str) else src_json
+    except Exception:  # noqa: BLE001
+        return None, []
+    datasets = []
+    ref = None
+    for s in srcs or []:
+        ds = s.get("dataset")
+        if ds:
+            datasets.append(ds)
+        if ds == "OpenStreetMap" and s.get("record_id"):
+            rid = s["record_id"].split("@")[0]
+            if rid[:1] == "w":
+                ref = "way/" + rid[1:]
+            elif rid[:1] == "n":
+                ref = "node/" + rid[1:]
+            elif rid[:1] == "r":
+                ref = "relation/" + rid[1:]
+    return ref, datasets
+
+
+def build_buildings(site, osm, osm_meta):
+    """Overture primary + OSM fill -> buildings.json records + coverage stats."""
+    raw_b = json.load(open(os.path.join(sites.RAW, site, "overture_buildings.json")))
+    raw_p = json.load(open(os.path.join(sites.RAW, site, "overture_parts.json")))
+
+    parts_by_bid = collections.defaultdict(list)
+    for r in raw_p["rows"]:
+        polys = wkb.parse(r["wkb"])
+        if not polys:
+            continue
+        rings = [project_ring(site, p[0]) for p in polys]
+        holes = [project_ring(site, h) for p in polys for h in p[1:]]
+        parts_by_bid[r["building_id"]].append({
+            "height_m": r["height"], "min_height_m": r["min_height"], "num_floors": r["num_floors"],
+            "roof_shape": r["roof_shape"], "level": r["level"], "rings": rings, "holes": holes,
+        })
+
+    # OSM buildings indexed by way id (projected rings)
+    osm_b = {}
+    for e in osm["buildings"]:
+        g = e.get("geometry") or []
+        if len(g) < 4:
+            continue
+        ring_ll = [(p["lon"], p["lat"]) for p in g]
+        if ring_ll[0] == ring_ll[-1]:
+            ring_ll = ring_ll[:-1]
+        ring = project_ring(site, ring_ll)
+        if len(ring) < 3:
+            continue
+        c = ring_centroid(ring)
+        osm_b[e["id"]] = {"id": e["id"], "tags": e.get("tags", {}), "ring": ring, "centroid": c,
+                          "area": abs(ring_area(ring))}
+
+    claimed = set()
+    records = []
+    claimed_by_ref = {}
+    disc_r = sites.RADIUS_M
+    n_before = 0
+    for r in raw_b["rows"]:
+        polys = wkb.parse(r["wkb"])
+        if not polys:
+            continue
+        rings = [project_ring(site, p[0]) for p in polys]
+        holes = [project_ring(site, h) for p in polys for h in p[1:]]
+        # centroid of largest outer ring
+        largest = max(rings, key=lambda rr: abs(ring_area(rr)))
+        cx, cz = ring_centroid(largest)
+        n_before += 1
+        if math.hypot(cx, cz) > disc_r:
+            continue
+        ref, datasets = overture_osm_ref(r.get("sources_json"))
+        if ref and ref.startswith("way/"):
+            claimed.add(int(ref.split("/")[1]))
+        parts = parts_by_bid.get(r["id"], [])
+        records.append({
+            "id": r["id"],
+            "rings": rings,
+            "holes": holes,
+            "class": r["class"],
+            "subtype": r["subtype"],
+            "levels": r["num_floors"],
+            "height_m": r["height"],
+            "min_height_m": r["min_height"],
+            "roof_shape": r["roof_shape"],
+            "has_parts": bool(r["has_parts"]) if r["has_parts"] is not None else None,
+            "parts": parts,
+            "landuse": None,
+            "osm": None,
+            "source": "overture",
+            "osm_id": ref,
+            "_centroid": (cx, cz),
+            "_name": r.get("name"),
+            "_facade_material": r.get("facade_material"),
+            "_roof_material": r.get("roof_material"),
+            "_level": r.get("level"),
+            "_area": abs(ring_area(largest)),
+        })
+
+    # OSM tags onto Overture records by claimed way id
+    by_osm_id = {}
+    for rec in records:
+        if rec["osm_id"]:
+            by_osm_id[rec["osm_id"]] = rec
+    for rec in records:
+        if rec["osm_id"] and rec["osm_id"].startswith("way/"):
+            wid = int(rec["osm_id"].split("/")[1])
+            if wid in osm_b:
+                rec["osm"] = osm_tags_block(osm_b[wid]["tags"])
+                rec["source"] = "overture+osm"
+
+    # OSM-only buildings: not claimed by any Overture source, not a geometric dup
+    # spatial hash of Overture centroids (10 m cells)
+    grid = collections.defaultdict(list)
+    for rec in records:
+        cx, cz = rec["_centroid"]
+        grid[(int(cx // 10), int(cz // 10))].append(rec)
+
+    def near_overture(c):
+        gx, gz = int(c[0] // 10), int(c[1] // 10)
+        for dx in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+                for rec in grid.get((gx + dx, gz + dz), []):
+                    if math.hypot(rec["_centroid"][0] - c[0], rec["_centroid"][1] - c[1]) <= 4.0:
+                        return rec
+        return None
+
+    osm_only = 0
+    osm_dup = 0
+    for wid, ob in osm_b.items():
+        cx, cz = ob["centroid"]
+        if math.hypot(cx, cz) > disc_r:
+            continue
+        if wid in claimed:
+            continue
+        nrec = near_overture((cx, cz))
+        if nrec is not None:
+            osm_dup += 1
+            if nrec["osm"] is None:
+                nrec["osm"] = osm_tags_block(ob["tags"])
+                if nrec["source"] == "overture":
+                    nrec["source"] = "overture+osm"
+            continue
+        t = ob["tags"]
+        records.append({
+            "id": "osm/way/%d" % wid,
+            "rings": [ob["ring"]],
+            "holes": [],
+            "class": None,
+            "subtype": None,
+            "levels": parse_int(t.get("building:levels")),
+            "height_m": parse_float(t.get("height")),
+            "min_height_m": None,
+            "roof_shape": t.get("roof:shape"),
+            "has_parts": None,
+            "parts": [],
+            "landuse": None,
+            "osm": osm_tags_block(t),
+            "source": "osm",
+            "osm_id": "way/%d" % wid,
+            "_centroid": (cx, cz),
+            "_name": t.get("name"),
+            "_facade_material": t.get("building:material"),
+            "_roof_material": t.get("roof:material"),
+            "_level": None,
+            "_area": ob["area"],
+        })
+        osm_only += 1
+
+    # landuse context: smallest-area containing landuse polygon (local metres)
+    lu_polys = []
+    for e in osm["landuse_polys"]:
+        rings_ll = []
+        if e["type"] == "way" and e.get("geometry"):
+            if not is_closed(e["geometry"]):
+                continue
+            rings_ll = [osm_way_ring(e["geometry"])]
+        elif e["type"] == "relation":
+            o, inn = relation_rings(e)
+            rings_ll = o + inn
+            if not o:
+                continue
+        else:
+            continue
+        rings = [project_ring(site, rr) for rr in rings_ll if len(rr) >= 3]
+        if not rings:
+            continue
+        bx = rings_bbox(rings)
+        if bx[2] < -disc_r or bx[0] > disc_r or bx[3] < -disc_r or bx[1] > disc_r:
+            continue
+        lu_polys.append({"landuse": e["tags"]["landuse"], "rings": rings,
+                         "bbox": bx, "area": abs(ring_area(rings[0]))})
+    for rec in records:
+        cx, cz = rec["_centroid"]
+        best = None
+        for p in lu_polys:
+            bx = p["bbox"]
+            if not (bx[0] <= cx <= bx[2] and bx[1] <= cz <= bx[3]):
+                continue
+            if point_in_rings(cx, cz, p["rings"]):
+                if best is None or p["area"] < best["area"]:
+                    best = p
+        rec["landuse"] = best["landuse"] if best else None
+
+    # finalize: drop private fields, order deterministically by id
+    for rec in records:
+        rec.pop("_centroid", None)
+    records.sort(key=lambda r: r["id"])
+
+    stats = {
+        "overture_rows_in_bbox": n_before,
+        "overture_buildings_in_disc": sum(1 for r in records if r["source"].startswith("overture")),
+        "osm_buildings_in_disc_by_centroid": sum(1 for ob in osm_b.values() if math.hypot(*ob["centroid"]) <= disc_r),
+        "osm_buildings_fetched_around": len(osm_b),
+        "osm_only_added": osm_only,
+        "osm_duplicates_matched_by_centroid": osm_dup,
+        "matched_osm_ref": sum(1 for r in records if r["source"] == "overture+osm"),
+        "total_buildings": len(records),
+        "osm_only_way_ids": sorted("way/%d" % w for w, ob in osm_b.items() if math.hypot(*ob["centroid"]) <= disc_r),
+    }
+    return records, stats
+
+
+def osm_tags_block(t):
+    return {
+        "building": t.get("building"),
+        "levels": parse_int(t.get("building:levels")),
+        "height": parse_float(t.get("height")),
+        "roof_shape": t.get("roof:shape"),
+        "material": t.get("building:material"),
+        "roof_material": t.get("roof:material"),
+        "name": t.get("name"),
+    }
+
+
+def coverage_stats(records):
+    def present(key, pred=None):
+        n = 0
+        for r in records:
+            v = r.get(key)
+            if v is None:
+                continue
+            if pred is not None and not pred(v):
+                continue
+            n += 1
+        return n
+
+    ov = [r for r in records if r["source"].startswith("overture")]
+    out = {
+        "n_total": len(records),
+        "n_overture": len(ov),
+        "n_osm_only": sum(1 for r in records if r["source"] == "osm"),
+        "overture": {
+            "class": present("class"), "subtype": present("subtype"),
+            "height_m": present("height_m"), "levels": present("levels"),
+            "min_height_m": present("min_height_m"), "roof_shape": present("roof_shape"),
+            "has_parts_true": sum(1 for r in ov if r.get("has_parts")), "has_parts_false": sum(1 for r in ov if r.get("has_parts") is False),
+            "parts_records": sum(len(r["parts"]) for r in ov),
+            "buildings_with_parts": sum(1 for r in ov if r["parts"]),
+            "parts_with_height": sum(1 for r in ov for p in r["parts"] if p["height_m"] is not None),
+            "parts_with_min_height": sum(1 for r in ov for p in r["parts"] if p["min_height_m"] is not None),
+            "parts_with_num_floors": sum(1 for r in ov for p in r["parts"] if p["num_floors"] is not None),
+            "landuse": sum(1 for r in ov if r["landuse"]),
+        },
+        "osm": {
+            "n": sum(1 for r in records if r["osm"]),
+            "building_tag": sum(1 for r in records if r["osm"] and r["osm"].get("building")),
+            "levels": sum(1 for r in records if r["osm"] and r["osm"].get("levels") is not None),
+            "height": sum(1 for r in records if r["osm"] and r["osm"].get("height") is not None),
+            "roof_shape": sum(1 for r in records if r["osm"] and r["osm"].get("roof_shape")),
+            "material": sum(1 for r in records if r["osm"] and r["osm"].get("material")),
+        },
+        "parts_kinds": dict(collections.Counter(p.get("kind") for r in records for p in r["parts"])),
+        "classes": dict(collections.Counter(r["class"] for r in records if r["class"]).most_common(14)),
+        "osm_building_tags": dict(collections.Counter(r["osm"]["building"] for r in records if r["osm"] and r["osm"].get("building")).most_common(14)),
+    }
+    for k in ("class", "subtype", "height_m", "levels", "min_height_m", "roof_shape"):
+        out["overture"]["%s_pct" % k] = round(100.0 * out["overture"][k] / max(out["n_overture"], 1), 1)
+    for k in ("building_tag", "levels", "height", "roof_shape", "material"):
+        out["osm"]["%s_pct" % k] = round(100.0 * out["osm"][k] / max(out["osm"]["n"], 1), 1)
+    return out
+
+
+def assign_part_kinds(records):
+    """kind: tower / podium / part from measured part height vs building height."""
+    for r in records:
+        parts = r["parts"]
+        if not parts:
+            continue
+        bld_h = r["height_m"]
+        effs = []
+        for p in parts:
+            if p["height_m"] is not None:
+                effs.append(p["height_m"])
+            elif p["num_floors"] is not None:
+                effs.append(p["num_floors"] * 3.1)
+            else:
+                effs.append(None)
+        known = [e for e in effs if e is not None]
+        if bld_h is None and known:
+            bld_h = max(known)
+        for p, eff in zip(parts, effs):
+            if eff is None or not bld_h:
+                p["kind"] = "part"
+            elif eff >= 0.8 * bld_h:
+                p["kind"] = "tower"
+            elif eff <= 0.35 * bld_h:
+                p["kind"] = "podium"
+            else:
+                p["kind"] = "part"
+        for p in parts:
+            p["kind"] = p["kind"]
+            p.pop("level", None)
+            p.pop("roof_shape", None)
+            # contract keys first; num_floors kept as measured storeys
+            ordered = {k: p[k] for k in ("kind", "rings", "holes", "height_m", "min_height_m", "num_floors")}
+            p.clear()
+            p.update(ordered)
+
+
+# ------------------------------------------------------------------ veg grid -
+def build_veg(site, osm, wc_raw):
+    half = sites.HALF_EXTENT_M
+    grid = [[None] * SUB_N for _ in range(SUB_N)]   # [sz][sx] -> class key
+    sub = sites.SUB_M
+
+    def poly_cells(rings, cb):
+        # outer rings (index 0 of each polygon) handled by caller; rings here = all rings
+        bx = rings_bbox(rings)
+        sx0 = max(0, int(math.floor((bx[0] + half) / sub)))
+        sx1 = min(SUB_N - 1, int(math.floor((bx[2] + half) / sub)))
+        sz0 = max(0, int(math.floor((bx[1] + half) / sub)))
+        sz1 = min(SUB_N - 1, int(math.floor((bx[3] + half) / sub)))
+        for sz in range(sz0, sz1 + 1):
+            pz = -half + (sz + 0.5) * sub
+            row = grid[sz]
+            for sx in range(sx0, sx1 + 1):
+                px = -half + (sx + 0.5) * sub
+                if point_in_rings(px, pz, rings):
+                    cb(sx, sz)
+
+    for vc, e in osm["veg_polys"]:
+        prio = CLASS_PRIORITY[vc]
+        if e["type"] == "way":
+            g = e.get("geometry") or []
+            if not is_closed(g):
+                continue
+            rings = [project_ring(site, osm_way_ring(g))]
+        elif e["type"] == "relation":
+            o, inn = relation_rings(e)
+            if not o:
+                continue
+            rings = [project_ring(site, rr) for rr in o if len(rr) >= 3] + \
+                    [project_ring(site, rr) for rr in inn if len(rr) >= 3]
+        else:
+            continue
+        if not rings:
+            continue
+        # only polygons that touch the grid
+        bx = rings_bbox(rings)
+        if bx[2] < -half or bx[0] > half or bx[3] < -half or bx[1] > half:
+            continue
+
+        def cb(sx, sz, vc=vc, prio=prio):
+            cur = grid[sz][sx]
+            if cur is None or CLASS_PRIORITY[cur] < prio:
+                grid[sz][sx] = vc
+        poly_cells(rings, cb)
+
+    # OSM trees
+    pts = []
+    for e in osm["trees"]:
+        lat, lon = e.get("lat"), e.get("lon")
+        if lat is None or lon is None:
+            t = e.get("tags", {})
+            continue
+        x, z = sites.project(site, lat, lon)
+        if abs(x) > half or abs(z) > half:
+            continue
+        tg = e.get("tags", {})
+        crown = parse_float(tg.get("crown_diameter"))
+        h = parse_float(tg.get("height"))
+        pts.append((x, z, crown, h, tg.get("species"), tg.get("leaf_type")))
+    pts.sort(key=lambda p: (p[0], p[1]))
+
+    # tree_rows and hedges: polylines in local metres
+    def polyline_ll(e):
+        return [(g["lon"], g["lat"]) for g in e["geometry"]]
+
+    tree_rows = []
+    hedge_lines = []
+    for e in osm["tree_rows"]:
+        ll = polyline_ll(e)
+        if len(ll) < 2:
+            continue
+        tr = [project_ring(site, [p])[0] for p in ll]
+        # keep rows intersecting the grid square (clip by bbox filter; keep vertices inside)
+        if all(abs(x) > half or abs(z) > half for x, z in tr):
+            continue
+        tree_rows.append(tr)
+    for e in osm["hedges"]:
+        ll = polyline_ll(e)
+        if len(ll) < 2:
+            continue
+        hl = [project_ring(site, [p])[0] for p in ll]
+        if all(abs(x) > half or abs(z) > half for x, z in hl):
+            continue
+        hedge_lines.append(hl)
+
+    # length per 250 m cell (5 m sampling along each polyline, midpoint rule)
+    def lengths_by_cell(lines):
+        L = collections.defaultdict(float)
+        for line in lines:
+            for i in range(len(line) - 1):
+                x0, z0 = line[i]
+                x1, z1 = line[i + 1]
+                seg = math.hypot(x1 - x0, z1 - z0)
+                if seg <= 0:
+                    continue
+                n = max(1, int(math.ceil(seg / 5.0)))
+                ds = seg / n
+                for k in range(n):
+                    t = (k + 0.5) / n
+                    xm = x0 + (x1 - x0) * t
+                    zm = z0 + (z1 - z0) * t
+                    if abs(xm) >= half or abs(zm) >= half:
+                        continue
+                    ix = int((xm + half) // sites.CELL_M)
+                    iz = int((zm + half) // sites.CELL_M)
+                    ix = min(max(ix, 0), sites.NX - 1)
+                    iz = min(max(iz, 0), sites.NZ - 1)
+                    L[iz * sites.NX + ix] += ds
+        return L
+
+    row_len_cell = lengths_by_cell(tree_rows)
+    hedge_len_cell = lengths_by_cell(hedge_lines)
+    hedge_m = sum(math.hypot(line[i + 1][0] - line[i][0], line[i + 1][1] - line[i][1])
+                  for line in hedge_lines for i in range(len(line) - 1))
+
+    # per-cell accumulators
+    n_cells = sites.NX * sites.NZ
+    cell_area_ha = (sites.CELL_M * sites.CELL_M) / 10000.0
+    pts_by_cell = [[] for _ in range(n_cells)]
+    for p in pts:
+        ix = min(max(int((p[0] + half) // sites.CELL_M), 0), sites.NX - 1)
+        iz = min(max(int((p[1] + half) // sites.CELL_M), 0), sites.NZ - 1)
+        pts_by_cell[iz * sites.NX + ix].append(p)
+
+    cells = []
+    for iz in range(sites.NZ):
+        for ix in range(sites.NX):
+            idx = iz * sites.NX + ix
+            # OSM rasterised cover fractions from 10 x 10 subcells
+            cls_counts = collections.Counter()
+            for sz in range(iz * SUBS_PER_CELL, (iz + 1) * SUBS_PER_CELL):
+                row = grid[sz]
+                for sx in range(ix * SUBS_PER_CELL, (ix + 1) * SUBS_PER_CELL):
+                    c = row[sx]
+                    if c is not None:
+                        cls_counts[c] += 1
+            nsub = SUBS_PER_CELL * SUBS_PER_CELL
+            osm_fracs = {k: round(v / nsub, 4) for k, v in cls_counts.items()}
+            osm_veg_cover = round(sum(cls_counts.values()) / nsub, 4)
+            osm_weighted = sum((v / nsub) * CLASS_FACTOR[k] for k, v in cls_counts.items())
+            # WorldCover
+            wcell = wc_raw["cells"][idx]
+            fr = wcell["class_fracs"]
+            wc_valid = wcell["px_valid"] > 0
+            wc_tree = fr["tree"]
+            wc_veg = fr["tree"] + fr["shrub"] + fr["grass"]
+            # point density
+            plist = pts_by_cell[idx]
+            points_per_ha = len(plist) / cell_area_ha
+            cover_score = max(osm_weighted, wc_tree)
+            cover_per_ha = BASE_DENSITY_PER_HA * cover_score
+            trees_per_ha = max(points_per_ha, cover_per_ha)
+            veg_fraction = max(osm_veg_cover, wc_veg if wc_valid else 0.0)
+            # dominant class
+            veg_c = {"tree": fr["tree"], "shrub": fr["shrub"], "grass": fr["grass"]}
+            if max(veg_c.values()) >= 0.15:
+                dominant = max(veg_c, key=lambda k: veg_c[k])
+            elif wc_valid:
+                dominant = max(WC_KEYS, key=lambda k: fr[k])
+            else:
+                dominant = "grass"
+            # mean crown: OSM crown_diameter (>=3) else OSM height*0.55 (>=3) else prior
+            crowns = [p[2] for p in plist if p[2] is not None]
+            hs = [p[3] for p in plist if p[3] is not None]
+            crown_src = None
+            # dominant *vegetation* class drives the crown prior (a built cell with
+            # a few street trees still has tree crowns)
+            veg_dom = max(veg_c, key=lambda k: veg_c[k])
+            if len(crowns) >= 3:
+                mean_crown = sum(crowns) / len(crowns)
+                crown_src = "osm_crown_diameter"
+            elif len(hs) >= 3:
+                mean_crown = 0.55 * sum(hs) / len(hs)
+                crown_src = "osm_height_x0.55"
+            elif veg_c[veg_dom] >= 0.05:
+                mean_crown = CROWN_PRIOR.get(veg_dom, 0.0)
+                crown_src = "class_prior:" + veg_dom
+            else:
+                mean_crown = 0.0
+                crown_src = "none"
+            cells.append({
+                "trees_per_ha": round(trees_per_ha, 2),
+                "veg_fraction": round(veg_fraction, 4),
+                "dominant_class": dominant,
+                "mean_crown_m": round(mean_crown, 2),
+                "class_fracs": fr,
+                "source": "osm+worldcover" if wc_valid else "osm",
+                "points_per_ha": round(points_per_ha, 2),
+                "cover_per_ha": round(cover_per_ha, 2),
+                "wc_tree_frac": round(wc_tree, 4),
+                "osm_veg_cover": osm_veg_cover,
+                "osm_fracs": osm_fracs,
+                "osm_points": len(plist),
+                "osm_tree_row_m": round(row_len_cell.get(idx, 0.0), 1),
+                "osm_hedge_m": round(hedge_len_cell.get(idx, 0.0), 1),
+                "crown_source": crown_src,
+            })
+
+    tree_points = [[round(p[0], 1), round(p[1], 1),
+                    round(p[2], 1) if p[2] is not None else None,
+                    round(p[3], 1) if p[3] is not None else None,
+                    p[4], p[5]] for p in pts]
+    veg = {
+        "cell_m": sites.CELL_M,
+        "origin_x": -half,
+        "origin_z": -half,
+        "nx": sites.NX,
+        "nz": sites.NZ,
+        "index": "iz*nx+ix ; cell (ix,iz) covers x in [origin_x+ix*cell_m, +cell_m), z south likewise; iz=0 is the north row",
+        "rules": {
+            "base_density_per_ha": BASE_DENSITY_PER_HA,
+            "class_factor": CLASS_FACTOR,
+            "trees_per_ha": "max(points_per_ha, base_density * max(osm_weighted_cover, worldcover_tree_frac))",
+            "veg_fraction": "max(osm_veg_polygon_cover, worldcover(tree+shrub+grass))",
+            "mean_crown": "mean osm crown_diameter (>=3 pts) else 0.55*mean osm height (>=3) else prior of dominant veg class if its frac >= 0.05 (tree 6.5, shrub 2.0), else 0",
+            "crown_prior_m": CROWN_PRIOR,
+            "subcell_m": sites.SUB_M,
+            "tree_point_tuple": "[x, z, crown_m, height_m, species, leaf_type] (first five per contract; leaf_type appended for the species-mix resolver)",
+        },
+        "cells": cells,
+        "tree_points": tree_points,
+        "tree_rows": tree_rows,
+        "hedge_m": round(hedge_m, 1),
+        "hedges": hedge_lines,
+    }
+    stats = {
+        "cells": len(cells),
+        "osm_veg_polygons": len(osm["veg_polys"]),
+        "osm_trees": len(tree_points),
+        "osm_tree_rows": len(tree_rows),
+        "tree_row_m": round(sum(math.hypot(line[i + 1][0] - line[i][0], line[i + 1][1] - line[i][1])
+                                for line in tree_rows for i in range(len(line) - 1)), 1),
+        "hedge_m": round(hedge_m, 1),
+        "cells_with_osm_points": sum(1 for c in cells if c["osm_points"] > 0),
+        "cells_trees_per_ha_max": max(c["trees_per_ha"] for c in cells),
+        "cells_trees_per_ha_mean": round(sum(c["trees_per_ha"] for c in cells) / len(cells), 2),
+        "cells_veg_fraction_mean": round(sum(c["veg_fraction"] for c in cells) / len(cells), 4),
+        "dominant_class_counts": dict(collections.Counter(c["dominant_class"] for c in cells)),
+        "crown_source_counts": dict(collections.Counter(c["crown_source"] for c in cells)),
+        "tree_point_leaf_type": dict(collections.Counter(p[5] for p in tree_points if p[5])),
+        "tree_point_species": dict(collections.Counter(p[4] for p in tree_points if p[4])),
+        "tree_tag_coverage": {
+            "n": len(tree_points),
+            "crown_diameter": sum(1 for p in tree_points if p[2] is not None),
+            "height": sum(1 for p in tree_points if p[3] is not None),
+            "species": sum(1 for p in tree_points if p[4]),
+            "leaf_type": sum(1 for p in tree_points if p[5]),
+        },
+        "osm_veg_poly_by_class": dict(collections.Counter(vc for vc, _ in osm["veg_polys"])),
+        "osm_landuse_polys": dict(collections.Counter(e["tags"]["landuse"] for e in osm["landuse_polys"]).most_common(12)),
+        "cells_by_veg_fraction_over_0.5": sum(1 for c in cells if c["veg_fraction"] >= 0.5),
+        "cells_trees_per_ha_zero": sum(1 for c in cells if c["trees_per_ha"] == 0),
+    }
+    return veg, stats
+
+
+# ------------------------------------------------------------------- outputs --
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+SOURCES_MD = """# Skies Above — location data — data sources (site `{site}`)
+
+Centre `{lat}, {lon}`; building disc {radius:.0f} m; vegetation grid {cell:.0f} m cells over the ±{half:.0f} m DEM square.
+Baked {ran_at} by `tools/loc_bake` (`{tool}`). Regenerate with `tools/loc_bake/README.md`.
+
+| Dataset | Layer / query | Licence | Attribution line for NOTICE | Records |
+|---|---|---|---|---|
+| Overture Maps Buildings | release `{release}`, `theme=buildings/type=building` (+ `building_part`), bbox {bbox} | **{ov_license}** (as published in the STAC collection for this release; Overture's other themes are CDLA-Permissive-2.0) | "Contains data from Overture Maps Foundation, Buildings theme, release {release} ({ov_license}). © Overture Maps Foundation, 2025." | {n_ov} buildings (overture), {n_parts} part rows |
+| OpenStreetMap (Overpass) | `overpass-api.de`, `out tags geom`, osm_base {osm_ts} | ODbL 1.0 | "© OpenStreetMap contributors, ODbL 1.0 — https://www.openstreetmap.org/copyright" | {n_osm} buildings, {n_trees} trees, {n_veg} veg polygons |
+| ESA WorldCover 10 m v100 (2020) | `{esa_tile}` (CC BY 4.0) | CC BY 4.0 | "ESA WorldCover 10 m 2020 v100 © ESA WorldCover project 2020 / Contains modified Copernicus Sentinel data (2020) processed by ESA WorldCover consortium" | {n_cells} cells (class fractions) |
+| Mapzen terrarium DEM (zoom 14) | elevation-tiles-prod, tiles `{n_dem}` at `tests/fixtures/dem/{site}/` (committed) | Mapzen/OpenStreetMap attribution | "Elevation tiles: Mapzen Terrarium, https://registry.opendata.aws/terrain-tiles/" | {n_dem} tiles / {dem_bytes:,} B |
+
+**Licence note (measured, not assumed):** the STAC collection
+`https://stac.overturemaps.org/{release}/buildings/building/collection.json`
+declares `"license": "{ov_license}"`. Overture's buildings theme for this release is
+ODbL-1.0 (other Overture themes publish CDLA-Permissive-2.0); every extracted row's
+`sources[]` is also `OpenStreetMap / ODbL-1.0`. ODbL is an attribution + share-alike
+licence, so this derived bundle stays ODbL and is attributed in NOTICE.
+
+**Layers actually in the fixture.**
+`buildings.json` (Overture `building` rows + `building_part` rows + OSM fill-in): Overture fields `class, subtype, height, num_floors (JSON key levels), min_height, roof_shape, has_parts`, the footprint `rings`/`holes`, `parts` (kind/rings/height/min_height/num_floors), the containing OSM `landuse` tag, and the linked OSM tags (`osm`: building, levels, height, roof_shape, material, roof_material, name); `source` = `overture|overture+osm|osm`; `osm_id` kept for traceability. Not present in the data: Overture `roof_shape` and `min_height` are null on every building at all four sites (measured, spike 0c), `has_parts` is true on the Loop only.
+`veg_density.json` (OSM polygons/points + ESA WorldCover class fractions): `{{cell_m, origin_x, origin_z, nx, nz, index, rules, cells[], tree_points[], tree_rows[], hedge_m, hedges[]}}`; each cell `{{trees_per_ha, veg_fraction, dominant_class, mean_crown_m, class_fracs: {{tree, shrub, grass, water, built, bare}}, source, points_per_ha, cover_per_ha, wc_tree_frac, osm_veg_cover, osm_fracs, osm_points, osm_tree_row_m, osm_hedge_m, crown_source}}`. OSM tree tags are near-empty (`crown_diameter` 0 %, `species` 0 %, `height` 0.07 %) so `mean_crown_m` is a class prior (tree 6.5 m, shrub 2.0 m) on nearly every cell. `tree_points` rows are `[x, z, crown_m, height_m, species, leaf_type?]` — the first five are the contract tuple; the 6th (`leaf_type`) is an **optional** element kept for the species-mix resolver (present on ~10 % of Chicago trees, absent elsewhere; `null` when untagged).
+`site.json`: `{{name, lat, lon, radius_m, dem_zoom, frame, bake: {{tool, overture_release, overpass_server, overpass_timestamp, esa_layer, ran_at}}, counts}}`. DEM tiles ship separately under `tests/fixtures/dem/{site}/` (`<z>_<x>_<y>.png`).
+
+**Not included (validation only, never in this bundle):** GlobalBuildingAtlas
+`GBA.LoD1` / `GBA.Height` (CC BY-NC 4.0) — `gba_validate.py` / `gba_compare.py` are
+validation-only tools that write `tools/loc_bake/validation/gba_validation.{{json,md}}`
+(gitignored) and `raw/gba_*_heights.json`; they never write a bundle. No `gba_*` field
+exists in `buildings.json` or `veg_density.json`.
+
+Raw extracts sha256: `bake_manifest.json` (`raw_sha256`; raw extracts are gitignored).
+"""
+
+
+def main():
+    only = sys.argv[1:] or list(sites.SITES)
+    os.makedirs(sites.OUT, exist_ok=True)
+    manifest = {"tool": sites.TOOL_VERSION, "overture_release": sites.OVERTURE_RELEASE,
+                "frame": "osmgeo local metres: x east, z south, 111320 m/deg, lon * cos(lat0)",
+                "notes": {
+                    "chicago_ind": "re-centred 41.83070,-87.71857 (owner-confirmed; 70 buildings, 95,545 m2 / 35 m warehouse, 36.4 % footprint coverage)",
+                    "tree_points": "[x, z, crown_m, height_m, species, leaf_type?] — first five per contract, optional 6th leaf_type for the species-mix resolver",
+                    "licences": "Overture buildings theme ODbL-1.0; OSM ODbL 1.0; ESA WorldCover CC BY 4.0; Mapzen terrarium attribution; GBA (CC BY-NC 4.0) validation only, never in a bundle",
+                    "dem_tiles": "shipped under tests/fixtures/dem/<site>/ (<z>_<x>_<y>.png); replicated in dem_tiles.json",
+                    "determinism": "same raw extracts -> byte-identical buildings.json / veg_density.json; only ran_at / generated_at timestamps change",
+                },
+                "sites": {}, "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    report = {"tool": sites.TOOL_VERSION, "overture_release": sites.OVERTURE_RELEASE, "sites": {}}
+
+    for site in only:
+        t_site = time.time()
+        c = sites.SITES[site]
+        osm, osm_meta = load_osm(site)
+        wc_raw = json.load(open(os.path.join(sites.RAW, site, "worldcover_cells.json")))
+        dem_raw = json.load(open(os.path.join(sites.RAW, site, "dem_tiles.json")))
+        ov_raw = json.load(open(os.path.join(sites.RAW, site, "overture_buildings.json")))
+        ov_parts = json.load(open(os.path.join(sites.RAW, site, "overture_parts.json")))
+
+        t0 = time.time()
+        records, bstats = build_buildings(site, osm, osm_meta)
+        assign_part_kinds(records)
+        # drop private fields after kind assignment
+        for r in records:
+            for k in list(r.keys()):
+                if k.startswith("_"):
+                    r.pop(k)
+        cov = coverage_stats(records)
+        t_bld = time.time() - t0
+
+        t0 = time.time()
+        veg, vstats = build_veg(site, osm, wc_raw)
+        t_veg = time.time() - t0
+
+        outdir = sites.out_dir(site)
+        bpath = os.path.join(outdir, "buildings.json")
+        vpath = os.path.join(outdir, "veg_density.json")
+        opath = os.path.join(outdir, "site.json")
+        spath = os.path.join(outdir, "SOURCES.md")
+
+        json.dump(records, open(bpath, "w"), separators=(",", ":"))
+        json.dump(veg, open(vpath, "w"), separators=(",", ":"))
+        site_json = {
+            "name": site, "lat": c["lat"], "lon": c["lon"], "radius_m": sites.RADIUS_M,
+            "dem_zoom": sites.DEM_ZOOM, "frame": "osmgeo",
+            "bake": {
+                "tool": sites.TOOL_VERSION,
+                "overture_release": sites.OVERTURE_RELEASE,
+                "overpass_server": osm_meta.get("endpoint"),
+                "overpass_timestamp": (osm_meta.get("osm3s") or {}).get("timestamp_osm_base"),
+                "esa_layer": wc_raw["layer"] + " " + wc_raw["tile"],
+                "ran_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            },
+            "counts": {
+                "buildings": len(records),
+                "buildings_overture": cov["n_overture"],
+                "buildings_osm_only": cov["n_osm_only"],
+                "building_parts": sum(len(r["parts"]) for r in records),
+                "tree_points": vstats["osm_trees"],
+                "tree_rows": vstats["osm_tree_rows"],
+                "veg_polygons_osm": vstats["osm_veg_polygons"],
+                "veg_cells": vstats["cells"],
+                "hedge_m": vstats["hedge_m"],
+                "dem_tiles": dem_raw["count"],
+            },
+        }
+        json.dump(site_json, open(opath, "w"), indent=1)
+        s, w, n, e = sites.site_bbox_lonlat(site, sites.RADIUS_M)
+        open(spath, "w").write(SOURCES_MD.format(
+            title="Skies Above — location data", site=site, lat=c["lat"], lon=c["lon"],
+            radius=sites.RADIUS_M, cell=sites.CELL_M, half=sites.HALF_EXTENT_M,
+            ran_at=site_json["bake"]["ran_at"], tool=sites.TOOL_VERSION, release=sites.OVERTURE_RELEASE,
+            ov_license="ODbL-1.0", bbox="[%.5f, %.5f, %.5f, %.5f]" % (s, w, n, e),
+            n_ov=len(records), n_parts=sum(len(r["parts"]) for r in records),
+            osm_ts=(osm_meta.get("osm3s") or {}).get("timestamp_osm_base"),
+            n_osm=bstats["osm_buildings_in_disc_by_centroid"], n_trees=vstats["osm_trees"],
+            n_veg=vstats["osm_veg_polygons"], esa_tile=wc_raw["tile"], n_cells=vstats["cells"],
+            n_dem=dem_raw["count"], dem_bytes=dem_raw["bytes"]))
+
+        raw_sha = {}
+        for fn in ("overture_buildings.json", "overture_parts.json", "osm.json", "worldcover_cells.json", "dem_tiles.json"):
+            p = os.path.join(sites.RAW, site, fn)
+            raw_sha[fn] = {"sha256": sha256_file(p), "bytes": os.path.getsize(p)}
+
+        manifest["sites"][site] = {
+            "lat": c["lat"], "lon": c["lon"],
+            "bbox_deg_350m": [round(v, 6) for v in (s, w, n, e)],
+            "veg_grid_bbox_deg": [round(v, 6) for v in sites.site_bbox_lonlat(site, sites.HALF_EXTENT_M)],
+            "overture_partition_item": ov_raw["partition_item"],
+            "overture_parquet": ov_raw["parquet_uri"],
+            "overture_part_parquet": ov_parts["parquet_uri"],
+            "overture_rows_in_bbox": bstats["overture_rows_in_bbox"],
+            "overture_parts_rows_in_bbox": len(ov_parts["rows"]),
+            "overture_scan_seconds": [ov_raw["scan_seconds"], ov_parts["scan_seconds"]],
+            "overture_query": ov_raw["query"],
+            "overpass_endpoint": osm_meta.get("endpoint"),
+            "overpass_query": osm_meta.get("query"),
+            "overpass_timestamp": (osm_meta.get("osm3s") or {}).get("timestamp_osm_base"),
+            "overpass_fetched_at": osm_meta.get("fetched_at"),
+            "overpass_bytes": osm_meta.get("bytes"),
+            "overpass_seconds": osm_meta.get("seconds"),
+            "worldcover_tile": wc_raw["tile"], "worldcover_url": wc_raw["url"],
+            "worldcover_read_seconds": wc_raw["read_seconds"],
+            "dem_tiles": {"count": dem_raw["count"], "bytes": dem_raw["bytes"],
+                          "x_range": dem_raw["x_range"], "y_range": dem_raw["y_range"]},
+            "raw_sha256": raw_sha,
+            "bundle_sha256": {"buildings.json": sha256_file(bpath), "veg_density.json": sha256_file(vpath),
+                              "site.json": sha256_file(opath)},
+            "bundle_bytes": {"buildings.json": os.path.getsize(bpath), "veg_density.json": os.path.getsize(vpath),
+                             "site.json": os.path.getsize(opath), "SOURCES.md": os.path.getsize(spath)},
+            "build_seconds": {"buildings": round(t_bld, 2), "veg": round(t_veg, 2)},
+        }
+        report["sites"][site] = {
+            "buildings": {"stats": bstats, "coverage": cov},
+            "veg": vstats,
+            "bundle_bytes": manifest["sites"][site]["bundle_bytes"],
+            "build_seconds": manifest["sites"][site]["build_seconds"],
+            "dem_tiles": manifest["sites"][site]["dem_tiles"],
+            "site_seconds": round(time.time() - t_site, 2),
+        }
+        print("%s: %d buildings (ov %d / osm-only %d / +osm %d), %d parts; veg cells %d trees %d; bytes b=%d v=%d; build %.1fs+%.1fs" % (
+            site, len(records), cov["n_overture"], cov["n_osm_only"], bstats["matched_osm_ref"],
+            sum(len(r["parts"]) for r in records), len(veg["cells"]), vstats["osm_trees"],
+            os.path.getsize(bpath), os.path.getsize(vpath), t_bld, t_veg), flush=True)
+
+    # ---- totals (measured, not estimated) ---------------------------------
+    tot = {"overture_extract_s": 0.0, "overpass_s": 0.0, "worldcover_s": 0.0,
+           "dem_census_s": 0.0, "build_s": 0.0, "gba_validation_s": 0.0,
+           "bundle_bytes": {"buildings.json": 0, "veg_density.json": 0, "site.json": 0, "SOURCES.md": 0},
+           "raw_extract_bytes": {"osm.json": 0, "overture_buildings.json": 0, "overture_parts.json": 0,
+                                 "worldcover_cells.json": 0, "dem_tiles.json": 0}}
+    for site, m in manifest["sites"].items():
+        tot["overture_extract_s"] += sum(m["overture_scan_seconds"])
+        tot["overpass_s"] += m["overpass_seconds"] or 0.0
+        tot["worldcover_s"] += m["worldcover_read_seconds"]
+        dem_raw = json.load(open(os.path.join(sites.RAW, site, "dem_tiles.json")))
+        tot["dem_census_s"] += dem_raw.get("head_seconds", 0.0)
+        tot["build_s"] += sum(m["build_seconds"].values())
+        for k, v in m["bundle_bytes"].items():
+            tot["bundle_bytes"][k] += v
+        for k, v in m["raw_sha256"].items():
+            tot["raw_extract_bytes"][k] += v["bytes"]
+    # GBA time: shared per tile; reported from each site's meta seconds summed only over distinct tiles
+    tiles = {}
+    for site in manifest["sites"]:
+        p = os.path.join(sites.RAW, "gba_%s_heights.json" % site)
+        if os.path.exists(p):
+            g = json.load(open(p))
+            tiles[g["meta"]["tile"]] = g["meta"]["seconds"]
+    tot["gba_validation_s"] = round(sum(tiles.values()), 1)
+    tot["gba_tiles_streamed"] = {k: round(v, 1) for k, v in tiles.items()}
+    tot["bundle_bytes"]["total"] = sum(tot["bundle_bytes"].values())
+    tot["raw_extract_bytes"]["total"] = sum(tot["raw_extract_bytes"].values())
+    tot["wall_clock_total_s"] = round(sum(tot[k] for k in ("overture_extract_s", "overpass_s", "worldcover_s",
+                                                           "dem_census_s", "build_s")) + tot["gba_validation_s"], 1)
+    tot["data_bake_wall_clock_s"] = round(tot["wall_clock_total_s"] - tot["gba_validation_s"], 1)
+    report["totals"] = tot
+
+    json.dump(manifest, open(os.path.join(sites.OUT, "bake_manifest.json"), "w"), indent=1)
+    json.dump(report, open(os.path.join(sites.validation_dir(), "bake_report.json"), "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()

@@ -221,6 +221,61 @@ files are skipped (never fails/panics). With the cache seeded, clients run with
   `tests/fixtures/phase3/NOTES.md`. The fixtures are synthetic, not live
   captures.
 
+### Location bundles (`src/loc.blood`, Wave 11 Phase 2)
+
+```blood
+pub enum DataSrc { Fixture, Live, Off }              // SKY_DATA_SRC=fixture|live|off
+pub fn DataSrc.name(mode: DataSrc) -> str
+pub fn default_data_src() -> DataSrc                 // Fixture
+pub fn parse_data_src(raw: str) -> Option<DataSrc>
+pub fn loc_sites() -> [str; 4]                       // chicago | chicago_res | chicago_ind | golden
+pub fn is_loc_site(raw: str) -> bool
+pub fn parse_sky_site(raw: str) -> Option<str>
+pub struct LocPoint { x: f64, z: f64 }               // local metres, x east, z south
+pub struct LocOsmTags { building, levels, height, roof_shape, material }
+pub struct LocPart { kind: str, height_m, min_height_m, num_floors }
+pub struct LocBuilding { id, footprint: Vec<LocPoint>, class, subtype, levels, floors,
+                         height_m, min_height_m, roof_shape, has_parts, parts: Vec<LocPart>,
+                         landuse, osm: Option<LocOsmTags>, source, osm_id }
+pub struct VegClassFracs { tree, shrub, grass, water, built, bare: f64 }
+pub struct VegCell { cell, ix, iz, trees_per_ha, veg_fraction, dominant_class,
+                     mean_crown_m, class_fracs: VegClassFracs, source }
+pub struct VegGrid { cell_m, origin_x, origin_z, nx, nz, cells: Vec<VegCell> }
+pub struct LocSite { name, lat, lon, radius_m, dem_zoom, frame, buildings, building_parts,
+                     veg_cells, tree_points, dem_tiles, bake_tool, overture_release, ran_at }
+pub struct LocBundle { site: LocSite, buildings: Vec<LocBuilding>, veg: VegGrid }
+pub enum LocError { MissingDir { path }, MissingFile { path }, BadJson { path } }
+pub fn LocError.message(e: LocError) -> str
+pub enum LocLoad { Loaded { bundle: LocBundle }, Failed { error: LocError } }
+pub fn parse_loc_site_json(text: str) -> LocSite fails { std.json.Bad }
+pub fn parse_loc_buildings_json(text: str) -> Vec<LocBuilding> fails { std.json.Bad }
+pub fn parse_loc_veg_json(text: str) -> VegGrid fails { std.json.Bad }
+pub fn load_loc_dir(dir: str) -> LocLoad needs { std.sys.Fs }
+pub fn load_loc(fixtures_dir: str, site: str) -> LocLoad needs { std.sys.Fs }
+pub struct LocSeed { sites: u64, files: u64, bytes: u64 }
+pub fn seed_loc_fixtures(store_dir: str, fixtures_dir: str) -> LocSeed needs { std.sys.Fs, std.sys.Clock }
+pub fn loc_status(n_buildings: u64, n_cells: u64, site: str, mode: DataSrc) -> str
+pub fn loc_status_fallback() -> str
+pub fn load_status(load: LocLoad, mode: DataSrc) -> str
+```
+
+Reads the committed Wave 11 bundles `tests/fixtures/loc/<site>/{site,buildings,veg_density}.json`
+(baked by `tools/loc_bake`; provenance `tests/fixtures/loc/NOTES.md`). Only
+pure JSON parsing over `std.json.Cursor`; nothing touches the network.
+`LocBuilding.footprint` is the outer ring of the first polygon (`holes` and
+extra rings are not loaded); `levels` is the JSON `levels` field (Overture
+`num_floors`) and `floors` carries the same value; `parts` keeps the scalar
+fields (kind/height/min_height/num_floors) without part rings; `VegGrid` loads
+`cells[]` only (`tree_points`/`tree_rows`/`hedges` are skipped). Errors are
+typed (`LocError`): missing directory, missing `site.json`/`buildings.json`/
+`veg_density.json`, malformed JSON — never a panic. `seed_loc_fixtures` copies
+`<fixtures_dir>/<site>/{site.json,buildings.json,veg_density.json,SOURCES.md}`
+into `<store_dir>/loc/<site>/` and returns the sites/files/bytes written.
+Status strings: `loc: <n> buildings, <m> cells (<site>, fixture)` (mode label
+`fixture|live`) and `no location data (seeded fallback)`; `load_status` returns
+the fallback for `DataSrc.Off` or a `Failed` load. `SKY_DATA_SRC` / `SKY_SITE`
+env reading + app wiring land in Phase 5.
+
 ## Limits / notes
 
 - **Blocking transport (plan R2).** `load_osm`/`load_terrain`/`net.get` block
