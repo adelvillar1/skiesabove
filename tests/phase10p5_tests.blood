@@ -144,8 +144,12 @@ test "p10p5 GPU: env face-set capture active, ORM/detail/clouds upload flags, cl
         mut_app.ground_gpu.terrain_tiles_dir = "../data/assets/terrain_tiles".clone()
         mut_app.ground_gpu.env_mode = 2u8
         // Wave 11 Phase 5: env face capture is deferred to frame >= 2 by
-        // default; this single-pump test opts into immediate capture.
+        // default; this single-pump test opts into immediate capture and uses
+        // the dome-only capture path (`env_scene_on = false`) so the whole
+        // face set uploads in one pump (the scene-geometry path is 1 face/frame
+        // and covered by wave11p6 tests).
         mut_app.ground_gpu.env_min_frame = 0u64
+        mut_app.ground_gpu.env_scene_on = false
         mut_app.state.layers = mut_app.state.layers.with(.Clouds, true)
         assert sky.app.pump_ground(mut mut_app, mut mut_sh)
         // Env face-set (Decision 2): captured sharp+rough atlases bound, bucket tracked.
@@ -180,15 +184,17 @@ test "p10p5 GPU: env face-set capture active, ORM/detail/clouds upload flags, cl
             if d is .Some(_) { mut_det += 1u64 }
         }
         assert mut_det == 3u64
-        // Terrain v0.3: per-chunk ORM (linear Aniso8), detail overlay (512²
-        // linear Aniso8 wrap), 16 PNG decodes, 38.8 MB upload bytes.
+        // Terrain v0.4 material v4 (Wave 11 Phase 6): per-chunk ORM (linear
+        // Aniso8), 1024² detail normal+height tile (linear Aniso8 wrap, 11
+        // mips), 17 PNG decodes, 46,137,344 B upload bytes.
         let tc0 = mut_app.ground_gpu.terrain_chunks[0u64]
         assert !tc0.orm.srgb && tc0.orm.mip_mode is gpu3d.MipMode.Aniso8 && tc0.orm.mip_levels == 11u64
         match mut_app.ground_gpu.terrain_detail {
-            .Some(t) => assert !t.srgb && t.mip_mode is gpu3d.MipMode.Aniso8 && t.mip_levels == 10u64,
+            .Some(t) => assert !t.srgb && t.mip_mode is gpu3d.MipMode.Aniso8 && t.mip_levels == 11u64,
             .None => assert false
         }
-        assert mut_app.ground_gpu.terrain_png == 16u64 && mut_app.ground_gpu.terrain_tex_bytes == 38797312u64
+        assert mut_app.ground_gpu.terrain_png == 17u64 && mut_app.ground_gpu.terrain_tex_bytes == 46137344u64
+        assert mut_app.ground_gpu.terrain_v4 && mut_app.ground_gpu.terrain_detail_px == 1024u64
         assert mut_app.ground_gpu.terrain_orm_bytes == 12582912u64
         assert mut_app.ground_gpu.terrain_tris == 105376u64
         // Restore the default tile dirs before the JD sweeps (fresh app).

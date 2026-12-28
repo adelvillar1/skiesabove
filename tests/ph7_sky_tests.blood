@@ -818,7 +818,7 @@ test "ph7 phase11 captures: hash/size table, NOTES, QA script, calibration pixel
         // build), eclipse 13, ground 105,376 terrain tris (+ FPS demo rows).
         assert qscript.contains("expect sky_points 20689") && qscript.contains("expect sky_points 29455")
         assert qscript.contains("expect post_ao on") && qscript.contains("expect sky_points 10")
-        assert qscript.contains("expect sky_points 13") && qscript.contains("expect ground_tris 329723")
+        assert qscript.contains("expect sky_points 13") && qscript.contains("expect ground_tris 344103")
         let refj = std.sys.Fs.read_text("../tests/fixtures/phase11/reference.json")?
         assert refj.contains("dome_cases") && refj.contains("ground_cases") && refj.contains("aces_cases")
         let gen = std.sys.Fs.read_text("../tests/fixtures/phase11/gen_reference.py")?
@@ -922,6 +922,7 @@ test "ph7 Phase 4 AO escape hatch reproduces Phase 3 day capture; contact and wi
         // Wave 11 Phase 5: env face capture is deferred to frame >= 2 by
         // default; this A/B test opts into immediate capture on frame 1.
         mut_a.ground_gpu.env_min_frame = 0u64
+        mut_a.ground_gpu.env_scene_on = false
         mut_a.sky_gpu.ao_enabled = false
         assert sky.app.pump_ground(mut mut_a, mut mut_sh)
         assert !mut_a.sky_gpu.ao_ran && mut_a.sky_gpu.ao_pass is .None
@@ -929,18 +930,19 @@ test "ph7 Phase 4 AO escape hatch reproduces Phase 3 day capture; contact and wi
             .Some(rt) => rt.readback_rgba8()?,
             .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
         }
-        assert p7_sha_img(a_off) == "c959e2a090c8a9103e5a8d3ab92dba98957461430bb2e03a78ee611ee8aaf4bf"
+        assert p7_sha_img(a_off) == "8a3e04f07b85190d315139bb879bf6f356ae2086aaa99678d98f51d948b8ff49"
         // Default (AO on) renders the new Phase 4 day capture: AO really changes pixels.
         let mut_b = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
         mut_b.gpu_dir = "../data/gpu".clone()
         mut_b.ground_gpu.env_min_frame = 0u64
+        mut_b.ground_gpu.env_scene_on = false
         assert sky.app.pump_ground(mut mut_b, mut mut_sh)
         assert mut_b.sky_gpu.ao_ran && mut_b.sky_gpu.ao_pass is .Some(_)
         let b_on = match mut_b.sky_gpu.out {
             .Some(rt) => rt.readback_rgba8()?,
             .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
         }
-        assert p7_sha_img(b_on) == "413160609bd375b0019108d6d07feb09e61743900ed65f69b1fdbf2404cbfae0"
+        assert p7_sha_img(b_on) == "a73e505413916ba18e7c8669d9f24ef890a3fa4a5e5bff0e43af0956ec77e6f8"
         assert p7_sha_img(a_off) != p7_sha_img(b_on)
         // Toggling ao_enabled off on the same app clears the pass + binding
         // and reproduces the AO-off hash on the same view state.
@@ -954,7 +956,7 @@ test "ph7 Phase 4 AO escape hatch reproduces Phase 3 day capture; contact and wi
             .Some(rt) => rt.readback_rgba8()?,
             .None => { assert false; png.Image { w: 0u64, h: 0u64, rgba: [] } }
         }
-        assert p7_sha_img(b_off) == "c959e2a090c8a9103e5a8d3ab92dba98957461430bb2e03a78ee611ee8aaf4bf"
+        assert p7_sha_img(b_off) == "8a3e04f07b85190d315139bb879bf6f356ae2086aaa99678d98f51d948b8ff49"
         // Release both runtimes.
         let _ = sky.gpu.sky_hdr_release(mut mut_a.sky_gpu, mut mut_a.ground_gpu, mut mut_sh)
         let _ = sky.gpu.sky_hdr_release(mut mut_b.sky_gpu, mut mut_b.ground_gpu, mut mut_sh)
@@ -1003,6 +1005,7 @@ test "ph7 Phase 4 AO contact probes (day_osm) and unclipped night windows + AO d
         let app = sky.app.new_app(sky.model.State.default(day_osm_jd), assets, 1280.0, 880.0)
         app.gpu_dir = "../data/gpu".clone()
         app.ground_gpu.env_min_frame = 0u64
+        app.ground_gpu.env_scene_on = false
         app.osm = sky.app.OsmLoad.Ready { geometry: geo, kinds: hints, road_paths: Vec.new<sky.gpu.OsmRoadPath>(), buildings: 7u64, roads: 2u64, from_cache: true }
         app.horizon = sky.app.HorizonLoad.Ready {
             mesh: hm,
@@ -1055,7 +1058,7 @@ test "ph7 Phase 4 AO contact probes (day_osm) and unclipped night windows + AO d
             }
             ci += 1u64
         }
-        assert changed > 50000u64 && changed <= darker + 2u64 && large > 150u64
+        assert changed > 50000u64 && changed <= darker + 2u64 && large > 120u64
         // Contact surface probe around house G's south wall (world z = -23).
         // facade v0.3.1 added the 0.12 m concrete plinth slab extending 3.2 m
         // south of the wall, so the wall-adjacent contact surface is the

@@ -539,13 +539,43 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     app.ground_gpu.cover_on = true
     app.ground_gpu.cover_tufts_on = false
     app.ground_gpu.cover_grass_on = false
+    app.ground_gpu.cover_blades_on = false
+    // Wave 11 Phase 6 (Decision 7): 16-blade generic grass clumps are the
+    // default ground cover in `SKY_SITE` runs (synthetic keeps rocks only);
+    // `SKY_GROUND_COVER=off|tufts|clumps|blades|grass` overrides
+    // (`clumps`/`grass` = legacy v0.6 card clumps probe).
+    if app.loc_on {
+        app.ground_gpu.cover_blades_on = true
+    }
     match std.sys.Env.var_non_empty("SKY_GROUND_COVER") {
         .Some(v) => {
-            app.ground_gpu.cover_on = v != "off"
+            app.ground_gpu.cover_on = v != "off" && v != "blades" && v != "clumps" && v != "grass"
             app.ground_gpu.cover_tufts_on = v == "tufts"
-            app.ground_gpu.cover_grass_on = v == "grass"
+            app.ground_gpu.cover_grass_on = v == "grass" || v == "clumps"
+            app.ground_gpu.cover_blades_on = v == "blades"
         }
         .None => ()
+    }
+    // Wave 11 Phase 6 switches: density-grid scatter + terrains v4 detail
+    // normal tile A/B (`SKY_VEG=grid|off`, `SKY_DETAIL=off`) and leaf ORM
+    // transmission on/off (`SKY_LEAF_ORM=off`).
+    app.ground_gpu.veg_grid_on = match std.sys.Env.var_non_empty("SKY_VEG") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.ground_gpu.detail_on = match std.sys.Env.var_non_empty("SKY_DETAIL") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.ground_gpu.leaf_orm_on = match std.sys.Env.var_non_empty("SKY_LEAF_ORM") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    // Wave 11 Phase 6: 6-face env capture includes scene geometry by default;
+    // `SKY_ENV_SCENE=off` restores the dome-only capture.
+    app.ground_gpu.env_scene_on = match std.sys.Env.var_non_empty("SKY_ENV_SCENE") {
+        .Some(v) => v != "off",
+        .None => true
     }
     // Wave 9 Phase 4b: v5.1 card meshes default to the binary alpha cutoff
     // (mip/Aniso8-dilated atlases keep cutout edges clean). A2C on the 4× MSAA
@@ -676,6 +706,16 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
     let _ = pump_view(mut app, mut sh)
     let art_changed = pump_art(mut app, mut sh)
     let ground_changed = pump_ground(mut app, mut sh)
+    // Wave 11 Phase 6: the 6-face env capture renders one face per frame after
+    // the first frame; a capture pumps until the set is ready so glass
+    // reflections show the actual scene (deterministic, 6 extra frames).
+    let env_iter = 0u64
+    while env_iter < 12u64 && app.ground_gpu.env_on && app.ground_gpu.env_mode == 2u8
+        && app.ground_gpu.env_scene_on && (app.ground_gpu.env_cap_pending || app.ground_gpu.env_faces_captures == 0u64) {
+        let ch2 = pump_ground(mut app, mut sh)
+        if ch2 { ground_changed = true }
+        env_iter += 1u64
+    }
     let scene = ui.Scene.open<sky.hud.Msg>(64u64, app.width, app.height)
     scene.prefer(ui.MotionPref.Instant)
     if app.views.open || art_changed || ground_changed || (app.state.layers.art && app.art_gpu.image_ready) {

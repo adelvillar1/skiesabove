@@ -1,4 +1,105 @@
-# Skies Above — Blood app (v1.1.0 — Wave 11 Phase 5.2: gpu3d v0.14.0, facade v0.6.0, terrain v0.5.0, typology v0.1.0, flora v0.6.0 (v0.7.0 in Phase 6), showcase v0.1.0, viewcard v0.1.1)
+# Skies Above — Blood app (v1.1.0 — Wave 11 Phase 6: gpu3d v0.14.0, facade v0.6.0, terrain v0.5.0, typology v0.1.0, flora v0.7.0, showcase v0.1.0, viewcard v0.1.1)
+
+## Wave 11 Phase 6 — vegetation + terrain material v4 (2026-12-28)
+
+**Pins:** flora **v0.6.0 → v0.7.0** (`60bf88b`); terrain stays **v0.5.0**
+(`f14611c`) — it contains the terrain **v0.4.0** (`b762894`) material v4 +
+DensityGrid contract, and pinning the bare v0.4.0 tag would drop the v0.5.0
+`roads_network.blood` helpers added in Phase 5.2 (v0.4.0 has no
+`src/roads_network.blood`); gpu3d v0.14.0, facade v0.6.0, typology v0.1.0
+unchanged.
+Full record, probe tables, vision verdicts and limits:
+`tests/fixtures/phase17/NOTES.md` §"Wave 11 Phase 6".
+
+- **Assets** (build-time tiles + committed decodes, hashes in manifests):
+  - `data/assets/flora_tiles/` **26 PNGs / 57,933,824 B (55.25 MiB)** —
+    v0.7.0 re-bake adds `atlas_blade_geo.png` (512², ATLAS_BLADE_GEO) and
+    `leaf_orm_broadleaf.png` / `leaf_orm_maple.png` (2 × 1024² linear RGBA:
+    R inner AO, G rough, B 0, **A transmission mask**, +8 MiB).
+  - `data/assets/terrain_tiles/` **17 PNGs / 46,137,344 B (44.0 MiB)** —
+    material v4: 5 rings × (albedo, normal, ORM; ORM G is roughness, no
+    separate rough PNG — v3 rough was identical to ORM G) + 2 × 1024²
+    `detail_ground.png` / `detail_rock.png` (normal RGB + height A); the
+    512² luma `detail_overlay.png` is retired. `terrain_tone_albedo` 0.58
+    compression removed.
+  - `data/assets/terrain_materials/` 21 CC0 Poly Haven 512² tiles + docs
+    (21.0 MiB raw, build-time only, never uploaded; `SOURCES.md`).
+  - Base runtime upload: terrain 44.0 + flora 55.25 + facade 148.75 =
+    **≈ 248 MiB** (ceiling 500 MiB).
+- **Terrain material wired:** `MaterialParamsV4` per site (`terrain_material_params_v4`:
+  golden rock_slope 0.08 / cliff 0.08 / snow 2120 m ±14 m / dry_bias −0.07;
+  chicago snow off / rock_slope 0.16 / dry_bias −0.09), `bake_chunk_material_v4`
+  in the app bake (`app_terrain_bake_v4` + `terrain_v4_tone_albedo` R ×0.88 /
+  G ×1.02 / B ×0.94 app tone calibration — the CC0 `leafy_grass` tile is dry
+  leaf litter and read as pale tan dirt). Detail: `detail_ground.png` 1024²
+  linear Aniso8 wrap, `MeshOpts.detail_normal = true` (gpu3d v0.14 slot 9
+  bit 32) world-UV 32 m scale strength 0.25 (parallax off for world-UV, KI-25).
+  `SKY_DETAIL=off` A/B; `SKY_TERRAIN_TILES=off` falls back to
+  `terrain.mat_set_new(11, 128)`.
+- **Density grid → trees:** `veg_density.json` → `terrain.DensityGrid`
+  (`density_grid_from_veg`, 20×20 × 250 m, origin −2500, ref 100 trees/ha;
+  `DensityParams.grid`); `build_flora_layout_density` replaces the synthetic
+  scatter (`SKY_VEG=grid|off`, default grid in `SKY_SITE` runs):
+  `flora.species_mix_for` + `flora.trees_for_cell`, class gating (tree/scrub
+  cells only; built / water / grass 0 trees), 0.72× crown spacing, 3.5 m
+  building / 4 m road buffers, cap 420, seats on `height_at`, deterministic.
+  chicago_res **234 trees** (near 3 / mid 58 / far 173, lacy 3); bundle views:
+  chicago 0, chicago_ind 93, golden 269.
+- **Grass blades default (Decision 7):** `SKY_GROUND_COVER=blades` default in
+  `SKY_SITE` runs (`off|tufts|clumps|grass` kept); `build_grass_blades`
+  (3 merged `ground_cover_batch_blades` layers, ≤600 clumps, 112 tris each,
+  44 m span / 22 m radius, class factors grass 1.0 / scrub 0.7 / tree 0.55 /
+  built 0.35 / water 0, road 0.9 + 2.0 sidewalk + 0.3 kerb clearance, houses,
+  trunks, camera 2.6 m, olive tint 0.40–0.55, scale 0.85–1.30, seat
+  GROUND_Y+height−0.02). chicago_res **295 clumps = 33,040 tris**;
+  `draw_grass_blades`: `blade_clump_mesh` 16 blades / 112 tris / 144 verts,
+  `ATLAS_BLADE_GEO` cutout, `blade_wind()` sway + flutter (0.030/6.2),
+  translucency + backlight floor 0.35, shadows. Rocks stay.
+- **Foliage v0.7:** lacy near broadleaf/maple crowns (`build_tree_v7`,
+  `lacy_crown_applies`, ≈9.6k tris near); `leaf_orm_*.png` uploaded **linear**
+  (clamp, mips) on near broadleaf/maple card meshes slot 5 ORM +
+  `MeshOpts.leaf_transmission = true` (ORM A transmission mask); backlight
+  floors 0.35/0.30 and dapple clamp 1.0 kept; wind
+  `flora_wind` + `flora_wind_flutter(species)` (broadleaf 0.030/6.2, maple
+  0.032/6.6, conifer 0.012/5.0, pine 0.016/5.4, shrub 0.026/6.8, columnar
+  0.022/6.0); detail2 unused on foliage (gpu3d KI-56 ORM A share);
+  `SKY_LEAF_ORM=off` probe.
+- **Env capture with buildings:** 6 faces at 128², **one face per frame**
+  from frame ≥ 2 (analytic EnvSky meanwhile; captures pump to completion in
+  7 frames), each face = dome MSL shader + 90° face camera drawing terrain,
+  roads, kerb/sidewalk, stand-in + OSM facades, tree bark/cards; upload on
+  face 6. `SKY_ENV=faces|analytic|off` kept, `SKY_ENV_SCENE=off` restores
+  dome-only. Bench chicago_res: `env_capt 1` per bucket, `env_ms` ≈ 175 /
+  12 / 11 ms (day/dusk/night) for all 6 faces, `env_capt=0` on frame 1.
+- **QA / tests:** `qa_loc.script` **37/37** (+10: `ground_terrain_v4`,
+  `ground_detail_normal`, `ground_density_cells 400`, `ground_veg_grid`,
+  `ground_trees 234`, `ground_lacy 3`, `ground_leaf_orm 2`,
+  `ground_leaf_orm_bytes 8388608`, `ground_blades 295`,
+  `ground_blade_tris 33040`); `tests/wave11p6_tests.blood` (+4 tests: density
+  grid → tree scatter/determinism/class gating, blade scatter ≤600/seat/
+  determinism/clump mesh, lacy + leaf ORM + flutter + species mix, app
+  constants + QA script pins); `qa_ground` 48/48, `qa_hdr` 20/20,
+  `qa_city` 48/48, `qa_terrain` 32/32, `qa_about` 5/5 (tris counts updated for
+  lacy crowns + terrain 17 PNGs / 46,137,344 B); matrix re-pinned.
+- **Captures:** all Phase 17 PNGs re-captured with v0.7/v0.4 + 2 new:
+  `trees_blades_closeup.png` (yaw 55°, eye 1.6 m: blade clumps on the cinema
+  corner lawn + lacy crown), `golden_scrub.png`; phase13/14/15/16 captures
+  re-captured; hashes/sizes in phase17 NOTES + tests.
+- **Vision verdicts (honest):** res_dev_day 2/5 (olive flat/blurry lawn, 5–7
+  trees visible, sparse left, lacy edges noisy, glass dark), golden_day 2/5
+  (uniform grass, trees only in a belt, no snow visible at 1730 m), ind_day
+  2/5 (blurry field, distant belt), trees_blades_closeup 2/5 (tufts on the
+  corner lawn read as slim upright blades, not confetti, but sparse band;
+  lacy crown bushy cutout mass). Iterations: tone calibration + dry_bias,
+  blade span/radius/3 layers/built factor/road-sidewalk clearance, closeup
+  reframe.
+- **Limits:** ground material v4 remains 3–4/5 (dry-leaf CC0 grass tile,
+  detail normal not readable at street distance); blades sparse (295 of 600
+  cap after filters, tufts not a sward); trees hard-gated to tree/scrub cells
+  so residential built-dominant blocks get none (class_fracs soft gate is a
+  Phase 7 candidate); lacy crowns read as cutout clusters close up; env
+  reflections low-frequency at 128²; golden snow rule never triggers at the
+  fixture's ~1730 m.
 
 ## Wave 11 Phase 5.2 — app road network on terrain v0.5.0 (2026-12-28)
 

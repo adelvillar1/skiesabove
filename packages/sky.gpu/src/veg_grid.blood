@@ -1,0 +1,410 @@
+/// Wave 11 Phase 6: vegetation density grid (from the location bundle's
+/// `veg_density.json`) → `terrain.DensityGrid`, real-site tree scatter with
+/// class gating + `flora.species_mix_for` species mix, and the decision-7
+/// 16-blade grass clump scatter (`flora.blade_clump_mesh` /
+/// `flora.ground_cover_batch_blades`). Pure builders (no GPU/IO).
+namespace sky.gpu
+
+/// Dominant class string from `veg_density.json` → Wave 11 class code 0..5
+/// (identical to `terrain.CLASS_*` and `flora.VEG_CLASS_*`).
+pub fn veg_class_code(name: str) -> u8 {
+    if name == "tree" { 3u8 }
+    else if name == "scrub" || name == "shrub" { 2u8 }
+    else if name == "grass" { 1u8 }
+    else if name == "built" { 4u8 }
+    else if name == "water" { 5u8 }
+    else { 0u8 }
+}
+
+/// Reference tree density (trees/ha) the bundle's `trees_per_ha` is normalised
+/// against (`veg_density.json` `rules.base_density_per_ha` = 100).
+pub const VEG_REF_TREES_PER_HA: f64 = 100.0;
+
+/// Builds the terrain `DensityGrid` from the parsed 20×20 site `VegGrid`:
+/// `cells[i] = clamp(trees_per_ha / 100, 0, 1)`, `classes[i]` = class code of
+/// `dominant_class`; origin/cell size/nx/nz come straight from the bundle
+/// (400 cells of 250 m over ±2.5 km). Pure and deterministic.
+pub fn density_grid_from_veg(veg: sky.data.VegGrid) -> terrain.DensityGrid {
+    let n = veg.cells.len()
+    let cells = Vec.with_capacity<f32>(n)
+    let classes = Vec.with_capacity<u8>(n)
+    let i = 0u64
+    while i < n {
+        let c = veg.cells[i]
+        let d = clamp(c.trees_per_ha / VEG_REF_TREES_PER_HA, 0.0, 1.0)
+        cells.push(d.to_f32())
+        classes.push(veg_class_code(c.dominant_class.clone()))
+        i += 1u64
+    }
+    terrain.DensityGrid {
+        w: veg.nx.to_u64(),
+        h: veg.nz.to_u64(),
+        origin_x: veg.origin_x,
+        origin_z: veg.origin_z,
+        cell_m: veg.cell_m,
+        cells: cells,
+        classes: classes,
+        ref_trees_per_ha: VEG_REF_TREES_PER_HA
+    }
+}
+
+/// Per-cell scatter cap (trees) for the real-site density scatter.
+pub const VEG_CELL_CAP_TREE: u64 = 36u64;
+/// Per-cell scatter cap (shrubs/columnar) for scrub cells.
+pub const VEG_CELL_CAP_SCRUB: u64 = 24u64;
+/// Total tree-shrub site cap for the ±350 m density scatter.
+pub const VEG_TOTAL_CAP: u64 = 420u64;
+/// New scatter seed stream for the density-grid path (kept distinct from the
+/// synthetic `FLORA_SEED` layout so `SKY_VEG=off` reproduces it byte-for-byte).
+pub const VEG_GRID_SEED: u64 = 0x5B1E5A7E20261230u64;
+
+priv fn veg_cell_spans_radius(ix: u64, iz: u64, grid: view terrain.DensityGrid, radius: f64) -> bool {
+    let x0 = grid.origin_x + ix.to_f64() * grid.cell_m
+    let x1 = x0 + grid.cell_m
+    let z0 = grid.origin_z + iz.to_f64() * grid.cell_m
+    let z1 = z0 + grid.cell_m
+    // nearest point of the cell rect to the origin
+    let nx = if x0 > 0.0 { x0 } else if x1 < 0.0 { x1 } else { 0.0 }
+    let nz = if z0 > 0.0 { z0 } else if z1 < 0.0 { z1 } else { 0.0 }
+    std.f64.hypot(nx, nz) <= radius
+}
+
+priv fn veg_pick_species(mix: [flora.SpeciesWeight], u: f64) -> u64 {
+    let acc = 0.0
+    for sw in mix {
+        acc += sw.weight
+        if u <= acc {
+            return sw.species
+        }
+    }
+    if mix.len() > 0u64 { mix[mix.len() - 1u64].species } else { flora.SPECIES_BROADLEAF }
+}
+
+/// Density-grid site clearance: lighter than the synthetic `site_clear` so
+/// residential blocks with 400+ houses still place ~2–3× more trees (crown
+/// spacing 0.72× combined crown radii, buildings cleared by the 3.5 m
+/// footprint buffer, no crown-vs-building veto; roads 4 m; slope; camera).
+priv fn veg_site_clear(
+    avoid: AvoidSet,
+    sites: [TreeSite],
+    x: f64,
+    z: f64,
+    species: u64,
+    seed: u64,
+    scale: f64,
+    spacing: f64,
+    ctx: Option<TerrainScatterCtx>
+) -> bool {
+    let r = std.f64.hypot(x, z)
+    if r > FLORA_SCATTER_RADIUS_M || r < FLORA_CAMERA_CLEAR_M {
+        return false
+    }
+    for e in avoid.edges.view_of() {
+        if seg_dist(x, z, e) < FLORA_ROAD_CLEAR_M {
+            return false
+        }
+    }
+    for rc in avoid.rects.view_of() {
+        if x > rc.x0 - FLORA_BUILDING_CLEAR_M && x < rc.x1 + FLORA_BUILDING_CLEAR_M
+            && z > rc.z0 - FLORA_BUILDING_CLEAR_M && z < rc.z1 + FLORA_BUILDING_CLEAR_M {
+            return false
+        }
+    }
+    match ctx {
+        .Some(c) => {
+            if terrain.slope_at(c.hf, x, z) > FLORA_MAX_SLOPE {
+                return false
+            }
+            if !terrain.placement_ok(c.hf, x, z, c.rules) {
+                return false
+            }
+        }
+        .None => ()
+    }
+    let cr = tree_crown_radius(species, seed, scale)
+    for s in sites {
+        let d = std.f64.hypot(x - s.x, z - s.z)
+        if d < spacing {
+            return false
+        }
+        if species != flora.SPECIES_SHRUB && s.species != flora.SPECIES_SHRUB {
+            let cr_s = tree_crown_radius(s.species, s.seed, s.scale)
+            if d < 0.72 * (cr + cr_s) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Real-site tree scatter from the density grid (Wave 11 Phase 6, replaces
+/// the synthetic scatter in `SKY_SITE` runs): iterates the cells that overlap
+/// the ±350 m scatter disc (4 central cells first, then the rest), takes each
+/// cell's `trees_per_ha` / class / density, asks `flora.species_mix_for`
+/// (class gating: built 0, water 0, grass cells place no trees, scrub cells
+/// place shrubs/columnar, tree cells broadleaf/maple/conifer/pine), samples
+/// `flora.trees_for_cell(trees_per_ha, 62,500 m², cap)` jittered candidates per
+/// cell, and seats each accepted tree on `height_at(hf)` through the existing
+/// avoid set (roads, building footprints, crown spacing, slope, camera clear).
+/// Deterministic; capped at `VEG_TOTAL_CAP`.
+pub fn build_flora_layout_density(
+    verts: [geom.Vec3],
+    tris: [osmgeo.Tri],
+    hf: terrain.Heightfield,
+    grid: view terrain.DensityGrid,
+    cap: u64
+) -> FloraLayout {
+    let avoid = build_avoid(verts, tris)
+    let sites = Vec.with_capacity<TreeSite>(256u64)
+    let hf_copy = terrain.Heightfield {
+        params: hf.params,
+        origin_x: hf.origin_x,
+        origin_z: hf.origin_z,
+        half_extent_m: hf.half_extent_m,
+        grid_n: hf.grid_n,
+        cell_m: hf.cell_m,
+        heights: hf.heights.clone(),
+        min_h: hf.min_h,
+        max_h: hf.max_h
+    }
+    let rules = terrain.PlacementRules.default()
+    rules.max_slope = FLORA_MAX_SLOPE
+    rules.road_buffer_m = FLORA_ROAD_CLEAR_M
+    rules.building_buffer_m = FLORA_BUILDING_CLEAR_M
+    rules.seed = VEG_GRID_SEED
+    for e in avoid.edges.view_of() {
+        let pl = Vec.with_capacity<f64>(4u64)
+        pl.push(e.ax)
+        pl.push(e.az)
+        pl.push(e.bx)
+        pl.push(e.bz)
+        terrain.rules_add_polyline(mut rules, pl.view_of())
+    }
+    for rc in avoid.rects.view_of() {
+        let pad = terrain.BuildingPad {
+            x: (rc.x0 + rc.x1) * 0.5,
+            z: (rc.z0 + rc.z1) * 0.5,
+            half_w: (rc.x1 - rc.x0) * 0.5,
+            half_d: (rc.z1 - rc.z0) * 0.5,
+            rotation_rad: 0.0
+        }
+        terrain.rules_add_pad(mut rules, pad)
+    }
+    let density = terrain.DensityParams.default()
+    density.max_slope = FLORA_MAX_SLOPE
+    density.road_buffer_m = FLORA_ROAD_CLEAR_M
+    density.pad_buffer_m = FLORA_BUILDING_CLEAR_M
+    density.seed = VEG_GRID_SEED
+    let ctx = TerrainScatterCtx { hf: hf_copy, rules: rules, density: density }
+    let ctx_opt: Option<TerrainScatterCtx> = .Some(ctx)
+    let total_cap = if cap == 0u64 { VEG_TOTAL_CAP } else { cap }
+    let w = grid.w
+    let h = grid.h
+    // Two passes: cells whose centre is within ~260 m first (near LOD), then
+    // the outer ring, so the cap fills the near belt before the far ring.
+    let pass = 0u64
+    while pass < 2u64 {
+        let iz = 0u64
+        while iz < h {
+            let ix = 0u64
+            while ix < w {
+                let cidx = iz * w + ix
+                if cidx < grid.cells.len() && cidx < grid.classes.len() && sites.len() < total_cap {
+                    let x0 = grid.origin_x + ix.to_f64() * grid.cell_m
+                    let z0 = grid.origin_z + iz.to_f64() * grid.cell_m
+                    let cx = x0 + grid.cell_m * 0.5
+                    let cz = z0 + grid.cell_m * 0.5
+                    let near = std.f64.hypot(cx, cz) <= 300.0
+                    let do_this = if pass == 0u64 { near } else { !near }
+                    let cls_u8 = grid.classes[cidx]
+                    let cls = cls_u8.to_u64()
+                    if do_this && veg_cell_spans_radius(ix, iz, grid, FLORA_SCATTER_RADIUS_M)
+                        && flora.veg_class_has_trees(cls) {
+                        let dens_f = grid.cells[cidx].to_f64()
+                        let tph = dens_f * grid.ref_trees_per_ha
+                        // veg_fraction proxy: normalised cell density (bundle
+                        // veg_fraction ~ trees/100 on tree cells).
+                        let vf = clamp(dens_f * 1.15, 0.0, 1.0)
+                        let mix = flora.species_mix_for(cls, vf, tph, VEG_GRID_SEED ^ (cidx * 977u64 + 13u64))
+                        if mix.len() > 0u64 && tph >= 1.0 {
+                            let cell_cap = if cls == 2u64 { VEG_CELL_CAP_SCRUB } else { VEG_CELL_CAP_TREE }
+                            let n = flora.trees_for_cell(tph, grid.cell_m * grid.cell_m, cell_cap)
+                            let attempts = n * 12u64
+                            let a = 0u64
+                            while a < attempts && sites.len() < total_cap {
+                                let cs = flora.hash_u(VEG_GRID_SEED ^ 0x9E3779B9u64, cidx, a)
+                                let ux = flora.hash_unit(cs, 0x11u64, 1u64)
+                                let uz = flora.hash_unit(cs, 0x22u64, 2u64)
+                                let x = x0 + ux * grid.cell_m
+                                let z = z0 + uz * grid.cell_m
+                                let rad = std.f64.hypot(x, z)
+                                if rad <= FLORA_SCATTER_RADIUS_M && rad >= FLORA_CAMERA_CLEAR_M {
+                                    let pt_cls = terrain.class_at(grid, x, z).to_u64()
+                                    if pt_cls == cls && flora.veg_class_has_trees(pt_cls) {
+                                        let sp = veg_pick_species(mix.view_of(), flora.hash_unit(cs, 0x33u64, 3u64))
+                                        let sc = if cls == 2u64 {
+                                            0.62 + 0.30 * flora.hash_unit(cs, 0x44u64, 4u64)
+                                        } else {
+                                            0.80 + 0.45 * flora.hash_unit(cs, 0x44u64, 4u64)
+                                        }
+                                        let spacing = if sp == flora.SPECIES_SHRUB { FLORA_SHRUB_SPACING_M } else { FLORA_TREE_SPACING_M }
+                                        let seed_s = 70000u64 + cidx * 131u64 + a * 7u64
+                                        if veg_site_clear(avoid, sites.view_of(), x, z, sp, seed_s, sc, spacing, ctx_opt) {
+                                            let lod = flora_lod_for(rad)
+                                            let y = match ctx_opt {
+                                                .Some(c) => terrain.height_at(c.hf, x, z),
+                                                .None => 0.0
+                                            }
+                                            sites.push(TreeSite { x: x, z: z, y: y, species: sp, seed: seed_s, scale: sc, lod: lod })
+                                        }
+                                    }
+                                }
+                                a += 1u64
+                            }
+                        }
+                    }
+                }
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        pass += 1u64
+    }
+    let near = 0u64
+    let mid = 0u64
+    let far = 0u64
+    let shrubs = 0u64
+    for st in sites.view_of() {
+        if st.species == flora.SPECIES_SHRUB {
+            shrubs += 1u64
+        } else if st.lod == flora.LOD_NEAR {
+            near += 1u64
+        } else if st.lod == flora.LOD_MID {
+            mid += 1u64
+        } else {
+            far += 1u64
+        }
+    }
+    FloraLayout { sites: sites, near: near, mid: mid, far: far, shrubs: shrubs }
+}
+
+// ---------------------------------------------------------------- blade grass
+
+/// Blade-grass scatter constants (Wave 11 Phase 6 / Decision 7): a 30 m square
+/// around the observer, 600-clump library cap, 112 tris per 16-blade clump.
+pub const BLADE_COVER_SEED: u64 = 0x9C0E7A5E20261231u64;
+pub const BLADE_COVER_SPAN_M: f64 = 44.0;
+pub const BLADE_COVER_RADIUS_M: f64 = 22.0;
+pub const BLADE_COVER_MAX: u64 = 600u64;
+pub const BLADE_COVER_SCALE_MIN: f64 = 0.85;
+pub const BLADE_COVER_DENSITY: f64 = 1.0;
+pub const BLADE_COVER_SCALE_MAX: f64 = 1.30;
+pub const BLADE_COVER_SEAT_M: f64 = 0.02;
+/// Olive terrain-matched tint range (linear multiplier applied to the blade
+/// atlas which is already olive-green).
+pub const BLADE_TINT_LO: f64 = 0.40;
+pub const BLADE_TINT_HI: f64 = 0.55;
+
+/// Builds the decision-7 blade-grass scatter for the observer's near ground:
+/// `flora.ground_cover_batch_blades` (jittered 1.15 m cells, density mask)
+/// over a 30 m square, filtered by the terrain `grass_density`, the density
+/// grid class (grass/scrub/tree cells; built/water/none rejected when a grid is
+/// supplied), roads/buildings/tree trunks/camera/slope, patched to
+/// `GROUND_Y + height_at - seat`, olive tint 0.40–0.55 and scale 0.85–1.30.
+/// Returns 20-float instance records (one `blade_clump_mesh` canonical mesh),
+/// capped at `BLADE_COVER_MAX` = 600 clumps = 67,200 tris.
+pub fn build_grass_blades(
+    verts: [geom.Vec3],
+    tris: [osmgeo.Tri],
+    sites: [TreeSite],
+    hf_opt: Option<terrain.Heightfield>,
+    grid: view terrain.DensityGrid,
+    has_grid: bool
+) -> ClumpLayout {
+    let avoid = build_avoid(verts, tris)
+    let span = BLADE_COVER_SPAN_M
+    let half = span * 0.5
+    let out = Vec.with_capacity<f32>(0u64)
+    let kinds = Vec.with_capacity<u64>(0u64)
+    let mut_kept = 0u64
+    // Up to 3 jittered layers (seed + L·0x9E37…) merged to the 600-clump cap:
+    // a single library pass fills only ~1/3 of the disc once roads, houses and
+    // the terrain grass-density mask are applied (chicago_res corner 194/600),
+    // so 3 layers get the near lawn readably dense (≤600 clumps = 67.2k tris).
+    let layer = 0u64
+    while layer < 3u64 && mut_kept < BLADE_COVER_MAX {
+    let layer_seed = BLADE_COVER_SEED + layer * 0x9E3779B9u64
+    let raw = flora.ground_cover_batch_blades(
+        layer_seed, -half, -half, span, span,
+        BLADE_COVER_DENSITY,
+        0.0, 0.0, 0.0,
+        BLADE_COVER_SCALE_MIN, BLADE_COVER_SCALE_MAX
+    )
+    let n = raw.count
+    let k = 0u64
+    while k < n && mut_kept < BLADE_COVER_MAX {
+        let base = k * 20u64
+        let x = raw.records[base + 12u64].to_f64()
+        let z = raw.records[base + 14u64].to_f64()
+        let rad = std.f64.hypot(x, z)
+        if rad <= BLADE_COVER_RADIUS_M && rad >= COVER_CAMERA_CLEAR_M {
+            // class gate from the density grid (grass/scrub/tree allowed)
+            let mut_cls_ok = true
+            let mut_cls_k: f64 = 1.0
+            if has_grid {
+                let cls8 = terrain.class_at(grid, x, z)
+                let cls = cls8.to_u64()
+                // 250 m cells: residential "built"-dominant cells still
+                // contain lawns between houses, so built keeps a reduced 0.35
+                // factor for blades; water/none reject. (Trees stay hard-gated
+                // to tree/scrub cells per the plan.)
+                mut_cls_ok = cls == 1u64 || cls == 2u64 || cls == 3u64 || cls == 4u64
+                if cls == 1u64 { mut_cls_k = 1.0 } else if cls == 2u64 { mut_cls_k = 0.7 } else if cls == 3u64 { mut_cls_k = 0.55 } else if cls == 4u64 { mut_cls_k = 0.35 } else { mut_cls_k = 0.0 }
+            }
+            if mut_cls_ok && mut_cls_k > 0.0 {
+                let gd = match hf_opt {
+                    .Some(hf) => terrain.grass_density(hf, terrain.DensityParams.default(), x, z).to_f64(),
+                    .None => 1.0
+                }
+                let ok = gd * mut_cls_k >= 0.12
+                    // carriageway clear = 0.9 m + 2.0 m sidewalk + 0.3 m kerb + margin
+                    && !cover_road_hit(avoid.edges.view_of(), x, z, COVER_ROAD_CLEAR_M + 2.6)
+                    && !cover_building_hit(avoid.rects.view_of(), x, z, COVER_BUILDING_CLEAR_M + 0.2)
+                    && cover_slope(hf_opt, x, z) <= COVER_MAX_SLOPE
+                    && !cover_tree_hit(sites, x, z, 0.85)
+                if ok {
+                    let h = flora.hash_u(BLADE_COVER_SEED ^ 0x5A3Du64, layer * 65537u64 + k, 11u64)
+                    let u1 = flora.hash_unit(h, 0x11u64, 1u64)
+                    let u2 = flora.hash_unit(h, 0x22u64, 2u64)
+                    let u3 = flora.hash_unit(h, 0x33u64, 3u64)
+                    let dry = flora.hash_unit(h, 0x44u64, 4u64) < 0.22
+                    let mut_tr = BLADE_TINT_LO + (BLADE_TINT_HI - BLADE_TINT_LO) * u1
+                    let mut_tg = BLADE_TINT_LO + (BLADE_TINT_HI - BLADE_TINT_LO) * u2 + 0.03
+                    let mut_tb = BLADE_TINT_LO + (BLADE_TINT_HI - BLADE_TINT_LO) * u3 - 0.05
+                    if dry {
+                        mut_tr = mut_tr + 0.05
+                        mut_tg = mut_tg + 0.02
+                        mut_tb = mut_tb - 0.03
+                    }
+                    let j = 0u64
+                    while j < 16u64 {
+                        out.push(raw.records[base + j])
+                        j += 1u64
+                    }
+                    let wy = GROUND_Y + cover_y(hf_opt, x, z) - BLADE_COVER_SEAT_M
+                    out.push(mut_tr.to_f32())
+                    out.push(mut_tg.to_f32())
+                    out.push(mut_tb.to_f32())
+                    out.push(0.0f32)
+                    out[out.len() - 7u64] = wy.to_f32()
+                    kinds.push(0u64)
+                    mut_kept += 1u64
+                }
+            }
+        }
+        k += 1u64
+    }
+    layer += 1u64
+    }
+    ClumpLayout { records: out, kinds: kinds, count: mut_kept, tris: mut_kept * 112u64 }
+}

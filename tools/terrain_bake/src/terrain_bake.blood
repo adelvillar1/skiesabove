@@ -1,7 +1,17 @@
-/// Build-time baker for `terrain` v0.3.0 chunk textures (Wave 10 Phase 5).
-/// Writes the 5-ring albedo + normal + ORM PNGs, the 512² detail overlay
-/// PNG, manifest.tsv and NOTES.md into `--tiles-dir`, and prints heightfield
-/// / height probe stats.
+/// Build-time baker for `terrain` v0.4.0+ material v4 chunk textures (Wave 11
+/// Phase 6). Loads the 7 CC0 Poly Haven 512² PBR tiles from
+/// `data/assets/terrain_materials/` (build-time only, never uploaded), builds a
+/// `MatSet` (`mat_set_from_tiles`) + `SurfaceMaps` (`surface_maps`, heights
+/// untouched) and bakes the five polar rings with `MaterialParamsV4.chicago()`
+/// (or `.golden()` with `--site golden`) via `bake_chunk_material_v4`: albedo
+/// (sRGB) + normal (linear, roughness in alpha) + ORM (linear) PNGs, the 2 ×
+/// 1024² detail normal+height tiles (`detail_tile_from_materials` +
+/// `detail_normal_png`), `manifest.tsv` and `NOTES.md`. No roughness PNG is
+/// written (the ORM G channel is the roughness map — dropping it would lose
+/// data). Deterministic: same bytes every run.
+/// Run from the app repo root:
+///   blood run --release terrain_bake.main -- --tiles-dir data/assets/terrain_tiles
+///   [--materials-dir data/assets/terrain_materials] [--site chicago|golden]
 namespace terrain_bake
 
 priv fn sha_hex(bytes: [u8]) -> str {
@@ -28,28 +38,74 @@ priv fn f3(v: f64) -> str {
     if neg { "-${whole}.${fs}" } else { "${whole}.${fs}" }
 }
 
-priv fn write_tiles(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+priv fn decode_or_empty(bytes: Vec<u8>) -> png.Image {
+    if bytes.len() == 0u64 {
+        return png.Image { w: 0u64, h: 0u64, rgba: Vec.new<u8>() }
+    }
+    let empty = png.Image { w: 0u64, h: 0u64, rgba: Vec.new<u8>() }
+    let img = try { png.decode(bytes.view_of())? } catch { _ => empty }
+    img
+}
+
+/// Loads the 7 CC0 material tile sets (`mat_<kind>_{albedo,normal,orm}.png`).
+priv fn load_mat_set(materials_dir: str) -> terrain.MatSet needs { std.sys.Fs } {
+    let kinds: [str; 7] = ["grass", "dry", "soil", "scree", "rock", "gravel", "snow"]
+    let tiles = Vec.with_capacity<terrain.MatTile>(7u64)
+    let k = 0u64
+    while k < 7u64 {
+        let name = kinds[k]
+        let pa = std.path.join(materials_dir.clone(), "mat_${name}_albedo.png".clone())
+        let pn = std.path.join(materials_dir.clone(), "mat_${name}_normal.png".clone())
+        let po = std.path.join(materials_dir.clone(), "mat_${name}_orm.png".clone())
+        let ba = std.sys.Fs.read(pa) ?? Vec.new<u8>()
+        let bn = std.sys.Fs.read(pn) ?? Vec.new<u8>()
+        let bo = std.sys.Fs.read(po) ?? Vec.new<u8>()
+        let mut_da = decode_or_empty(ba)
+        let mut_dn = decode_or_empty(bn)
+        let mut_do = decode_or_empty(bo)
+        if mut_da.w > 0u64 && mut_dn.w == mut_da.w && mut_do.w == mut_da.w {
+            tiles.push(terrain.MatTile {
+                kind: k, w: mut_da.w, h: mut_da.h,
+                albedo: mut_da.rgba.clone(),
+                normal_height: mut_dn.rgba.clone(),
+                orm: mut_do.rgba.clone()
+            })
+        }
+        k += 1u64
+    }
+    terrain.mat_set_from_tiles(tiles)
+}
+
+priv fn write_tiles(dir: str, materials_dir: str, site: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     std.sys.Fs.make_dir_all(dir.clone()) ?? return false
     let mut_ok = true
     let mf = std.bytes.Bytes.new()
     mf.push_str("file\tkind\tring\tw\th\tbytes\tsha256\tmean_roughness\n")
-    // Wave 10 Phase 5: bake from the committed Chicago z14 DEM fixture (the
-    // real OSM-location terrain, Decision 16). Fallback to procedural only if
-    // the fixture dir is absent (never for committed assets).
-    let center = geodesy.LatLon.new(41.8781, -87.6298)
-    let hf = match sky.data.load_dem_grid_from_dir(center, "tests/fixtures/dem/chicago".clone(), 14u32, 2500.0, 1024u64) {
+    let t_set0 = std.perf.now_ns()
+    let mset = load_mat_set(materials_dir.clone())
+    let set_ms = (std.perf.now_ns() - t_set0).to_f64() / 1_000_000.0
+    let center = if site == "golden" {
+        geodesy.LatLon.new(39.7555, -105.2211)
+    } else {
+        geodesy.LatLon.new(41.8781, -87.6298)
+    }
+    let dem_dir = if site == "golden" { "tests/fixtures/dem/golden".clone() } else { "tests/fixtures/dem/chicago".clone() }
+    let hf = match sky.data.load_dem_grid_from_dir(center, dem_dir, 14u32, 2500.0, 1024u64) {
         .Some(dl) => sky.gpu.app_terrain_heightfield_from_dem(dl.grid),
         .None => sky.gpu.app_terrain_heightfield()
     }
     let chunks = sky.gpu.app_terrain_chunks(hf)
     let specs = sky.gpu.app_terrain_ring_specs()
     let n = chunks.len()
-    let i = 0u64
     let t0 = std.perf.now_ns()
+    let sm = terrain.surface_maps(hf)
+    let sm_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    let params = sky.gpu.terrain_material_params_v4(site.clone())
+    let i = 0u64
     while i < n {
         let ch = chunks[i]
         let spec = specs[i]
-        let tex = sky.gpu.app_terrain_bake(hf, ch)
+        let tex = sky.gpu.app_terrain_bake_v4(hf, ch, mset, sm, params)
         let alb_img = terrain.chunk_albedo_png(tex)
         let alb_bytes = png.encode(alb_img)
         let fn_a = sky.gpu.terrain_tile_name(spec.ring_id, "albedo".clone())
@@ -67,31 +123,47 @@ priv fn write_tiles(dir: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
         mf.push_str("${fn_o}\torm\t${spec.ring_id}\t${tex.w}\t${tex.h}\t${orm_bytes.len()}\t${sha_hex(orm_bytes.view_of())}\t${f3(tex.mean_roughness.to_f64())}\n")
         i += 1u64
     }
-    let det = terrain.detail_overlay_texture(42u64)
-    let det_bytes = png.encode(terrain.detail_png(det))
-    if !save_bytes(std.path.join(dir.clone(), "detail_overlay.png".clone()), det_bytes.clone()) { mut_ok = false }
-    mf.push_str("detail_overlay.png\tdetail\t0\t${det.w}\t${det.h}\t${det_bytes.len()}\t${sha_hex(det_bytes.view_of())}\t0.000\n")
     let bake_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    // 2 × 1024² detail normal+height tiles rebuilt from the MatSet
+    // (`detail_tile_from_materials` + `detail_normal_png`).
+    let t_det = std.perf.now_ns()
+    let det_names: [str; 2] = ["detail_ground.png", "detail_rock.png"]
+    let dk = 0u64
+    while dk < 2u64 {
+        let dtex = terrain.detail_tile_from_materials(mset, dk, 1024u64)
+        let db = png.encode(terrain.detail_normal_png(dtex))
+        if !save_bytes(std.path.join(dir.clone(), det_names[dk].clone()), db.clone()) { mut_ok = false }
+        mf.push_str("${det_names[dk]}\tdetail_normal\t${dk}\t${dtex.w}\t${dtex.h}\t${db.len()}\t${sha_hex(db.view_of())}\t0.000\n")
+        dk += 1u64
+    }
+    let det_ms = (std.perf.now_ns() - t_det).to_f64() / 1_000_000.0
     if !save_bytes(std.path.join(dir.clone(), "manifest.tsv".clone()), std.bytes.of_str(mf.to_str() ?? "")) { mut_ok = false }
     let notes = std.bytes.Bytes.new()
-    notes.push_str("# Baked terrain chunk textures (`terrain` v0.3.0, Wave 10 Phase 5)\n\n")
+    notes.push_str("# Baked terrain chunk textures (`terrain` v0.4.0+ material v4, Wave 11 Phase 6)\n\n")
     notes.push_str("Generated by the app-side baker `tools/terrain_bake` from `plasma/terrain`\n")
-    notes.push_str("v0.3.0 (`bake_chunk_material` + `chunk_albedo_png` / `chunk_normal_png` /\n")
-    notes.push_str("`chunk_orm_png` + `detail_overlay_texture`) using the app DEM heightfield /\n")
-    notes.push_str("material params in `sky.gpu.terrain_cfg` — do not hand-edit.\n\n")
+    notes.push_str("`bake_chunk_material_v4` + `chunk_albedo_png` / `chunk_normal_png` / `chunk_orm_png`\n")
+    notes.push_str("+ `detail_tile_from_materials` / `detail_normal_png` using the app DEM\n")
+    notes.push_str("heightfield (`tests/fixtures/dem/")
+    notes.push_str(site.clone())
+    notes.push_str("`) and `sky.gpu.terrain_material_params_v4` — do not hand-edit.\n\n")
+    notes.push_str("Material tiles: 7 CC0 Poly Haven 512² sets (albedo / normal+height / ORM) in\n")
+    notes.push_str("`data/assets/terrain_materials/` (build-time only, 21.0 MiB raw, never\n")
+    notes.push_str("uploaded; provenance in its SOURCES.md). No roughness PNG is written — the\n")
+    notes.push_str("ORM G channel is the roughness map (identical to the v3 rough map); the old\n")
+    notes.push_str("512² luma `detail_overlay.png` is retired.\n\n")
     notes.push_str("```sh\nblood run --release terrain_bake.main -- --tiles-dir data/assets/terrain_tiles\n```\n\n")
-    notes.push_str("Five polar rings (v0.3 ladder: micro 0.5–16 m 1024×1024, detail 16–60 1024×1024,\n")
-    notes.push_str("near 60–400 1024×512, mid 400–900 320 segs × 32 rows 1024×256, far 900–2500\n")
-    notes.push_str("512 segs × 48 rows 1024×256; 105,376 tris): albedo RGBA8 sRGB + tangent\n")
-    notes.push_str("normal RGBA8 linear (roughness in alpha) + ORM RGBA8 linear (R AO / G rough\n")
-    notes.push_str("/ B metal) = 15 PNGs, plus the 512² 32 m detail overlay PNG (16 PNGs).\n")
-    notes.push_str("Upload albedo+normal+ORM 37,748,736 B + detail 1,048,576 B = 38,797,312 B\n")
-    notes.push_str("(37.0 MiB base; +33 % mips). `manifest.tsv` pins ring, dimensions, bytes,\n")
-    notes.push_str("sha256 and mean roughness.\n")
+    notes.push_str("Five polar rings (105,376 tris): albedo RGBA8 sRGB + normal RGBA8 linear\n")
+    notes.push_str("(roughness in alpha) + ORM RGBA8 linear (R AO / G rough / B metal) = 15 PNGs,\n")
+    notes.push_str("plus 2 × 1024² detail normal+height PNGs (`detail_ground.png` grass-soil,\n")
+    notes.push_str("`detail_rock.png`; RGB normal, A height; gpu3d v0.14 slot 9 `detail_normal`\n")
+    notes.push_str("world-UV 32 m tile) = 17 PNGs. Upload albedo+normal+ORM 36.0 MiB + detail\n")
+    notes.push_str("8.0 MiB = 44.0 MiB base (46,137,344 B; +33 % mips). `manifest.tsv` pins ring,\n")
+    notes.push_str("dimensions, bytes, sha256 and mean roughness.\n")
     if !save_bytes(std.path.join(dir.clone(), "NOTES.md".clone()), std.bytes.of_str(notes.to_str() ?? "")) { mut_ok = false }
     let out = std.bytes.Bytes.new()
-    out.push_str("terrain tiles written to ${dir}\n")
-    out.push_str("bake_ms=${f3(bake_ms)} rings=${n}\n")
+    out.push_str("terrain tiles written to ${dir} (site=${site})\n")
+    out.push_str("mat_set_ms=${f3(set_ms)} surface_maps_ms=${f3(sm_ms)} bake_ms=${f3(bake_ms)} detail_ms=${f3(det_ms)} rings=${n}\n")
+    out.push_str("mat_set_bytes=${terrain.mat_set_bytes(mset)}\n")
     out.push_str("hf: min=${f3(hf.min_h)} max=${f3(hf.max_h)} origin=${f3(terrain.height_at(hf, 0.0, 0.0))} relief=${f3(hf.max_h - hf.min_h)}\n")
     let c = 0u64
     while c < n {
@@ -115,10 +187,16 @@ fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
         let tiles_dir = ""
+        let materials_dir = "data/assets/terrain_materials".clone()
+        let site = "chicago".clone()
         let ai = 0u64
         while ai < args.len() {
             if args[ai] == "--tiles-dir" && ai + 1u64 < args.len() {
                 tiles_dir = args[ai + 1u64].clone()
+            } else if args[ai] == "--materials-dir" && ai + 1u64 < args.len() {
+                materials_dir = args[ai + 1u64].clone()
+            } else if args[ai] == "--site" && ai + 1u64 < args.len() {
+                site = args[ai + 1u64].clone()
             }
             ai += 1u64
         }
@@ -126,7 +204,7 @@ fn main() -> u8 {
             std.sys.Stdio.write_out(std.bytes.of_str("terrain_bake: pass --tiles-dir <dir>\n")) ?? ()
             return 2u8
         }
-        if write_tiles(tiles_dir.clone()) {
+        if write_tiles(tiles_dir.clone(), materials_dir.clone(), site.clone()) {
             0u8
         } else {
             std.sys.Stdio.write_out(std.bytes.of_str("terrain tiles FAILED\n")) ?? ()

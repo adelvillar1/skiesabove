@@ -70,22 +70,43 @@ test "terrain cfg: real DEM fixture heightfield (Decision 16) + deterministic pr
     }
 }
 
-test "terrain tiles: committed 16 PNGs (5 rings × 3 maps + detail) + manifest sha/size/dims, runtime bake equality" {
+priv fn tt_load_matset() -> terrain.MatSet needs { std.sys.Host } fails { std.sys.IoError, png.Error } {
+    let kinds: [str; 7] = ["grass", "dry", "soil", "scree", "rock", "gravel", "snow"]
+    let tiles = Vec.with_capacity<terrain.MatTile>(7u64)
+    let k = 0u64
+    while k < 7u64 {
+        let name = kinds[k]
+        let ba = std.sys.Fs.read("../data/assets/terrain_materials/mat_${name}_albedo.png")?
+        let bn = std.sys.Fs.read("../data/assets/terrain_materials/mat_${name}_normal.png")?
+        let bo = std.sys.Fs.read("../data/assets/terrain_materials/mat_${name}_orm.png")?
+        let da = png.decode(ba.view_of())?
+        let dn = png.decode(bn.view_of())?
+        let do_ = png.decode(bo.view_of())?
+        tiles.push(terrain.MatTile {
+            kind: k, w: da.w, h: da.h,
+            albedo: da.rgba.clone(), normal_height: dn.rgba.clone(), orm: do_.rgba.clone(),
+        })
+        k += 1u64
+    }
+    terrain.mat_set_from_tiles(tiles)
+}
+
+test "terrain tiles: committed 17 PNGs (5 rings × 3 maps + 2 detail normal) + manifest sha/size/dims, runtime v4 bake equality" {
   provide { std.sys.Host, imaging.ImageIO } {
     let txt = std.sys.Fs.read_text("../data/assets/terrain_tiles/manifest.tsv")?
-    let names: [str; 16] = [
+    let names: [str; 17] = [
         "ring0_albedo.png", "ring0_normal.png", "ring0_orm.png",
         "ring1_albedo.png", "ring1_normal.png", "ring1_orm.png",
         "ring2_albedo.png", "ring2_normal.png", "ring2_orm.png",
         "ring3_albedo.png", "ring3_normal.png", "ring3_orm.png",
         "ring4_albedo.png", "ring4_normal.png", "ring4_orm.png",
-        "detail_overlay.png"
+        "detail_ground.png", "detail_rock.png"
     ]
-    let w: [u64; 16] = [1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 512]
-    let h: [u64; 16] = [1024, 1024, 1024, 1024, 1024, 1024, 512, 512, 512, 256, 256, 256, 256, 256, 256, 512]
+    let w: [u64; 17] = [1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024, 1024]
+    let h: [u64; 17] = [1024, 1024, 1024, 1024, 1024, 1024, 512, 512, 512, 256, 256, 256, 256, 256, 256, 1024, 1024]
     let total = 0u64
     let k = 0u64
-    while k < 16u64 {
+    while k < 17u64 {
         let p = std.path.join("../data/assets/terrain_tiles".clone(), names[k].clone())
         let bytes = std.sys.Fs.read(p)?
         let sha = tt_hex(bytes.view_of())
@@ -96,14 +117,21 @@ test "terrain tiles: committed 16 PNGs (5 rings × 3 maps + detail) + manifest s
         total += img.rgba.len()
         k += 1u64
     }
-    assert total == 38797312u64
-    // Baked ring4 PNGs decode byte-identically to the app-side terrain bake
-    // on the real Chicago DEM fixture (Decision 16; `tools/terrain_bake`).
+    // 36.0 MiB chunk maps + 8.0 MiB detail normal tiles = 44.0 MiB base.
+    assert total == 46137344u64
+    // Baked ring4 PNGs decode byte-identically to the app-side v4 terrain bake
+    // on the real Chicago DEM fixture (Decision 8; `tools/terrain_bake`).
     let center = geodesy.LatLon.new(41.8781, -87.6298)
     let .Some(dl) = sky.data.load_dem_grid_from_dir(center, "../tests/fixtures/dem/chicago".clone(), 14u32, 2500.0, 1024u64) else { assert false; return }
     let hf = sky.gpu.app_terrain_heightfield_from_dem(dl.grid)
     let chunks = sky.gpu.app_terrain_chunks(hf)
-    let baked = sky.gpu.app_terrain_bake(hf, chunks[4u64])
+    let mset = tt_load_matset()?
+    let sm = terrain.surface_maps(hf)
+    let params = sky.gpu.terrain_material_params_v4("chicago".clone())
+    assert params.rock_slope == 0.16 && !params.snow_enabled
+    let gparams = sky.gpu.terrain_material_params_v4("golden".clone())
+    assert gparams.rock_slope == 0.08 && gparams.snow_enabled && gparams.snow_alt_m > 2100.0
+    let baked = sky.gpu.app_terrain_bake_v4(hf, chunks[4u64], mset, sm, params)
     let alb = png.decode(std.sys.Fs.read("../data/assets/terrain_tiles/ring4_albedo.png")?)?
     let nrm = png.decode(std.sys.Fs.read("../data/assets/terrain_tiles/ring4_normal.png")?)?
     let orm = png.decode(std.sys.Fs.read("../data/assets/terrain_tiles/ring4_orm.png")?)?
@@ -242,7 +270,7 @@ test "phase15 terrain captures: hashes/sizes/NOTES/capture commands/QA script" {
             "acd867f6c551e4291768da9f82e5a499fbdf875c88c4cea1a6848f63a13b36c6",
             "82aad2ab04cb958d6d122da0595cc9ea326d2f149acf3c691b06af2e570ab8c2",
             "8e27b873dfda28fbe5fa85e9bb49c9582344ef35269b306fae66bb863d48010e",
-            "0e6819a12a26793873b9b50fc34b2db68f0a44061933711011d31a731420c988"
+            "41e535f35fecf9b58824634d8c980b7d04665a32f3ba3ef29bba9cd286ca5286"
         ]
     let sizes: [u64; 7] = [1787494, 1710367, 1840418, 1888352, 1212450, 1185889, 1773]
     let i = 0u64

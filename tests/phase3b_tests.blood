@@ -43,17 +43,19 @@ priv fn p3b_close(a: f64, b: f64, eps: f64) -> bool {
     std.f64.abs(a - b) <= eps
 }
 
-test "p3b flora baked tiles: 23 PNGs (10 atlases + rock + 6 bark + 6 bark normal) match manifest, 46.25 MiB decoded, NOTES regen command" {
+test "p3b flora baked tiles: 26 PNGs (atlases + rock + blade-geo + 2 leaf ORM + 6 bark + 6 bark normal) match manifest, 55.25 MiB decoded, NOTES regen command" {
     provide { std.sys.Host, imaging.ImageIO } {
         let dir = "../data/assets/flora_tiles/"
         let mf = std.sys.Fs.read_text("${dir}manifest.tsv")?
         let lines = mf.split("\n")
-        assert lines.len() >= 24u64 && lines.len() <= 25u64
+        assert lines.len() >= 27u64 && lines.len() <= 28u64
         let total_decoded = 0u64
         let rows = 0u64
         let saw_rock = false
         let saw_ground = false
         let saw_grass = false
+        let saw_blade_geo = false
+        let saw_orm = 0u64
         let saw_normal = 0u64
         let saw_bark = 0u64
         let i = 1u64
@@ -88,6 +90,14 @@ test "p3b flora baked tiles: 23 PNGs (10 atlases + rock + 6 bark + 6 bark normal
                     assert kind == flora.ATLAS_ROCK && w == 256u64 && h == 256u64 && tx == 1u64 && ty == 1u64
                     total_decoded += 256u64 * 256u64 * 4u64
                     saw_rock = true
+                } else if comp == "blade_geo_atlas" {
+                    assert kind == flora.ATLAS_BLADE_GEO && w == 512u64 && h == 512u64 && tx == 2u64 && ty == 2u64
+                    total_decoded += 512u64 * 512u64 * 4u64
+                    saw_blade_geo = true
+                } else if comp == "leaf_orm" {
+                    assert (kind == flora.ATLAS_BROADLEAF || kind == flora.ATLAS_MAPLE) && w == 1024u64 && h == 1024u64
+                    total_decoded += 1024u64 * 1024u64 * 4u64
+                    saw_orm += 1u64
                 } else if comp == "bark" {
                     assert kind < flora.BARK_COUNT && w == flora.BARK_W && h == flora.BARK_H
                     total_decoded += flora.bark_bytes()
@@ -104,8 +114,8 @@ test "p3b flora baked tiles: 23 PNGs (10 atlases + rock + 6 bark + 6 bark normal
             }
             i += 1u64
         }
-        assert rows == 23u64 && saw_rock && saw_ground && saw_grass && saw_bark == 6u64 && saw_normal == 6u64
-        assert total_decoded == 48496640u64
+        assert rows == 26u64 && saw_rock && saw_ground && saw_grass && saw_blade_geo && saw_orm == 2u64 && saw_bark == 6u64 && saw_normal == 6u64
+        assert total_decoded == 57933824u64
         // Baked PNGs are the library generators byte-for-byte (lossless).
         let gp = std.sys.Fs.read("${dir}atlas_ground.png")?
         assert p3b_sha(gp.view_of()) == p3b_sha(flora.leaf_atlas_png(flora.ATLAS_GROUND).view_of())
@@ -113,8 +123,8 @@ test "p3b flora baked tiles: 23 PNGs (10 atlases + rock + 6 bark + 6 bark normal
         assert p3b_sha(n1.view_of()) == p3b_sha(flora.bark_normal_png(0u64).view_of())
         let notes = std.sys.Fs.read_text("${dir}NOTES.md")?
         assert notes.contains("blood run --release flora_bake.main -- --tiles-dir data/assets/flora_tiles")
-        assert notes.contains("48,496,640")
-        assert notes.contains("v0.6.0")
+        assert notes.contains("57,933,824")
+        assert notes.contains("v0.7.0")
     }
 }
 

@@ -274,12 +274,23 @@ test "w11p5 deferred env capture: first frame analytic, face capture from frame 
         assert sky.app.pump_ground(mut mut_app, mut mut_sh)
         assert mut_app.ground_gpu.frames_pumped == 1u64
         assert mut_app.ground_gpu.env_faces is .None && mut_app.ground_gpu.env_faces_captures == 0u64
-        // Frame 2 (new view key): capture runs now (captures == 1).
+        // Frame 2 (new view key): Wave 11 Phase 6 scene-geometry capture starts
+        // (one face per frame, pending flag keeps the HDR pump re-rendering).
         mut_app.state = sky.model.reduce(mut_app.state, sky.model.Action.LookAt(0.5, 20.0))
         assert sky.app.pump_ground(mut mut_app, mut mut_sh)
         assert mut_app.ground_gpu.frames_pumped == 2u64
-        assert mut_app.ground_gpu.env_faces is .Some(_) && mut_app.ground_gpu.env_faces_captures >= 1u64
-        assert mut_app.ground_gpu.env_faces_bucket == 14i64
+        assert mut_app.ground_gpu.env_cap_pending && mut_app.ground_gpu.env_cap_face == 1u64
+        assert mut_app.ground_gpu.env_faces is .None && mut_app.ground_gpu.env_faces_captures == 0u64
+        // Frames 3..7 render faces 1..5; the set uploads on the 6th face.
+        let extra = 0u64
+        while extra < 8u64 && mut_app.ground_gpu.env_cap_pending {
+            let _ = sky.app.pump_ground(mut mut_app, mut mut_sh)
+            extra += 1u64
+        }
+        assert !mut_app.ground_gpu.env_cap_pending && extra == 5u64
+        assert mut_app.ground_gpu.frames_pumped == 7u64
+        assert mut_app.ground_gpu.env_faces is .Some(_) && mut_app.ground_gpu.env_faces_captures == 1u64
+        assert mut_app.ground_gpu.env_faces_bucket == 14i64 && mut_app.ground_gpu.env_faces_ms > 0.0
         let _ = sky.gpu.sky_hdr_release(mut mut_app.sky_gpu, mut mut_app.ground_gpu, mut mut_sh)
     }
 }
@@ -293,7 +304,7 @@ test "w11p5 phase17 captures: hashes/sizes/NOTES, SSR A/B identity + active, qa_
         // Phase 5.1 sections: framing table, exposure probes, roof audit,
         // LOD radii, HUD-off, dusk SSR, road defects.
         assert notes.contains("Wave 11 Phase 5.1 — orchestrator-vision fix round")
-        assert notes.contains("`loop_day.png` | 1849270")
+        assert notes.contains("`loop_day.png` | 1816971")
         assert notes.contains("near 46, mid 447, far 0")
         assert notes.contains("`6c52f6b9-8c7f-48dd-b6f8-dbbdde43473f`")
         assert notes.contains("SKY_STATUS=off") && notes.contains("SKY_CAPTURE_VIEW_X")
@@ -303,7 +314,14 @@ test "w11p5 phase17 captures: hashes/sizes/NOTES, SSR A/B identity + active, qa_
         assert notes.contains("Wave 11 Phase 5.2 — app road network (terrain v0.5.0)")
         assert notes.contains("ground_road_overlap_area") && notes.contains("594.3587")
         assert notes.contains("junction_loop.png") && notes.contains("junction_golden.png")
-        let files: [str; 11] = [
+        // Wave 11 Phase 6 section: pins, assets, QA 37/37, new captures, limits.
+        assert notes.contains("Wave 11 Phase 6 — vegetation + terrain material v4")
+        assert notes.contains("flora v0.7.0") && notes.contains("terrain v0.4.0")
+        assert notes.contains("≈ 248 MiB")
+        assert notes.contains("qa_loc.script`: **37/37 passed**")
+        assert notes.contains("trees_blades_closeup.png") && notes.contains("golden_scrub.png")
+        assert notes.contains("ground_leaf_orm_bytes 8388608")
+        let files: [str; 13] = [
             "fixtures/phase17/loop_day.png",
             "fixtures/phase17/res_dev_day.png",
             "fixtures/phase17/ind_day.png",
@@ -314,24 +332,28 @@ test "w11p5 phase17 captures: hashes/sizes/NOTES, SSR A/B identity + active, qa_
             "fixtures/phase17/junction_loop.png",
             "fixtures/phase17/junction_res.png",
             "fixtures/phase17/junction_ind.png",
-            "fixtures/phase17/junction_golden.png"
+            "fixtures/phase17/junction_golden.png",
+            "fixtures/phase17/trees_blades_closeup.png",
+            "fixtures/phase17/golden_scrub.png"
         ]
-        let shas: [str; 11] = [
-            "1cc3351d024d20dca2d967b0f41cff4f9176430da30c45a17646422fe460bba5",
-            "99e0dbe133b3609134c9ef388ab4e39f77b9fdac719dbbaa87cb730efa262e6b",
-            "19619ba756293fbaa0a49f68c6343d4f3514853578f2b2716615eb4be8327569",
-            "ae4597dc309c2aba873b7f49fbaa14d9719ed35f89353da2ea0f1a2e1749ea65",
-            "02dfa08987e151bcc2c5725acfefe201d3d4f5e0fee2f09bd879c55bf3d1e58d",
-            "4342482935ad64ac2420474e811bfc061e746fde77f7f6c412733247627bf2ee",
-            "610cad128626576de73eb139598827fae92dedd72ede42ce338e6c94409cfc5e",
-            "0f79dff7239f2e589e73d6cf087593a3e267ba3873fa95a4d55eb5b1e89a3999",
-            "990cf501fb9c37e8c8be058d831e8503b0532c56917ff07026789a68d4299c88",
-            "564066e7a42a1c5b2872b5849b808676f6b734c3adc49d5dedc53c76eeb87df7",
-            "a37c50dd6ca22eef0c3b81b57b90bb44e77fd7d9eeb23c1f1d8bde5be0cdac56"
+        let shas: [str; 13] = [
+            "d5aeb2d7ee5d57f53f96cd0660289cb4dfea02cb8df4755d1d2e84c531e4c5b0",
+            "1c56c30a63a5e9ef16389af5ed63783cca4b71aafeddda0d18f93828b293252d",
+            "80ab666d687f42ae47e6089ca629134358bca457312d033befe8de6ff4655642",
+            "fa45c600e6080fb3748ed8570e8ed6901a5f35833e1e8aa3c4927a5fd6fea19f",
+            "48c9912fbe1ad1f5d02cd038cbcfc4dc03ad26a89efc60abcb9f3e469e31ce73",
+            "cbb5b9fef12cc1dac4aa83055bd76d95b61456e5f3cd9f4d7a8f889dc6600be7",
+            "c115d9b0ebbe1f13e26ddddd2faeff6504b84d7a85e31df361e6679a56d31828",
+            "f77b8482823aca961debad79ae62544a9f597c2706aaa73d005aa9651113c2cc",
+            "47d5bd1a6922a2d16582c0314965e69b9988a040cebca9a513252697087adc36",
+            "2ae371404382ae434f194d150b4c0d227a8dcfa1e715361255f2baf80fc492db",
+            "b1a5462b3035721e2a3dc5f93e16a68ad8d70407421e072c3f77eb28967387c7",
+            "6b243e1de0acccf3bd7d734f524540e51a64f8cc0701d4e7d5d023f3e9b92c26",
+            "7bc77ccd67e6d011dcccdadb62b2d881458e6f8ba88ccd1006a316863113b3b9"
         ]
-        let sizes: [u64; 11] = [1849270, 1139803, 1540357, 1304977, 1734850, 1733000, 1139651, 1463658, 1474958, 1515585, 1446130]
+        let sizes: [u64; 13] = [1816971, 1324171, 976307, 1108640, 1699354, 1697302, 1324046, 1439507, 1449901, 978542, 1388173, 1252940, 1223946]
         let i = 0u64
-        while i < 11u64 {
+        while i < 13u64 {
             let bytes = std.sys.Fs.read(files[i].clone())?
             assert bytes.len() == sizes[i]
             let sha = w11p5_hex(bytes.view_of())
