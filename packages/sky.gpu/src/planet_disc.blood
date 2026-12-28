@@ -1,0 +1,290 @@
+/// Wave 12 Phase 5b (D21c) — lit-disc planets: Venus, Jupiter, Mars, Saturn
+/// rendered through the Moon's lit UV-sphere path (`moon_mesh` + `draw_mesh`)
+/// with real angular radii (min/max clamped), phase shading computed from the
+/// planet → Sun vector, and a thin Saturn ring quad pair.
+///
+/// Everything here is pure astronomy + geometry (no GPU handles): the runtime
+/// in `sky_hdr.blood` uploads the sphere (shared with the Moon) and the Saturn
+/// ring mesh and draws them with `MeshOpts` (tint, sun_dir, alpha).
+namespace sky.gpu
+
+/// Naked-eye planets that get a lit disc (D21c).
+pub const PLANET_DISC_NAMES: [str; 4] = ["Venus", "Jupiter", "Mars", "Saturn"]
+/// Minimum disc radius (px): below this a real planet radius is sub-pixel and
+/// the disc renders as a small anti-aliased dot (diameter 3 px ≤ the AC's
+/// "no > 3 px blobs at 1× except glare").
+pub const PLANET_DISC_MIN_RADIUS_PX: f64 = 1.5
+/// Maximum disc radius at the reference FOV 60° (glare sanity; scales with the
+/// view focal so a telescopic capture keeps its true angular size up to the cap).
+pub const PLANET_DISC_MAX_PX_FOV60: f64 = 28.0
+pub const PLANET_DISC_REF_FOV_DEG: f64 = 60.0
+/// Equatorial radii (km) — radius used for the angular size.
+pub const R_PLANET_VENUS_KM: f64 = 6051.8
+pub const R_PLANET_JUPITER_KM: f64 = 69911.0
+pub const R_PLANET_MARS_KM: f64 = 3389.5
+pub const R_PLANET_SATURN_KM: f64 = 58232.0
+/// Saturn ring radial bands in planet radii (inner B ring, Cassini gap, outer
+/// A ring) and the apparent opening angle (minor/major axis ratio; the rings
+/// are near edge-on in 2025–2026).
+pub const SATURN_RING_INNER: f64 = 1.24
+pub const SATURN_RING_GAP_IN: f64 = 1.94
+pub const SATURN_RING_GAP_OUT: f64 = 2.02
+pub const SATURN_RING_OUTER: f64 = 2.34
+pub const SATURN_RING_OPEN: f64 = 0.30
+/// Ring mesh azimuth segments per annulus.
+pub const SATURN_RING_SEGS: u64 = 48u64
+/// Ring display colour (linear emissive, unlit) and opacity.
+pub const SATURN_RING_EMISSIVE: [f32; 3] = [0.52f32, 0.48f32, 0.38f32]
+pub const SATURN_RING_ALPHA: f64 = 0.72
+/// Point-fallback radius cap for the four disc planets (diameter ≤ 3 px).
+pub const PLANET_POINT_FALLBACK_MAX_RADIUS_PX: f64 = 1.5
+/// Disc lighting gains (linear, pre-ACES): sun term on the lit hemisphere,
+/// tiny ambient floor so the dark side is not a hard black circle.
+pub const PLANET_DISC_SUN_GAIN: f64 = 1.15
+pub const PLANET_DISC_AMBIENT: f64 = 0.012
+
+/// One planet's lit-disc parameters at the observer/JD/view.
+pub struct PlanetDisc {
+    pub name: str
+    pub alt_deg: f64
+    pub az_deg: f64
+    pub dist_km: f64
+    /// Disc radius in pixels (clamped `[1.5, max]`).
+    pub radius_px: f64
+    /// Illuminated fraction `(1 − cos phase)/2` (1 = full, 0 = new/crescent).
+    pub illumination: f64
+    /// Unit world direction from the planet toward the Sun.
+    pub sun_dir: geom.Vec3
+    pub has_ring: bool
+}
+
+pub fn planet_radius_km(name: str) -> Option<f64> {
+    if name == "Venus" { return .Some(R_PLANET_VENUS_KM) }
+    if name == "Jupiter" { return .Some(R_PLANET_JUPITER_KM) }
+    if name == "Mars" { return .Some(R_PLANET_MARS_KM) }
+    if name == "Saturn" { return .Some(R_PLANET_SATURN_KM) }
+    .None
+}
+
+pub fn planet_disc_name(name: str) -> bool {
+    for n in PLANET_DISC_NAMES {
+        if n == name { return true }
+    }
+    false
+}
+
+pub fn planet_has_ring(name: str) -> bool {
+    name == "Saturn"
+}
+
+/// View focal length in pixels (`height/2 / tan(fov/2)`).
+pub fn view_focal_px(fov_y_deg: f64, height_px: f64) -> f64 {
+    (height_px * 0.5) / std.f64.tan(fov_y_deg * std.f64.PI / 360.0)
+}
+
+/// Angular radius (radians) of a planet of equatorial radius `r_km` at
+/// geocentric distance `dist_km`: `asin(R / Δ)`.
+pub fn planet_angular_radius_rad(name: str, dist_km: f64) -> f64 {
+    if dist_km <= 0.0 { return 0.0 }
+    let r = match planet_radius_km(name.clone()) {
+        .Some(v) => v,
+        .None => 0.0
+    }
+    std.f64.asin(geom.clamp(r / dist_km, -1.0, 1.0))
+}
+
+/// Clamped disc radius in pixels at view focal `fov_y_deg` / `height_px`:
+/// `clamp(focal * tan(asin(R/Δ)), 1.5, 28 · tan(30°) / tan(fov/2))`.
+pub fn planet_disc_radius_px(name: str, dist_km: f64, fov_y_deg: f64, height_px: f64) -> f64 {
+    let focal = view_focal_px(fov_y_deg, height_px)
+    let ang = planet_angular_radius_rad(name.clone(), dist_km)
+    let raw = focal * std.f64.tan(ang)
+    let max_px = PLANET_DISC_MAX_PX_FOV60
+        * std.f64.tan(PLANET_DISC_REF_FOV_DEG * std.f64.PI / 360.0)
+        / std.f64.tan(geom.clamp(fov_y_deg, 0.01, 170.0) * std.f64.PI / 360.0)
+    let hi = if max_px < PLANET_DISC_MIN_RADIUS_PX { PLANET_DISC_MIN_RADIUS_PX } else { max_px }
+    geom.clamp(raw, PLANET_DISC_MIN_RADIUS_PX, hi)
+}
+
+/// World-space radius of a disc of `radius_px` pixels on the planet sphere
+/// shell (`SKY_RADIUS * PLANET_SPHERE_FACTOR` from the camera).
+pub fn planet_disc_world_radius(radius_px: f64, fov_y_deg: f64, height_px: f64) -> f64 {
+    let focal = view_focal_px(fov_y_deg, height_px)
+    if focal <= 0.0 { return 0.0 }
+    radius_px * (sky.scene.SKY_RADIUS * sky.scene.PLANET_SPHERE_FACTOR) / focal
+}
+
+/// Illuminated fraction from the angle between observer→planet and
+/// planet→Sun unit vectors: `(1 − dot) / 2` (Venus at inferior conjunction →
+/// 0 crescent, at superior conjunction → 1 full).
+pub fn planet_illumination(obs_to_planet: geom.Vec3, planet_to_sun: geom.Vec3) -> f64 {
+    let dot = obs_to_planet.x * planet_to_sun.x
+        + obs_to_planet.y * planet_to_sun.y
+        + obs_to_planet.z * planet_to_sun.z
+    geom.clamp((1.0 - dot) * 0.5, 0.0, 1.0)
+}
+
+priv fn eq_vec(ra_deg: f64, dec_deg: f64) -> geom.Vec3 {
+    let ra = ra_deg * sky.scene.DEG
+    let dec = dec_deg * sky.scene.DEG
+    geom.Vec3.new(
+        std.f64.cos(dec) * std.f64.cos(ra),
+        std.f64.cos(dec) * std.f64.sin(ra),
+        std.f64.sin(dec)
+    )
+}
+
+/// Computes the four lit-disc planet records for the observer/JD/view:
+/// geocentric distance, true angular radius (clamped), illumination fraction
+/// and the planet→Sun world direction (for the mesh `sun_dir` terminator).
+pub fn planet_discs(
+    lat_deg: f64,
+    lon_deg: f64,
+    jd: f64,
+    fov_y_deg: f64,
+    height_px: f64
+) -> Vec<PlanetDisc> {
+    let g = astro.geocentric(jd)
+    let lst = ((astro.gmst_deg(jd) + lon_deg) % 360.0 + 360.0) % 360.0
+    let sun_v = eq_vec(g.sun.eq.ra_deg, g.sun.eq.dec_deg).scale(g.sun.dist_km)
+    let out = Vec.with_capacity<PlanetDisc>(4u64)
+    for p in g.planets.view_of() {
+        if !planet_disc_name(p.name.clone()) { continue }
+        let altaz = astro.alt_az_of(p.eq.ra_deg, p.eq.dec_deg, lat_deg, lst)
+        let pv = eq_vec(p.eq.ra_deg, p.eq.dec_deg).scale(p.dist_km)
+        let ts = sun_v.sub(pv)
+        let ts_len = std.f64.sqrt(ts.x * ts.x + ts.y * ts.y + ts.z * ts.z)
+        let sun_world = if ts_len > 0.0 {
+            let h = astro.alt_az_from_vec(
+                geom.Vec3.new(ts.x / ts_len, ts.y / ts_len, ts.z / ts_len),
+                lat_deg * sky.scene.DEG, lst * sky.scene.DEG
+            )
+            astro.sky_vec(h.alt_rad, h.az_rad)
+        } else {
+            geom.Vec3.new(0.0, 1.0, 0.0)
+        }
+        let obs_world = astro.sky_vec(altaz.alt_rad, altaz.az_rad)
+        let illum = planet_illumination(obs_world, sun_world)
+        out.push(PlanetDisc {
+            name: p.name.clone(),
+            alt_deg: altaz.alt_rad / sky.scene.DEG,
+            az_deg: altaz.az_rad / sky.scene.DEG,
+            dist_km: p.dist_km,
+            radius_px: planet_disc_radius_px(p.name.clone(), p.dist_km, fov_y_deg, height_px),
+            illumination: illum,
+            sun_dir: sun_world,
+            has_ring: planet_has_ring(p.name.clone())
+        })
+    }
+    out
+}
+
+/// Unit world direction from the observer toward a planet at `(alt, az)`.
+pub fn planet_world_dir(alt_deg: f64, az_deg: f64) -> geom.Vec3 {
+    astro.sky_vec(alt_deg * sky.scene.DEG, az_deg * sky.scene.DEG)
+}
+
+/// Model matrix of a planet disc sphere: translation to the planet direction
+/// at `SKY_RADIUS * PLANET_SPHERE_FACTOR` scaled by `world_radius`.
+pub fn planet_disc_model_matrix(alt_deg: f64, az_deg: f64, world_radius: f64) -> geom.Mat4 {
+    let d = sky.scene.dir_from_alt_az(alt_deg, az_deg)
+    let r = sky.scene.SKY_RADIUS * sky.scene.PLANET_SPHERE_FACTOR
+    let pos = geom.Vec3.new(d.x.to_f64() * r, d.y.to_f64() * r, d.z.to_f64() * r)
+    let s = geom.Mat4.scale(geom.Vec3.new(world_radius, world_radius, world_radius))
+    geom.Mat4.mul(geom.Mat4.translation(pos), s)
+}
+
+/// Fallback point radius (px) for a planet when the disc path is off: the
+/// four disc planets are capped at `1.5 px` (diameter ≤ 3 px); other planets
+/// keep the reference `planet_size_px(mag) * 0.5`.
+pub fn planet_point_radius_px(name: str, mag: f64) -> f64 {
+    let base = sky.scene.planet_size_px(mag) * 0.5
+    if planet_disc_name(name) {
+        geom.clamp(base, 0.9, PLANET_POINT_FALLBACK_MAX_RADIUS_PX)
+    } else {
+        base
+    }
+}
+
+/// Cache key for the Saturn ring mesh (observer-independent geometry: planet
+/// direction, world radius, view basis/focal and width).
+pub fn planet_ring_key(
+    alt_deg: f64,
+    az_deg: f64,
+    radius_world: f64,
+    yaw_deg: f64,
+    pitch_deg: f64,
+    fov_deg: f64,
+    width_px: f64
+) -> u64 {
+    let mut_h: u64 = 0xcbf29ce484222325u64
+    let vals: [f64; 7] = [
+        std.f64.round(alt_deg * 1000.0), std.f64.round(az_deg * 1000.0),
+        std.f64.round(radius_world * 100000.0), std.f64.round(yaw_deg * 100.0),
+        std.f64.round(pitch_deg * 100.0), std.f64.round(fov_deg * 100.0),
+        std.f64.round(width_px * 10.0)
+    ]
+    for v in vals {
+        let iv = v.to_i64()
+        mut_h = (mut_h ^ (iv + 1000000000i64).to_u64()).wrapping_mul(0x100000001b3u64)
+    }
+    mut_h
+}
+
+/// Saturn ring mesh (two thin annuli with the Cassini gap): world-space
+/// vertices around `center` in the plane spanned by `right` (sky-plane
+/// direction, ring major axis) and `up` (projected pole, ring minor axis),
+/// offset toward/away the camera by `cos(open)` so the near half crosses the
+/// globe and the far half passes behind it (depth-tested, drawn after the
+/// planet sphere with depth write off). `radius_world` is the planet radius.
+pub fn build_saturn_ring_mesh(
+    center: geom.Vec3,
+    view_dir: geom.Vec3,
+    right: geom.Vec3,
+    up: geom.Vec3,
+    radius_world: f64,
+    open: f64
+) -> MeshBuf {
+    let m = MeshBuf.new()
+    let cos_b = std.f64.sqrt(geom.clamp(1.0 - open * open, 0.0, 1.0))
+    let bands: [[f64; 2]; 2] = [[SATURN_RING_INNER, SATURN_RING_GAP_IN], [SATURN_RING_GAP_OUT, SATURN_RING_OUTER]]
+    for band in bands {
+        let r0 = band[0]
+        let r1 = band[1]
+        let base = m.positions.len() / 3u64
+        let i = 0u64
+        while i <= SATURN_RING_SEGS {
+            let t = (i.to_f64() / SATURN_RING_SEGS.to_f64()) * sky.scene.TAU
+            let ct = std.f64.cos(t)
+            let st = std.f64.sin(t)
+            // unit ring point direction (world) at radius 1
+            let dx = right.x * ct + up.x * open * st + view_dir.x * cos_b * st
+            let dy = right.y * ct + up.y * open * st + view_dir.y * cos_b * st
+            let dz = right.z * ct + up.z * open * st + view_dir.z * cos_b * st
+            for rr in [r0, r1] {
+                let rad = rr * radius_world
+                let px = center.x + dx * rad
+                let py = center.y + dy * rad
+                let pz = center.z + dz * rad
+                let _ = m.vertex(
+                    px.to_f32(), py.to_f32(), pz.to_f32(),
+                    (-view_dir.x).to_f32(), (-view_dir.y).to_f32(), (-view_dir.z).to_f32(),
+                    0.0, 0.0
+                )
+            }
+            i += 1u64
+        }
+        let seg = 0u64
+        while seg < SATURN_RING_SEGS {
+            let a0 = base + seg * 2u64
+            let a1 = a0 + 1u64
+            let b0 = base + (seg + 1u64) * 2u64
+            let b1 = b0 + 1u64
+            // two-sided ring (cull off): winding is cosmetic
+            m.indices.push(a0.to_u32()); m.indices.push(b0.to_u32()); m.indices.push(a1.to_u32())
+            m.indices.push(a1.to_u32()); m.indices.push(b0.to_u32()); m.indices.push(b1.to_u32())
+            seg += 1u64
+        }
+    }
+    m
+}

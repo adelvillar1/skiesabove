@@ -267,7 +267,16 @@ pub struct GroundGpu {
     pub flora_shadow_batches: Vec<gpu3d.InstanceBatch>,
     pub flora_shadow_counts: Vec<u64>,
     pub flora_bark_normals: Vec<Option<gpu3d.Texture>>,
-    pub flora_legacy4: bool,
+    pub flora_legacy4: bool
+    /// Wave 12 Phase 5b (owner add-on): VEGETATION layer toggle. Default ON.
+    /// OFF skips every flora draw (trees, shrubs, sward clumps/blades — main
+    /// pass, shadow casters, AO depth, env face capture) and reports zero
+    /// vegetation counters; terrain/ground/roads/buildings stay.
+    pub vegetation_on: bool
+    /// Wave 12 Phase 5b (D21b): cloud occlusion 0..1 from the weather
+    /// observation (0 = no data / WEATHER off → rig unchanged). Consumed by
+    /// `rig_light` → `ground_lighting_occ`.
+    pub sky_occ: f64,
     pub foliage_receive_shadow: bool,
     /// Ground cover (Wave 9 Phase 4b): instanced grass-tuft + boulder records
     /// (`SKY_GROUND_COVER=off` disables; Wave 9 Phase 4b.1: tufts default OFF
@@ -643,6 +652,8 @@ pub fn ground_gpu_new() -> GroundGpu {
         flora_shadow_counts: Vec.new<u64>(),
         flora_bark_normals: none_textures(FLORA_BARK_SLOTS),
         flora_legacy4: false,
+        vegetation_on: true,
+        sky_occ: 0.0,
         foliage_receive_shadow: true,
         cover_on: true,
         cover_tufts_on: false,
@@ -1384,7 +1395,7 @@ priv fn ensure_terrain(
 /// Wave 12: select v12 (sun-elevation keyed) or v11 rig per `g.light_v12`.
 pub fn rig_light(g: GroundGpu, render_sun_alt_deg: f64, coverage: f64) -> GroundLight {
     if g.light_v12 {
-        ground_lighting_v12(render_sun_alt_deg, coverage, g.ground_albedo)
+        ground_lighting_occ(render_sun_alt_deg, coverage, g.ground_albedo, g.sky_occ)
     } else {
         ground_lighting(render_sun_alt_deg, coverage)
     }
@@ -2912,6 +2923,7 @@ priv fn ensure_shadow(
     osm_rev: u64
 ) -> bool needs { gpu3d.GpuMetal } {
     let soft_target = if g.light_v12 { shadow_softness_for(sun_alt_deg) } else { 1.0f32 }
+        + (sky.gpu.OCC_SHADOW_SOFT_ADD * g.sky_occ).to_f32()
     let sun_moved = !g.shadow_valid
         || std.f64.abs(g.shadow_sun_alt - sun_alt_deg) > SHADOW_SUN_MOVE_DEG
         || std.f64.abs(geom.shortest_arc(g.shadow_sun_az, sun_az_deg)) > SHADOW_SUN_MOVE_DEG
@@ -2971,6 +2983,8 @@ priv fn ensure_shadow(
             // Wave 8 Phase 3b: flora trees cast cutout shadows (bark/slots
             // opaque, cards alpha-tested + double-sided) and the 6 small
             // stand-in facade buildings cast like OSM buildings.
+            // Wave 12 Phase 5b: the VEGETATION toggle drops all flora casters.
+            if g.vegetation_on {
             for fg in g.flora_groups.view_of() {
                 let o = gpu3d.MeshOpts.default()
                 o.cast_shadow = true
@@ -3029,6 +3043,8 @@ priv fn ensure_shadow(
                     }
                 }
             }
+            }
+            if g.vegetation_on {
             match g.grass_batch {
                 .Some(gb) => {
                     match g.grass_mesh {
@@ -3052,6 +3068,7 @@ priv fn ensure_shadow(
                 }
                 .None => ()
             }
+            }
             match g.rock_batch {
                 .Some(rb) => {
                     match g.rock_mesh {
@@ -3066,7 +3083,7 @@ priv fn ensure_shadow(
                 }
                 .None => ()
             }
-            if g.flora_atlases.len() > flora.ATLAS_GRASS_BLADES {
+            if g.vegetation_on && g.flora_atlases.len() > flora.ATLAS_GRASS_BLADES {
                 match g.flora_atlases[flora.ATLAS_GRASS_BLADES] {
                     .Some(t) => {
                         let ci = 0u64
@@ -4566,12 +4583,17 @@ priv fn env_scene_capture_step(
     let fov_rad: f32 = std.f64.sin(0.5).to_f32() * 0.0f32 + 1.5707963267948966f64.to_f32()
     let cam = gpu3d.Camera.new(eye, target, up, fov_rad, 0.5f32, 4000.0f32)
     let sh_opt: Option<gpu3d.CustomShader> = try {
-        .Some(ctx.custom_shader(DOME_MSL, 32u64)?)
+        .Some(ctx.custom_shader(DOME_MSL, DOME_UNIFORM_FLOATS)?)
     } catch { _ => .None }
     let sh = match sh_opt { .Some(s) => s, .None => { g.env_cap_pending = false; g.env_cap_atlas = .None; return false } }
-    let u = dome_uniforms_clouds(
+    // Wave 12 Phase 5b: the dome shader reads U[0..13] (56 floats); the env
+    // faces are cloud-free (analytic off, data off) but must bind the full
+    // uniform block — a 32-float block would read U[8]/U[9] out of bounds.
+    let u = dome_uniforms_cloud_data(
         sun_alt_deg, sun_az_deg, render_sun_alt_deg, cov,
-        fyaw, fpitch, 90.0, px, px, 30.0, 0.38, 1.0, false
+        fyaw, fpitch, 90.0, px, px,
+        30.0, 0.38, 1.0, false, false,
+        1.0f32, 1.0f32, 2.0f32, 1.0f32, 1.5f32
     )
     let light = rig_light(g, render_sun_alt_deg, coverage)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
@@ -4594,7 +4616,7 @@ priv fn env_scene_capture_step(
                 TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), TERRAIN_AERIAL_SUN_HINT
             )
             let _ = draw_terrain(rt0, cam, g.terrain_chunks.view_of(), if g.detail_on { g.terrain_detail } else { .None }, aerial_t, light, hemi, terrain_fog, sun_dir, false, false)?
-            if !g.flora_legacy4 {
+            if !g.flora_legacy4 && g.vegetation_on {
                 let _ = draw_flora_bark_inst(rt0, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_barks.view_of(), g.flora_bark_normals.view_of(), light, hemi, flora_fog, sun_dir, false, g.normal_on)?
                 let _ = draw_flora_cards_inst(rt0, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_atlases.view_of(), g.flora_orms.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.translucency_on, false, g.leaf_orm_on && g.leaf_transmission_on)?
             }
@@ -5080,7 +5102,9 @@ pub fn ground_pump(
             tris += t_tris
             // opaque flora bark + far silhouettes (legacy4) or instanced v5.1
             // canonical bark + ground cover, then the 6 stand-in buildings.
-            let mut_ft_fl = if g.flora_legacy4 {
+            let mut_ft_fl = if !g.vegetation_on {
+                0u64
+            } else if g.flora_legacy4 {
                 draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, flora_fog, sun_dir, false)?
             } else {
                 let mut_acc = 0u64
@@ -5118,7 +5142,7 @@ pub fn ground_pump(
             }
         }
         // 3. alpha-test leaf cards drawn after the opaque scenery + spill.
-        if terrain {
+        if terrain && g.vegetation_on {
             let ft_cards = if g.flora_legacy4 {
                 draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.translucency_on)?
             } else {
@@ -5319,6 +5343,8 @@ pub fn ground_prepass(
         if terrain {
             // Wave 8 Phase 3b: flora bark/slot depth + cutout cards matching
             // the forward pass, and the stand-in facade groups.
+            // Wave 12 Phase 5b: VEGETATION off → no flora depth (trees, sward, shrubs).
+            if g.vegetation_on {
             for fg in g.flora_groups.view_of() {
                 if fg.kind == FLORA_KIND_CARD {
                     match g.flora_atlases[fg.a] {
@@ -5405,6 +5431,7 @@ pub fn ground_prepass(
                     }
                     .None => ()
                 }
+            }
             }
             match g.rock_batch {
                 .Some(rb) => {
@@ -5629,7 +5656,9 @@ pub fn ground_draw_prepared(
             tris += t_tris
             // opaque flora bark + far silhouettes (legacy4) or instanced v5.1
             // canonical bark + ground cover, then the 6 stand-in buildings.
-            let mut_ft_fl = if g.flora_legacy4 {
+            let mut_ft_fl = if !g.vegetation_on {
+                0u64
+            } else if g.flora_legacy4 {
                 draw_flora_opaque(rt, cam, g.flora_groups.view_of(), g.flora_barks.view_of(), light, hemi, flora_fog, sun_dir, ao)?
             } else {
                 let mut_acc = 0u64
@@ -5665,7 +5694,7 @@ pub fn ground_draw_prepared(
             }
         }
         // Wave 8 Phase 3b: alpha-test leaf cards after opaque scenery + spill.
-        if terrain {
+        if terrain && g.vegetation_on {
             let ft_cards = if g.flora_legacy4 {
                 draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on, g.translucency_on)?
             } else {

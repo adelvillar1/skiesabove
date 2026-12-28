@@ -126,10 +126,15 @@ test "p10p5 config: ORM/detail-normal recipe constants, cloud dome uniforms, env
     assert sky.gpu.ENV_BUCKET_DEG == 5.0 && sky.gpu.ENV_FACE_PX_DEFAULT == 256u64 && sky.gpu.ENV_FACE_PX_FALLBACK == 128u64
     assert sky.gpu.env_bucket(71.49) == 14i64 && sky.gpu.env_bucket(69.0) == 13i64
     assert sky.gpu.env_bucket(-4.0) == -1i64 && sky.gpu.env_bucket(4.99) == 0i64
-    // Layers.clouds default OFF (Phase 6.1: opt-in stylized layer) + status
-    // line fallback copy.
+    // Wave 12 Phase 5b (owner add-on): WEATHER (`Layers.clouds`) and VEGETATION
+    // are ON by default; without weather data the weather layer draws nothing.
     let lay = sky.model.Layers.default()
-    assert !lay.clouds && !lay.is_on(.Clouds) && lay.with(.Clouds, true).is_on(.Clouds)
+    assert lay.clouds && lay.is_on(.Clouds) && !lay.with(.Clouds, false).is_on(.Clouds)
+    assert lay.vegetation && lay.is_on(.Vegetation) && !lay.with(.Vegetation, false).is_on(.Vegetation)
+    assert lay.with(.Clouds, false).is_on(.Clouds) == false && lay.with(.Clouds, false).clouds == false
+    // Wave 12 Phase 5b: the legacy analytic canopy only draws behind the
+    // analytic flag (WEATHER = Layers.clouds ON with no data draws nothing).
+    assert lay.with(.Clouds, false).clouds == false
     assert sky.app.TERRAIN_STATUS_PROCEDURAL == "procedural terrain (no DEM)"
 }
 
@@ -151,6 +156,8 @@ test "p10p5 GPU: env face-set capture active, ORM/detail/clouds upload flags, cl
         mut_app.ground_gpu.env_min_frame = 0u64
         mut_app.ground_gpu.env_scene_on = false
         mut_app.state.layers = mut_app.state.layers.with(.Clouds, true)
+        // Wave 12 Phase 5b: exercise the legacy analytic canopy explicitly.
+        mut_app.sky_gpu.cloud_analytic_on = true
         assert sky.app.pump_ground(mut mut_app, mut mut_sh)
         // Wave 12 Phase 4: the v0.15 EnvCapture path is one face per frame
         // (256² faces) — pump until the face set is bound.
@@ -209,8 +216,8 @@ test "p10p5 GPU: env face-set capture active, ORM/detail/clouds upload flags, cl
             .Some(rt) => p10_5_hex((rt.readback_rgba8()?).rgba.view_of()),
             .None => { assert false; "".clone() }
         }
-        // Clouds off changes the daytime sky (visible canopy).
-        mut_app.state = sky.model.reduce(mut_app.state, sky.model.Action.ToggleLayer(.Clouds))
+        // Clouds off changes the daytime sky (visible analytic canopy).
+        mut_app.state.layers = mut_app.state.layers.with(.Clouds, false)
         assert !mut_app.state.layers.clouds
         assert sky.app.pump_ground(mut mut_app, mut mut_sh)
         let day_clear = match mut_app.sky_gpu.out {
@@ -218,11 +225,11 @@ test "p10p5 GPU: env face-set capture active, ORM/detail/clouds upload flags, cl
             .None => { assert false; "".clone() }
         }
         assert day_clouds != day_clear
-        // Dusk / night: day gate = 0 → clouds on/off byte-identical.
+        // Dusk / night: day gate = 0 → analytic clouds on/off byte-identical.
         let jds: [f64; 2] = [2461213.576388889, 2461395.75]
         for jd in jds {
             mut_app.state = sky.model.State.default(jd)
-            assert !mut_app.state.layers.clouds
+            assert mut_app.state.layers.clouds
             mut_app.state.layers = mut_app.state.layers.with(.Clouds, true)
             assert sky.app.pump_ground(mut mut_app, mut mut_sh)
             let a = match mut_app.sky_gpu.out {

@@ -1,0 +1,87 @@
+/// Wave 12 Phase 5b — live weather fetch (`SKY_WEATHER=live`, D13e).
+///
+/// Kept out of `weather.blood` on purpose: `sky.data.weather` is a pure-Fs
+/// module (no clock, env, process or network — `wave12weather_tests` pins
+/// that), while this module is the only place in `sky.data` that touches
+/// `net.get`. It is reached only behind `SKY_WEATHER=live` with
+/// `allow_network == true`; tests and captures never call it with the
+/// network allowed.
+namespace sky.data
+
+priv fn fetch_text(url: str) -> Option<str> needs { std.sys.Process } {
+    let headers = Vec.new<net.Header>()
+    let req = net.Request {
+        url: url.clone(),
+        headers: headers,
+        user_agent: .Some(weather.USER_AGENT.clone()),
+        timeout_s: 10u64,
+        max_bytes: 262_144u64
+    }
+    let r = net.get(req)
+    if r.status != 200u32 || r.body.len() == 0u64 { return .None }
+    .Some(std.text.from_utf8_lossy(r.body.view_of()))
+}
+
+priv fn write_cache_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.parent(path.clone()) ?? "".clone()
+    if dir.len() > 0u64 {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; true } catch { _ => false }
+    }
+    let bytes = std.bytes.of_str(text)
+    try { std.sys.Fs.write_atomic(path, bytes.view_of())?; true } catch { _ => false }
+}
+
+/// Live weather fetch (`SKY_WEATHER=live`, D13e): cache-first under
+/// `<cache_dir>/weather/` (a cached observation ≤ 60 min old answers with no
+/// request), otherwise one AWC METAR GET + one Open-Meteo GET per station in
+/// the site chain (`net.get` with `weather.USER_AGENT`), each stored under the
+/// cache paths from `weather.fetch`. `offline` → `clouds: unavailable
+/// (offline)` with zero requests; `allow_network == false` → cache / recorded
+/// fixture match only (`weather_for_obs`), never `net.get`.
+pub fn fetch_weather_live(
+    obs_jd: f64,
+    site: str,
+    cache_dir: str,
+    allow_network: bool,
+    offline: bool,
+    now_s: u64
+) -> weather.WeatherNow needs { std.sys.Fs, std.sys.Process } {
+    if offline { return weather.view_offline() }
+    let si = match weather.site_info(site.clone()) {
+        .Some(x) => x,
+        .None => return weather.view_none()
+    }
+    let chain = weather.station_chain_for_site(site.clone())
+    if chain.len() == 0u64 { return weather.view_none() }
+    let use_now = if now_s == 0u64 { weather.jd_to_epoch_s(obs_jd) } else { now_s }
+    for station in chain.view_of() {
+        let obs0 = cache_obs_for(cache_dir.clone(), station.clone(), si.clone(), use_now)
+        let fc0 = cache_forecast_for(cache_dir.clone(), station.clone(), use_now)
+        let fresh_cached = match obs0 {
+            .Some(o) => use_now >= o.obs_epoch_s && use_now - o.obs_epoch_s <= WEATHER_CACHE_TTL_S,
+            .None => false
+        }
+        if fresh_cached && fc0.is_some() {
+            return weather.resolve(obs0, fc0, use_now, obs_jd, obs_jd)
+        }
+        if allow_network && !fresh_cached {
+            let mtext = fetch_text(weather.metar_url(station.clone()))
+            if mtext is .Some(t) {
+                let _ = write_cache_text(weather.metar_cache_path(cache_dir.clone(), station.clone()), t)
+            }
+            let ftext = fetch_text(weather.open_meteo_url(si.lat, si.lon))
+            if ftext is .Some(t) {
+                let _ = write_cache_text(weather.forecast_cache_path(cache_dir.clone(), station.clone()), t)
+            }
+            let obs1 = cache_obs_for(cache_dir.clone(), station.clone(), si.clone(), use_now)
+            let fc1 = cache_forecast_for(cache_dir.clone(), station.clone(), use_now)
+            if obs1.is_some() || fc1.is_some() {
+                return weather.resolve(obs1, fc1, use_now, obs_jd, obs_jd)
+            }
+        }
+        if obs0.is_some() || fc0.is_some() {
+            return weather.resolve(obs0, fc0, use_now, obs_jd, obs_jd)
+        }
+    }
+    weather_for_obs(obs_jd, site, cache_dir, false)
+}

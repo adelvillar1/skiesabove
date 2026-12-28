@@ -432,10 +432,115 @@ inline float sb_cloud_layer(float2 uv, float th, float soft, float2 sunOff, int 
 // U[2] = camera basis col0 (world dir of camera-local +X), w unused
 // U[3] = camera basis col1 (world dir of camera-local +Y), w unused
 // U[4] = camera basis col2 (world dir of camera-local +Z), w unused
-// U[5] = (dim = 1 - cov*0.95, cloudsOn, 0, 0)
+// U[5] = (dim = 1 - cov*0.95, cloudsOn (analytic layer, SKY_CLOUDS_ANALYTIC), 0, 0)
 // U[6] = (cloudTime s, coverage 0..1, density, cloudScale)
 // U[7] = reserved
-fragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]]) {
+// U[8] = (data_on, alpha_gain, erosion_amount, erosion_scale)   [gpu3d v0.15.0 cloud path A]
+// U[9] = (shade_gain, silver_gain, 0, 0)
+// U[10..13] = reserved
+// Wave 12 Phase 5b (look path A) data-driven cloud deck: full-resolution
+// erosion, directional relief shading, silver lining and horizon compression
+// sampled from the deterministic 1024x512 RGBA8 equirect deck (u_tex0).
+// Returns straight cloud colour (linear) + alpha; alpha 0 = nothing to draw.
+// Kept in its own function so the analytic dome path compiles unchanged.
+inline float4 sb_cloud_deck(float3 d, float3 sunDir, float sunAlt, float3 hor,
+                            float4 u8, float4 u9,
+                            texture2d<float> tex, sampler smp) {
+    float azD = atan2(d.x, -d.z);
+    float uD = azD / 6.2831853f + 0.5f;
+    float elD = asin(clamp(d.y, 0.0f, 1.0f));
+    float vD = 0.5f - elD / 3.14159265f;
+    // Warp the deck lookup with low-freq noise (±~2°) so the baked blob
+    // silhouettes become scalloped rather than circular caps.
+    float2 wob = float2(sb_fbm(float2(uD * 14.0f, vD * 14.0f) + float2(3.1f, 8.4f), 3),
+                        sb_fbm(float2(uD * 14.0f, vD * 14.0f) + float2(7.7f, 1.3f), 3)) - 0.5f;
+    wob *= 1.0f - smoothstep(0.72f, 0.96f, d.y);
+    float4 tx = tex.sample(smp, float2(uD + wob.x * 0.006f, clamp(vD + wob.y * 0.005f, 0.0f, 0.5f)));
+    float a0 = tx.a;
+    if (a0 <= 0.004f) return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float alphaGain = u8.y;
+    float eroAmt = u8.z;
+    float eroScale = u8.w;
+    float shadeGain = u9.x;
+    float silverGain = u9.y;
+    // Detail noise lives on the sky sphere in azimuth/elevation, with the
+    // azimuth axis scaled by cos(elevation) so cells stay isotropic overhead
+    // and at the horizon (no zenith convergence, no spokes at the horizon).
+    float S = eroScale * 2.2f;
+    float ce = max(cos(elD), 0.06f);
+    float2 pq = float2(azD * ce * S, elD * S) * 1.45f;
+    float hC = sb_fbm(pq, 3);
+    float hF = sb_fbm(pq * 2.1f + float2(4.3f, 1.9f), 2);
+    float det = hC * 0.70f + hF * 0.30f;
+    // Thin (cirrus) layers: wind-sheared fibre field (bands aligned one way
+    // in the horizontal plane, not radial).
+    float thin = 1.0f - smoothstep(0.28f, 0.62f, a0);
+    float2 pqT = float2(pq.x * 0.55f, pq.y * 1.55f + 3.1f);
+    float detT = sb_fbm(pqT, 3) * 0.62f + sb_fbm(pqT * 3.3f + float2(1.7f, 5.2f), 2) * 0.38f;
+    float detA = mix(det, detT, thin * 0.75f);
+    float edge0 = clamp(4.0f * a0 * (1.0f - a0), 0.0f, 1.0f);
+    // Multiplicative erosion: modulates the deck's coverage (strong on partial
+    // alpha edges, gentle on thin veils, none in clear sky) so no cloud is
+    // created from zero.
+    float eroF = 1.0f + (detA - 0.5f) * eroAmt * 2.0f * (0.20f + 0.80f * edge0) * (1.0f - 0.65f * thin);
+    float eroded = clamp(a0 * eroF, 0.0f, 1.0f);
+    // Feathered coverage: alpha tracks the deck's own transparency (a 50 %
+    // layer stays a translucent veil) with a smooth quadratic start and a
+    // soft fade of the faintest fringe (no hard silhouette, no cloud from 0).
+    float aa = clamp(eroded * alphaGain, 0.0f, 1.0f);
+    aa = aa * aa * (3.0f - 2.0f * aa) * smoothstep(0.004f, 0.06f, a0);
+    // Near-opaque deck (overcast): no erosion holes, full opacity.
+    aa = mix(aa, 1.0f, smoothstep(0.86f, 0.94f, a0));
+    if (aa <= 0.002f) return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // Directional shading: the deck's own density ~1.3° toward the sun gives
+    // sun-facing bright flanks / shaded lee sides; the two-octave billow field
+    // adds smooth relief in the tangent frame.
+    float3 dS = normalize(d + sunDir * 0.022f);
+    float uS = atan2(dS.x, -dS.z) / 6.2831853f + 0.5f;
+    float vS = 0.5f - asin(clamp(dS.y, 0.0f, 1.0f)) / 3.14159265f;
+    float aSun = tex.sample(smp, float2(uS, clamp(vS, 0.0f, 0.5f))).a;
+    float gA = clamp(a0 - aSun, -0.6f, 0.6f);
+    float eN = 0.22f;
+    float detX = sb_fbm(pq + float2(eN, 0.0f), 3) * 0.70f + sb_fbm((pq + float2(eN, 0.0f)) * 2.1f + float2(4.3f, 1.9f), 2) * 0.30f;
+    float detZ = sb_fbm(pq + float2(0.0f, eN), 3) * 0.70f + sb_fbm((pq + float2(0.0f, eN)) * 2.1f + float2(4.3f, 1.9f), 2) * 0.30f;
+    float gx = (detX - det) / eN;
+    float gz = (detZ - det) / eN;
+    float relief = shadeGain * 0.10f * (1.0f - 0.70f * thin) * smoothstep(0.15f, 0.45f, edge0);
+    float3 eastT = float3(cos(azD), 0.0f, sin(azD));
+    float3 upT = cross(eastT, d);
+    float2 lT = float2(dot(sunDir, eastT), dot(sunDir, upT));
+    float2 nT = float2(-gx * relief, -gz * relief);
+    float slope = length(nT);
+    float dirS = dot(nT / max(slope, 1e-4f), lT / max(length(lT), 1e-4f));
+    float litD = clamp(0.60f + 0.70f * gA + 0.50f * dirS * smoothstep(0.02f, 0.30f, slope)
+        + 0.16f * (1.0f - smoothstep(0.25f, 0.72f, a0)), 0.0f, 1.0f);
+    float3 cs = tx.rgb / max(tx.a, 0.03f);
+    // Thin (high) cloud: gently lift the deck's shaded grey toward its
+    // brightest channel so the midday veil reads whiter (not heavy grey).
+    float cmax = max(cs.r, max(cs.g, cs.b));
+    cs = mix(cs, float3(cmax) * float3(1.02f, 1.02f, 1.00f), 0.55f * thin);
+    cs = pow(clamp(cs, 0.0f, 1.0f), float3(mix(1.0f, 0.80f, thin)));
+    float3 cl0 = pow(clamp(cs, 0.0f, 1.0f), float3(2.2f)) * 0.94f;
+    float dayF = smoothstep(-0.08f, 0.18f, sunAlt);
+    // High thin cloud is bright white; keep the shaded flank light (0.68) so
+    // midday scattered decks do not read with heavy grey cores.
+    float3 cl = cl0 * mix(float3(0.68f, 0.73f, 0.82f), float3(1.07f, 1.05f, 1.01f), litD) * (0.92f + 0.10f * dayF);
+    // Solid cloud interiors (overcast ceiling): neutral grey, not blue.
+    float solid = smoothstep(0.80f, 0.93f, a0);
+    float clL = dot(cl, float3(0.2126f, 0.7152f, 0.0722f));
+    cl = mix(cl, float3(clL) * float3(1.00f, 1.00f, 1.01f), 0.55f * solid);
+    float fwd = pow(max(dot(d, sunDir), 0.0f), 4.0f);
+    float aaE = clamp(4.0f * aa * (1.0f - aa), 0.0f, 1.0f);
+    cl += float3(1.0f, 0.97f, 0.90f) * (0.22f * fwd + 0.45f * fwd * aaE + 0.06f * aaE * (1.0f - litD)) * silverGain * (0.30f + 0.70f * dayF);
+    float hzMix = 1.0f - smoothstep(0.03f, 0.22f, d.y);
+    cl = mix(cl, hor * 1.02f + float3(0.015f, 0.015f, 0.016f), hzMix * 0.45f);
+    float nightF = smoothstep(-0.20f, 0.06f, sunAlt);
+    float3 nightCol = float3(0.016f, 0.020f, 0.028f) + hor * 0.55f;
+    cl = mix(nightCol, cl, nightF);
+    return float4(cl, aa);
+}
+fragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]],
+                              texture2d<float> u_tex0 [[texture(0)]], sampler u_samp0 [[sampler(0)]]) {
     float2 res = float2(U[1].x, U[1].y);
     float2 frag = in.pos.xy;
     float2 ndc = float2(frag.x / res.x * 2.0f - 1.0f, 1.0f - frag.y / res.y * 2.0f);
@@ -525,6 +630,18 @@ fragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(
             float alpha = clamp(aTotal * dens * gate * hfade, 0.0f, 1.0f);
             col = mix(col, cloudCol, alpha);
         }
+    }
+
+    // --- Wave 12 Phase 5b: data-driven cloud deck (look path A). u_tex0 is the
+    // deterministic 1024x512 RGBA8 equirect deck from Plasma `weather`
+    // (premultiplied sRGB colour + coverage alpha; row 0 zenith, row h/2
+    // horizon, u = azimuth). Full-resolution erosion + directional shading +
+    // silver lining + horizon compression are evaluated per screen pixel here
+    // so the deck texels are never magnified as a flat bitmap.
+    float dataOn = U[8].x;
+    if (dataOn > 0.5f) {
+        float4 ck = sb_cloud_deck(d, sunDir, sunAlt, hor, U[8], U[9], u_tex0, u_samp0);
+        col = mix(col, ck.rgb, ck.a);
     }
 
     return float4(col * dim, 1.0f);
@@ -1187,10 +1304,18 @@ pub struct SkyBodyBuild {
 /// `comet_color` linear, alpha = `bright` incl. planet fade, size diameter
 /// `2 * radius_px`); the Sun and Moon records are returned as `SunInfo` /
 /// `MoonInfo` for their sprites/sphere. Layer flags gate planets/comets.
+///
+/// Wave 12 Phase 5b (D21c): when `planet_disc_on` is true the four lit-disc
+/// planets (Venus, Jupiter, Mars, Saturn) are skipped here — they are drawn as
+/// lit spheres by the Moon path instead. When the disc path is off they fall
+/// back to points capped at radius 1.5 px (diameter ≤ 3 px,
+/// `planet_point_radius_px`). Mercury / Uranus / Neptune keep the reference
+/// point sizing.
 pub fn build_body_points(
     bodies: [sky.scene.BodySpec],
     planets_on: bool,
-    comets_on: bool
+    comets_on: bool,
+    planet_disc_on: bool
 ) -> SkyBodyBuild {
     let c = sky_cloud_new()
     let mut_sun = SunInfo { visible: false, alt_deg: 0.0, az_deg: 0.0, radius_px: 0.0 }
@@ -1215,14 +1340,18 @@ pub fn build_body_points(
             }
             .Planet(_) => {
                 if planets_on && b.visible {
-                    let r = sky.scene.SKY_RADIUS * sky.scene.PLANET_SPHERE_FACTOR
-                    let pos = sky_pos(b.alt_deg, b.az_deg, r)
-                    sky_cloud_push(
-                        mut c, pos,
-                        b.rgb.r, b.rgb.g, b.rgb.b,
-                        b.bright.to_f64(),
-                        b.radius_px.to_f64() * 2.0
-                    )
+                    let skip_disc = planet_disc_on && planet_disc_name(b.name.clone())
+                    if !skip_disc {
+                        let r = sky.scene.SKY_RADIUS * sky.scene.PLANET_SPHERE_FACTOR
+                        let pos = sky_pos(b.alt_deg, b.az_deg, r)
+                        let pr = planet_point_radius_px(b.name.clone(), b.mag ?? 0.0)
+                        sky_cloud_push(
+                            mut c, pos,
+                            b.rgb.r, b.rgb.g, b.rgb.b,
+                            b.bright.to_f64(),
+                            pr * 2.0
+                        )
+                    }
                 }
             }
             .Comet(_) => {

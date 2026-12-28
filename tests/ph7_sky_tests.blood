@@ -444,7 +444,7 @@ test "ph7 sky builders: stars, Milky Way, planets/comets, Sun layers, Moon, line
             mi += 1u64
         }
         // bodies: planets/comets counted and layer-gated; Sun/Moon captured.
-        let bb = sky.gpu.build_body_points(inputs.bodies.view_of(), true, true)
+        let bb = sky.gpu.build_body_points(inputs.bodies.view_of(), true, true, false)
         let expect_pts = 0u64
         let expect_planets = 0u64
         let expect_comets = 0u64
@@ -458,9 +458,9 @@ test "ph7 sky builders: stars, Milky Way, planets/comets, Sun layers, Moon, line
             }
         }
         assert bb.points.count == expect_pts
-        let bb_no_planets = sky.gpu.build_body_points(inputs.bodies.view_of(), false, true)
+        let bb_no_planets = sky.gpu.build_body_points(inputs.bodies.view_of(), false, true, false)
         assert bb_no_planets.points.count == expect_comets
-        let bb_none = sky.gpu.build_body_points(inputs.bodies.view_of(), false, false)
+        let bb_none = sky.gpu.build_body_points(inputs.bodies.view_of(), false, false, false)
         assert bb_none.points.count == 0u64
         // Moon sphere: 40x28 UV sphere, unit radius, 2240 tris; true angular size.
         let moon = sky.gpu.build_moon_sphere()
@@ -693,7 +693,9 @@ test "ph7 app HDR pump + SKY_SKY legacy switch parity, counts and determinism" {
         // Wave 10 Phase 6.1: grass clumps default OFF → 201,217 tris (was
         // 206,673 with clumps on).
         assert mut_app.ground_gpu.tris_last == 201217u64
-        assert mut_app.sky_gpu.last_points == 10u64
+        // Wave 12 Phase 5b (D21c): Venus/Jupiter/Mars/Saturn moved from points
+        // to lit discs → 6 body points (Sun, Moon, other planets, comets).
+        assert mut_app.sky_gpu.last_points == 6u64
         assert mut_app.sky_gpu.last_lines == 258u64
         assert mut_app.sky_gpu.last_glare == 4.0
         assert mut_app.sky_gpu.bloom
@@ -836,9 +838,11 @@ test "ph7 phase11 captures: hash/size table, NOTES, QA script, calibration pixel
         // Wave 10 Phase 5: dusk 20,689 (halo ×155/×320 sprites gated off below
         // gate 0.6), night 29,455 (full halo sprites), day 10 (full-sky body
         // build), eclipse 13, ground 105,376 terrain tris (+ FPS demo rows).
-        assert qscript.contains("expect sky_points 20689") && qscript.contains("expect sky_points 29455")
-        assert qscript.contains("expect post_ao on") && qscript.contains("expect sky_points 10")
-        assert qscript.contains("expect sky_points 13") && qscript.contains("expect ground_tris 344463")
+        // Wave 12 Phase 5b (D21c): Venus/Jupiter/Mars/Saturn are lit discs, not
+        // points → day 6, dusk 20,687, night 29,452, eclipse 9.
+        assert qscript.contains("expect sky_points 20687") && qscript.contains("expect sky_points 29452")
+        assert qscript.contains("expect post_ao on") && qscript.contains("expect sky_points 6")
+        assert qscript.contains("expect sky_points 9") && qscript.contains("expect ground_tris 344463")
         let refj = std.sys.Fs.read_text("../tests/fixtures/phase11/reference.json")?
         assert refj.contains("dome_cases") && refj.contains("ground_cases") && refj.contains("aces_cases")
         let gen = std.sys.Fs.read_text("../tests/fixtures/phase11/gen_reference.py")?

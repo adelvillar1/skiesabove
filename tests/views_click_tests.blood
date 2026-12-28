@@ -508,3 +508,99 @@ test "views click routing: no on_click attached after a closing block brace" {
         }
     }
 }
+
+// ---- Wave 12 Phase 5b: layers drawer WEATHER + VEGETATION toggle click routing
+
+pub struct LayersHarness {
+    pub layers: sky.model.Layers,
+    pub last: str = "",
+    pub count: u64 = 0u64,
+    pub seq: str = "",
+    pub checked_click: u64 = 0u64
+}
+
+pub fn layers_harness(l: sky.model.Layers) -> LayersHarness {
+    LayersHarness { layers: l.clone(), last: "".clone(), count: 0u64, seq: "".clone(), checked_click: 0u64 }
+}
+
+pub fn layers_on(mut h: LayersHarness, move m: sky.hud.Msg, move cmds: ui.Cmds<sky.hud.Msg>) -> ui.Cmds<sky.hud.Msg> {
+    let t = match m {
+        .ToggleLayer(l) => match l {
+            .Clouds => "ToggleLayer(weather)".clone(),
+            .Vegetation => "ToggleLayer(vegetation)".clone(),
+            _ => "ToggleLayer(other)".clone()
+        },
+        _ => "other-msg".clone()
+    }
+    h.last = t.clone()
+    h.count += 1u64
+    h.seq = if h.seq.len() == 0u64 { t } else { "${h.seq}|${t}" }
+    cmds
+}
+
+pub fn draw_layers_scene(h: LayersHarness, mut v: ui.View<sky.hud.Msg>) {
+    sky.hud.draw_layers_panel(mut v, h.layers)
+}
+
+priv fn click_layers_at(mut w: ui.Scene<sky.hud.Msg>, mut h: LayersHarness, x: f32, y: f32) -> str {
+    h.last = "".clone()
+    h.seq = "".clone()
+    let _ = w.input_with(mut h, .Move { x: x, y: y }, draw_layers_scene, layers_on)
+    let _ = w.input_with(mut h, .Down { x: x, y: y }, draw_layers_scene, layers_on)
+    let _ = w.input_with(mut h, .Up { x: x, y: y }, draw_layers_scene, layers_on)
+    if h.seq.len() == 0u64 { "(none)".clone() } else { h.seq.clone() }
+}
+
+pub fn expect_layers_click(
+    mut w: ui.Scene<sky.hud.Msg>,
+    mut h: LayersHarness,
+    id: ui.Id,
+    dx: f32,
+    dy: f32,
+    want: str
+) {
+    match w.rect_of(id) {
+        .Some(r) => {
+            let seq = click_layers_at(mut w, mut h, r.x + r.w * dx, r.y + r.h * dy)
+            assert seq == want
+            h.checked_click += 1u64
+        }
+        .None => assert false
+    }
+}
+
+test "views click routing: layers drawer WEATHER and VEGETATION toggles (Wave 12 Phase 5b)" {
+    provide { std.sys.Host } {
+        let l = sky.model.Layers.default()
+        let w = ui.Scene.open<sky.hud.Msg>(64u64, 1280.0, 880.0)
+        w.prefer(ui.MotionPref.Instant)
+        let h = layers_harness(l)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(h, mut sh, ui.OutlineText {}, draw_layers_scene)
+        let panel = ui.Id.root().child("layers_panel")
+        let wx = panel.child("lg5").child("weather")
+        let veg = panel.child("lg5").child("vegetation")
+        expect_layers_click(mut w, mut h, wx, 0.5, 0.5, "ToggleLayer(weather)".clone())
+        expect_layers_click(mut w, mut h, wx, 0.12, 0.25, "ToggleLayer(weather)".clone())
+        expect_layers_click(mut w, mut h, veg, 0.5, 0.5, "ToggleLayer(vegetation)".clone())
+        expect_layers_click(mut w, mut h, veg, 0.12, 0.25, "ToggleLayer(vegetation)".clone())
+        // Existing rows still route (adding lg5 must not cover them).
+        expect_layers_click(mut w, mut h, panel.child("lg4").child("daylight"), 0.5, 0.5, "ToggleLayer(other)".clone())
+        expect_layers_click(mut w, mut h, panel.child("lg0").child("lines"), 0.5, 0.5, "ToggleLayer(other)".clone())
+        // Drawer layout audit: the new row sits inside the 880 px frame (no clipping)
+        // and the 12 toggles keep 2-button rows lg0..lg5.
+        match w.rect_of(veg) {
+            .Some(rv) => assert rv.y + rv.h <= 880.0 && rv.h > 0.0 && rv.w > 0.0,
+            .None => assert false
+        }
+        match w.rect_of(wx) {
+            .Some(rwx) => match w.rect_of(veg) {
+                .Some(rvg) => assert rwx.x + rwx.w <= rvg.x
+                .None => assert false
+            }
+            .None => assert false
+        }
+        assert sky.hud.layer_label(.Clouds) == "WEATHER" && sky.hud.layer_label(.Vegetation) == "VEGETATION"
+        assert h.checked_click == 6u64
+    }
+}

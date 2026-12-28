@@ -195,6 +195,22 @@ pub struct AppState {
     pub ground_last_lon: f64
     pub ground_rebuild_ms: f64
     pub ground_rebuild_count: u64
+    /// Wave 12 Phase 5b — weather (data-driven clouds, D13/D14/D21):
+    /// `weather_mode` is `""` (auto: cache / recorded-fixture match), `off`,
+    /// `live` or `fixture`; `weather_fixture` is the `SKY_WEATHER=fixture:<name>`
+    /// recorded fixture name. `weather_now` is the resolved view (pure
+    /// `weather.WeatherNow`: kind, status, layers, cover, occ).
+    pub weather_mode: str
+    pub weather_fixture: str
+    pub weather_offline: bool
+    pub weather_now: weather.WeatherNow
+    pub weather_jd: f64
+    pub weather_site: str
+    /// `clouds: …` status line (exact D13d string; empty when WEATHER is off).
+    pub status_clouds: str
+    /// `SKY_STATUS=off` (beauty captures): the status overlay is hidden, so
+    /// `status_clouds` stays empty too even with the WEATHER layer on.
+    pub status_hidden: bool
 }
 
 /// Runtime data configuration (store/cache root, optional fixtures dir, and
@@ -346,7 +362,15 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         ground_last_lat: 0.0,
         ground_last_lon: 0.0,
         ground_rebuild_ms: 0.0,
-        ground_rebuild_count: 0u64
+        ground_rebuild_count: 0u64,
+        weather_mode: "".clone(),
+        weather_fixture: "".clone(),
+        weather_offline: false,
+        weather_now: weather.view_none(),
+        weather_jd: 0.0,
+        weather_site: "".clone(),
+        status_clouds: "".clone(),
+        status_hidden: false
     }
 }
 
@@ -397,12 +421,84 @@ pub fn layers_from_env() -> Option<sky.model.Layers> needs { std.sys.Env } {
                     l = l.with(.Osm, true)
                 } else if name == "horizon" {
                     l = l.with(.Horizon, true)
+                } else if name == "clouds" || name == "weather" {
+                    l = l.with(.Clouds, true)
+                } else if name == "vegetation" {
+                    l = l.with(.Vegetation, true)
+                } else if name == "novegetation" {
+                    l = l.with(.Vegetation, false)
+                } else if name == "noweather" {
+                    l = l.with(.Clouds, false)
                 }
             }
             .Some(l)
         }
         .None => .None
     }
+}
+
+/// Wave 12 Phase 5b: `SKY_WEATHER` env → `(mode, fixture_name)`.
+/// `off` | `live` | `fixture` | `fixture:<name>` (e.g.
+/// `fixture:sct_kmdw_281153Z`); unset/empty → `("", "")` (auto: cache +
+/// recorded-fixture time match, no network).
+pub fn weather_env() -> (str, str) needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty("SKY_WEATHER") {
+        .Some(v) => {
+            if v == "off" { return ("off".clone(), "".clone()) }
+            if v == "live" { return ("live".clone(), "".clone()) }
+            if v == "fixture" { return ("fixture".clone(), "".clone()) }
+            let parts = v.split(":")
+            if parts.len() == 2u64 && parts[0u64] == "fixture" {
+                return ("fixture".clone(), parts[1u64].clone())
+            }
+            ("".clone(), "".clone())
+        }
+        .None => ("".clone(), "".clone())
+    }
+}
+
+/// Resolves the weather view for `mode` at observer `jd`.
+///   - `off` → `clouds: off`;
+///   - `fixture` with a name → the recorded fixture resolved at its own
+///     observation time (never touches the network; works with SKY_OFFLINE);
+///   - `live` → `sky.data.fetch_weather_live` (cache-first 60 min TTL; one AWC
+///     METAR + one Open-Meteo GET per station only when `allow_network`);
+///   - auto / `fixture` without a name → `sky.data.weather_for_obs` (cache,
+///     then recorded-fixture time match ±6 h, then none; offline → unavailable).
+pub fn weather_resolve(
+    mode: str,
+    fixture: str,
+    site: str,
+    jd: f64,
+    cache_dir: str,
+    allow_network: bool,
+    offline: bool,
+    now_s: u64
+) -> weather.WeatherNow needs { std.sys.Fs, std.sys.Process } {
+    if mode == "off" { return weather.view_off() }
+    if mode == "fixture" && fixture.len() > 0u64 {
+        return sky.data.resolve_weather_fixture(fixture.clone(), site)
+    }
+    if mode == "live" {
+        return sky.data.fetch_weather_live(jd, site, cache_dir, allow_network, offline, now_s)
+    }
+    sky.data.weather_for_obs(jd, site, cache_dir, offline)
+}
+
+/// Fs-only re-resolve when the observer JD changes (no network): fixtures keep
+/// their recorded state; off stays off; everything else re-reads cache /
+/// recorded-fixture match through `weather_for_obs`.
+pub fn weather_refresh_for_jd(mut app: AppState, jd: f64, site: str) needs { std.sys.Fs } {
+    if app.weather_jd == jd && app.weather_site == site { return }
+    app.weather_jd = jd
+    app.weather_site = site.clone()
+    if app.weather_mode == "off" {
+        app.weather_now = weather.view_off()
+        return
+    }
+    if app.weather_mode == "fixture" && app.weather_fixture.len() > 0u64 { return }
+    let cache_dir = sky.data.cache_dir(app.cfg.store_dir.clone())
+    app.weather_now = sky.data.weather_for_obs(jd, site, cache_dir, app.weather_offline)
 }
 
 /// OSM ready copy: `OSM: N buildings · M roads within R m` or
@@ -697,6 +793,17 @@ pub fn set_layer(mut app: AppState, layer: sky.model.Layer, on: bool, cfg: DataC
                 load_horizon_data(mut app, cfg)
             }
             _ => ()
+        }
+    }
+    // Wave 12 Phase 5b (owner add-on): the WEATHER toggle drives the `clouds:`
+    // status line immediately (the next pump re-derives it with the deck).
+    if layer is .Clouds {
+        if !on {
+            app.status_clouds = weather.status_off()
+        } else if app.weather_mode == "off" {
+            app.status_clouds = weather.status_off()
+        } else {
+            app.status_clouds = app.weather_now.status.clone()
         }
     }
 }
@@ -2098,7 +2205,7 @@ pub fn pump_art(mut app: AppState, mut window: ui.Window) -> bool needs {
 /// View for the current app state with the Wave 7 Phase 5 capture-only
 /// `SKY_CAPTURE_FOV` override applied to `View.fov_y_deg` (bypasses the model
 /// look clamp). `.None` = plain `view_for(state, w, h)`.
-priv fn app_view(app: AppState, width: f64, height: f64) -> sky.scene.View {
+pub fn app_view(app: AppState, width: f64, height: f64) -> sky.scene.View {
     let v = view_for(app.state, width, height)
     let fov = match app.capture_fov { .Some(f) => f, .None => v.fov_y_deg }
     let pitch = match app.capture_pitch { .Some(p) => p, .None => v.pitch_deg }
@@ -2134,6 +2241,8 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
     app.ground_gpu.wind_on = app.wind_on
     app.sky_gpu.wind_time = wind_t.to_f32()
     app.sky_gpu.wind_on = app.wind_on
+    // Wave 12 Phase 5b (owner add-on): VEGETATION layer toggle → flora draws.
+    app.ground_gpu.vegetation_on = app.state.layers.vegetation
     if app.sky_legacy {
         // A/B legacy path: release the HDR runtime (drops its context and
         // forgets the ground handles that lived in it), then run the old path.
@@ -2362,7 +2471,45 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
         v
     }
     app.sky_gpu.build_cpu_ms = (std.perf.now_ns() - cb0).to_f64() / 1_000_000.0
-    app.sky_gpu.clouds_on = layers.clouds
+    // ---- Wave 12 Phase 5b: weather → WEATHER layer / cloud deck / status.
+    // `Layers.clouds` IS the WEATHER toggle (owner add-on): ON = real weather
+    // deck when data exists + `clouds:` status line + occ light coupling;
+    // OFF = no deck, `clouds: off`, occ 0. The legacy analytic noise layer is
+    // only drawn behind `SKY_CLOUDS_ANALYTIC=1` and never together with data.
+    weather_refresh_for_jd(mut app, jd, app.loc_site.clone())
+    let wx_on = layers.clouds
+    let wx_mode_off = app.weather_mode == "off"
+    if wx_on {
+        if wx_mode_off {
+            app.status_clouds = weather.status_off()
+        } else {
+            app.status_clouds = app.weather_now.status.clone()
+        }
+    } else {
+        app.status_clouds = weather.status_off()
+    }
+    if app.status_hidden { app.status_clouds = "".clone() }
+    app.sky_gpu.cloud_occ = if wx_on && !wx_mode_off { app.weather_now.occ } else { 0.0 }
+    app.sky_gpu.clouds_on = wx_on && app.sky_gpu.cloud_analytic_on
+    let wx_layers = app.weather_now.layers.len()
+    let wx_has_layers = wx_on && !wx_mode_off && wx_layers > 0u64
+    if wx_has_layers && app.sky_gpu.cloud_data_enabled {
+        let deck_key = sky.gpu.cloud_deck_key(app.weather_now.status.clone(), wx_layers, sun_alt_deg, sun_az_deg)
+        if app.sky_gpu.cloud_deck_key != deck_key || app.sky_gpu.cloud_deck.len() < sky.gpu.CLOUD_DECK_BYTES {
+            let tb = std.perf.now_ns()
+            let deck = weather.deck_bytes(app.weather_now.clone(), sun_alt_deg, sun_az_deg)
+            app.sky_gpu.cloud_deck = deck
+            app.sky_gpu.cloud_deck_w = sky.gpu.CLOUD_DECK_W
+            app.sky_gpu.cloud_deck_h = sky.gpu.CLOUD_DECK_H
+            app.sky_gpu.cloud_deck_key = deck_key
+            app.sky_gpu.cloud_bake_ms = (std.perf.now_ns() - tb).to_f64() / 1_000_000.0
+        }
+        app.sky_gpu.cloud_data_on = true
+    } else {
+        app.sky_gpu.cloud_data_on = false
+    }
+    app.sky_gpu.cloud_cover_pct = app.weather_now.cover
+    app.sky_gpu.cloud_layers_n = wx_layers
     let gpu_dir = app.gpu_dir.clone()
     let changed = sky.gpu.sky_hdr_pump(
         mut app.sky_gpu,

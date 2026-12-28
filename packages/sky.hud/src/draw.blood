@@ -223,6 +223,11 @@ pub struct HudData {
     pub readout: SkyReadout
     pub status_osm: str
     pub status_horizon: str
+    /// Wave 12 Phase 5b: `clouds: …` weather status line (empty = hidden;
+    /// set when the WEATHER layer is on: `clouds: off` / `clouds: none (no
+    /// weather data)` / `clouds: unavailable (offline)` / the D13d observation
+    /// / forecast strings).
+    pub status_clouds: str
     pub horizon_real: bool
     /// 0 none, 1 sky, 2 dial, 3 strip, 4 time slider (active pointer capture).
     pub drag_target: u8
@@ -517,7 +522,7 @@ priv fn draw_sky_panel(mut v: ui.View<Msg>, data: HudData) {
 
 // ---------------------------------------------------------------- layers drawer
 
-priv fn layer_label(layer: sky.model.Layer) -> str {
+pub fn layer_label(layer: sky.model.Layer) -> str {
     match layer {
         .Lines => "LINES".clone(),
         .Names => "NAMES".clone(),
@@ -529,7 +534,8 @@ priv fn layer_label(layer: sky.model.Layer) -> str {
         .Terrain => "TERRAIN".clone(),
         .Osm => "OSM BUILDINGS".clone(),
         .Horizon => "REAL HORIZON".clone(),
-        .Clouds => "CLOUDS".clone()
+        .Clouds => "WEATHER".clone(),
+        .Vegetation => "VEGETATION".clone()
     }
 }
 
@@ -539,10 +545,9 @@ priv fn layer_button(mut v: ui.View<Msg>, key: str, layer: sky.model.Layer, laye
     v.button_box(key, layer_label(layer), .Fill, .Hug, st, Msg.ToggleLayer(layer))
 }
 
-priv fn draw_layers_panel(mut v: ui.View<Msg>, data: HudData) {
+pub fn draw_layers_panel(mut v: ui.View<Msg>, layers: sky.model.Layers) {
     let panel_st = style_panel(mut v)
     let sec_st = style_text(mut v, 10.0, ui.FACE_MONO, c_gold())
-    let layers = data.model.layers
     v.col("layers_panel", ui.Box { style: panel_st, w: .Fixed { pt: RIGHT_PANEL_W }, h: .Hug, gap: 5.0 }) { mut v =>
         v.row("hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
             v.text("l", "Layers", sec_st)
@@ -568,7 +573,12 @@ priv fn draw_layers_panel(mut v: ui.View<Msg>, data: HudData) {
         v.row("lg4", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
             layer_button(mut v, "daylight", .Daylight, layers)
             layer_button(mut v, "art", .Art, layers)
-            layer_button(mut v, "clouds", .Clouds, layers)
+        }
+        // Wave 12 Phase 5b (owner add-on): WEATHER (was CLOUDS; real weather
+        // deck + status) and VEGETATION (trees/sward/shrubs) toggles.
+        v.row("lg5", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            layer_button(mut v, "weather", .Clouds, layers)
+            layer_button(mut v, "vegetation", .Vegetation, layers)
         }
     }
 }
@@ -602,7 +612,7 @@ priv fn draw_right_column(mut v: ui.View<Msg>, data: HudData) {
             }
         }
         if on_sky { draw_sky_panel(mut v, data) }
-        if on_layers { draw_layers_panel(mut v, data) }
+        if on_layers { draw_layers_panel(mut v, data.model.layers) }
     }
 }
 
@@ -622,6 +632,13 @@ priv fn draw_status_strip(mut v: ui.View<Msg>, data: HudData) {
         mut_status = data.status_osm.clone()
     } else if data.status_horizon.len() > 0u64 {
         mut_status = data.status_horizon.clone()
+    }
+    if data.status_clouds.len() > 0u64 {
+        if mut_status.len() > 0u64 {
+            mut_status = "${mut_status} · ${data.status_clouds}".clone()
+        } else {
+            mut_status = data.status_clouds.clone()
+        }
     }
     v.col("status_strip", ui.Box { style: pill_st, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
         if mut_status.len() > 0u64 {

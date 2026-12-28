@@ -200,6 +200,63 @@ pub struct SkyGpu {
     pub r_cover_built: bool
     pub r_cover_grass_on: bool
     pub r_cover_key: u64
+    // ---- Wave 12 Phase 5b: data-driven cloud deck (look path A), weather
+    // light coupling and lit-disc planets. `cloud_data_on` = the weather deck
+    // is composited in the dome shader this frame (weather layer on + data);
+    // `cloud_analytic_on` = legacy analytic noise layer (`SKY_CLOUDS_ANALYTIC=1`).
+    pub cloud_data_on: bool
+    /// `SKY_CLOUDS_DATA=off` disables the data deck (A/B / debug).
+    pub cloud_data_enabled: bool
+    pub cloud_analytic_on: bool
+    /// Light-coupling occlusion scalar `occ` from the resolved weather view
+    /// (`weather.light_occ`); 0 without weather data.
+    pub cloud_occ: f64
+    /// CPU copy of the 1024×512 RGBA8 equirect cloud deck (premultiplied sRGB
+    /// colour + coverage alpha) baked by `weather.deck_bytes`, its dims and the
+    /// bake key (`cloud_deck_key` set by the app; re-baked only when it changes).
+    pub cloud_deck: Vec<u8>
+    pub cloud_deck_w: u64
+    pub cloud_deck_h: u64
+    pub cloud_deck_key: u64
+    /// GPU deck texture + the key/context it was uploaded for (`cloud_deck_bytes`
+    /// = uploaded bytes, 2.0 MiB for 1024×512 RGBA8).
+    pub cloud_deck_tex: Option<gpu3d.Texture>
+    pub cloud_deck_tex_key: u64
+    pub cloud_deck_ctx_gen: u64
+    pub cloud_deck_bytes: u64
+    /// Texture-slot 0 binding state of the dome shader (0 = unbound, else key).
+    pub cloud_tex_bound_key: u64
+    /// Look gains (`U[8]`/`U[9]` of the dome shader).
+    pub cloud_alpha_gain: f32
+    pub cloud_erosion_amount: f32
+    pub cloud_erosion_scale: f32
+    pub cloud_shade_gain: f32
+    pub cloud_silver_gain: f32
+    /// Last deck bake wall time (ms, set by the app) + reported cover/layers.
+    pub cloud_bake_ms: f64
+    pub cloud_cover_pct: u8
+    pub cloud_layers_n: u64
+    /// Last-frame flags/counters: deck drawn, sky points attenuated by deck
+    /// transmission, points fully hidden (transmission < 0.02).
+    pub cloud_draws: bool
+    pub cloud_sky_occ: bool
+    pub cloud_occluded_points: u64
+    /// Lit-disc planets (D21c): `SKY_PLANETS_DISC=on|off` (default on), the
+    /// count drawn last frame and the cached Saturn ring mesh.
+    pub planet_disc_on: bool
+    pub planet_disc_count: u64
+    pub planet_ring_mesh: Option<gpu3d.Mesh>
+    pub planet_ring_key: u64
+    pub planet_ring_ctx_gen: u64
+    // dirty-key mirrors for the Phase 5b inputs
+    pub r_cloud_data_on: bool
+    pub r_cloud_deck_key: u64
+    pub r_cloud_occ: f64
+    pub r_planet_disc_on: bool
+    // cache-key mirror for the deck the cached sky cloud was attenuated with
+    pub c_cloud_deck_key: u64
+    /// Per-constellation-line mesh deck transmission (1 without data clouds).
+    pub c_line_trans: Vec<f64>,
 }
 
 /// Empty HDR runtime: no context, no targets, no GPU work.
@@ -324,7 +381,42 @@ pub fn sky_gpu_new() -> SkyGpu {
         r_wind_on: false,
         r_cover_built: false,
         r_cover_grass_on: false,
-        r_cover_key: 0u64
+        r_cover_key: 0u64,
+        cloud_data_on: false,
+        cloud_data_enabled: true,
+        cloud_analytic_on: false,
+        cloud_occ: 0.0,
+        cloud_deck: Vec.new<u8>(),
+        cloud_deck_w: 0u64,
+        cloud_deck_h: 0u64,
+        cloud_deck_key: 0u64,
+        cloud_deck_tex: .None,
+        cloud_deck_tex_key: 0u64,
+        cloud_deck_ctx_gen: 0u64,
+        cloud_deck_bytes: 0u64,
+        cloud_tex_bound_key: 0u64,
+        cloud_alpha_gain: CLOUD_ALPHA_GAIN,
+        cloud_erosion_amount: CLOUD_EROSION_AMOUNT,
+        cloud_erosion_scale: CLOUD_EROSION_SCALE,
+        cloud_shade_gain: CLOUD_SHADE_GAIN,
+        cloud_silver_gain: CLOUD_SILVER_GAIN,
+        cloud_bake_ms: 0.0,
+        cloud_cover_pct: 0u8,
+        cloud_layers_n: 0u64,
+        cloud_draws: false,
+        cloud_sky_occ: false,
+        cloud_occluded_points: 0u64,
+        planet_disc_on: true,
+        planet_disc_count: 0u64,
+        planet_ring_mesh: .None,
+        planet_ring_key: 0u64,
+        planet_ring_ctx_gen: 0u64,
+        r_cloud_data_on: false,
+        r_cloud_deck_key: 0u64,
+        r_cloud_occ: 0.0,
+        r_planet_disc_on: false,
+        c_cloud_deck_key: 0u64,
+        c_line_trans: Vec.new<f64>()
     }
 }
 
@@ -384,6 +476,10 @@ pub fn sky_hdr_release(
             g.moon_mesh = .None
             release_opt_tex(g.moon_tex, c)
             g.moon_tex = .None
+            release_opt_tex(g.cloud_deck_tex, c)
+            g.cloud_deck_tex = .None
+            release_opt_mesh(g.planet_ring_mesh, c)
+            g.planet_ring_mesh = .None
             match g.post {
                 .Some(pc) => { let _ = try { pc.release(c)?; true } catch { _ => false } }
                 .None => ()
@@ -440,6 +536,15 @@ pub fn sky_hdr_release(
     g.c_line_meshes = Vec.new<Option<gpu3d.Mesh>>()
     g.c_line_band = Vec.new<u64>()
     g.c_line_bucket = Vec.new<u64>()
+    g.c_line_trans = Vec.new<f64>()
+    g.cloud_tex_bound_key = 0u64
+    g.cloud_deck_bytes = 0u64
+    g.cloud_deck_tex_key = 0u64
+    g.cloud_draws = false
+    g.cloud_sky_occ = false
+    g.cloud_occluded_points = 0u64
+    g.planet_disc_count = 0u64
+    g.planet_ring_key = 0u64
     g.r_valid = false
     changed
 }
@@ -518,6 +623,8 @@ pub fn sky_hdr_pump(
         && g.r_wind_time == g.wind_time && g.r_wind_on == g.wind_on
         && g.r_cover_built == ground.cover_built && g.r_cover_grass_on == ground.cover_grass_on
         && g.r_cover_key == ground.cover_key
+        && g.r_cloud_data_on == g.cloud_data_on && g.r_cloud_deck_key == g.cloud_deck_key
+        && g.r_cloud_occ == g.cloud_occ && g.r_planet_disc_on == g.planet_disc_on
         && !ground.env_cap_pending
         // Wave 12 Phase 4 (0G capture bug): a static-view dirty-key skip never
         // starts a deferred env face capture — keep rendering while the first
@@ -634,13 +741,18 @@ pub fn sky_hdr_pump(
         .None => return false
     }
 
-    // Dome CustomShader (compile once per context).
+    // Dome CustomShader (compile once per context). Wave 12 Phase 5b: 56-float
+    // block = 32-float dome prefix + 24 cloud-data floats (U[8..14]); the deck
+    // texture binds to slot 0.
     if g.dome is .None {
         let sh_opt: Option<gpu3d.CustomShader> = try {
-            .Some(ctx.custom_shader(DOME_MSL, 32u64)?)
+            .Some(ctx.custom_shader(DOME_MSL, DOME_UNIFORM_FLOATS)?)
         } catch { _ => .None }
         match sh_opt {
-            .Some(sh) => g.dome = .Some(sh),
+            .Some(sh) => {
+                g.dome = .Some(sh)
+                g.cloud_tex_bound_key = 0u64
+            }
             .None => {
                 g.failed = true
                 g.image_ready = false
@@ -651,6 +763,42 @@ pub fn sky_hdr_pump(
     let dome_sh = match g.dome {
         .Some(sh) => sh,
         .None => return false
+    }
+
+    // Wave 12 Phase 5b (look path A): upload the 1024x512 RGBA8 cloud deck to
+    // the dome shader's texture(0) slot (linear RGBA8, bilinear repeat sampler;
+    // the shader decodes the premultiplied sRGB bytes itself). Re-uploaded
+    // only when the deck bake key or context changes; unbound when the weather
+    // deck is off (no data / WEATHER toggle off).
+    let deck_ok = g.cloud_deck_w > 0u64 && g.cloud_deck_h > 0u64
+        && g.cloud_deck.len() >= g.cloud_deck_w * g.cloud_deck_h * 4u64
+    let mut_deck_uploaded = 0u64
+    if g.cloud_data_on && deck_ok {
+        let need_tex = g.cloud_deck_tex is .None || g.cloud_deck_ctx_gen != g.ctx_gen
+            || g.cloud_deck_tex_key != g.cloud_deck_key
+        if need_tex {
+            release_opt_tex(g.cloud_deck_tex, ctx)
+            g.cloud_deck_tex = .None
+            let tex_opt: Option<gpu3d.Texture> = try {
+                .Some(ctx.texture(g.cloud_deck.view_of(), g.cloud_deck_w, g.cloud_deck_h, false)?)
+            } catch { _ => .None }
+            match tex_opt {
+                .Some(t) => {
+                    g.cloud_deck_tex = .Some(t)
+                    g.cloud_deck_tex_key = g.cloud_deck_key
+                    g.cloud_deck_ctx_gen = g.ctx_gen
+                    g.cloud_deck_bytes = g.cloud_deck_w * g.cloud_deck_h * 4u64
+                    mut_deck_uploaded = g.cloud_deck_bytes
+                }
+                .None => ()
+            }
+        }
+    }
+    let bound_key = if g.cloud_data_on && g.cloud_deck_tex is .Some(_) { g.cloud_deck_key } else { 0u64 }
+    if g.cloud_tex_bound_key != bound_key {
+        let bound_tex: Option<gpu3d.Texture> = if bound_key != 0u64 { g.cloud_deck_tex } else { .None }
+        let _ = try { dome_sh.set_texture(ctx, 0u64, bound_tex, gpu3d.SamplerKind.Repeat)?; true } catch { _ => false }
+        g.cloud_tex_bound_key = bound_key
     }
 
     // Moon texture (`data/gpu/textures/moon.jpg`, sRGB) + unit UV sphere (once).
@@ -701,6 +849,7 @@ pub fn sky_hdr_pump(
         && g.c_render_sun == render_sun_alt_deg && g.c_cov == coverage && g.c_total == eclipse_total
         && g.c_daylight == daylight && g.c_layers_bits == layers_bits
         && g.c_fov == view.fov_y_deg && g.c_h == view.height
+        && g.c_cloud_deck_key == g.cloud_deck_key
     if !build_same {
         release_opt_cloud(g.c_sky_cloud, ctx)
         release_opt_cloud(g.c_dust_cloud, ctx)
@@ -714,6 +863,7 @@ pub fn sky_hdr_pump(
         g.c_line_meshes = Vec.new<Option<gpu3d.Mesh>>()
         g.c_line_band = Vec.new<u64>()
         g.c_line_bucket = Vec.new<u64>()
+        g.c_line_trans = Vec.new<f64>()
 
         let obs = geodesy.LatLon.new(lat_deg, lon_deg)
         let sky_c = sky_cloud_new()
@@ -729,7 +879,7 @@ pub fn sky_hdr_pump(
         // Wave 8 Phase 3c Milky Way dust: gentle soft rifts along the band (gated).
         let dust_c = milky_dust_points_gated(obs, jd, milky_gate)
         let dust_n = dust_c.count
-        let body_b = build_body_points(bodies, planets_on, comets_on)
+        let body_b = build_body_points(bodies, planets_on, comets_on, g.planet_disc_on)
         let star_n = stars.len()
         let milky_n = milky.len()
         let body_n = body_b.points.count
@@ -748,6 +898,8 @@ pub fn sky_hdr_pump(
         let body_moon = MoonInfo { visible: body_b.moon.visible, alt_deg: body_b.moon.alt_deg, az_deg: body_b.moon.az_deg, radius_px: moon_r }
         let sun_b = build_sun_points(body_sun, coverage, eclipse_total, moon_r)
         let sun_n = sun_b.cloud.count
+        let sun_glare = sun_b.glare_peak
+        let sun_cloud = sun_b.cloud
         merge_sky_cloud(mut sky_c, body_b.points)
         let points_n = sky_c.count
         let line_groups: Vec<LineGroup> = if lines_on {
@@ -758,6 +910,16 @@ pub fn sky_hdr_pump(
         let mut_line_tris = 0u64
         for lg in line_groups.view_of() {
             mut_line_tris += lg.mesh.indices.len() / 3u64
+        }
+        // Wave 12 Phase 5b (D21b): cloud occlusion — every additive/alpha sky
+        // element drawn after the dome is attenuated by the deck transmission
+        // 1 − deck_alpha(direction) when the weather deck is composited.
+        let mut_occl = 0u64
+        if g.cloud_data_on {
+            let gain = g.cloud_alpha_gain.to_f64()
+            mut_occl += sky_cloud_occlude(mut sky_c, g.cloud_deck.view_of(), g.cloud_deck_w, g.cloud_deck_h, gain)
+            mut_occl += sky_cloud_occlude(mut dust_c, g.cloud_deck.view_of(), g.cloud_deck_w, g.cloud_deck_h, gain)
+            mut_occl += sky_cloud_occlude(mut sun_cloud, g.cloud_deck.view_of(), g.cloud_deck_w, g.cloud_deck_h, gain)
         }
         let line_tris = mut_line_tris
         let line_segs = line_tris / 2u64
@@ -781,9 +943,9 @@ pub fn sky_hdr_pump(
                     dust_c.positions.view_of(), dust_c.colors.view_of(), dust_c.sizes.view_of(), dust_c.alphas.view_of()
                 )?)
             }
-            if sun_b.cloud.count > 0u64 {
+            if sun_cloud.count > 0u64 {
                 g.c_sun_cloud = .Some(ctx.point_cloud(
-                    sun_b.cloud.positions.view_of(), sun_b.cloud.colors.view_of(), sun_b.cloud.sizes.view_of(), sun_b.cloud.alphas.view_of()
+                    sun_cloud.positions.view_of(), sun_cloud.colors.view_of(), sun_cloud.sizes.view_of(), sun_cloud.alphas.view_of()
                 )?)
             }
             for lg in line_groups.view_of() {
@@ -797,6 +959,12 @@ pub fn sky_hdr_pump(
                 }
                 g.c_line_band.push(lg.band)
                 g.c_line_bucket.push(lg.bucket)
+                let lt = if g.cloud_data_on {
+                    deck_transmission_mesh(lm.positions.view_of(), g.cloud_deck.view_of(), g.cloud_deck_w, g.cloud_deck_h, g.cloud_alpha_gain.to_f64())
+                } else {
+                    1.0
+                }
+                g.c_line_trans.push(lt)
             }
             true
         } catch { _ => false }
@@ -812,7 +980,9 @@ pub fn sky_hdr_pump(
         g.c_sun_n = sun_n
         g.c_line_segs = line_segs
         g.c_line_tris = line_tris
-        g.c_glare = sun_b.glare_peak
+        g.c_glare = sun_glare
+        g.cloud_occluded_points = mut_occl
+        g.c_cloud_deck_key = g.cloud_deck_key
         g.c_moon_visible = moon_visible
         g.c_moon = moon_info
         g.c_sun_info = sun_info
@@ -831,10 +1001,12 @@ pub fn sky_hdr_pump(
         g.c_ctx_gen = g.ctx_gen
         g.c_valid = true
     }
-    let dome_u = dome_uniforms_clouds(
+    let dome_u = dome_uniforms_cloud_data(
         sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage,
         view.yaw_deg, view.pitch_deg, view.fov_y_deg, tw, th,
-        g.cloud_time, g.cloud_coverage, g.cloud_density, g.clouds_on
+        g.cloud_time, g.cloud_coverage, g.cloud_density, g.clouds_on,
+        g.cloud_data_on, g.cloud_alpha_gain, g.cloud_erosion_amount,
+        g.cloud_erosion_scale, g.cloud_shade_gain, g.cloud_silver_gain
     )
     let line_col = line_colour_hdr_linear(line_alpha)
     let line_dim = line_hdr_dim(render_sun_alt_deg)
@@ -932,10 +1104,23 @@ pub fn sky_hdr_pump(
     }
 
     // ---- uploads (cached handles — built above only when the cache key changed)
+    // Wave 12 Phase 5b (D21b): cloud occlusion → rig light coupling.
+    ground.sky_occ = g.cloud_occ
     let light = rig_light(ground, render_sun_alt_deg, coverage)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     let moon_tex_opt = g.moon_tex
     let moon_mesh_opt = g.moon_mesh
+    // Wave 12 Phase 5b (D21b): deck transmission at the Moon's direction.
+    let moon_trans = if g.cloud_data_on {
+        deck_transmission_at(
+            g.cloud_deck.view_of(), g.cloud_deck_w, g.cloud_deck_h,
+            moon_info.alt_deg, moon_info.az_deg, g.cloud_alpha_gain.to_f64()
+        )
+    } else {
+        1.0
+    }
+    let drew_deck = g.cloud_data_on && g.cloud_tex_bound_key != 0u64
+    let mut_disc_n = 0u64
 
     let frame_ok = try {
         hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
@@ -965,8 +1150,9 @@ pub fn sky_hdr_pump(
                     o.emissive = line_opts_col
                     o.ambient = [0.0, 0.0, 0.0]
                     o.sun_color = [0.0, 0.0, 0.0]
+                    let lt = if li < g.c_line_trans.len() { g.c_line_trans[li] } else { 1.0 }
                     o.alpha = (line_alpha * line_band_alpha(g.c_line_band[li])
-                        * line_group_alpha_scale(g.c_line_bucket[li])).to_f32()
+                        * line_group_alpha_scale(g.c_line_bucket[li]) * lt).to_f32()
                     o.blend_alpha = true
                     o.depth_test = true
                     o.cull_back = false
@@ -983,8 +1169,10 @@ pub fn sky_hdr_pump(
             .Some(c) => hdr.draw_points(c, cam, gpu3d.PointOpts.default())?,
             .None => ()
         }
-        // 5. Moon: lit textured sphere, true angular size (occludes the Sun)
-        if moon_visible {
+        // 5. Moon: lit textured sphere, true angular size (occludes the Sun).
+        // Under the weather deck its alpha is the deck transmission at the
+        // Moon direction (hidden behind cloud).
+        if moon_visible && moon_trans > 0.02 {
             match moon_tex_opt {
                 .Some(mtex) => {
                     match moon_mesh_opt {
@@ -1020,7 +1208,8 @@ pub fn sky_hdr_pump(
                             ))
                             o.cull_back = true
                             o.depth_test = true
-                            o.blend_alpha = false
+                            o.blend_alpha = moon_trans < 0.999
+                            o.alpha = moon_trans.to_f32()
                             o.cast_shadow = false
                             o.receive_shadow = false
                             o.ao = false
@@ -1030,6 +1219,125 @@ pub fn sky_hdr_pump(
                     }
                 }
                 .None => ()
+            }
+        }
+        // 5b. Wave 12 Phase 5b (D21c): lit-disc planets — Venus, Jupiter, Mars
+        // and Saturn on the Moon's lit UV sphere with true angular radius
+        // (clamped 1.5 px .. 28 px at FOV 60), planet→Sun terminator (phase)
+        // and deck transmission; Saturn gets a thin ring pair with a gap.
+        if g.planet_disc_on && planets_on && moon_mesh_opt is .Some(_) {
+            let discs = planet_discs(lat_deg, lon_deg, jd, view.fov_y_deg, view.height)
+            for disc in discs.view_of() {
+                let mut_vis = false
+                let mut_bright = 0.0f32
+                for b in bodies {
+                    if b.kind is .Planet(_) {
+                        if b.name == disc.name {
+                            mut_vis = b.visible
+                            mut_bright = b.bright
+                        }
+                    }
+                }
+                let dayb = mut_bright.to_f64()
+                if mut_vis && dayb > 0.01 {
+                    let trans = if g.cloud_data_on {
+                        deck_transmission_at(
+                            g.cloud_deck.view_of(), g.cloud_deck_w, g.cloud_deck_h,
+                            disc.alt_deg, disc.az_deg, g.cloud_alpha_gain.to_f64()
+                        )
+                    } else {
+                        1.0
+                    }
+                    if trans > 0.02 {
+                        let wr = planet_disc_world_radius(disc.radius_px, view.fov_y_deg, view.height)
+                        let col = sky.scene.planet_color(disc.name.clone())
+                        let o = gpu3d.MeshOpts.default()
+                        o.model = planet_disc_model_matrix(disc.alt_deg, disc.az_deg, wr)
+                        o.albedo = .None
+                        o.tint = [col.r.to_f32(), col.g.to_f32(), col.b.to_f32()]
+                        o.sun_dir = disc.sun_dir
+                        o.sun_color = [
+                            (PLANET_DISC_SUN_GAIN * dayb).to_f32(),
+                            (PLANET_DISC_SUN_GAIN * dayb).to_f32(),
+                            (PLANET_DISC_SUN_GAIN * dayb).to_f32()
+                        ]
+                        o.ambient = [
+                            (col.r * PLANET_DISC_AMBIENT * dayb).to_f32(),
+                            (col.g * PLANET_DISC_AMBIENT * dayb).to_f32(),
+                            (col.b * PLANET_DISC_AMBIENT * dayb).to_f32()
+                        ]
+                        o.emissive = [
+                            (col.r * PLANET_DISC_AMBIENT * dayb * 0.5).to_f32(),
+                            (col.g * PLANET_DISC_AMBIENT * dayb * 0.5).to_f32(),
+                            (col.b * PLANET_DISC_AMBIENT * dayb * 0.5).to_f32()
+                        ]
+                        o.hemi = .None
+                        o.alpha = (trans * clamp(dayb, 0.0, 1.0)).to_f32()
+                        o.blend_alpha = trans < 0.999 || dayb < 0.999
+                        o.cull_back = true
+                        o.depth_test = true
+                        o.cast_shadow = false
+                        o.receive_shadow = false
+                        o.ao = false
+                        match moon_mesh_opt {
+                            .Some(mm) => {
+                                hdr.draw_mesh(mm, cam, o)?
+                                mut_disc_n += 1u64
+                                if disc.has_ring {
+                                    let cd = planet_world_dir(disc.alt_deg, disc.az_deg)
+                                    let r_dist = sky.scene.SKY_RADIUS * sky.scene.PLANET_SPHERE_FACTOR
+                                    let center = geom.Vec3.new(cd.x * r_dist, cd.y * r_dist, cd.z * r_dist)
+                                    let yaw_r = view.yaw_deg * sky.scene.DEG
+                                    let pitch_r = view.pitch_deg * sky.scene.DEG
+                                    let right = geom.Vec3.new(std.f64.cos(yaw_r), 0.0, std.f64.sin(yaw_r))
+                                    let up = geom.Vec3.new(
+                                        -std.f64.sin(yaw_r) * std.f64.sin(pitch_r),
+                                        std.f64.cos(pitch_r),
+                                        std.f64.cos(yaw_r) * std.f64.sin(pitch_r)
+                                    )
+                                    let ring_key = planet_ring_key(
+                                        disc.alt_deg, disc.az_deg, wr,
+                                        view.yaw_deg, view.pitch_deg, view.fov_y_deg, view.width
+                                    )
+                                    if g.planet_ring_mesh is .None || g.planet_ring_key != ring_key || g.planet_ring_ctx_gen != g.ctx_gen {
+                                        release_opt_mesh(g.planet_ring_mesh, ctx)
+                                        g.planet_ring_mesh = .None
+                                        let rmb = build_saturn_ring_mesh(center, cd, right, up, wr, SATURN_RING_OPEN)
+                                        let rm_opt: Option<gpu3d.Mesh> = try {
+                                            .Some(ctx.mesh(rmb.positions.view_of(), rmb.normals.view_of(), rmb.uvs.view_of(), rmb.indices.view_of())?)
+                                        } catch { _ => .None }
+                                        match rm_opt {
+                                            .Some(rm) => {
+                                                g.planet_ring_mesh = .Some(rm)
+                                                g.planet_ring_key = ring_key
+                                                g.planet_ring_ctx_gen = g.ctx_gen
+                                            }
+                                            .None => ()
+                                        }
+                                    }
+                                    match g.planet_ring_mesh {
+                                        .Some(rm) => {
+                                            let ro = gpu3d.MeshOpts.default()
+                                            ro.emissive = SATURN_RING_EMISSIVE
+                                            ro.ambient = [0.0, 0.0, 0.0]
+                                            ro.sun_color = [0.0, 0.0, 0.0]
+                                            ro.alpha = (SATURN_RING_ALPHA * trans).to_f32()
+                                            ro.blend_alpha = true
+                                            ro.cull_back = false
+                                            ro.depth_test = true
+                                            ro.cast_shadow = false
+                                            ro.receive_shadow = false
+                                            ro.ao = false
+                                            hdr.draw_mesh(rm, cam, ro)?
+                                        }
+                                        .None => ()
+                                    }
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                }
             }
         }
         // 6. Ground pass (shared target, depth-tested after the sky)
@@ -1189,6 +1497,13 @@ pub fn sky_hdr_pump(
     g.r_cover_built = ground.cover_built
     g.r_cover_grass_on = ground.cover_grass_on
     g.r_cover_key = ground.cover_key
+    g.r_cloud_data_on = g.cloud_data_on
+    g.r_cloud_deck_key = g.cloud_deck_key
+    g.r_cloud_occ = g.cloud_occ
+    g.r_planet_disc_on = g.planet_disc_on
+    g.cloud_draws = drew_deck
+    g.cloud_sky_occ = g.cloud_data_on
+    g.planet_disc_count = mut_disc_n
     g.image_ready = true
     g.failed = false
     true

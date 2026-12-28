@@ -13,7 +13,9 @@
 ///
 /// `weather_for_obs(obs_jd, site, cache_dir, offline)` never reads the clock
 /// or environment (`needs { std.sys.Fs }` only): time comes from `obs_jd`, so
-/// freshness is deterministic and tests need no Clock/Env provider.
+/// freshness is deterministic and tests need no Clock/Env provider. The live
+/// fetch (`SKY_WEATHER=live`) lives in `weather_live.blood` so this module
+/// stays pure-Fs (the only `net.get` in `sky.data`).
 namespace sky.data
 
 /// Fixture directory relative to the `tests/` member working directory.
@@ -148,7 +150,7 @@ priv fn parse_obs_raw(
 
 // Reads the cached raw observation for `station` (text line preferred, AWC
 // JSON array alternative) and keeps the freshest parse for that station.
-priv fn cache_obs_for(
+pub fn cache_obs_for(
     cache_dir: str,
     station: str,
     site: weather.SiteInfo,
@@ -200,7 +202,7 @@ priv fn cache_obs_for(
     mut_best
 }
 
-priv fn cache_forecast_for(
+pub fn cache_forecast_for(
     cache_dir: str,
     station: str,
     at_epoch: u64
@@ -282,6 +284,63 @@ priv fn fixture_match(
         }
     }
     weather.view_none()
+}
+
+/// Cache TTL for a live weather observation (D13e: 60 min).
+pub const WEATHER_CACHE_TTL_S: u64 = 3600u64
+
+/// Resolves one recorded fixture pair by name (`SKY_WEATHER=fixture:<name>`)
+/// at its own observation time: the fixture's METAR is fresh at its issue
+/// time, so the resolved state carries the exact D13d status string for that
+/// condition (e.g. `clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)`).
+/// The calendar year/month for the METAR timestamp come from the paired
+/// Open-Meteo body's time stamp (the fixture files carry no year in the raw
+/// line). `.None` site / unreadable fixture → `clouds: none (no weather data)`.
+pub fn resolve_weather_fixture(name: str, site: str) -> weather.WeatherNow needs { std.sys.Fs } {
+    let si = match weather.site_info(site.clone()) {
+        .Some(x) => x,
+        .None => return weather.view_none()
+    }
+    let fx = load_weather_fixture(name.clone())
+    if !fx.has_metar && !fx.has_forecast { return weather.view_none() }
+    let fc_opt: Option<weather.WeatherForecast> = if fx.has_forecast {
+        let parsed: Option<weather.WeatherForecast> = try {
+            weather.parse_open_meteo(fx.open_meteo_raw.clone(), .None)?
+        } catch { _ => .None }
+        parsed
+    } else {
+        .None
+    }
+    let mut_year = 2026i64
+    let mut_month = 12i64
+    if fc_opt is .Some(f) {
+        if f.time_known {
+            let ym = weather.epoch_to_year_month(f.time_epoch_s)
+            mut_year = ym.0
+            mut_month = ym.1
+        }
+    }
+    let obs_opt: Option<weather.WeatherObs> = if fx.has_metar {
+        let station = metar_station_token(fx.metar_raw.clone())
+        let st_elev = match weather.station_coords(station.clone()) {
+            .Some(s) => s.elev_m,
+            .None => si.elev_m
+        }
+        weather.parse_metar(fx.metar_raw.clone(), mut_year, mut_month, st_elev, si.elev_m)
+    } else {
+        .None
+    }
+    let mut_now_s = 0u64
+    if obs_opt is .Some(o) {
+        mut_now_s = o.obs_epoch_s + 120u64
+    } else {
+        if fc_opt is .Some(f) {
+            mut_now_s = f.time_epoch_s
+        }
+    }
+    if mut_now_s == 0u64 { return weather.view_none() }
+    let jd_now = weather.epoch_s_to_jd(mut_now_s)
+    weather.resolve(obs_opt, fc_opt, mut_now_s, jd_now, jd_now)
 }
 
 /// Resolves the cloud state for a site at observer JD `obs_jd` (no network).

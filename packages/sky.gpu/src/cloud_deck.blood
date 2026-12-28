@@ -1,0 +1,305 @@
+/// Wave 12 Phase 5b — data-driven cloud deck on the dome CustomShader
+/// (look path A: gpu3d v0.15 `CustomShader` texture bindings).
+///
+/// The deterministic 1024×512 RGBA8 equirect deck baked by Plasma `weather`
+/// (`weather.deck_bytes`; row 0 = zenith, row h/2 = horizon, `u` = azimuth,
+/// **premultiplied** sRGB colour + combined alpha) is bound to the dome
+/// shader's `texture(0)` slot. The fragment shader samples it by the view
+/// direction and adds full-resolution procedural erosion, directional shading
+/// and a silver lining / horizon compression (so the 1024×512 texels are not
+/// magnified as a flat bitmap — path B's 3.2/5 SCT limiter).
+///
+/// **Occlusion (D21b)**: gpu3d `draw_custom_fullscreen` has blending off
+/// (fragments overwrite the colour attachment), so the cloud layer cannot be
+/// drawn as a second alpha-blended fullscreen pass over the sky points. The
+/// clouds therefore live inside the dome pass (drawn first) and every additive
+/// or alpha element drawn after it — stars, Milky Way, dust rifts, planets /
+/// comets, constellation line ribbons, the Sun glow cloud, the Moon sphere,
+/// the planet discs / Saturn ring — is attenuated on the CPU by the deck
+/// transmission `1 − deck_alpha(direction)` (the same alpha the shader
+/// composites: straight transmission of the deck's stored coverage). Under an
+/// opaque overcast deck (`alpha = 1`) transmission is 0 and the night sky is
+/// fully hidden.
+///
+/// Uniform block (`dome_uniforms_cloud_data`, 56 floats = 14 × float4):
+///   U[0..7]  — the existing 32-float dome block (`dome_uniforms_clouds`),
+///              U[5].y = analytic cloud layer on (`SKY_CLOUDS_ANALYTIC=1`),
+///              U[6] = (cloudTime, coverage, density, cloudScale);
+///   U[8]     — (data_on 0/1, alpha_gain, erosion_amount, erosion_scale);
+///   U[9]     — (shade_gain, silver_gain, 0, 0);
+///   U[10..13] — reserved (zero).
+namespace sky.gpu
+
+/// Cloud deck texture size (matches `weather.DECK_W`/`DECK_H`).
+pub const CLOUD_DECK_W: u64 = 1024u64
+pub const CLOUD_DECK_H: u64 = 512u64
+/// Uploaded deck bytes (RGBA8, no mips): 2,097,152 B (2.0 MiB).
+pub const CLOUD_DECK_BYTES: u64 = CLOUD_DECK_W * CLOUD_DECK_H * 4u64
+/// Full float count of the dome + cloud-data shader uniform block.
+pub const DOME_UNIFORM_FLOATS: u64 = 56u64
+
+/// Default look constants written by `dome_uniforms_cloud_data` (tuned against
+/// the phase18 `clouds_{clear,sct,ovc}` captures; `SKY_CLOUD_*` env knobs let
+/// the vision loop re-tune without a rebuild).
+pub const CLOUD_ALPHA_GAIN: f32 = 1.0f32
+pub const CLOUD_EROSION_AMOUNT: f32 = 0.70f32
+pub const CLOUD_EROSION_SCALE: f32 = 4.6f32
+pub const CLOUD_SHADE_GAIN: f32 = 3.4f32
+pub const CLOUD_SILVER_GAIN: f32 = 0.95f32
+/// Fallback deck dimensions used when the app has not set a deck (CPU
+/// sampling helpers stay deterministic on an empty buffer).
+pub const CLOUD_TEX_MIN_ALPHA: f64 = 0.004
+
+priv fn cl_f64(x: f32) -> f64 {
+    x.to_f64()
+}
+
+/// Bilinear alpha sample (0..1) of the equirect deck at horizon
+/// `(alt_deg, az_deg)` (degrees; below the horizon → 0). Pure.
+pub fn deck_alpha_at(rgba: [u8], w: u64, h: u64, alt_deg: f64, az_deg: f64) -> f64 {
+    if w == 0u64 || h == 0u64 || rgba.len() < w * h * 4u64 { return 0.0 }
+    if alt_deg <= 0.0 { return 0.0 }
+    let v = 0.5 - alt_deg / 180.0
+    if v < 0.0 || v > 0.5 { return 0.0 }
+    let u = az_deg / 360.0
+    let uu = u - std.f64.floor(u)
+    let fx = uu * w.to_f64() - 0.5
+    let fy = v * h.to_f64() - 0.5
+    let x0f = std.f64.floor(fx)
+    let y0f = std.f64.floor(fy)
+    let tx = fx - x0f
+    let ty = fy - y0f
+    let xa = wrap_col(x0f.to_i64(), w)
+    let xb = wrap_col(x0f.to_i64() + 1i64, w)
+    let ya = clamp_row(y0f.to_i64(), h)
+    let yb = clamp_row(y0f.to_i64() + 1i64, h)
+    let a00 = alpha_px(rgba, w, xa, ya)
+    let a01 = alpha_px(rgba, w, xa, yb)
+    let a10 = alpha_px(rgba, w, xb, ya)
+    let a11 = alpha_px(rgba, w, xb, yb)
+    let top = a00 + (a10 - a00) * tx
+    let bot = a01 + (a11 - a01) * tx
+    top + (bot - top) * ty
+}
+
+priv fn wrap_col(x: i64, w: u64) -> u64 {
+    let wl = w.to_i64()
+    let m = ((x % wl) + wl) % wl
+    m.to_u64()
+}
+
+priv fn clamp_row(y: i64, h: u64) -> u64 {
+    if y < 0i64 { return 0u64 }
+    let hi = h.to_i64() - 1i64
+    if y > hi { return hi.to_u64() }
+    y.to_u64()
+}
+
+priv fn alpha_px(rgba: [u8], w: u64, x: u64, y: u64) -> f64 {
+    let idx = (y * w + x) * 4u64 + 3u64
+    if idx >= rgba.len() { return 0.0 }
+    rgba[idx].to_f64() / 255.0
+}
+
+/// Fraction of upper-hemisphere deck texels (rows 0..h/2) with alpha > `thr`
+/// (0..1) — deck coverage probe for tests / QA.
+pub fn cloud_deck_cover_fraction(rgba: [u8], thr: f64) -> f64 {
+    let w = CLOUD_DECK_W
+    let h = CLOUD_DECK_H
+    if rgba.len() < w * h * 4u64 { return 0.0 }
+    let mut_hit = 0u64
+    let mut_tot = 0u64
+    let y = 0u64
+    while y < h / 2u64 {
+        let x = 0u64
+        while x < w {
+            if alpha_px(rgba, w, x, y) > thr { mut_hit += 1u64 }
+            mut_tot += 1u64
+            x += 1u64
+        }
+        y += 1u64
+    }
+    if mut_tot == 0u64 { 0.0 } else { mut_hit.to_f64() / mut_tot.to_f64() }
+}
+
+/// Deck alpha at a world direction vector (any length; zero → 0).
+pub fn deck_alpha_dir(rgba: [u8], w: u64, h: u64, d: geom.Vec3) -> f64 {
+    let len = std.f64.sqrt(d.x * d.x + d.y * d.y + d.z * d.z)
+    if len <= 0.0 { return 0.0 }
+    let dy = geom.clamp(d.y / len, -1.0, 1.0)
+    let alt = std.f64.asin(dy) / sky.scene.DEG
+    let az = std.f64.atan2(d.x, -d.z) / sky.scene.DEG
+    deck_alpha_at(rgba, w, h, alt, az)
+}
+
+/// Transmission `1 − clamp(alpha * gain)` at horizon direction `(alt, az)`:
+/// 1 = clear line of sight to the sky behind the deck, 0 = fully occluded.
+/// Mirrors the dome shader: `clamp(a * gain, 0, 1)` then the near-opaque
+/// "solid" remap (`a -> 1` as `a: 0.86 -> 0.94`), so the 0.94 overcast deck
+/// reads as fully opaque for stars/Milky Way/Moon/planets and lines.
+pub fn deck_transmission_at(rgba: [u8], w: u64, h: u64, alt_deg: f64, az_deg: f64, alpha_gain: f64) -> f64 {
+    let a = geom.clamp(deck_alpha_at(rgba, w, h, alt_deg, az_deg) * alpha_gain, 0.0, 1.0)
+    1.0 - deck_alpha_solid(a)
+}
+
+/// Near-opaque ("solid") remap shared with the dome shader.
+pub fn deck_alpha_solid(a: f64) -> f64 {
+    let t = geom.clamp((a - 0.86) / 0.08, 0.0, 1.0)
+    let s = t * t * (3.0 - 2.0 * t)
+    a + (1.0 - a) * s
+}
+
+/// Attenuates every additive point in `c` by the deck transmission at its
+/// view direction (multiplies the composited alpha `colors[i*4+3]` and the
+/// companion `alphas[i]`). Returns the number of points with transmission
+/// below `0.02` (fully hidden behind the deck) for probes/QA.
+pub fn sky_cloud_occlude(
+    mut c: SkyCloud,
+    deck: [u8],
+    w: u64,
+    h: u64,
+    alpha_gain: f64
+) -> u64 {
+    if deck.len() < w * h * 4u64 || c.count == 0u64 { return 0u64 }
+    let occluded = 0u64
+    let i = 0u64
+    while i < c.count {
+        let px = c.positions[i * 3u64].to_f64()
+        let py = c.positions[i * 3u64 + 1u64].to_f64()
+        let pz = c.positions[i * 3u64 + 2u64].to_f64()
+        let len = std.f64.sqrt(px * px + py * py + pz * pz)
+        if len > 0.0 {
+            let dy = geom.clamp(py / len, -1.0, 1.0)
+            let alt = std.f64.asin(dy) / sky.scene.DEG
+            let az = std.f64.atan2(px, -pz) / sky.scene.DEG
+            let a = deck_alpha_solid(geom.clamp(deck_alpha_at(deck, w, h, alt, az) * alpha_gain, 0.0, 1.0))
+            let t = 1.0 - a
+            c.colors[i * 4u64 + 3u64] = (c.colors[i * 4u64 + 3u64].to_f64() * t).to_f32()
+            c.alphas[i] = (c.alphas[i].to_f64() * t).to_f32()
+            if t < 0.02 { occluded += 1u64 }
+        }
+        i += 1u64
+    }
+    occluded
+}
+
+/// Mean deck transmission over a mesh's vertex positions (for constellation
+/// line ribbons, whose alpha is a single per-mesh value).
+pub fn deck_transmission_mesh(
+    positions: [f32],
+    deck: [u8],
+    w: u64,
+    h: u64,
+    alpha_gain: f64
+) -> f64 {
+    let n = positions.len() / 3u64
+    if n == 0u64 || deck.len() < w * h * 4u64 { return 1.0 }
+    let step = if n > 96u64 { n / 96u64 } else { 1u64 }
+    let mut_acc = 0.0
+    let mut_cnt = 0u64
+    let i = 0u64
+    while i < n {
+        let px = positions[i * 3u64].to_f64()
+        let py = positions[i * 3u64 + 1u64].to_f64()
+        let pz = positions[i * 3u64 + 2u64].to_f64()
+        let len = std.f64.sqrt(px * px + py * py + pz * pz)
+        if len > 0.0 {
+            let dy = geom.clamp(py / len, -1.0, 1.0)
+            let alt = std.f64.asin(dy) / sky.scene.DEG
+            let az = std.f64.atan2(px, -pz) / sky.scene.DEG
+            let a = deck_alpha_solid(geom.clamp(deck_alpha_at(deck, w, h, alt, az) * alpha_gain, 0.0, 1.0))
+            mut_acc += 1.0 - a
+            mut_cnt += 1u64
+        }
+        i += step
+    }
+    if mut_cnt == 0u64 { 1.0 } else { mut_acc / mut_cnt.to_f64() }
+}
+
+/// 24 appended `u_cloud_*` floats (U[8..14]) for the dome + cloud-data shader.
+pub fn cloud_data_uniforms(
+    data_on: bool,
+    alpha_gain: f32,
+    erosion_amount: f32,
+    erosion_scale: f32,
+    shade_gain: f32,
+    silver_gain: f32
+) -> Vec<f32> {
+    let u = Vec.with_capacity<f32>(24u64)
+    u.push(if data_on { 1.0f32 } else { 0.0f32 })
+    u.push(alpha_gain)
+    u.push(erosion_amount)
+    u.push(erosion_scale)
+    u.push(shade_gain)
+    u.push(silver_gain)
+    u.push(0.0f32)
+    u.push(0.0f32)
+    let z = 0u64
+    while z < 16u64 { u.push(0.0f32); z += 1u64 }
+    u
+}
+
+/// Full 56-float dome + cloud-data uniform block: the 32-float analytic block
+/// (`dome_uniforms_clouds`; U[5].y = analytic on) followed by the 24
+/// `u_cloud_*` floats (U[8] = data_on/alpha_gain/erosion_amt/erosion_scale,
+/// U[9] = shade_gain/silver_gain/0/0, U[10..13] zero).
+pub fn dome_uniforms_cloud_data(
+    sun_alt_deg: f64,
+    sun_az_deg: f64,
+    render_sun_alt_deg: f64,
+    coverage: f64,
+    yaw_deg: f64,
+    pitch_deg: f64,
+    fov_deg: f64,
+    w: u64,
+    h: u64,
+    cloud_time: f64,
+    cloud_coverage: f64,
+    cloud_density: f64,
+    analytic_on: bool,
+    data_on: bool,
+    alpha_gain: f32,
+    erosion_amount: f32,
+    erosion_scale: f32,
+    shade_gain: f32,
+    silver_gain: f32
+) -> Vec<f32> {
+    let base = dome_uniforms_clouds(
+        sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage,
+        yaw_deg, pitch_deg, fov_deg, w, h,
+        cloud_time, cloud_coverage, cloud_density, analytic_on
+    )
+    let extra = cloud_data_uniforms(data_on, alpha_gain, erosion_amount, erosion_scale, shade_gain, silver_gain)
+    let u = Vec.with_capacity<f32>(56u64)
+    let i = 0u64
+    while i < base.len() {
+        u.push(base[i])
+        i += 1u64
+    }
+    let j = 0u64
+    while j < extra.len() {
+        u.push(extra[j])
+        j += 1u64
+    }
+    u
+}
+
+/// FNV-1a 64 over a status string plus the sun bucket — the deck bake key.
+/// The deck is re-baked only when the resolved weather status, layer count or
+/// the sun position bucket (altitude to 2°, azimuth to 4°) changes.
+pub fn cloud_deck_key(status: str, layers: u64, sun_alt_deg: f64, sun_az_deg: f64) -> u64 {
+    let mut_h: u64 = 0xcbf29ce484222325u64
+    let bytes = std.bytes.of_str(status)
+    let all = bytes.view_of()
+    let i = 0u64
+    while i < all.len() {
+        mut_h = (mut_h ^ all[i].to_u64()).wrapping_mul(0x100000001b3u64)
+        i += 1u64
+    }
+    mut_h = (mut_h ^ layers).wrapping_mul(0x100000001b3u64)
+    let ab = std.f64.round(geom.clamp(sun_alt_deg, -90.0, 90.0) * 0.5).to_i64()
+    let zb = std.f64.round(geom.clamp(sun_az_deg, 0.0, 360.0) * 0.25).to_i64()
+    mut_h = (mut_h ^ (ab + 512i64).to_u64()).wrapping_mul(0x100000001b3u64)
+    mut_h = (mut_h ^ zb.to_u64()).wrapping_mul(0x100000001b3u64)
+    mut_h
+}

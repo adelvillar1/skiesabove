@@ -372,6 +372,22 @@ pub enum QaExpect {
     EnvCaptured(bool),
     SsrMode(str),
     LocRoofCheckOk(f64, f64),
+    // Wave 12 Phase 5b: weather / data-driven clouds / lit-disc planets /
+    // WEATHER + VEGETATION layer toggles
+    WeatherKind(str),
+    WeatherStatus(str),
+    CloudsCoverPct(u64),
+    CloudsLayers(u64),
+    CloudDeckBound(bool),
+    CloudsOcc(f64, f64),
+    CloudsOccludeOn(bool),
+    CloudsDraw(bool),
+    CloudsBakeMs(f64, f64),
+    SkyPlanetDiscs(u64),
+    SkyPlanetRadiusPx(str, f64, f64),
+    LayerWeather(bool),
+    LayerVegetation(bool),
+    GroundVegetationOn(bool),
     Text(QaTextField, str)
 }
 
@@ -459,6 +475,8 @@ pub fn parse_layer_name(tok: str) -> Option<sky.model.Layer> {
     if tok == "terrain" { return .Some(.Terrain) }
     if tok == "osm" { return .Some(.Osm) }
     if tok == "horizon" { return .Some(.Horizon) }
+    if tok == "clouds" || tok == "weather" { return .Some(.Clouds) }
+    if tok == "vegetation" { return .Some(.Vegetation) }
     .None
 }
 
@@ -1604,6 +1622,58 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     if f == "loc_roof_check_ok" {
         match expect_num(ws, 0.001) { .Some((v, t)) => return .Some(QaExpect.LocRoofCheckOk(v, t)), .None => return .None }
     }
+    // ---- Wave 12 Phase 5b: weather, clouds, planets, layer toggles
+    if f == "weather_state_kind" { return .Some(QaExpect.WeatherKind(expected.clone())) }
+    if f == "weather_status_line" { return .Some(QaExpect.WeatherStatus(expected.clone())) }
+    if f == "clouds_cover_pct" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.CloudsCoverPct(v))
+    }
+    if f == "clouds_layers" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.CloudsLayers(v))
+    }
+    if f == "cloud_deck_bound" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.CloudDeckBound(b))
+    }
+    if f == "clouds_occ" {
+        match expect_num(ws, 0.005) { .Some((v, t)) => return .Some(QaExpect.CloudsOcc(v, t)), .None => return .None }
+    }
+    if f == "clouds_occlude_on" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.CloudsOccludeOn(b))
+    }
+    if f == "clouds_draw" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.CloudsDraw(b))
+    }
+    if f == "clouds_bake_ms" {
+        match expect_num(ws, 5.0) { .Some((v, t)) => return .Some(QaExpect.CloudsBakeMs(v, t)), .None => return .None }
+    }
+    if f == "sky_planet_discs" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SkyPlanetDiscs(v))
+    }
+    if f == "sky_planet_radius_px" {
+        if ws.len() < 4u64 { return .None }
+        let nm = ws[2u64].clone()
+        let v = parse_f64(ws[3u64]) ?? return .None
+        let tol: f64 = if ws.len() > 4u64 { parse_f64(ws[4u64]) ?? 0.05 } else { 0.05 }
+        return .Some(QaExpect.SkyPlanetRadiusPx(nm, v, tol))
+    }
+    if f == "layer_weather" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.LayerWeather(b))
+    }
+    if f == "layer_vegetation" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.LayerVegetation(b))
+    }
+    if f == "ground_vegetation_on" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.GroundVegetationOn(b))
+    }
     .None
 }
 
@@ -1664,6 +1734,12 @@ pub fn qa_new(move app: AppState) -> QaRunner {
         passed: 0u64,
         failed: 0u64
     }
+}
+
+/// Wave 12 Phase 5b: vegetation counters read 0 while the VEGETATION layer is
+/// off (no trees / sward clumps / shrubs drawn or reported).
+priv fn veg_n(g: sky.gpu.GroundGpu, n: u64) -> u64 {
+    if g.vegetation_on { n } else { 0u64 }
 }
 
 priv fn approx(a: f64, b: f64, tol: f64) -> bool {
@@ -1798,12 +1874,12 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .GroundFacadeSets(v) => count_result(line, "ground_facade_sets", r.app.ground_gpu.facade_sets, v),
         .GroundFacadeBytes(v) => count_result(line, "ground_facade_bytes", r.app.ground_gpu.facade_tex_bytes, v),
         .GroundHorizonTris(v) => count_result(line, "ground_horizon_tris", r.app.ground_gpu.horizon_tris, v),
-        .GroundTrees(v) => count_result(line, "ground_trees", r.app.ground_gpu.trees_near + r.app.ground_gpu.trees_mid + r.app.ground_gpu.trees_far, v),
-        .GroundTreesNear(v) => count_result(line, "ground_trees_near", r.app.ground_gpu.trees_near, v),
-        .GroundTreesMid(v) => count_result(line, "ground_trees_mid", r.app.ground_gpu.trees_mid, v),
-        .GroundTreesFar(v) => count_result(line, "ground_trees_far", r.app.ground_gpu.trees_far, v),
-        .GroundShrubs(v) => count_result(line, "ground_shrubs", r.app.ground_gpu.trees_shrubs, v),
-        .GroundTreeTris(v) => count_result(line, "ground_tree_tris", r.app.ground_gpu.tree_tris, v),
+        .GroundTrees(v) => count_result(line, "ground_trees", veg_n(r.app.ground_gpu, r.app.ground_gpu.trees_near + r.app.ground_gpu.trees_mid + r.app.ground_gpu.trees_far), v),
+        .GroundTreesNear(v) => count_result(line, "ground_trees_near", veg_n(r.app.ground_gpu, r.app.ground_gpu.trees_near), v),
+        .GroundTreesMid(v) => count_result(line, "ground_trees_mid", veg_n(r.app.ground_gpu, r.app.ground_gpu.trees_mid), v),
+        .GroundTreesFar(v) => count_result(line, "ground_trees_far", veg_n(r.app.ground_gpu, r.app.ground_gpu.trees_far), v),
+        .GroundShrubs(v) => count_result(line, "ground_shrubs", veg_n(r.app.ground_gpu, r.app.ground_gpu.trees_shrubs), v),
+        .GroundTreeTris(v) => count_result(line, "ground_tree_tris", veg_n(r.app.ground_gpu, r.app.ground_gpu.tree_tris), v),
         .GroundTreeBytes(v) => count_result(line, "ground_tree_bytes", r.app.ground_gpu.flora_tex_bytes, v),
         .GroundFloraPng(v) => count_result(line, "ground_flora_png", r.app.ground_gpu.flora_tiles_png, v),
         .GroundSmallBuildings(v) => count_result(line, "ground_small_buildings", r.app.ground_gpu.small_building_count, v),
@@ -1812,11 +1888,11 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .GroundGrassTufts(v) => count_result(line, "ground_grass_tufts", r.app.ground_gpu.cover_tufts, v),
         .GroundRocks(v) => count_result(line, "ground_rocks", r.app.ground_gpu.cover_rocks, v),
         .GroundCoverTris(v) => count_result(line, "ground_cover_tris", r.app.ground_gpu.cover_tris, v),
-        .GroundGrassClumps(v) => count_result(line, "ground_grass_clumps", r.app.ground_gpu.cover_clumps, v),
-        .GroundClumpTris(v) => count_result(line, "ground_clump_tris", r.app.ground_gpu.cover_clump_tris, v),
+        .GroundGrassClumps(v) => count_result(line, "ground_grass_clumps", veg_n(r.app.ground_gpu, r.app.ground_gpu.cover_clumps), v),
+        .GroundClumpTris(v) => count_result(line, "ground_clump_tris", veg_n(r.app.ground_gpu, r.app.ground_gpu.cover_clump_tris), v),
         .GroundDensityCells(v) => count_result(line, "ground_density_cells", if r.app.ground_gpu.veg_grid.len() > 0u64 { r.app.ground_gpu.veg_grid[0u64].cells.len() } else { 0u64 }, v),
-        .GroundBlades(v) => count_result(line, "ground_blades", r.app.ground_gpu.blade_count, v),
-        .GroundBladeTris(v) => count_result(line, "ground_blade_tris", r.app.ground_gpu.blade_tris, v),
+        .GroundBlades(v) => count_result(line, "ground_blades", veg_n(r.app.ground_gpu, r.app.ground_gpu.blade_count), v),
+        .GroundBladeTris(v) => count_result(line, "ground_blade_tris", veg_n(r.app.ground_gpu, r.app.ground_gpu.blade_tris), v),
         .GroundLeafOrm(v) => {
             let n = 0u64
             let oi = 0u64
@@ -1864,7 +1940,7 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .GroundShrubRejSlope(v) => count_result(line, "ground_shrub_rej_slope", r.app.ground_gpu.shrub_rej_slope, v),
         .GroundShrubRejCamera(v) => count_result(line, "ground_shrub_rej_camera", r.app.ground_gpu.shrub_rej_camera, v),
         .GroundShrubRejSpacing(v) => count_result(line, "ground_shrub_rej_spacing", r.app.ground_gpu.shrub_rej_spacing, v),
-        .GroundSwardClumps(v) => count_result(line, "ground_sward_clumps", r.app.ground_gpu.blade_count, v),
+        .GroundSwardClumps(v) => count_result(line, "ground_sward_clumps", veg_n(r.app.ground_gpu, r.app.ground_gpu.blade_count), v),
         .GroundSwardCandidates(v) => count_result(line, "ground_sward_candidates", r.app.ground_gpu.sward_candidates, v),
         .GroundSwardRejRoad(v) => count_result(line, "ground_sward_rej_road", r.app.ground_gpu.sward_rej_road, v),
         .GroundSwardRejBuilding(v) => count_result(line, "ground_sward_rej_building", r.app.ground_gpu.sward_rej_building, v),
@@ -1873,8 +1949,8 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .GroundSwardRejClass(v) => count_result(line, "ground_sward_rej_class", r.app.ground_gpu.sward_rej_class, v),
         .GroundSwardRejTrunk(v) => count_result(line, "ground_sward_rej_trunk", r.app.ground_gpu.sward_rej_tree, v),
         .GroundTreesSoft(v) => count_result(line, "ground_trees_soft", r.app.ground_gpu.trees_soft, v),
-        .GroundTreesStreet(v) => count_result(line, "ground_trees_street", r.app.ground_gpu.trees_street, v),
-        .GroundTreesKeptVeg(v) => count_result(line, "ground_trees_kept_veg", r.app.ground_gpu.trees_kept_veg, v),
+        .GroundTreesStreet(v) => count_result(line, "ground_trees_street", veg_n(r.app.ground_gpu, r.app.ground_gpu.trees_street), v),
+        .GroundTreesKeptVeg(v) => count_result(line, "ground_trees_kept_veg", veg_n(r.app.ground_gpu, r.app.ground_gpu.trees_kept_veg), v),
         .GroundTreeRejCamera(v) => count_result(line, "ground_tree_rej_camera", r.app.ground_gpu.tree_rej.camera, v),
         .GroundTreeRejRadius(v) => count_result(line, "ground_tree_rej_radius", r.app.ground_gpu.tree_rej.radius, v),
         .GroundTreeRejRoad(v) => count_result(line, "ground_tree_rej_road", r.app.ground_gpu.tree_rej.road, v),
@@ -1952,6 +2028,38 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
             text_result(line, "ssr_mode", got, want)
         }
         .LocRoofCheckOk(v, t) => num_result(line, "loc_roof_check_ok", sky.gpu.loc_roof_check_ok(r.app.ground_gpu.loc_stats), v, t),
+        // ---- Wave 12 Phase 5b: weather / clouds / planets / layer toggles
+        .WeatherKind(want) => {
+            let got = match r.app.weather_now.kind {
+                .Obs => "obs".clone(),
+                .Forecast => "forecast".clone(),
+                .Offline => "offline".clone(),
+                .None => "none".clone(),
+                .Off => "off".clone()
+            }
+            text_result(line, "weather_state_kind", got, want)
+        }
+        .WeatherStatus(want) => text_result(line, "weather_status_line", r.app.status_clouds.clone(), want),
+        .CloudsCoverPct(v) => count_result(line, "clouds_cover_pct", r.app.weather_now.cover.to_u64(), v),
+        .CloudsLayers(v) => count_result(line, "clouds_layers", r.app.weather_now.layers.len(), v),
+        .CloudDeckBound(b) => bool_result(line, "cloud_deck_bound", r.app.sky_gpu.cloud_deck_tex is .Some(_), b),
+        .CloudsOcc(v, t) => num_result(line, "clouds_occ", r.app.sky_gpu.cloud_occ, v, t),
+        .CloudsOccludeOn(b) => bool_result(line, "clouds_occlude_on", r.app.sky_gpu.cloud_sky_occ, b),
+        .CloudsDraw(b) => bool_result(line, "clouds_draw", r.app.sky_gpu.cloud_draws, b),
+        .CloudsBakeMs(v, t) => num_result(line, "clouds_bake_ms", r.app.sky_gpu.cloud_bake_ms, v, t),
+        .SkyPlanetDiscs(v) => count_result(line, "sky_planet_discs", r.app.sky_gpu.planet_disc_count, v),
+        .SkyPlanetRadiusPx(nm, v, t) => {
+            let vw = sky.app.app_view(r.app, r.app.width.to_f64(), r.app.height.to_f64())
+            let discs = sky.gpu.planet_discs(r.app.state.observer.lat_deg, r.app.state.observer.lon_deg, r.app.state.time.jd, vw.fov_y_deg, vw.height)
+            let mut_rad = 0.0
+            for d in discs.view_of() {
+                if d.name == nm { mut_rad = d.radius_px }
+            }
+            num_result(line, "sky_planet_radius_px", mut_rad, v, t)
+        }
+        .LayerWeather(b) => bool_result(line, "layer_weather", r.app.state.layers.clouds, b),
+        .LayerVegetation(b) => bool_result(line, "layer_vegetation", r.app.state.layers.vegetation, b),
+        .GroundVegetationOn(b) => bool_result(line, "ground_vegetation_on", r.app.ground_gpu.vegetation_on, b),
         .SkyEngine(want) => {
             let got = if r.app.sky_legacy { "legacy".clone() } else { "hdr".clone() }
             text_result(line, "sky_engine", got, want)

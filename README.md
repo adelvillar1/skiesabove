@@ -1,4 +1,134 @@
-# Skies Above — Blood app (Wave 12 Phase 5a: gpu3d v0.15.0, facade v0.7.0, terrain v0.6.0, flora v0.8.0, typology v0.1.0, showcase v0.1.0, viewcard v0.1.1)
+# Skies Above — Blood app (Wave 12 Phase 5b: data-driven clouds look path A, weather wiring, cloud occlusion, lit-disc planets, WEATHER/VEGETATION toggles; pins unchanged: gpu3d v0.15.0, facade v0.7.0, terrain v0.6.0, flora v0.8.0, weather v0.1.0, typology v0.1.0)
+
+## Wave 12 Phase 5b — data-driven clouds (look path A), weather wiring, cloud occlusion + light coupling, lit-disc planets, WEATHER / VEGETATION toggles (2026-12-28)
+
+No pin changes (weather **v0.1.0** was already pinned in Wave 12 Phase 0W; no
+Plasma edits). The 1024×512 RGBA8 equirect deck (`weather.deck_bytes`, 2.0
+MiB, +mips 2.67 MiB) is bound to the dome `CustomShader` through gpu3d v0.15
+texture slots (`CUSTOM_SHADER_TEXTURE_SLOTS = 2`, `u_tex0`/`u_samp0`) and
+sampled **by view direction** in the dome fragment shader; the per-pixel
+shading (erosion, directional relief from the deck's own density gradient
+toward the sun, silver lining, horizon compression, night dimming, near-opaque
+overcast remap) runs at full screen resolution, so the 1024×512 deck is never
+magnified as a flat bitmap (plan 0W NO-GO on path B, 3.2/5 → path A). The
+shading lives in an `inline float4 sb_cloud_deck(...)` helper so the analytic
+dome path is untouched.
+
+- **Dome uniforms**: 56 floats (14 × float4) = 24 base + 8 analytic (legacy,
+  `U[6..7]`) + 24 data (`U[8]` = on/alpha_gain/erosion_amount/erosion_scale,
+  `U[9]` = shade_gain/silver_gain/0/0, `U[10..13]` reserved; max 128). Unbound
+  texture slot reads 1×1 white. The env-face capture also binds the full
+  56-float block (a 32-float block read `U[8]/U[9]` out of bounds — fixed:
+  without it every golden capture drifted by ≤1 DN / reflections ≤22 DN).
+- **Order / occlusion (D21b)**: dome CustomShader → additive sky points (stars,
+  Milky Way, comets, non-disc planets, Sun glare) → **cloud deck composited
+  inside the dome pass** (`col = mix(col, cl, aa)`, premultiplied sRGB deck
+  colour un-premultiplied) → lines/sun glare/moon. `draw_custom_fullscreen`
+  has blending off so the deck cannot be a separate blended pass; every later
+  additive element is attenuated by the deck transmission
+  `deck_transmission_at` / `deck_transmission_mesh` (1 − `deck_alpha_solid`,
+  the same remap as the shader: 0.86→0.94 → 1) and the additive point cloud is
+  attenuated in-place by `sky_cloud_occlude`; the Moon disc is drawn with
+  `blend_alpha = true`, `alpha = trans` and skipped below 0.02.
+- **Deck bake**: re-baked only when `cloud_deck_key(status, layers, sun bucket)`
+  changes (FNV-1a over the resolved status string + layer count + sun alt 2° /
+  az 4° buckets); bake 38/31 ms release (plan ≤ 150 ms), spread across frames
+  by the pump. Status line: `clouds: …` verbatim D13d strings (`clouds: none
+  (no weather data)`, `clouds: unavailable (offline)`, `clouds: off`,
+  `clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)`,
+  `clouds: 100 % OVC 9000 ft (METAR KORD 271351Z)`, `clouds: 0 % CLR (METAR …)`).
+- **Weather wiring**: `weather_for_obs(obs_jd, site, cache_dir, offline)` in
+  `sky.data` (cache + recorded-fixture time match; live AWC METAR + Open-Meteo
+  behind `SKY_WEATHER=live` with offline/`allow_network` guard — never
+  exercised by tests/captures). Default (no `SKY_WEATHER`, empty cache,
+  `SKY_OFFLINE=1`) → `clouds: unavailable (offline)`; online default with no
+  cache → `clouds: none (no weather data)`; **no clouds are drawn** and the
+  golden captures stay byte-identical (`res_day`, `res_goldenhour`, `res_night`,
+  `loop_day`, `golden_day` verified byte-identical).
+- **Light coupling (D21b)**: `occ = clamp(0.55·low + 0.70·mid + 0.35·high)`
+  (`weather.light_occ`) → `ground.sky_occ` → `ground_lighting_occ`
+  (`ground.blood`): sun × (1 − 0.70·occ), shadow strength × (1 − 0.65·occ),
+  ambient × (1 + 0.55·occ), hemi sky × (1 − 0.35·occ) with a cool tint,
+  hemi ground × (1 − 0.20·occ), shadow softness + 0.60·occ; `occ ≤ 0` returns
+  the v12 rig bit-identically. Probe (midday alt 66.8, Sun R 2.2301):
+  occ 0 → 1.000; SCT 0.3125 → sun 0.78125 / shadow 0.7969; OVC 0.70 → sun
+  0.510 / shadow 0.545; ambient 0.00031 → 0.08176 (OVC); hemi sky 0.19921 →
+  0.14198.
+- **Lit-disc planets (D21c)**: `planet_disc.blood` extends the Moon lit-sphere
+  path (`moon_mesh` + `draw_mesh`) to **Venus, Jupiter, Mars, Saturn**;
+  angular radius from the real equatorial radius and distance, clamped
+  `[1.5 px, 28 px·tan30°/tan(fov/2)]`, `SKY_PLANETS_DISC=off` keeps the point
+  path (4 planets removed from the point cloud when on → `sky_points` counts
+  drop by the planets above the horizon; `qa_hdr.script` re-pinned 10→6,
+  20689→20687, 29455→29452, 13→9). Phase shading for Venus/Mars from
+  `sun_dir` (planet → Sun): Venus at JD 2461374.0 illum 0.265 (crescent),
+  Jupiter 0.992, Mars 0.898, Saturn 0.998; Saturn ring drawn as a thin
+  ring-quad band with a gap (bands 1.24/1.94/2.02/2.34 R, `SATURN_RING_ALPHA
+  0.72`, `cull_back = false`). Negative-altitude planets are not drawn.
+- **Owner add-on — WEATHER / VEGETATION toggles**: `Layers.clouds` is now the
+  **WEATHER** layer (label `WEATHER`, default **ON**), new `Layers.vegetation`
+  (`Layer.Vegetation`, label `VEGETATION`, default **ON**); drawer is 12
+  toggles in 6 rows (`lg5` = WEATHER | VEGETATION), fits the 880 px frame.
+  WEATHER OFF → no deck draw, `clouds: off`, occ 0 (rig = v12); WEATHER ON
+  without data draws nothing. VEGETATION OFF → `ground_gpu.vegetation_on =
+  false`: no flora depth in the shadow/AO prepass, no tree/shrub/sward/clump
+  draws (counters 0), env face capture without vegetation; terrain/roads/
+  buildings stay. QA verbs `layer_weather`, `layer_vegetation`,
+  `ground_vegetation_on`; click routing test in `views_click_tests.blood`
+  (centre + corner clicks on both buttons, plus rows `lg4`/`lg0` still route).
+  **Pure-sky mode**: turn off WEATHER + VEGETATION (add TERRAIN/OSM for an
+  empty horizon).
+- **New env hooks**: `SKY_WEATHER=off|live|fixture|fixture:<name>` (fixtures:
+  `sct_kmdw_281153Z`, `ovc_kord_271351Z`, `clear_kord_280251Z`,
+  `golden_clear_kbjc_281215Z`, `golden_bkn_kbjc_252150Z`), `SKY_CLOUDS_DATA=off`
+  (A/B deck off), `SKY_CLOUDS_ANALYTIC=1` (legacy Wave 10 analytic canopy,
+  deprecated, no longer in the default path), `SKY_PLANETS_DISC=off`,
+  `SKY_CLOUD_ALPHA=1.0`, `SKY_CLOUD_EROSION=0.70`, `SKY_CLOUD_ERO_SCALE=4.6`,
+  `SKY_CLOUD_SHADE=3.4`, `SKY_CLOUD_SILVER=0.95`, `SKY_CLOUD_DENSITY=1.0`.
+- **Sources / licences**: METAR observations — AWC (Aviation Weather Center)
+  public domain; Open-Meteo forecast fields — CC BY 4.0 (fixtures in
+  `tests/fixtures/weather/` + `SOURCES`).
+- **Probes (res view JD 2461213.291667, sky rows 0–500 = 640,000 px)**: clear
+  fixture **0.00 %** sky px changed vs no-data base (byte-identical);
+  SCT **57.75 %** changed >5 DN (changed>0 74.5 %; plan probe 25–55 % — deck
+  cover is 50 % of the sky dome, the visible band sits in the veiled low sky);
+  OVC **92.47 %** (plan ≥ 90 %). Night (JD 2461199.667, star-like px = base
+  luma > p50+12 in rows 0–350, 8,146 px): OVC **100 %** hidden (plan ≤ 2 %);
+  SCT hidden 28.6 % + dimmed 6.1 % (34.7 % affected; plan 30–70 %).
+- **Captures** (`tests/fixtures/phase18/`): `clouds_clear.png`,
+  `clouds_sct.png`, `clouds_ovc.png` (res view, `SKY_STATUS=off`,
+  `SKY_WEATHER=fixture:<name>`), `clouds_night_ovc.png` (res night JD, status
+  line on, shows `clouds: 100 % OVC 9000 ft (METAR KORD 271351Z)`),
+  `layers_weather_veg.png` (HUD layers drawer, WEATHER | VEGETATION row),
+  `planets_zoom.png` (Venus crescent, FOV 0.12°, JD 2461374.0, yaw 130.089
+  pitch 24.1623 eye 2.4 — the pitch subtracts the eye-height parallax of the
+  1287 m planet shell: alt 24.2597 − eye·cos(alt)/1287 rad) and `saturn_zoom.png`
+  (Saturn + ring, JD 2461278.875, yaw 192.6146 pitch 50.422).
+- **QA / tests**: `tests/fixtures/phase18/qa_weather.script` (default/offline,
+  29 checks), `qa_weather_sct.script` (19), `qa_weather_ovc.script` (19);
+  `tests/wave12p5b_tests.blood` (8 tests) + `views_click_tests` (+1 layers click routing) → **283 tests** (274 + 8 + 1); selftest
+  gains a WEATHER/VEGETATION toggle check. HUD/status captures re-captured
+  because the drawer gained row 6 and the status strip gained the `clouds:`
+  line (phase4 `qa/qa_script_capture`, phase5 `picker_open`, phase6 `located`,
+  phase7, phase8, phase9, phase10, phase12, phase15, phase16 `about_hud`,
+  phase17 `loc_switch_*`, phase18 `qa_light_env`) — hash/size tables + test
+  pins updated; no sky/ground pixels changed outside the drawer/status boxes.
+  The golden **matrix** (6 HUD frames) was re-pinned once for the same HUD
+  change (sky/ground rows unchanged; `report.json` bytes unchanged
+  `fa9081d8…`; 6/6 PASS after re-pin) — see `phase4/matrix/NOTES.md`.
+- **Vision (honest)**: `clouds_clear` **4/5** (clean cloudless gradient),
+  `clouds_ovc` **4/5** (solid grey-white ceiling, no blue holes, diffuse
+  ground), `clouds_sct` **2.5/5** (below the 3.5 Q7 gate: the deck's High-layer
+  wind-stretch reads as long bands that fan at low elevation, and the blobs
+  read thicker than 25,000 ft cirrus; 3 shader iterations improved whiteness
+  and softening but not the band geometry, which is baked in `plasma/weather`
+  `deck.blood` — follow-up lib work), `clouds_night_ovc` stars/Milky Way fully
+  hidden + status line visible, `planets_zoom` Venus crescent (terminator,
+  dark side), `saturn_zoom` globe + ring with gap.
+- **Bench (quiet-host protocol)**: see NOTES §Wave 12 Phase 5b — host LOADED
+  (load1 > 2.0) → annotated, cloud on/off GPU delta recorded.
+- **Limits**: SCT look below the 3.5 Q7 gate (above); SCT day change 57.75 %
+  vs the 25–55 % probe band; live fetch untested (no network in tests).
 
 ## Wave 12 Phase 5a — terrain v0.6.0 + flora v0.8.0, clustered roads, sward/dry scrub, Phase 4 follow-ups (2026-12-28)
 
@@ -203,12 +333,12 @@ unchanged.
 
 ### Captures (HUD off, same elevated camera eye 30 m / yaw 100 / pitch −6, 15:00 CDT)
 
-- `tests/fixtures/phase17/loc_switch_golden.png` 1,227,294 B sha256
-  `adf33f2450b118c565e71ea5bf9945de944d98ad9b26c7f40b141f923c28fafd`
+- `tests/fixtures/phase17/loc_switch_golden.png` 1,413,515 B sha256
+  `fee2c79c466aa86d603cdf0b2e387f2432bdca1d2fd7617daa47d28aa67f78a2`
   — golden: bundled buildings, hazy east ridge rising behind them (DEM base
   1729.54 m); vision: hillside visible, status `site: golden (bundled)`.
-- `tests/fixtures/phase17/loc_switch_res.png` 1,255,562 B sha256
-  `aa5f56652c389f643fe80eea510c44962f954f84d3ec9f6c3e2b285e2f7c5bef`
+- `tests/fixtures/phase17/loc_switch_res.png` 1,412,973 B sha256
+  `0cc78ba889a923a812b87dfef2ca3ae11ab8f65c4b74c09252aa2a1ae85d8981`
   — chicago_res: flat to the horizon, houses/trees/blades; vision honest
   verdict: flat city, no hills; status `site: chicago_res (bundled)`.
 

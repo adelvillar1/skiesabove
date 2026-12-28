@@ -223,6 +223,54 @@ pub fn ground_lighting_v12(render_sun_alt_deg: f64, coverage: f64, ground_albedo
 priv fn mix3_v12(a: [f64; 3], c: [f64; 3], t: f64) -> [f64; 3] {
     [a[0] + (c[0] - a[0]) * t, a[1] + (c[1] - a[1]) * t, a[2] + (c[2] - a[2]) * t]
 }
+
+/// Wave 12 Phase 5b (D21b): cloud occlusion → rig light coupling. `occ` comes
+/// from the weather observation: `clamp(0.55·c_low + 0.70·c_mid + 0.35·c_high)`
+/// (0 = clear, 1 = full overcast). Only active when weather data exists; with
+/// no data `occ = 0` and the rig output is byte-identical to `ground_lighting_v12`.
+///   - sun term × (1 − 0.70·occ)  (cast-shadow delta scales with it too; the
+///     shadow map softness adds 0.6·occ in `ground_shadow_update`)
+///   - ambient × (1 + 0.55·occ), mixed 35 % toward neutral grey (diffuse lift)
+///   - hemi sky × (1 − 0.35·occ) with a cooler tint (0.92, 0.95, 1.02)
+///   - hemi ground × (1 − 0.20·occ)
+pub const OCC_SUN_DIM: f64 = 0.70
+pub const OCC_SHADOW_DIM: f64 = 0.65
+pub const OCC_AMBIENT_LIFT: f64 = 0.55
+pub const OCC_AMBIENT_NEUTRAL: f64 = 0.35
+pub const OCC_SKY_COOL: f64 = 0.35
+pub const OCC_GROUND_DIM: f64 = 0.20
+pub const OCC_SKY_COOL_TINT: [f64; 3] = [0.92, 0.95, 1.02]
+pub const OCC_SHADOW_SOFT_ADD: f64 = 0.60
+
+pub fn ground_lighting_occ(render_sun_alt_deg: f64, coverage: f64, ground_albedo: [f64; 3], occ: f64) -> GroundLight {
+    let light = ground_lighting_v12(render_sun_alt_deg, coverage, ground_albedo)
+    let oc = clamp(occ, 0.0, 1.0)
+    if oc <= 0.0 { return light }
+    let sun_k = 1.0 - OCC_SUN_DIM * oc
+    let amb_k = 1.0 + OCC_AMBIENT_LIFT * oc
+    let sky_k = 1.0 - OCC_SKY_COOL * oc
+    let grd_k = 1.0 - OCC_GROUND_DIM * oc
+    light.sun_color = [
+        (light.sun_color[0].to_f64() * sun_k).to_f32(),
+        (light.sun_color[1].to_f64() * sun_k).to_f32(),
+        (light.sun_color[2].to_f64() * sun_k).to_f32()
+    ]
+    let amb = light.ambient
+    let neutral = 0.24 * amb_k
+    let mut_a = 0u64
+    while mut_a < 3u64 {
+        let i = mut_a
+        let lifted = amb[i].to_f64() * amb_k
+        light.ambient[i] = (lifted + (neutral - lifted) * OCC_AMBIENT_NEUTRAL * oc).to_f32()
+        let hs = light.hemi_sky[i].to_f64() * sky_k
+        let tint = 1.0 + (OCC_SKY_COOL_TINT[i] - 1.0) * oc
+        light.hemi_sky[i] = (hs * tint).to_f32()
+        light.hemi_ground[i] = (light.hemi_ground[i].to_f64() * grd_k).to_f32()
+        mut_a += 1u64
+    }
+    light
+}
+
 /// `day_amt` below which the literal web rig is untouched (dusk day_amt 0.2).
 pub const DAY_BALANCE_START_AMT: f64 = 0.2
 /// Aerial perspective for the GPU ridges/horizon (Phase 3a.2): the literal web

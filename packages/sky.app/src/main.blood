@@ -152,6 +152,7 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
     }
     let has_status = s.status_osm.len() > 0u64 || s.status_horizon.len() > 0u64 || s.status_terrain.len() > 0u64
         || s.status_site.len() > 0u64 || s.status_buildings.len() > 0u64 || s.status_terrain_line.len() > 0u64
+        || s.status_clouds.len() > 0u64
     if !has_status && !s.views.open {
         v.zstack() { mut v =>
             draw_base_stack(mut v, s, vp.w, vp.h, fb_opt, gpu_ground)
@@ -175,6 +176,9 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
             v.text("status_osm", s.status_osm, status_st)
             v.text("status_horizon", s.status_horizon, status_st)
             v.text("status_terrain", s.status_terrain, status_st)
+            if s.status_clouds.len() > 0u64 {
+                v.text("status_clouds", s.status_clouds, status_st)
+            }
             if s.status_buildings.len() > 0u64 {
                 v.text("status_buildings", s.status_buildings, status_st)
             }
@@ -284,6 +288,7 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
                 readout: readout,
                 status_osm: s.status_osm.clone(),
                 status_horizon: s.status_horizon.clone(),
+                status_clouds: s.status_clouds.clone(),
                 horizon_real: horizon_real,
                 drag_target: s.drag_target,
                 picker: s.picker.clone(),
@@ -450,6 +455,30 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     // Wave 10 Phase 6 cloud tuning: default coverage lowered 0.45 -> 0.38.
     app.sky_gpu.cloud_coverage = parse_f64_or(env_or("SKY_CLOUD_COVER", "0.38"), 0.38)
     app.sky_gpu.cloud_density = parse_f64_or(env_or("SKY_CLOUD_DENSITY", "1.0"), 1.0)
+    // ---- Wave 12 Phase 5b: weather / data-driven clouds / lit-disc planets.
+    // `SKY_WEATHER=off|live|fixture|fixture:<name>` (default "" = cache +
+    // recorded-fixture time match, no network), `SKY_CLOUDS_DATA=off` disables
+    // the deck (A/B), `SKY_CLOUDS_ANALYTIC=1` re-enables the legacy analytic
+    // noise canopy, `SKY_PLANETS_DISC=off` keeps planets as points, plus look
+    // knobs `SKY_CLOUD_ALPHA/EROSION/ERO_SCALE/SHADE/SILVER`.
+    let wx_env = sky.app.weather_env()
+    app.weather_mode = wx_env.0
+    app.weather_fixture = wx_env.1
+    app.weather_offline = std.sys.Env.var_non_empty("SKY_OFFLINE").is_some()
+    app.sky_gpu.cloud_data_enabled = match std.sys.Env.var_non_empty("SKY_CLOUDS_DATA") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.sky_gpu.cloud_analytic_on = std.sys.Env.var_non_empty("SKY_CLOUDS_ANALYTIC").is_some()
+    app.sky_gpu.planet_disc_on = match std.sys.Env.var_non_empty("SKY_PLANETS_DISC") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.sky_gpu.cloud_alpha_gain = parse_f64_or(env_or("SKY_CLOUD_ALPHA", "1.0"), 1.0).to_f32()
+    app.sky_gpu.cloud_erosion_amount = parse_f64_or(env_or("SKY_CLOUD_EROSION", "0.70"), 0.70).to_f32()
+    app.sky_gpu.cloud_erosion_scale = parse_f64_or(env_or("SKY_CLOUD_ERO_SCALE", "4.6"), 4.6).to_f32()
+    app.sky_gpu.cloud_shade_gain = parse_f64_or(env_or("SKY_CLOUD_SHADE", "3.4"), 3.4).to_f32()
+    app.sky_gpu.cloud_silver_gain = parse_f64_or(env_or("SKY_CLOUD_SILVER", "0.95"), 0.95).to_f32()
     // Wave 10 Phase 6 wind: `SKY_WIND_T=<s>` freezes the wind clock (captures/
     // bench default t = 0; live ticks advance it), `SKY_WIND=off` disables wind.
     app.wind_fixed = match std.sys.Env.var_non_empty("SKY_WIND_T") {
@@ -738,9 +767,11 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .None => false
     }
     if status_off {
+        app.status_hidden = true
         app.status_osm = "".clone()
         app.status_horizon = "".clone()
         app.status_terrain = "".clone()
+        app.status_clouds = "".clone()
     }
     match std.sys.Env.var_non_empty("SKY_CARD") {
         .Some(name) => open_card(mut app, name),
@@ -751,6 +782,18 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     if std.sys.Env.var_non_empty("SKY_ABOUT") is .Some(_) {
         open_about(mut app)
     }
+    // Wave 12 Phase 5b: boot weather resolve. Network is touched only with
+    // SKY_WEATHER=live AND cfg.allow_network (no SKY_OFFLINE / fixtures);
+    // recorded fixtures (`SKY_WEATHER=fixture:<name>`) never touch the network.
+    let cache_dir_w = sky.data.cache_dir(app.cfg.store_dir.clone())
+    let now_s_w = std.sys.Clock.now() / 1_000_000_000u64
+    app.weather_now = sky.app.weather_resolve(
+        app.weather_mode.clone(), app.weather_fixture.clone(), app.loc_site.clone(),
+        app.state.time.jd, cache_dir_w, cfg.allow_network && !app.weather_offline,
+        app.weather_offline, now_s_w
+    )
+    app.weather_jd = app.state.time.jd
+    app.weather_site = app.loc_site.clone()
     refresh_clock(mut app)
     app
 }

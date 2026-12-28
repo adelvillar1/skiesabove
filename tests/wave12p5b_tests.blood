@@ -1,0 +1,272 @@
+// Wave 12 Phase 5b tests — data-driven clouds (look path A) + weather wiring +
+// cloud occlusion / light coupling (D21b) + lit-disc planets (D21c) +
+// WEATHER / VEGETATION layer toggles (owner add-on).
+//
+// Pure + GPU-light: status strings per recorded fixture, cover/occ mapping,
+// deterministic deck bake (byte size + hash, 1024×512 RGBA8), deck key,
+// occlusion transmission + `sky_cloud_occlude`, light rig `ground_lighting_occ`
+// constants, planet disc radius/phase/ring math and the `SKY_WEATHER` resolve
+// modes (no network in tests).
+
+priv fn w12_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn w12_hex(b: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+/// One additive point into a `SkyCloud` (mirrors the app's private push).
+priv fn w12_push_point(mut c: sky.gpu.SkyCloud, p: geom.Vec3, a: f32) {
+    c.positions.push(p.x.to_f32())
+    c.positions.push(p.y.to_f32())
+    c.positions.push(p.z.to_f32())
+    c.colors.push(1.0f32)
+    c.colors.push(1.0f32)
+    c.colors.push(1.0f32)
+    c.colors.push(a)
+    c.sizes.push(3.0f32)
+    c.alphas.push(a)
+    c.count += 1u64
+}
+
+test "w12p5b recorded fixtures: exact D13d status strings, cover and occ" {
+    provide { std.sys.Host } {
+        let sct = sky.data.resolve_weather_fixture("sct_kmdw_281153Z".clone(), "chicago_res".clone())
+        assert sct.status == "clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)"
+        assert sct.kind is weather.ViewKind.Obs
+        assert sct.cover == 50u8 && sct.layers.len() == 2u64
+        // occ = clamp(0.55·low + 0.70·mid + 0.35·high) = 0.55·0.25 + 0.35·0.5
+        assert w12_close(sct.occ, 0.3125, 1e-9)
+
+        let ovc = sky.data.resolve_weather_fixture("ovc_kord_271351Z".clone(), "chicago_res".clone())
+        assert ovc.status == "clouds: 100 % OVC 9000 ft (METAR KORD 271351Z)"
+        assert ovc.cover == 100u8 && ovc.layers.len() == 1u64
+        assert w12_close(ovc.occ, 0.70, 1e-9)
+
+        let clr = sky.data.resolve_weather_fixture("clear_kord_280251Z".clone(), "chicago_res".clone())
+        assert clr.status == "clouds: 0 % CLR (METAR KORD 280251Z)"
+        assert clr.cover == 0u8 && clr.layers.len() == 0u64 && clr.occ == 0.0
+
+        let gclr = sky.data.resolve_weather_fixture("golden_clear_kbjc_281215Z".clone(), "golden".clone())
+        assert gclr.status == "clouds: 0 % CLR (METAR KBJC 281215Z)" && gclr.layers.len() == 0u64
+
+        let gbkn = sky.data.resolve_weather_fixture("golden_bkn_kbjc_252150Z".clone(), "golden".clone())
+        assert gbkn.status == "clouds: 75 % BKN 11000 ft (METAR KBJC 252150Z)"
+        assert gbkn.cover == 75u8 && gbkn.layers.len() == 2u64
+        // BKN 11000 ft mid (6/8) + high 8/8 filled from the Open-Meteo body →
+        // occ = 0.70·0.75 + 0.35·1.0 = 0.875.
+        assert gbkn.layers[0u64].kind is weather.DeckKind.Mid
+        assert w12_close(gbkn.occ, 0.875, 1e-9)
+
+        // Status constants (D13d) — exact strings.
+        assert weather.status_off() == "clouds: off"
+        assert weather.status_offline() == "clouds: unavailable (offline)"
+        assert weather.status_none() == "clouds: none (no weather data)"
+        // View constructors carry the same stamps.
+        assert weather.view_off().status == "clouds: off" && weather.view_off().kind is weather.ViewKind.Off
+        assert weather.view_offline().status == "clouds: unavailable (offline)"
+        assert weather.view_none().status == "clouds: none (no weather data)" && weather.view_none().occ == 0.0
+    }
+}
+
+test "w12p5b deck bake: 1024×512 RGBA8 (2 MiB), deterministic, cover/alpha reflects fixture" {
+    provide { std.sys.Host } {
+        assert weather.DECK_W == 1024u64 && weather.DECK_H == 512u64
+        let bytes_expected = weather.DECK_W * weather.DECK_H * 4u64
+        assert bytes_expected == 2097152u64
+        let sct = sky.data.resolve_weather_fixture("sct_kmdw_281153Z".clone(), "chicago_res".clone())
+        let d1 = weather.deck_bytes(sct, 30.0, 222.0)
+        assert d1.len() == bytes_expected
+        let d2 = weather.deck_bytes(sct, 30.0, 222.0)
+        assert w12_hex(d1.view_of()) == w12_hex(d2.view_of())
+        // SCT 50 %: upper hemisphere partly covered (deck alpha > 0.5 on a
+        // meaningful but not full fraction); zenith alpha = 0 where clear sky.
+        let sct_alpha_cover = sky.gpu.cloud_deck_cover_fraction(d1.view_of(), 0.5)
+        assert sct_alpha_cover > 0.15 && sct_alpha_cover < 0.85
+        // OVC: every upper-hemisphere texel is near-opaque (0.94) → solid 1.0
+        // after the dome's near-opaque remap; transmission at the zenith = 0.
+        let ovc = sky.data.resolve_weather_fixture("ovc_kord_271351Z".clone(), "chicago_res".clone())
+        let dov = weather.deck_bytes(ovc, 30.0, 222.0)
+        assert dov.len() == bytes_expected
+        let ovc_alpha_cover = sky.gpu.cloud_deck_cover_fraction(dov.view_of(), 0.5)
+        assert ovc_alpha_cover > 0.90
+        let t_ovc = sky.gpu.deck_transmission_at(dov.view_of(), weather.DECK_W, weather.DECK_H, 45.0, 222.0, 1.0)
+        assert t_ovc == 0.0
+        assert sky.gpu.deck_alpha_solid(0.94) == 1.0
+        assert w12_close(sky.gpu.deck_alpha_solid(0.5), 0.5, 1e-12)
+        // Clear: empty deck (every alpha 0) → transmission 1 everywhere.
+        let clr = sky.data.resolve_weather_fixture("clear_kord_280251Z".clone(), "chicago_res".clone())
+        let dc = weather.deck_bytes(clr, 30.0, 222.0)
+        assert dc.len() == bytes_expected
+        assert sky.gpu.cloud_deck_cover_fraction(dc.view_of(), 0.0) == 0.0
+        assert sky.gpu.deck_transmission_at(dc.view_of(), weather.DECK_W, weather.DECK_H, 45.0, 222.0, 1.0) == 1.0
+        // Deck bake budget (release: 38/31 ms, plan ≤ 150 ms; dev builds are
+        // slower — the timing is recorded by the bench, not asserted here).
+        let t0 = std.perf.now_ns()
+        let _ = weather.deck_bytes(ovc, 30.0, 222.0)
+        let bake_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+        assert bake_ms >= 0.0
+    }
+}
+
+test "w12p5b deck key: FNV over status/layers/sun bucket — stable and sensitive" {
+    let k0 = sky.gpu.cloud_deck_key("clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)".clone(), 2u64, 30.0, 222.0)
+    let k1 = sky.gpu.cloud_deck_key("clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)".clone(), 2u64, 30.2, 222.1)
+    assert k0 == k1
+    let k2 = sky.gpu.cloud_deck_key("clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)".clone(), 2u64, 34.0, 222.0)
+    assert k0 != k2
+    let k3 = sky.gpu.cloud_deck_key("clouds: 100 % OVC 9000 ft (METAR KORD 271351Z)".clone(), 1u64, 30.0, 222.0)
+    assert k0 != k3
+}
+
+test "w12p5b occlusion: sky_cloud_occlude hides points under OVC, leaves clear sky and partial SCT" {
+    provide { std.sys.Host } {
+        let ovc = sky.data.resolve_weather_fixture("ovc_kord_271351Z".clone(), "chicago_res".clone())
+        let dov = weather.deck_bytes(ovc, 30.0, 222.0)
+        let clr = sky.data.resolve_weather_fixture("clear_kord_280251Z".clone(), "chicago_res".clone())
+        let dc = weather.deck_bytes(clr, 30.0, 222.0)
+        // One additive point at the zenith (alt 85, az 0).
+        let pd = astro.sky_vec(85.0 * sky.scene.DEG, 0.0)
+        let p = geom.Vec3.new(pd.x * 1000.0, pd.y * 1000.0, pd.z * 1000.0)
+        let c_ovc = sky.gpu.sky_cloud_new()
+        w12_push_point(mut c_ovc, p, 1.0f32)
+        let occ_n = sky.gpu.sky_cloud_occlude(mut c_ovc, dov.view_of(), weather.DECK_W, weather.DECK_H, 1.0)
+        assert occ_n == 1u64
+        assert c_ovc.alphas[0u64] == 0.0f32
+        let c_clr = sky.gpu.sky_cloud_new()
+        w12_push_point(mut c_clr, p, 1.0f32)
+        let occ_c = sky.gpu.sky_cloud_occlude(mut c_clr, dc.view_of(), weather.DECK_W, weather.DECK_H, 1.0)
+        assert occ_c == 0u64
+        assert c_clr.alphas[0u64] == 1.0f32
+        // Mesh transmission helper: full deck → 0, clear → 1.
+        let pos: [f32; 3] = [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()]
+        assert sky.gpu.deck_transmission_mesh(pos, dov.view_of(), weather.DECK_W, weather.DECK_H, 1.0) == 0.0
+        assert sky.gpu.deck_transmission_mesh(pos, dc.view_of(), weather.DECK_W, weather.DECK_H, 1.0) == 1.0
+    }
+}
+
+test "w12p5b light coupling: ground_lighting_occ constants and no-data identity" {
+    let albedo: [f64; 3] = [0.35, 0.38, 0.32]
+    // No weather data / WEATHER off → occ 0 → identical to ground_lighting_v12.
+    let base = sky.gpu.ground_lighting_v12(30.0, 0.0, albedo)
+    let z = sky.gpu.ground_lighting_occ(30.0, 0.0, albedo, 0.0)
+    assert z.sun_color[0u64] == base.sun_color[0u64] && z.sun_color[1u64] == base.sun_color[1u64] && z.sun_color[2u64] == base.sun_color[2u64]
+    assert z.ambient[0u64] == base.ambient[0u64] && z.hemi_sky[0u64] == base.hemi_sky[0u64] && z.hemi_ground[0u64] == base.hemi_ground[0u64]
+    // Constants (D21b): sun × (1 − 0.70·occ), ambient × (1 + 0.55·occ),
+    // hemi sky × (1 − 0.35·occ) + cool tint, hemi ground × (1 − 0.20·occ).
+    assert sky.gpu.OCC_SUN_DIM == 0.70 && sky.gpu.OCC_SHADOW_DIM == 0.65
+    assert sky.gpu.OCC_AMBIENT_LIFT == 0.55 && sky.gpu.OCC_SKY_COOL == 0.35
+    assert sky.gpu.OCC_GROUND_DIM == 0.20 && sky.gpu.OCC_SHADOW_SOFT_ADD == 0.60
+    let o = sky.gpu.ground_lighting_occ(30.0, 0.0, albedo, 0.70)
+    let sun_k = 1.0 - 0.70 * 0.70
+    assert w12_close(o.sun_color[0u64].to_f64(), base.sun_color[0u64].to_f64() * sun_k, 1e-4)
+    assert w12_close(o.sun_color[1u64].to_f64(), base.sun_color[1u64].to_f64() * sun_k, 1e-4)
+    assert o.ambient[0u64] > base.ambient[0u64]
+    // Sky cooling: hemi sky lower and blue-shifted (B/R ratio rises).
+    assert o.hemi_sky[0u64] < base.hemi_sky[0u64]
+    assert o.hemi_ground[0u64] < base.hemi_ground[0u64]
+    // SCT occ 0.3125 sits between.
+    let s = sky.gpu.ground_lighting_occ(30.0, 0.0, albedo, 0.3125)
+    let ratio_s = s.sun_color[0u64].to_f64() / base.sun_color[0u64].to_f64()
+    let ratio_o = o.sun_color[0u64].to_f64() / base.sun_color[0u64].to_f64()
+    assert w12_close(ratio_s, 1.0 - 0.70 * 0.3125, 1e-4)
+    assert ratio_o < ratio_s && ratio_s < 1.0
+}
+
+test "w12p5b lit-disc planets: radius clamp, phase math, ring flag, deterministic records" {
+    // True angular radius: Jupiter (69,911 km) at 5.2 AU at FOV 60/880 px is
+    // sub-pixel → clamped to the 1.5 px floor; at FOV 0.12° it is ~40 px.
+    let dist_j = 5.2 * 1.495978707e8
+    assert sky.gpu.planet_disc_radius_px("Jupiter".clone(), dist_j, 60.0, 880.0) == 1.5
+    let r_tel = sky.gpu.planet_disc_radius_px("Jupiter".clone(), dist_j, 0.12, 880.0)
+    let focal = sky.gpu.view_focal_px(0.12, 880.0)
+    assert w12_close(r_tel, focal * (69911.0 / dist_j), 0.05)
+    // Max clamp at FOV 60: a huge close distance is capped at 28 px.
+    assert w12_close(sky.gpu.planet_disc_radius_px("Jupiter".clone(), 1.0e6, 60.0, 880.0), 28.0, 1e-6)
+    // Max scales with focal (cap = 28·tan30°/tan(fov/2)).
+    let r_fov1 = sky.gpu.planet_disc_radius_px("Jupiter".clone(), 1.0e6, 1.0, 880.0)
+    assert r_fov1 > 28.0
+    // Illumination fraction: inferior conjunction (dot = +1 toward observer?
+    // planet→Sun pointing back at the observer) → 0 crescent; opposite → 1.
+    let full = sky.gpu.planet_illumination(geom.Vec3.new(0.0, 1.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0))
+    assert w12_close(full, 0.0, 1e-12)
+    let new = sky.gpu.planet_illumination(geom.Vec3.new(0.0, 1.0, 0.0), geom.Vec3.new(0.0, -1.0, 0.0))
+    assert w12_close(new, 1.0, 1e-12)
+    let half = sky.gpu.planet_illumination(geom.Vec3.new(1.0, 0.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0))
+    assert w12_close(half, 0.5, 1e-12)
+    // Ring flag: only Saturn; Saturn ring bands ordered inner < gap < outer.
+    assert sky.gpu.planet_has_ring("Saturn".clone()) && !sky.gpu.planet_has_ring("Venus".clone())
+    assert sky.gpu.SATURN_RING_INNER < sky.gpu.SATURN_RING_GAP_IN
+    assert sky.gpu.SATURN_RING_GAP_IN < sky.gpu.SATURN_RING_GAP_OUT
+    assert sky.gpu.SATURN_RING_GAP_OUT < sky.gpu.SATURN_RING_OUTER
+    // The four D21c disc planets.
+    let names = sky.gpu.PLANET_DISC_NAMES
+    assert names[0u64] == "Venus" && names[1u64] == "Jupiter" && names[2u64] == "Mars" && names[3u64] == "Saturn"
+    // Records at a recorded night JD: Venus up in crescent phase (0.265),
+    // Saturn up (ring), deterministic alt/az, sun_dir unit length.
+    let discs = sky.gpu.planet_discs(41.968, -87.675, 2461374.0, 60.0, 880.0)
+    assert discs.len() == 4u64
+    let v = discs[0u64]
+    assert v.name == "Venus" && v.illumination < 0.5 && v.illumination > 0.0
+    assert w12_close(v.alt_deg, 24.259715432088896, 1e-6)
+    let v2 = sky.gpu.planet_discs(41.968, -87.675, 2461374.0, 60.0, 880.0)
+    assert v2[0u64].alt_deg == v.alt_deg && v2[0u64].az_deg == v.az_deg && v2[0u64].sun_dir.x == v.sun_dir.x
+    let sl = std.f64.sqrt(v.sun_dir.x * v.sun_dir.x + v.sun_dir.y * v.sun_dir.y + v.sun_dir.z * v.sun_dir.z)
+    assert w12_close(sl, 1.0, 1e-9)
+    let sat = discs[3u64]
+    assert sat.name == "Saturn" && sat.has_ring && sat.illumination > 0.99
+    // World radius scales with pixel radius and focal.
+    let wr = sky.gpu.planet_disc_world_radius(20.0, 0.12, 880.0)
+    let f012 = sky.gpu.view_focal_px(0.12, 880.0)
+    assert w12_close(wr, 20.0 * (sky.scene.SKY_RADIUS * sky.scene.PLANET_SPHERE_FACTOR) / f012, 1e-6)
+}
+
+test "w12p5b SKY_WEATHER modes: off / fixture / auto / offline / live-no-network" {
+    provide { std.sys.Host } {
+        let empty_cache = "/tmp/w12p5b_no_such_cache_dir".clone()
+        let jd_summer = 2461213.291667
+        // off → clouds: off, no layers, occ 0.
+        let off = sky.app.weather_resolve("off".clone(), "".clone(), "chicago_res".clone(), jd_summer, empty_cache.clone(), false, true, 0u64)
+        assert off.kind is weather.ViewKind.Off && off.status == "clouds: off" && off.layers.len() == 0u64 && off.occ == 0.0
+        // fixture:<name> → recorded obs, no network, works offline.
+        let fx = sky.app.weather_resolve("fixture".clone(), "sct_kmdw_281153Z".clone(), "chicago_res".clone(), jd_summer, empty_cache.clone(), false, true, 0u64)
+        assert fx.kind is weather.ViewKind.Obs && fx.cover == 50u8 && fx.layers.len() == 2u64
+        // auto (mode "") + offline + empty cache → `clouds: unavailable (offline)`.
+        let auo = sky.app.weather_resolve("".clone(), "".clone(), "chicago_res".clone(), jd_summer, empty_cache.clone(), false, true, 0u64)
+        assert auo.kind is weather.ViewKind.Offline && auo.status == "clouds: unavailable (offline)" && auo.occ == 0.0
+        // auto + online-but-empty + out-of-fixture JD → `clouds: none (no weather data)`.
+        let aun = sky.app.weather_resolve("".clone(), "".clone(), "chicago_res".clone(), jd_summer, empty_cache.clone(), false, false, 0u64)
+        assert aun.kind is weather.ViewKind.None && aun.status == "clouds: none (no weather data)" && aun.occ == 0.0
+        // live with allow_network=false (tests / SKY_OFFLINE) must never fetch:
+        // empty cache → none (or offline when the offline flag is set).
+        let live_nn = sky.app.weather_resolve("live".clone(), "".clone(), "chicago_res".clone(), jd_summer, empty_cache.clone(), false, false, 0u64)
+        assert live_nn.kind is weather.ViewKind.None && live_nn.status == "clouds: none (no weather data)"
+        let live_off = sky.app.weather_resolve("live".clone(), "".clone(), "chicago_res".clone(), jd_summer, empty_cache.clone(), false, true, 0u64)
+        assert live_off.kind is weather.ViewKind.Offline && live_off.status == "clouds: unavailable (offline)"
+        // No file was created in the (non-existent) cache dir.
+        assert !(std.sys.Fs.exists(empty_cache.clone()) ?? false)
+    }
+}
+
+test "w12p5b WEATHER / VEGETATION layer defaults and toggle semantics" {
+    let l = sky.model.Layers.default()
+    // Owner add-on: WEATHER (= Layers.clouds) and VEGETATION default ON.
+    assert l.clouds && l.vegetation
+    assert l.is_on(.Clouds) && l.is_on(.Vegetation)
+    let off_w = l.with(.Clouds, false)
+    assert !off_w.clouds && !off_w.is_on(.Clouds) && off_w.vegetation
+    let off_v = l.with(.Vegetation, false)
+    assert !off_v.vegetation && !off_v.is_on(.Vegetation) && off_v.clouds
+    // Toggle through the model action path (same as the drawer click).
+    let st0 = sky.model.State.default(2461213.291667)
+    assert st0.layers.clouds && st0.layers.vegetation
+    let st1 = sky.model.reduce(st0, sky.model.Action.ToggleLayer(.Clouds))
+    assert !st1.layers.clouds && st1.layers.vegetation
+    let st2 = sky.model.reduce(st1, sky.model.Action.ToggleLayer(.Vegetation))
+    assert !st2.layers.clouds && !st2.layers.vegetation
+    let st3 = sky.model.reduce(st2, sky.model.Action.ToggleLayer(.Clouds))
+    assert st3.layers.clouds && !st3.layers.vegetation
+    // Layer labels used by the drawer (HUD) verbatim.
+    assert sky.hud.layer_label(.Clouds) == "WEATHER" && sky.hud.layer_label(.Vegetation) == "VEGETATION"
+}

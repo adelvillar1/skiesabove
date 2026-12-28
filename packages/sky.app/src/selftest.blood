@@ -402,6 +402,30 @@ priv fn st_layers(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataC
     add_check(mut out, "layer toggle offline failure",
         osm_fail && h_fail && st_total(offapp) == before,
         "OSM=\"${offapp.status_osm}\" horizon=\"${offapp.status_horizon}\" tris unchanged")
+
+    // Wave 12 Phase 5b (owner add-on): WEATHER (Layers.clouds) and VEGETATION
+    // default ON; both toggle through the drawer message path. WEATHER off
+    // draws no deck (no data here) and reports `clouds: off`; VEGETATION off
+    // removes the flora triangles (trees / sward clumps / shrubs) while the
+    // ground stays.
+    let wv = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
+    let wv_base = st_total(wv)
+    let wv_def = wv.state.layers.clouds && wv.state.layers.vegetation
+        && sky.hud.layer_label(.Clouds) == "WEATHER" && sky.hud.layer_label(.Vegetation) == "VEGETATION"
+    st_send(mut wv, sky.hud.Msg.ToggleLayer(.Clouds))
+    let wx_off = !wv.state.layers.clouds && wv.state.layers.vegetation && st_total(wv) == wv_base
+        && wv.status_clouds == "clouds: off"
+    st_send(mut wv, sky.hud.Msg.ToggleLayer(.Clouds))
+    let wx_on = wv.state.layers.clouds
+    st_send(mut wv, sky.hud.Msg.ToggleLayer(.Vegetation))
+    let veg_off = !wv.state.layers.vegetation && wv.state.layers.clouds
+    st_send(mut wv, sky.hud.Msg.ToggleLayer(.Vegetation))
+    let veg_on = wv.state.layers.vegetation && st_total(wv) == wv_base
+    // Vegetation draw/counter gating is GPU-side (qa_weather: ground_vegetation_on
+    // off + every tree/sward/shrub counter 0).
+    add_check(mut out, "layer weather + vegetation toggles",
+        wv_def && wx_off && wx_on && veg_off && veg_on,
+        "default on; weather off → status \"${wv.status_clouds}\" tris unchanged; vegetation off state → on restored (tris ${wv_base} → ${st_total(wv)})")
 }
 
 // ---------------------------------------------------------------- time
@@ -1123,7 +1147,7 @@ priv fn st_invariants(mut out: Vec<CheckResult>, assets: sky.data.Assets) {
         "two builds: total_tris=${f1.stats.total_tris} checksum=${tri_checksum(f1.tris)}")
 
     let a = build_scene(st, view, assets.clone(), st.layers)
-    let off = sky.model.Layers { lines: false, names: false, milky: false, planets: false, comets: false, art: false, daylight: false, terrain: false, osm: false, horizon: false, clouds: false }
+    let off = sky.model.Layers { lines: false, names: false, milky: false, planets: false, comets: false, art: false, daylight: false, terrain: false, osm: false, horizon: false, clouds: false, vegetation: false }
     let b = build_scene(st, view, assets, off)
     let inv_ok = a.sun_alt_deg == b.sun_alt_deg && a.sun_az_deg == b.sun_az_deg && a.coverage == b.coverage
         && a.bodies.len() == b.bodies.len()
