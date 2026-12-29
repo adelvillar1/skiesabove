@@ -664,33 +664,31 @@ priv fn draw_right_column(mut v: ui.View<Msg>, data: HudData) {
 // ---------------------------------------------------------------- bottom strip
 
 priv fn draw_status_strip(mut v: ui.View<Msg>, data: HudData) {
+    // Wave 13 Phase A (D11b): every status line lives in ONE dark pill of at
+    // most three clamped rows (`status_footer_lines` packs the status facts and
+    // both credit lines, clamping an over-long debug line at a word boundary),
+    // so the strip can never grow past three rows and the long loc/archetype
+    // line stays legible instead of wrapping under the frame edge.
     let pill_st = style_pill(mut v)
     let credit_st = style_text(mut v, 9.5, ui.FACE_MONO, c_dim())
-    let faint_st = style_text(mut v, 9.5, ui.FACE_MONO, c_dim())
     let status_st = style_text(mut v, 9.5, ui.FACE_MONO, c_gold())
     let mut_claim = "illustrative until REAL HORIZON is on".clone()
     if data.horizon_real { mut_claim = "real (Mapzen terrain)".clone() }
-    let mut_status = "".clone()
-    if data.status_osm.len() > 0u64 && data.status_horizon.len() > 0u64 {
-        mut_status = "${data.status_osm} · ${data.status_horizon}".clone()
-    } else if data.status_osm.len() > 0u64 {
-        mut_status = data.status_osm.clone()
-    } else if data.status_horizon.len() > 0u64 {
-        mut_status = data.status_horizon.clone()
-    }
-    if data.status_clouds.len() > 0u64 {
-        if mut_status.len() > 0u64 {
-            mut_status = "${mut_status} · ${data.status_clouds}".clone()
-        } else {
-            mut_status = data.status_clouds.clone()
-        }
-    }
+    let items = Vec.with_capacity<str>(4)
+    if data.status_osm.len() > 0u64 { items.push(data.status_osm.clone()) }
+    if data.status_horizon.len() > 0u64 { items.push(data.status_horizon.clone()) }
+    if data.status_clouds.len() > 0u64 { items.push(data.status_clouds.clone()) }
+    items.push("Horizon and terrain: ${mut_claim} · Map tiles © OpenStreetMap contributors".clone())
+    items.push("Stars: 2,851 to mag 5.5 · d3-celestial / Hipparcos · Ephemeris: JPL Keplerian elements · Meeus lunar theory".clone())
+    let rows = status_footer_lines(items.view_of(), "  ·  ", 3u64, 140u64)
     v.col("status_strip", ui.Box { style: pill_st, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
-        if mut_status.len() > 0u64 {
-            v.text("status", mut_status, status_st)
+        let ri = 0u64
+        while ri < rows.len() {
+            let key = if ri == 0u64 { "status" } else if ri == 1u64 { "c1" } else { "c2" }
+            let st = if ri == 0u64 { status_st } else { credit_st }
+            v.text(key, rows[ri], st)
+            ri += 1u64
         }
-        v.text_box("c1", "Horizon and terrain: ${mut_claim} · Map tiles © OpenStreetMap contributors", .Fill, .Hug, credit_st)
-        v.text_box("c2", "Stars: 2,851 to mag 5.5 · d3-celestial / Hipparcos · Ephemeris: JPL Keplerian elements · Meeus lunar theory", .Fill, .Hug, faint_st)
     }
 }
 

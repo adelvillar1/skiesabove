@@ -36,6 +36,12 @@ pub const DEFAULT_HEIGHT: f32 = 880.0
 pub const BENCH_WIDTH: f64 = 1280.0
 pub const BENCH_HEIGHT: f64 = 880.0
 pub const DEFAULT_BENCH_ITERS: u64 = 41u64
+/// Wave 13 Phase A (D11b): the status footer packs every status line into one
+/// dark pill of at most 3 rows (`sky.hud.status_footer_lines`); a row wraps
+/// (greedily) at 132 characters, which at 11 pt is ~740 px — inside the
+/// 1280-px frame with the pill's 10 px padding.
+pub const STATUS_FOOTER_MAX_LINES: u64 = 3u64
+pub const STATUS_FOOTER_BUDGET_CHARS: u64 = 140u64
 
 priv fn print_out(line: str) needs { std.sys.Stdio } {
     let _ = (std.sys.Stdio.write_out(std.bytes.of_str(line)) ?? ())
@@ -159,43 +165,40 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
         }
         return
     }
+    // Wave 13 Phase A (D11b): the status footer is ONE dark pill holding every
+    // status line packed into at most three rows (`sky.hud.status_footer_lines`)
+    // so the long debug line stays legible over bright ground and the footer can
+    // never grow past three rows. The pill's alpha 0.80 bg keeps text contrast
+    // ≥ 4.5:1 over the brightest ground.
     let status_st = v.style(ui.Style {
-        color: .Some(ui.Color { r: 0.93, g: 0.95, b: 1.0, a: 0.92 }),
-        font: ui.Font.sized(11.0, 0u8),
-        pad: ui.Insets.all(12.0)
-    })
-    // Wave 12 Phase 5c: the `clouds:` weather status sits on a dark translucent
-    // pill (a container — `Kind.Text` nodes do not paint `Style.bg`) so it stays
-    // legible over bright ground or sky (plain white text on a night capture's
-    // pale pavement washed out). Other status lines keep the original style.
-    let clouds_st = v.style(ui.Style {
         color: .Some(ui.Color { r: 0.97, g: 0.98, b: 1.0, a: 0.97 }),
-        font: ui.Font.sized(11.0, 0u8)
+        font: ui.Font.sized(11.0, 0u8),
+        pad: ui.Insets.zero()
     })
-    let clouds_pill_st = v.style(ui.Style {
-        bg: .Some(ui.Color { r: 0.03, g: 0.04, b: 0.06, a: 0.78 }),
-        radius: 5.0,
-        pad: ui.Insets.xy(8.0, 5.0)
+    let footer_pill_st = v.style(ui.Style {
+        bg: .Some(ui.Color { r: 0.03, g: 0.04, b: 0.06, a: 0.80 }),
+        radius: 6.0,
+        pad: ui.Insets.xy(10.0, 7.0)
     })
+    let footer_items = Vec.with_capacity<str>(7)
+    if s.status_site.len() > 0u64 { footer_items.push(s.status_site.clone()) }
+    if s.status_terrain_line.len() > 0u64 { footer_items.push(s.status_terrain_line.clone()) }
+    if s.status_osm.len() > 0u64 { footer_items.push(s.status_osm.clone()) }
+    if s.status_horizon.len() > 0u64 { footer_items.push(s.status_horizon.clone()) }
+    if s.status_terrain.len() > 0u64 { footer_items.push(s.status_terrain.clone()) }
+    if s.status_clouds.len() > 0u64 { footer_items.push(s.status_clouds.clone()) }
+    if s.status_buildings.len() > 0u64 { footer_items.push(s.status_buildings.clone()) }
+    let footer_lines = sky.hud.status_footer_lines(footer_items.view_of(), "  ·  ", STATUS_FOOTER_MAX_LINES, STATUS_FOOTER_BUDGET_CHARS)
     v.zstack() { mut v =>
         draw_base_stack(mut v, s, vp.w, vp.h, fb_opt, gpu_ground)
         v.col("status_layer", ui.Box { w: .Fill, h: .Fill, justify: ui.Justify.End, align: ui.Align.Start }) { mut v =>
-            if s.status_site.len() > 0u64 {
-                v.text("status_site", s.status_site, status_st)
-            }
-            if s.status_terrain_line.len() > 0u64 {
-                v.text("status_terrain_line", s.status_terrain_line, status_st)
-            }
-            v.text("status_osm", s.status_osm, status_st)
-            v.text("status_horizon", s.status_horizon, status_st)
-            v.text("status_terrain", s.status_terrain, status_st)
-            if s.status_clouds.len() > 0u64 {
-                v.col("status_clouds_pill", ui.Box { style: clouds_pill_st, w: .Hug, h: .Hug }) { mut v =>
-                    v.text("status_clouds", s.status_clouds, clouds_st)
+            v.col("status_pill", ui.Box { style: footer_pill_st, w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                let li = 0u64
+                while li < footer_lines.len() {
+                    let key = if li == 0u64 { "status_line_0" } else if li == 1u64 { "status_line_1" } else { "status_line_2" }
+                    v.text(key, footer_lines[li], status_st)
+                    li += 1u64
                 }
-            }
-            if s.status_buildings.len() > 0u64 {
-                v.text("status_buildings", s.status_buildings, status_st)
             }
         }
         if s.views.open {
@@ -706,6 +709,14 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => v != "off",
         .None => true
     }
+    // Wave 13 Phase A (D11a): glass upper env scale A/B hook
+    // (`SKY_GLASS_SCALE=1.0` restores the Wave 12 term).
+    app.ground_gpu.glass_env_scale = parse_f64_or(
+        env_or("SKY_GLASS_SCALE", "0"), 0.0
+    ).to_f32()
+    if app.ground_gpu.glass_env_scale <= 0.0f32 {
+        app.ground_gpu.glass_env_scale = sky.gpu.GLASS_ENV_SCALE
+    }
     app.ground_gpu.leaf_orm_on = match std.sys.Env.var_non_empty("SKY_LEAF_ORM") {
         .Some(v) => v != "off",
         .None => true
@@ -1192,11 +1203,35 @@ priv fn run_hdr_bench(assets: sky.data.Assets, cfg: DataConfig) -> u8 needs {
     std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
     ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO
 } {
-    let sh = ui.Window.open(1280.0, 880.0, "hdr bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    // Wave 13 Phase A: `SKY_BENCH_SCALE=2x` opens the headless surface at the
+    // Retina backing scale and reads the exact live backing size from the
+    // window (`ui.Window.pixel_size`) rather than assuming 2 × 1280×880.
+    // `SKY_BENCH_FRAMES=<n>` overrides the 30 steady frames per phase.
+    let scale_2x = match std.sys.Env.var_non_empty("SKY_BENCH_SCALE") {
+        .Some(v) => v == "2x" || v == "2",
+        .None => false
+    }
+    let smode = if scale_2x {
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x }
+    } else {
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x }
+    }
+    let sh = ui.Window.open(1280.0, 880.0, "hdr bench", ui.tokens.Theme.Dark, smode)
     if !sh.is_open() {
         print_out("hdr bench: headless window failed\n")
         return 1u8
     }
+    let px = ui.Window.pixel_size(sh)
+    let mut_bw = 1280.0f32
+    let mut_bh = 880.0f32
+    if px.w > 0u32 {
+        mut_bw = px.w.to_f32()
+    }
+    if px.h > 0u32 {
+        mut_bh = px.h.to_f32()
+    }
+    let frames_n = parse_u64_or(env_or("SKY_BENCH_FRAMES", "30"), 30u64)
+    print_out("hdr bench size: ${mut_bw.to_u64()}x${mut_bh.to_u64()} scale=${if scale_2x { "2x" } else { "1x" }} frames=${frames_n}\n")
     let mut_sh = sh
     let jds = [DEFAULT_JD, DUSK_JD, NIGHT_JD]
     let names = ["day", "dusk", "night"]
@@ -1204,7 +1239,7 @@ priv fn run_hdr_bench(assets: sky.data.Assets, cfg: DataConfig) -> u8 needs {
     while ci < 3u64 {
         let jd = jds[ci]
         let label = names[ci]
-        let app = prepare_app(jd, assets.clone(), 1280.0, 880.0, cfg.clone(), false)
+        let app = prepare_app(jd, assets.clone(), mut_bw, mut_bh, cfg.clone(), false)
         let t0 = std.perf.now_ns()
         let ok = pump_ground(mut app, mut mut_sh)
         let t1 = std.perf.now_ns()
@@ -1213,29 +1248,46 @@ priv fn run_hdr_bench(assets: sky.data.Assets, cfg: DataConfig) -> u8 needs {
             return 1u8
         }
         print_out("hdr bench ${label} first: total_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} tex_ms=${sky.gpu.fixed1(app.sky_gpu.tex_ms)} ground_build_ms=${sky.gpu.fixed1(app.ground_gpu.build_ms)} shadow_ms=${sky.gpu.fixed1(app.ground_gpu.shadow_gpu_ms)} prepass_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_prepass_gpu_ms)} ao_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_gpu_ms)} scene_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.sky_gpu_ms)} post_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.post_gpu_ms)} points=${app.sky_gpu.last_points} lines=${app.sky_gpu.last_lines} glare=${sky.gpu.fixed1(app.sky_gpu.last_glare)} tris=${app.ground_gpu.tris_last} ssr=${if app.sky_gpu.ssr_ran { "on" } else { "off" }} ssr_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ssr_gpu_ms)} env_capt=${app.ground_gpu.env_faces_captures} shadow=${if app.ground_gpu.shadow_enabled { "on" } else { "off" }} ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}\n")
-        let n = 30u64
+        let n = frames_n
         let walls = Vec.with_capacity<u64>(n)
         let gpus = Vec.with_capacity<u64>(n)
         let scenes = Vec.with_capacity<u64>(n)
         let posts = Vec.with_capacity<u64>(n)
         let aos = Vec.with_capacity<u64>(n)
         let grounds = Vec.with_capacity<u64>(n)
+        let sums = Vec.with_capacity<u64>(n)
+        let cpus = Vec.with_capacity<u64>(n)
+        let bubbles = Vec.with_capacity<u64>(n)
         let yaw0 = app.state.look.yaw_deg
         let pitch0 = app.state.look.pitch_deg
         let f = 0u64
         while f < n {
             let yaw = yaw0 + (f + 1u64).to_f64() * 0.01
             app.state = sky.model.reduce(app.state, sky.model.Action.LookAt(yaw, pitch0))
+            let env_capt_before = app.ground_gpu.env_faces_captures
             let w0 = std.perf.now_ns()
             let did = pump_ground(mut app, mut mut_sh)
             let w1 = std.perf.now_ns()
             if !did { break }
+            // Wave 13 Phase A: a frame that runs an env-face capture (one face,
+            // with a CPU readback) is not a steady frame — skip it in the
+            // ledger vectors instead of reporting a 1.8 s outlier.
+            if app.ground_gpu.env_faces_captures != env_capt_before {
+                f += 1u64
+                continue
+            }
             walls.push(w1 - w0)
             scenes.push((app.sky_gpu.sky_gpu_ms * 1_000_000.0).to_u64())
             posts.push((app.sky_gpu.post_gpu_ms * 1_000_000.0).to_u64())
             aos.push((app.sky_gpu.ao_gpu_ms * 1_000_000.0).to_u64())
             gpus.push(((app.sky_gpu.sky_gpu_ms + app.sky_gpu.post_gpu_ms) * 1_000_000.0).to_u64())
             grounds.push((app.ground_gpu.wall_ms * 1_000_000.0).to_u64())
+            sums.push((app.sky_gpu.sum_passes_gpu_ms * 1_000_000.0).to_u64())
+            cpus.push((app.sky_gpu.cpu_total_ms * 1_000_000.0).to_u64())
+            // Negative bubbles (overlapped work) saturate to 0 in the median
+            // vector; the signed last-frame value is printed as
+            // `bubble_last_ms`.
+            bubbles.push((app.sky_gpu.bubble_ms * 1_000_000.0).to_u64())
             f += 1u64
         }
         let wall_ms = median_f64_ms(walls)
@@ -1244,8 +1296,12 @@ priv fn run_hdr_bench(assets: sky.data.Assets, cfg: DataConfig) -> u8 needs {
         let post_ms = median_f64_ms(posts)
         let ao_ms = median_f64_ms(aos)
         let ground_ms = median_f64_ms(grounds)
+        let sum_gpu_ms = median_f64_ms(sums)
+        let cpu_ms = median_f64_ms(cpus)
+        let bubble_ms = median_f64_ms(bubbles)
         let fps = if wall_ms > 0.0 { 1000.0 / wall_ms } else { 0.0 }
-        print_out("hdr bench ${label} steady: frames=${walls.len()} median_wall_ms=${sky.gpu.fixed1(wall_ms)} median_gpu_ms=${sky.gpu.fixed1(gpu_ms)} scene_gpu_ms=${sky.gpu.fixed1(scene_ms)} post_gpu_ms=${sky.gpu.fixed1(post_ms)} ao_gpu_ms=${sky.gpu.fixed1(ao_ms)} prepass_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_prepass_gpu_ms)} ground_wall_ms=${sky.gpu.fixed1(ground_ms)} build_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.build_cpu_ms)} scene_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.scene_cpu_ms)} fps=${sky.gpu.fixed1(fps)} points=${app.sky_gpu.last_points} lines=${app.sky_gpu.last_lines} tris=${app.ground_gpu.tris_last} ssr=${if app.sky_gpu.ssr_ran { "on" } else { "off" }} ssr_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ssr_gpu_ms)} env_capt=${app.ground_gpu.env_faces_captures} env_ms=${sky.gpu.fixed1(app.ground_gpu.env_faces_ms)} ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}\n")
+        print_out("hdr bench ${label} steady: frames=${walls.len()} median_wall_ms=${sky.gpu.fixed1(wall_ms)} median_gpu_ms=${sky.gpu.fixed1(gpu_ms)} scene_gpu_ms=${sky.gpu.fixed1(scene_ms)} post_gpu_ms=${sky.gpu.fixed1(post_ms)} ao_gpu_ms=${sky.gpu.fixed1(ao_ms)} prepass_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_prepass_gpu_ms)} ground_wall_ms=${sky.gpu.fixed1(ground_ms)} build_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.build_cpu_ms)} scene_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.scene_cpu_ms)} fps=${sky.gpu.fixed1(fps)} points=${app.sky_gpu.last_points} lines=${app.sky_gpu.last_lines} tris=${app.ground_gpu.tris_last} ssr=${if app.sky_gpu.ssr_ran { "on" } else { "off" }} ssr_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ssr_gpu_ms)} env_capt=${app.ground_gpu.env_faces_captures} env_ms=${sky.gpu.fixed1(app.ground_gpu.env_faces_ms)} sum_passes_gpu_ms=${sky.gpu.fixed1(sum_gpu_ms)} cpu_total_ms=${sky.gpu.fixed1(cpu_ms)} bubble_ms=${sky.gpu.fixed1(bubble_ms)} ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}\n")
+        print_out("hdr bench ${label} ledger: size=${mut_bw.to_u64()}x${mut_bh.to_u64()} sum_passes_gpu_ms=${sky.gpu.fixed1(sum_gpu_ms)} cpu_total_ms=${sky.gpu.fixed1(cpu_ms)} bubble_ms=${sky.gpu.fixed1(bubble_ms)} bubble_last_ms=${sky.gpu.fixed1(app.sky_gpu.bubble_ms)} cpu_sky_ms=${sky.gpu.fixed1(app.sky_gpu.sky_encode_cpu_ms)} cpu_terrain_ms=${sky.gpu.fixed1(app.ground_gpu.cpu_terrain_ms)} cpu_flora_ms=${sky.gpu.fixed1(app.ground_gpu.cpu_flora_ms)} cpu_facade_ms=${sky.gpu.fixed1(app.ground_gpu.cpu_facade_ms)} cpu_roads_ms=${sky.gpu.fixed1(app.ground_gpu.cpu_roads_ms)} cpu_post_ms=${sky.gpu.fixed1(app.sky_gpu.post_cpu_ms)} shadow_ran=${if app.ground_gpu.shadow_ran_last { "yes" } else { "cached" }}\n")
         ci += 1u64
     }
     0u8

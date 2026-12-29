@@ -147,3 +147,96 @@ host LOADED): golden 140–141 ms, chicago_res 134, chicago 126–137, offline f
 point 0.6, back to golden 142–144, live cached (16 terrarium tiles) 144, first
 cold golden 376. GPU rebuild (terrain chunks/ORM, roads, buildings, trees,
 cover, blades) follows on the next ground pump/prepare after `site_rev` bump.
+
+## Wave 13 Phase A — frame budget ledger (1280×880 and 2× live backing, 2026-12-28)
+
+`SKY_HDR_BENCH=1` now prints, per phase, a `steady:` line (unchanged) plus a
+`ledger:` line: `sum_passes_gpu_ms` (shadow when it re-rendered + AO pre-pass +
+AO + scene + SSR + post), `cpu_total_ms` (app build + sky scene build + sky draw
+encode + ground group encode + post encode), `bubble_ms`
+(= `median_wall_ms − ΣGPU − CPU`), the per-group CPU encodes
+(`cpu_sky/terrain/flora/facade/roads/post_ms`) and the exact render size read
+from `ui.Window.pixel_size` (`SKY_BENCH_SCALE=2x` → **2560×1760** on this host,
+not a guess). Env-face capture frames (one face + CPU readback) are excluded
+from the steady vectors.
+
+Protocol: 5 sites × day/dusk/night × {1x, 2x}, 3 runs per block, fresh
+`SKY_STORE_DIR`, `SKY_OFFLINE=1`, `SKY_SITE=<site> SKY_LAYERS=osm,horizon`,
+`SKY_BENCH_FRAMES=20` (19 steady frames after the env-capture skip), site view
+envs as in the site captures.
+
+> **NOT QUALIFIED.** `load1` 3.72 / 4.04 / 4.82 (min / median / max) across the
+> 30 run blocks — the 8 parallel Wave 13 Phase 0 spikes never let the host below
+> the 2.0 gate (a 25-min poll at load1 4–30 preceded this run). Numbers are
+> **loaded upper bounds**; a retry runs after the spikes finish. `H` below is
+> **provisional**.
+
+| Site | size | phase | wall ms min/med | ΣGPU min/med | CPU med | bubble med | first med |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| synthetic | 1x | day | 4.3 / 4.3 | 2.4 / 2.4 | 1.1 | 0.8 | 626 |
+| synthetic | 1x | dusk | 5.1 / 5.2 | 3.7 / 3.8 | 1.1 | 0.2 | 633 |
+| synthetic | 1x | night | 6.0 / 6.1 | 4.5 / 4.6 | 1.1 | 0.2 | 613 |
+| chicago | 1x | day | 5.3 / 5.3 | 3.1 / 3.1 | 1.3 | 0.8 | 771 |
+| chicago | 1x | dusk | 6.0 / 6.1 | 4.1 / 4.1 | 1.4 | 0.1 | 730 |
+| chicago | 1x | night | 5.7 / 6.0 | 4.1 / 4.1 | 1.4 | 0.2 | 710 |
+| chicago_res | 1x | day | 6.4 / 6.4 | 4.1 / 4.1 | 1.3 | 0.9 | 861 |
+| chicago_res | 1x | dusk | 7.2 / 7.3 | 5.0 / 5.1 | 1.7 | 0.4 | 831 |
+| chicago_res | 1x | night | 7.4 / 7.4 | 4.9 / 4.9 | 1.6 | 0.2 | 831 |
+| chicago_ind | 1x | day | 5.4 / 5.4 | 3.4 / 3.4 | 1.2 | 0.7 | 588 |
+| chicago_ind | 1x | dusk | 6.5 / 6.5 | 4.5 / 4.5 | 1.3 | 0.4 | 567 |
+| chicago_ind | 1x | night | 5.9 / 6.3 | 4.3 / 4.4 | 1.3 | 0.3 | 560 |
+| golden | 1x | day | **7.0 / 7.2** | 4.5 / 4.6 | 1.4 | 0.8 | 879 |
+| golden | 1x | dusk | 6.9 / 7.2 | 4.5 / 4.6 | 1.5 | 0.8 | 845 |
+| golden | 1x | night | 7.4 / 7.5 | 5.3 / 5.3 | 1.5 | 0.3 | 870 |
+| synthetic | 2x | day | 9.9 / 10.0 | 7.2 / 7.3 | 1.6 | 0.7 | 730 |
+| synthetic | 2x | dusk | 8.0 / 8.0 | 6.2 / 6.3 | 1.5 | 0.1 | 706 |
+| synthetic | 2x | night | 9.3 / 9.5 | 7.2 / 7.3 | 1.5 | 0.0 | 705 |
+| chicago | 2x | day | 14.2 / 14.6 | 9.6 / 9.7 | 1.9 | 0.7 | 873 |
+| chicago | 2x | dusk | 10.2 / 11.2 | 7.7 / 7.8 | 1.9 | 0.0 | 962 |
+| chicago | 2x | night | 9.6 / 9.9 | 7.6 / 7.8 | 1.9 | 0.0 | 943 |
+| chicago_res | 2x | day | 14.9 / 15.4 | 10.6 / 10.9 | 2.0 | 1.0 | 1106 |
+| chicago_res | 2x | dusk | 12.4 / 12.7 | 8.3 / 8.5 | 2.5 | 0.2 | 1096 |
+| chicago_res | 2x | night | 12.5 / 13.2 | 8.7 / 8.8 | 2.7 | 0.2 | 1133 |
+| chicago_ind | 2x | day | 13.9 / 14.0 | 9.3 / 9.5 | 1.9 | 0.9 | 904 |
+| chicago_ind | 2x | dusk | 11.2 / 12.0 | 8.0 / 8.2 | 2.2 | 0.1 | 968 |
+| chicago_ind | 2x | night | 9.9 / 12.6 | 8.0 / 8.4 | 2.3 | 0.1 | 851 |
+| golden | 2x | day | 14.6 / 15.0 | 10.3 / 10.8 | 2.0 | 0.9 | 1496 |
+| golden | 2x | dusk | 15.7 / 16.0 | 10.7 / 10.7 | 2.2 | 1.2 | 1453 |
+| golden | 2x | night | 12.5 / 12.8 | 9.0 / 9.0 | 2.7 | 0.3 | 1501 |
+
+Per-group CPU encode (1x medians, ms — sky / terrain / flora / facade / roads / post):
+
+| Site | day | dusk | night |
+| --- | --- | --- | --- |
+| synthetic | 0.10 / 0.00 / 0.10 / 0.00 / 0.00 / 1.00 | 0.10 / 0.00 / 0.10 / 0.00 / 0.00 / 0.90 | 0.10 / 0.00 / 0.10 / 0.00 / 0.00 / 0.90 |
+| chicago | 0.10 / 0.00 / 0.10 / 0.20 / 0.00 / 0.90 | 0.10 / 0.00 / 0.10 / 0.30 / 0.00 / 1.30 | 0.10 / 0.00 / 0.10 / 0.30 / 0.00 / 0.90 |
+| chicago_res | 0.10 / 0.00 / 0.10 / 0.20 / 0.00 / 0.90 | 0.10 / 0.00 / 0.10 / 0.50 / 0.00 / 1.00 | 0.10 / 0.00 / 0.10 / 0.50 / 0.00 / 0.90 |
+| chicago_ind | 0.10 / 0.00 / 0.10 / 0.20 / 0.00 / 1.00 | 0.10 / 0.00 / 0.10 / 0.20 / 0.00 / 1.00 | 0.10 / 0.00 / 0.10 / 0.20 / 0.00 / 0.90 |
+| golden | 0.10 / 0.00 / 0.10 / 0.20 / 0.00 / 1.00 | 0.00 / 0.00 / 0.10 / 0.30 / 0.00 / 0.90 | 0.10 / 0.00 / 0.10 / 0.30 / 0.00 / 0.90 |
+
+**Reading of the ledger.** The Wave 11 "unattributed 2.3–3.2 ms" was not
+mystery overhead: with every pass counted, the bubble is **0.0–1.2 ms** and the
+rest is CPU encode (1.1–2.7 ms, dominated by the post chain 0.9–1.4 ms and the
+facade groups 0.2–0.5 ms) plus the passes the old `median_gpu_ms` never
+included (AO pre-pass/AO 0.3–1.6 ms day, shadow 0.0–3.6 ms when it re-renders,
+SSR 0.3–1.8 ms). That is exactly the budget `FrameBatch` (gpu3d v0.16.0) has to
+recover: the synchronous command-buffer commits sit inside the 0.0–1.2 ms
+bubble, not in a 2–3 ms hole.
+
+**Headroom `H = 8.0 ms − day_wall`.** From the loaded day medians
+(4.3 / 5.3 / 6.4 / 5.4 / 7.2 ms): synthetic **3.7**, chicago **2.7**,
+chicago_res **1.6**, chicago_ind **2.6**, golden **0.8** →
+`H_provisional = 0.8 ms` (worst site, golden). Anchored on the Wave 11 quiet
+day walls (4.4–5.9 ms at load1 1.45–1.64) the quiet estimate is
+`H ≈ 2.1–3.6 ms`, i.e. **≈2.6 ms at golden**, the site that bounds the
+allocation. Until the retry, every Wave 13 allocation is against
+`H_provisional = 0.8 ms` (hard ceiling) with the quiet expectation ≈2.6 ms.
+
+2× (live backing 2560×1760) is informational, not a gate: day wall 9.9–15.4 ms,
+golden dusk 16.0 ms — 2× is where TAA/RT work must not be measured against the
+1× budget. First-frame medians (loaded): fixtures 560–879 ms (≤ 900 gate: synthetic
+626, chicago 771, res 861, ind 588, golden 879 — golden inside the 1100 ms
+loc gate, synthetic/chicago inside 900), 2× 705–1501 ms.
+
+Bench log: `~/.hermes/cache/scratch/w13-phase-a/out/bench_w13.log`
+(script `scripts/bench_w13.sh` in the same dir, not committed).

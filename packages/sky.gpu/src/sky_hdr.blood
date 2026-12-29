@@ -163,6 +163,26 @@ pub struct SkyGpu {
     /// CPU time (ms) of the library-side sky cloud/line build inside
     /// `sky_hdr_pump` (stars/Milky Way/body points + line ribbons).
     pub scene_cpu_ms: f64
+    /// Wave 13 Phase A budget ledger: sum of the per-pass GPU times of the
+    /// last frame (shadow only when it re-rendered that frame, AO depth
+    /// pre-pass, AO compute, scene HDR target, SSR, post chain).
+    pub sum_passes_gpu_ms: f64
+    /// Wave 13 Phase A: measured CPU time of the last frame = app-side build
+    /// (`build_cpu_ms`) + sky cloud/line build (`scene_cpu_ms`) + sky draw
+    /// encode (`sky_encode_cpu_ms`) + ground group encode (terrain/flora/
+    /// facade/roads) + post encode (`post_cpu_ms`).
+    pub cpu_total_ms: f64
+    /// Wave 13 Phase A: unattributed frame wall =
+    /// `frame_wall_ms − sum_passes_gpu_ms − cpu_total_ms` (driver overhead,
+    /// command-buffer commits/waits outside the measured passes, bindings and
+    /// `present_to_window`). Negative values mean GPU/CPU work overlapped the
+    /// wall measurement (async present) — reported, not clamped.
+    pub bubble_ms: f64
+    /// Wave 13 Phase A: CPU encode ms of the sky draws (dome, sky points,
+    /// dust lanes, line ribbons, Sun halo, bodies) inside the open HDR frame.
+    pub sky_encode_cpu_ms: f64
+    /// Wave 13 Phase A: CPU encode ms of the post chain (`process`/`process_ssr`).
+    pub post_cpu_ms: f64
     // dirty key of the last rendered frame
     pub r_valid: bool
     pub r_lat: f64
@@ -261,6 +281,13 @@ pub struct SkyGpu {
     pub c_line_trans: Vec<f64>,
 }
 
+/// Wave 13 Phase A: the frame-budget bubble = wall − Σ per-pass GPU − measured
+/// CPU. Reported as-is (may be negative when work overlaps the wall window);
+/// the bench ledger and the budget gates read this exact expression.
+pub fn budget_bubble_ms(wall_ms: f64, sum_gpu_ms: f64, cpu_ms: f64) -> f64 {
+    wall_ms - sum_gpu_ms - cpu_ms
+}
+
 /// Empty HDR runtime: no context, no targets, no GPU work.
 pub fn sky_gpu_new() -> SkyGpu {
     SkyGpu {
@@ -352,6 +379,11 @@ pub fn sky_gpu_new() -> SkyGpu {
         ground_wall_ms: 0.0,
         build_cpu_ms: 0.0,
         scene_cpu_ms: 0.0,
+        sum_passes_gpu_ms: 0.0,
+        cpu_total_ms: 0.0,
+        bubble_ms: 0.0,
+        sky_encode_cpu_ms: 0.0,
+        post_cpu_ms: 0.0,
         r_valid: false,
         r_lat: 0.0,
         r_lon: 0.0,
@@ -1129,6 +1161,9 @@ pub fn sky_hdr_pump(
 
     let frame_ok = try {
         hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        // Wave 13 Phase A: sky-draw encode window (the ground groups time
+        // themselves inside `ground_draw_prepared`).
+        let sky_enc0 = std.perf.now_ns()
         // 1. Dome (fullscreen DOME_FRAG port)
         hdr.draw_custom_fullscreen(dome_sh, dome_u.view_of())?
         // 2. Additive sky points: stars, Milky Way, planets/comets
@@ -1383,6 +1418,7 @@ pub fn sky_hdr_pump(
             }
         }
         // 6. Ground pass (shared target, depth-tested after the sky)
+        g.sky_encode_cpu_ms = (std.perf.now_ns() - sky_enc0).to_f64() / 1_000_000.0
         if !ground_draw_prepared(
             mut ground, ctx, hdr, view,
             sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage, daylight,
@@ -1461,6 +1497,7 @@ pub fn sky_hdr_pump(
             // Wave 12 post-ACES Look grade (`SKY_GRADE=off` → `.None` parity).
             ps.look = .Some(gpu3d.Look.wave12())
         }
+        let pc0 = std.perf.now_ns()
         if mut_ssr_ran {
             match mut_ssr_used {
                 .Some(sp) => {
@@ -1471,6 +1508,7 @@ pub fn sky_hdr_pump(
         } else {
             chain.process(hdr, out_rt, ps)?
         }
+        g.post_cpu_ms = (std.perf.now_ns() - pc0).to_f64() / 1_000_000.0
         true
     } catch { _ => false }
     g.ssr_ran = mut_ssr_ran
@@ -1503,6 +1541,15 @@ pub fn sky_hdr_pump(
     g.frame_wall_ms = (w2 - frame_t0).to_f64() / 1_000_000.0
     g.sky_gpu_ms = scene_gpu
     g.post_gpu_ms = post_gpu
+    // Wave 13 Phase A ledger: Σ per-pass GPU + measured CPU + unattributed
+    // bubble (shadow counted only on the frame it re-rendered; the env face
+    // capture rides `ground_prepare` and is reported separately as `env_ms`).
+    let shadow_ms_now = if ground.shadow_ran_last { ground.shadow_gpu_ms } else { 0.0 }
+    g.sum_passes_gpu_ms = shadow_ms_now + mut_prepass_gpu_ms + mut_ao_gpu_ms + scene_gpu + mut_ssr_ms + post_gpu
+    g.cpu_total_ms = g.build_cpu_ms + g.scene_cpu_ms + g.sky_encode_cpu_ms
+        + ground.cpu_terrain_ms + ground.cpu_flora_ms + ground.cpu_facade_ms + ground.cpu_roads_ms
+        + g.post_cpu_ms
+    g.bubble_ms = budget_bubble_ms(g.frame_wall_ms, g.sum_passes_gpu_ms, g.cpu_total_ms)
     g.ao_ran = mut_ao_ran
     g.ao_gpu_ms = mut_ao_gpu_ms
     g.ao_prepass_gpu_ms = mut_prepass_gpu_ms

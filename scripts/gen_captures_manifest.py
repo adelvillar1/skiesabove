@@ -128,14 +128,16 @@ put(["phase6/located.png"], DAY_GROUND + ["hud", "panels"])
 # --- view cards (phase 7 galaxy/milky, phase 8 solar, phase 12 anim) -------
 put(["phase7/galaxy_m31_observed.png", "phase7/galaxy_m31_face.png",
      "phase7/galaxy_ngc4565_edge.png", "phase12/galaxy_m31_t10.png"],
-    ["sky-points", "stars"])
+    # Wave 13 Phase A: the view card sits above the plain status overlay, so
+    # these captures depend on the status footer too (`hud` tag gap fixed).
+    ["sky-points", "stars", "hud"])
 put(["phase7/milkyway_oblique.png", "phase7/milkyway_face.png",
      "phase7/milkyway_sun.png", "phase12/milky_diff_t10.png"],
-    ["sky-points", "milky", "stars"])
+    ["sky-points", "milky", "stars", "hud"])
 put(["phase8/solar_overview.png", "phase8/solar_earth.png",
      "phase8/solar_saturn.png", "phase8/solar_comets.png",
      "phase8/solar_comet_1p.png", "phase12/solar_1x.png"],
-    ["sky-points", "planets", "stars", "moon"])
+    ["sky-points", "planets", "stars", "moon", "hud"])
 
 # --- phase 9: on-sky ART overlay (main view + HUD drawer) ------------------
 put(["phase9/art_night.png", "phase9/art_off.png", "phase9/art_orion.png"],
@@ -224,6 +226,8 @@ put(["phase18/clouds_night_ovc.png"],
 put(["phase18/planets_zoom.png", "phase18/saturn_zoom.png"],
     ["sky-points", "planets", "light-rig", "look", "exposure"])
 put(["phase18/layers_weather_veg.png"], ["hud", "panels", "toggles", "weather"])
+# Wave 13 Phase A (D11b): HUD-on status footer probe (one pill, <= 3 rows).
+put(["phase18/hud_footer.png"], SITE_DAY + ["hud", "panels", "weather", "clouds"])
 put(["phase18/qa_light_env.png"], SITE_GH + ["ssr"])
 put(["phase18/site_chips.png"], ["hud", "panels", "chips"])
 put(["phase18/tod_strip.png"], [
@@ -436,17 +440,20 @@ COMMANDS = {
     "phase18/loop_day.png": p18("loop_day.png", "chicago", "40", "-9", "118", "12", "70", "8.0", "2461213.333333"),
     "phase18/loop_goldenhour.png": p18("loop_goldenhour.png", "chicago", "40", "-9", "118", "12", "70", "8.0", "2461213.516227"),
     "phase18/loop_night.png": p18("loop_night.png", "chicago", "40", "-9", "118", "12", "70", "8.0", "2461216.667"),
-    "phase18/hero_loop_dusk.png": p18("hero_loop_dusk.png", "chicago", "40", "-9", "118", "12", "70", "8.0", "2461213.576388889"),
+    "phase18/hero_loop_dusk.png": p18("hero_loop_dusk.png", "chicago", "40", "-9", "112", "14", "62", "8.0", "2461213.576388889"),
     "phase18/res_day.png": p18("res_day.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4", "2461213.333333"),
     "phase18/res_goldenhour.png": p18("res_goldenhour.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4", "2461213.516227"),
     "phase18/res_night.png": p18("res_night.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4", "2461199.667"),
-    "phase18/hero_res_goldenhour.png": p18("hero_res_goldenhour.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4", "2461213.516227"),
+    "phase18/hero_res_goldenhour.png": p18("hero_res_goldenhour.png", "chicago_res", "127.9", "111.0", "84", "6", "52", "2.4", "2461213.516227"),
     "phase18/ind_day.png": p18("ind_day.png", "chicago_ind", "-95", "60", "345", "4", "65", "3.0", "2461213.333333"),
     "phase18/ind_goldenhour.png": p18("ind_goldenhour.png", "chicago_ind", "-95", "60", "345", "4", "65", "3.0", "2461213.516227"),
     "phase18/golden_day.png": p18("golden_day.png", "golden", "-120", "180", "190", "-4", "70", "24.0", "2461213.333333"),
     "phase18/golden_goldenhour.png": p18("golden_goldenhour.png", "golden", "-120", "180", "190", "-4", "70", "24.0", "2461213.561883"),
     "phase18/golden_night.png": p18("golden_night.png", "golden", "-120", "180", "190", "-4", "70", "24.0", "2461220.708"),
     "phase18/glass_closeup.png": p18("glass_closeup.png", "chicago", "40", "-9", "145", "25", "40", "8.0", "2461213.333333"),
+    # Wave 13 Phase A (D11b): HUD-on footer probe — HUD sky panel + weather
+    # fixture so every status line (loc/clouds/credits) is present at once.
+    "phase18/hud_footer.png": "SKY_OFFLINE=1 SKY_HUD=1 SKY_HUD_PANELS=sky SKY_STORE_DIR=$(mktemp -d) SKY_SITE=chicago_res SKY_LAYERS=osm SKY_WEATHER=fixture:sct_kmdw_281153Z SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=127.9 SKY_CAPTURE_VIEW_Z=111.0 SKY_CAPTURE_YAW=80 SKY_CAPTURE_PITCH=6 SKY_CAPTURE_FOV=62 SKY_CAPTURE_EYE_Y=2.4 SKY_CAPTURE_JD=2461213.291667 SKY_CAPTURE_PNG=tests/fixtures/phase18/hud_footer.png $APP",
     "phase18/golden_scrub.png": p18("golden_scrub.png", "golden", "625", "-125", "200", "-2", "62", "2.2", "2461213.333333"),
     "phase18/clouds_clear.png": p18(
         "clouds_clear.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4",
@@ -461,9 +468,9 @@ COMMANDS = {
         "clouds_night_ovc.png", "chicago_res", "127.9", "111.0", "80", "6", "62", "2.4",
         "2461199.667", extra="SKY_WEATHER=fixture:ovc_kord_271351Z ", status_off=False),
     "phase18/planets_zoom.png": p18(
-        "planets_zoom.png", "chicago_res", "127.9", "111.0", "130.089", "24.1623", "0.018", "2.4", "2461374.0"),
+        "planets_zoom.png", "chicago_res", "127.9", "111.0", "130.089", "24.1623", "0.012", "2.4", "2461374.0"),
     "phase18/saturn_zoom.png": p18(
-        "saturn_zoom.png", "chicago_res", "127.9", "111.0", "192.6146", "50.422", "0.022", "2.4", "2461278.875"),
+        "saturn_zoom.png", "chicago_res", "127.9", "111.0", "192.6146", "50.422", "0.016", "2.4", "2461278.875"),
     "phase18/layers_weather_veg.png": (
         "SKY_OFFLINE=1 SKY_HUD=1 SKY_HUD_PANELS=layers SKY_STORE_DIR=$(mktemp -d) "
         "SKY_SITE=chicago_res SKY_LAYERS=osm SKY_LOD_NEAR=130 SKY_LOD_MID=400 " + P18_RES +

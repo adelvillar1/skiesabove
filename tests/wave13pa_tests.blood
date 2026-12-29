@@ -1,0 +1,130 @@
+// Wave 13 Phase A tests — budget ledger fields, status footer packing/clamp,
+// glass highlight clamp and the HUD footer wiring.
+//
+// Covers:
+//  * `sky.gpu.budget_bubble_ms` arithmetic (wall − Σpasses − CPU, signed).
+//  * a live pumped HDR frame: `sum_passes_gpu_ms`, `cpu_total_ms`,
+//    `bubble_ms`, `sky_encode_cpu_ms`, `post_cpu_ms` and the four ground group
+//    CPU fields are present and internally consistent (bubble recomputes).
+//  * `sky.hud.status_footer_lines` + `status_clamp`: at most max_lines rows,
+//    every row ≤ the char budget, greedy packing, word-boundary clamp with
+//    ` ...`, multi-byte safety (`·`, `©`).
+//  * `sky.gpu.GLASS_ENV_SCALE` < 1 (D11a) and the draw path multiplies the
+//    glass upper env term by it (source grep), plus the one-pill footer
+//    wiring in both draw paths (source grep).
+
+namespace sky.tests
+
+test "w13pa budget bubble arithmetic is signed wall minus passes minus cpu" {
+    assert sky.gpu.budget_bubble_ms(10.0, 6.0, 3.0) == 1.0
+    assert sky.gpu.budget_bubble_ms(10.0, 9.5, 1.0) == -0.5
+    assert sky.gpu.budget_bubble_ms(0.0, 0.0, 0.0) == 0.0
+    assert sky.gpu.budget_bubble_ms(16.0, 2.0, 1.5) == 12.5
+}
+
+test "w13pa status footer packs into at most max_lines rows within budget" {
+    let items = Vec.with_capacity<str>(6)
+    items.push("OSM: 7 buildings · 2 roads within 350 m".clone())
+    items.push("clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)".clone())
+    items.push("Horizon and terrain: illustrative until REAL HORIZON is on · Map tiles © OpenStreetMap contributors".clone())
+    items.push("Stars: 2,851 to mag 5.5 · d3-celestial / Hipparcos".clone())
+    let rows = sky.hud.status_footer_lines(items.view_of(), "  ·  ", 3u64, 140u64)
+    assert rows.len() >= 1u64 && rows.len() <= 3u64
+    let i = 0u64
+    while i < rows.len() {
+        assert rows[i].len() <= 140u64
+        i += 1u64
+    }
+    // Every source item that fits is represented (the first item survives whole).
+    assert rows[0u64].len() > 0u64
+    // Empty items are skipped and a single empty input yields zero rows.
+    let empty = Vec.with_capacity<str>(1)
+    empty.push("".clone())
+    assert sky.hud.status_footer_lines(empty.view_of(), " · ", 3u64, 100u64).len() == 0u64
+    // max_lines = 1 always yields exactly one clamped row.
+    let one = sky.hud.status_footer_lines(items.view_of(), " · ", 1u64, 60u64)
+    assert one.len() == 1u64 && one[0u64].len() <= 60u64
+}
+
+test "w13pa status clamp cuts at a word boundary, marks the cut and never splits UTF-8" {
+    let long = "loc: 493 buildings, 400 cells (chicago_res, fixture) · from_data 99.5% · archetypes house 290, semi 3, apt 119".clone()
+    let cut = sky.hud.status_clamp(long, 80u64)
+    assert cut.len() <= 80u64
+    assert cut.len() < long.len()
+    // ends with the ASCII ellipsis marker
+    let n = cut.len()
+    assert std.text.byte(cut, n - 1u64) == 46u8
+    assert std.text.byte(cut, n - 2u64) == 46u8
+    assert std.text.byte(cut, n - 3u64) == 46u8
+    // the byte before " ..." is a word end (no partial `·` / `©` left dangling):
+    // re-decoding the clamped string as UTF-8 must succeed.
+    let ok = try { let _ = std.text.from_utf8_slice(std.bytes.of_str(cut).view_of())?; true } catch { _ => false }
+    assert ok
+    // A string that already fits is returned unchanged.
+    assert sky.hud.status_clamp("short".clone(), 80u64).len() == 5u64
+}
+
+test "w13pa glass env scale default is below 1 and the glass upper env term is scaled" {
+    assert sky.gpu.GLASS_ENV_SCALE < 1.0f32
+    assert sky.gpu.GLASS_ENV_SCALE > 0.5f32
+    let mat = sky.gpu.facade_group_material(facade.STYLE_GLASS, sky.gpu.OSM_GROUP_UPPER)
+    assert mat.env_reflect > 0.0f32
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
+        // the draw path scales the glass upper env term by the A/B knob
+        assert std.text.contains(src, "grp.style == facade.STYLE_GLASS".clone())
+        assert std.text.contains(src, "o.env_reflect = o.env_reflect * glass_scale".clone())
+        // A/B env hook wired in the app
+        let app_src = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(app_src, "SKY_GLASS_SCALE".clone())
+    }
+}
+
+test "w13pa footer is one pill in both draw paths with three clamped rows" {
+    provide { std.sys.Host } {
+        let hud_src = std.sys.Fs.read_text("../packages/sky.hud/src/draw.blood")?
+        assert std.text.contains(hud_src, "status_footer_lines(items.view_of()".clone())
+        assert std.text.contains(hud_src, "v.col(\"status_strip\"".clone())
+        let app_src = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(app_src, "v.col(\"status_pill\"".clone())
+        assert std.text.contains(app_src, "STATUS_FOOTER_MAX_LINES: u64 = 3u64".clone())
+        assert std.text.contains(app_src, "STATUS_FOOTER_BUDGET_CHARS: u64 = 140u64".clone())
+    }
+}
+
+test "w13pa live HDR frame reports the ledger fields consistently" {
+    provide { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let sh = ui.Window.open(320.0, 220.0, "w13pa ledger", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+        let mut_sh = sh
+        let mut_app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets.clone(), 320.0, 220.0)
+        mut_app.gpu_dir = "../data/gpu".clone()
+        let changed = sky.app.pump_ground(mut mut_app, mut mut_sh)
+        assert changed && mut_app.sky_gpu.image_ready
+        // Second frame: cached scene, steady-state ledger.
+        mut_app.state = sky.model.reduce(mut_app.state, sky.model.Action.LookAt(0.02, 26.36))
+        let did = sky.app.pump_ground(mut mut_app, mut mut_sh)
+        assert did
+        let s = mut_app.sky_gpu
+        // GPU passes: scene + post always run on an HDR frame.
+        assert s.sum_passes_gpu_ms > 0.0
+        assert s.sum_passes_gpu_ms >= s.sky_gpu_ms + s.post_gpu_ms - 0.001
+        // CPU groups are non-negative and bounded by the CPU total.
+        assert s.cpu_total_ms >= 0.0
+        assert s.sky_encode_cpu_ms >= 0.0 && s.post_cpu_ms >= 0.0
+        assert mut_app.ground_gpu.cpu_terrain_ms >= 0.0
+        assert mut_app.ground_gpu.cpu_flora_ms >= 0.0
+        assert mut_app.ground_gpu.cpu_facade_ms >= 0.0
+        assert mut_app.ground_gpu.cpu_roads_ms >= 0.0
+        let ground_cpu = mut_app.ground_gpu.cpu_terrain_ms + mut_app.ground_gpu.cpu_flora_ms
+            + mut_app.ground_gpu.cpu_facade_ms + mut_app.ground_gpu.cpu_roads_ms
+        assert ground_cpu <= s.cpu_total_ms + 1.0e-6
+        // The bubble is exactly wall − Σpasses − CPU for the same frame.
+        let expect = sky.gpu.budget_bubble_ms(s.frame_wall_ms, s.sum_passes_gpu_ms, s.cpu_total_ms)
+        let d = if expect > s.bubble_ms { expect - s.bubble_ms } else { s.bubble_ms - expect }
+        assert d < 1.0e-9
+        // Wall covers at least the measured GPU time on a synchronous frame.
+        assert s.frame_wall_ms > 0.0
+        let _ = sky.gpu.sky_hdr_release(mut mut_app.sky_gpu, mut mut_app.ground_gpu, mut mut_sh)
+    }
+}

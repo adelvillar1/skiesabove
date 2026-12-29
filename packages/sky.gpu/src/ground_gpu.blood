@@ -466,6 +466,10 @@ pub struct GroundGpu {
     /// (`HDR_EMISSIVE_GAIN` × upper/front mult; default 1.0 = unchanged; loc
     /// city path uses 0.85 so dusk window glints stay below 250).
     pub emissive_scale: f32,
+    /// Wave 13 Phase A (D11a): multiplier on the glass-style upper-wall env
+    /// reflection term (`FACADE_ENV_BOOST_GLASS`), default `GLASS_ENV_SCALE`.
+    /// `SKY_GLASS_SCALE=1.0` restores the Wave 12 value for A/B probes.
+    pub glass_env_scale: f32,
     pub shadow_sun_alt: f64
     pub shadow_sun_az: f64
     pub shadow_terrain: bool
@@ -473,6 +477,19 @@ pub struct GroundGpu {
     pub shadow_osm_rev: u64
     /// GPU time (ms) of the last shadow depth pass.
     pub shadow_gpu_ms: f64
+    /// Wave 13 Phase A: true when the shadow pass was re-rendered on the last
+    /// frame (false = the cached map was reused and `shadow_gpu_ms` is stale;
+    /// the bench ledger only counts the pass on the frame it ran).
+    pub shadow_ran_last: bool
+    /// Wave 13 Phase A budget ledger: per-group CPU encode ms of the last
+    /// ground frame (draw-call encoding only — the HDR frame's GPU wait is in
+    /// `SkyGpu.sky_gpu_ms`). Groups: terrain disc/ridges/chunks, flora
+    /// (bark/cover/clumps/blades + alpha-test cards), facade (stand-ins + OSM
+    /// groups + light spill), roads (roads/markings/kerbs/sidewalks/pavement).
+    pub cpu_terrain_ms: f64
+    pub cpu_flora_ms: f64
+    pub cpu_facade_ms: f64
+    pub cpu_roads_ms: f64
     pub grad_valid: bool
     pub grad_sun: f64
     pub grad_cov: f64
@@ -773,12 +790,18 @@ pub fn ground_gpu_new() -> GroundGpu {
         ssr_mode: 0u8,
         ssr_strength: SSR_STRENGTH,
         emissive_scale: 1.0f32,
+        glass_env_scale: GLASS_ENV_SCALE,
         shadow_sun_alt: 0.0,
         shadow_sun_az: 0.0,
         shadow_terrain: false,
         shadow_osm: false,
         shadow_osm_rev: 0u64,
         shadow_gpu_ms: 0.0,
+        shadow_ran_last: false,
+        cpu_terrain_ms: 0.0,
+        cpu_flora_ms: 0.0,
+        cpu_facade_ms: 0.0,
+        cpu_roads_ms: 0.0,
         grad_valid: false,
         grad_sun: 0.0,
         grad_cov: 0.0,
@@ -2943,6 +2966,7 @@ priv fn ensure_shadow(
         || g.shadow_osm != osm_on || (osm_on && g.shadow_osm_rev != osm_rev)
         || g.shadow_trees_key != g.trees_key
     if !sun_moved && !casters_changed {
+        g.shadow_ran_last = false
         match g.shadow_map {
             .Some(sm) => {
                 let bound = try { rt.set_shadow(.Some(sm))?; true } catch { _ => false }
@@ -3144,6 +3168,7 @@ priv fn ensure_shadow(
     g.shadow_osm_rev = osm_rev
     g.shadow_trees_key = g.trees_key
     g.shadow_gpu_ms = sm.gpu_ms_last(ctx)
+    g.shadow_ran_last = true
     true
 }
 
@@ -3449,6 +3474,13 @@ pub const FACADE_ENV_BOOST: f32 = 2.8f32
 /// at 2.8: hit 66.4 %, tower Sobel 2.07×, refl/albedo 3.75×, max 242,
 /// block ≥240 0.052 %, clip 0.
 pub const FACADE_ENV_BOOST_GLASS: f32 = 2.8f32
+/// Wave 13 Phase A (D11a) glass highlight clamp: multiplier on the glass
+/// upper-wall env term. The Wave 12 value (×1.0) left 12,212 px ≥235 DN
+/// (2.67 % of the right-tower block, max 240) on `glass_closeup` — the pale
+/// right-hand wedge reads clipped. Probed down until the ≥235 count falls
+/// ≥ 50 % with the reflection Sobel/hit-rate intact; `SKY_GLASS_SCALE=1.0`
+/// restores the Wave 12 term for A/B (see phase19 NOTES).
+pub const GLASS_ENV_SCALE: f32 = 0.78f32
 /// Wave 10 Phase 5 detail-normal tile (facade v0.5.0 512² 2.4 m brick detail
 /// tile, gpu3d v0.13.1 `detail_normal` mode): the merged per-style upper wall
 /// group's UV unit is one 1024² wall tile = 4 bays × 4 floors ≈ 12 m, so
@@ -3556,7 +3588,8 @@ priv fn draw_facade_groups(
     normal_on: bool,
     parallax_on: bool,
     ssr_on: bool,
-    mask: u8
+    mask: u8,
+    glass_scale: f32
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     let tris = 0u64
     let fill = facade_fill_for(light.day_amt)
@@ -3660,6 +3693,10 @@ priv fn draw_facade_groups(
                     o.roughness = mp.roughness
                     o.specular = mp.specular
                     o.env_reflect = mp.env_reflect
+                    // Wave 13 Phase A (D11a): glass upper env clamp.
+                    if grp.kind == OSM_GROUP_UPPER && grp.style == facade.STYLE_GLASS {
+                        o.env_reflect = o.env_reflect * glass_scale
+                    }
                     o.metallic = mp.metallic
                     if mp.normal && normal_on {
                         match st.wall_normal {
@@ -4768,12 +4805,12 @@ priv fn env_scene_capture_step(
                 let _ = draw_flora_bark_inst(rt0, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_barks.view_of(), g.flora_bark_normals.view_of(), light, hemi, flora_fog, sun_dir, false, g.normal_on)?
                 let _ = draw_flora_cards_inst(rt0, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_atlases.view_of(), g.flora_orms.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.translucency_on, false, g.leaf_orm_on && g.leaf_transmission_on)?
             }
-            let _ = draw_facade_groups(rt0, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8)?
+            let _ = draw_facade_groups(rt0, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, g.glass_env_scale)?
         }
         if osm_on {
             let _ = draw_roads(rt0, cam, g.roads_mesh, g.road_tex, light, hemi, fog, sun_dir, false, false)?
             let _ = draw_kerb_sidewalk(rt0, cam, g.kerb_mesh, g.kerb_tex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, false, false)?
-            let _ = draw_facade_groups(rt0, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8)?
+            let _ = draw_facade_groups(rt0, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, g.glass_env_scale)?
         }
         rt0.end_frame()?
         .Some(rt0.readback_rgba8()?)
@@ -5265,7 +5302,7 @@ pub fn ground_pump(
                 mut_acc
             }
             tris += mut_ft_fl
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
             tris += ft_st
         }
         // 2. OSM roads (draped) + building aprons + buildings (facade albedo,
@@ -5280,13 +5317,13 @@ pub fn ground_pump(
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
                     tris += ft
                 }
             }
@@ -5802,7 +5839,9 @@ pub fn ground_draw_prepared(
     )
     let draw_res: Option<u64> = try {
         if terrain {
+            let tt0 = std.perf.now_ns()
             let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), if g.detail_on { g.terrain_detail } else { .None }, aerial_h, light, hemi, terrain_fog, sun_dir, shadows_on, ao)?
+            g.cpu_terrain_ms = (std.perf.now_ns() - tt0).to_f64() / 1_000_000.0
             tris += t_tris
             // opaque flora bark + far silhouettes (legacy4) or instanced v5.1
             // canonical bark + ground cover, then the 6 stand-in buildings.
@@ -5819,38 +5858,57 @@ pub fn ground_draw_prepared(
                 mut_acc
             }
             tris += mut_ft_fl
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
+            let fl0 = std.perf.now_ns()
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
             tris += ft_st
+            g.cpu_flora_ms = (fl0 - tt0).to_f64() / 1_000_000.0 - g.cpu_terrain_ms
+            g.cpu_facade_ms = (std.perf.now_ns() - fl0).to_f64() / 1_000_000.0
+        } else {
+            g.cpu_terrain_ms = 0.0
+            g.cpu_flora_ms = 0.0
+            g.cpu_facade_ms = 0.0
         }
+        let mut_fc0 = std.perf.now_ns()
         if osm_on {
+            let rd0 = std.perf.now_ns()
             let _ = draw_roads(rt, cam, g.roads_mesh, g.road_tex, light, hemi, fog, sun_dir, shadows_on, ao)?
             tris += g.road_tris
             tris += draw_road_markings(rt, cam, g.road_markings_mesh, g.paint_tex, g.road_marking_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
             tris += draw_kerb_sidewalk(rt, cam, g.kerb_mesh, g.kerb_tex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
             let _ = draw_pavement(rt, cam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
             tris += g.pavement_tris
+            g.cpu_roads_ms = (std.perf.now_ns() - rd0).to_f64() / 1_000_000.0
+            mut_fc0 = std.perf.now_ns()
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
                     tris += ft
                 }
             }
         }
+        if osm_on {
+            g.cpu_facade_ms = g.cpu_facade_ms + (std.perf.now_ns() - mut_fc0).to_f64() / 1_000_000.0
+        } else {
+            g.cpu_roads_ms = 0.0
+            g.cpu_facade_ms = 0.0
+        }
         // Wave 8 Phase 3b: alpha-test leaf cards after opaque scenery + spill.
         if terrain && g.vegetation_on {
+            let cr0 = std.perf.now_ns()
             let ft_cards = if g.flora_legacy4 {
                 draw_flora_cards(rt, cam, g.flora_groups.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on, g.translucency_on)?
             } else {
                 draw_flora_cards_inst(rt, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_atlases.view_of(), g.flora_orms.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on, g.translucency_on, g.foliage_receive_shadow, g.leaf_orm_on && g.leaf_transmission_on)?
             }
             tris += ft_cards
+            g.cpu_flora_ms = g.cpu_flora_ms + (std.perf.now_ns() - cr0).to_f64() / 1_000_000.0
         }
         .Some(tris)
     } catch { _ => .None }
