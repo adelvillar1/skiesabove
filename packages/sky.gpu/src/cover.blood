@@ -132,6 +132,114 @@ priv fn cover_push(
     gpu3d.instance_batch_add(mut out, m, tint, flip)
 }
 
+/// Wave 13 Phase 4 (flora v0.9.0): sward blend ring 12–22 m @ 3.0 clumps/m²
+/// + feather 22–26 m @ 0.9 clumps/m² as 16-tri clump instance records.
+/// Positions come from `flora.sward_blend_clumps` (golden-angle annuli with
+/// the scale / vertical-squash ramp); records are filtered against roads,
+/// buildings, steep slopes and tree trunks and seated on the terrain.
+pub fn build_sward_blend_layout(
+    verts: [geom.Vec3],
+    tris: [osmgeo.Tri],
+    sites: [TreeSite],
+    hf_opt: Option<terrain.Heightfield>,
+    seed: u64
+) -> ClumpLayout {
+    let avoid = build_avoid(verts, tris)
+    let out = Vec.with_capacity<f32>(0u64)
+    let kinds = Vec.with_capacity<u64>(0u64)
+    let n1 = flora.sward_blend_clump_count(flora.SWARD_BLEND_INNER_M, flora.SWARD_BLEND_OUTER_M, flora.SWARD_BLEND_DENSITY)
+    let n2 = flora.sward_blend_clump_count(flora.SWARD_FEATHER_INNER_M, flora.SWARD_FEATHER_OUTER_M, flora.SWARD_FEATHER_DENSITY)
+    let ring = flora.sward_blend_clumps(seed, flora.SWARD_BLEND_INNER_M, flora.SWARD_BLEND_OUTER_M, n1,
+        flora.SWARD_BLEND_SCALE_IN, flora.SWARD_BLEND_SCALE_OUT, flora.SWARD_BLEND_Y_IN, flora.SWARD_BLEND_Y_OUT)
+    let feat = flora.sward_blend_clumps(seed + 0x30000u64, flora.SWARD_FEATHER_INNER_M, flora.SWARD_FEATHER_OUTER_M, n2,
+        flora.SWARD_FEATHER_SCALE_IN, flora.SWARD_FEATHER_SCALE_OUT, flora.SWARD_FEATHER_Y_IN, flora.SWARD_FEATHER_Y_OUT)
+    let mut_kept = 0u64
+    let mut_cand = 0u64
+    let mut_rej_road = 0u64
+    let mut_rej_b = 0u64
+    let mut_rej_s = 0u64
+    let mut_rej_c = 0u64
+    let mut_rej_t = 0u64
+    let list = Vec.with_capacity<flora.SwardClump>(ring.len() + feat.len())
+    let i = 0u64
+    while i < ring.len() { list.push(ring[i]); i += 1u64 }
+    let j = 0u64
+    while j < feat.len() { list.push(feat[j]); j += 1u64 }
+    let k = 0u64
+    while k < list.len() {
+        let c = list[k]
+        mut_cand += 1u64
+        let rad = std.f64.hypot(c.x, c.z)
+        if rad >= COVER_CAMERA_CLEAR_M {
+            let road = cover_road_hit(avoid.edges.view_of(), c.x, c.z, SWARD_ROAD_CLEAR_M)
+            let bld = cover_building_hit(avoid.rects.view_of(), c.x, c.z, COVER_BUILDING_CLEAR_M)
+            let slp = cover_slope(hf_opt, c.x, c.z) > COVER_MAX_SLOPE
+            let tre = cover_tree_hit(sites, c.x, c.z, COVER_TREE_CLEAR_M)
+            if road { mut_rej_road += 1u64 }
+            else if bld { mut_rej_b += 1u64 }
+            else if slp { mut_rej_s += 1u64 }
+            else if tre { mut_rej_t += 1u64 }
+            else {
+                let h = flora.hash_u(seed ^ 0xB1EDu64, k, 17u64)
+                let u1 = flora.hash_unit(h, 0x11u64, 1u64)
+                let u2 = flora.hash_unit(h, 0x22u64, 2u64)
+                let u3 = flora.hash_unit(h, 0x33u64, 3u64)
+                let tint: [f32; 3] = [(0.34 + 0.06 * u1).to_f32(), (0.36 + 0.08 * u2).to_f32(), (0.31 + 0.06 * u3).to_f32()]
+                let y = GROUND_Y + cover_y(hf_opt, c.x, c.z)
+                let t = geom.Mat4.translation(geom.Vec3.new(c.x, y, c.z))
+                let r = geom.Mat4.rotation_y(c.yaw.to_f32())
+                let sc = geom.Mat4.scale(geom.Vec3.new(c.scale, c.scale * c.y_k, c.scale))
+                let m = geom.Mat4.mul(t, geom.Mat4.mul(r, sc))
+                gpu3d.instance_batch_add(mut out, m, tint, false)
+                kinds.push(0u64)
+                mut_kept += 1u64
+            }
+        } else {
+            mut_rej_c += 1u64
+        }
+        k += 1u64
+    }
+    ClumpLayout {
+        records: out, kinds: kinds, count: mut_kept, tris: mut_kept * 16u64,
+        candidates: mut_cand, rej_road: mut_rej_road, rej_building: mut_rej_b,
+        rej_slope: mut_rej_s, rej_camera: mut_rej_c, rej_class: 0u64, rej_tree: mut_rej_t
+    }
+}
+
+/// Wave 13 Phase 4 (flora v0.9.0 dry biome): dry rocks within `dist_m` of the
+/// observer as rock instance records (seated on terrain, avoiding roads /
+/// buildings / steep slopes). Returns `(records, count)`.
+pub fn build_dry_rock_records(
+    verts: [geom.Vec3],
+    tris: [osmgeo.Tri],
+    hf_opt: Option<terrain.Heightfield>,
+    seed: u64,
+    dist_m: f64,
+    n: u64
+) -> (Vec<f32>, u64) {
+    let avoid = build_avoid(verts, tris)
+    let out = Vec.with_capacity<f32>(0u64)
+    let pos = flora.dry_rock_positions(seed, dist_m, n)
+    let mut_kept = 0u64
+    let i = 0u64
+    while i < pos.len() {
+        let p = pos[i]
+        let ok = !cover_road_hit(avoid.edges.view_of(), p[0], p[2], COVER_ROAD_CLEAR_M + 0.3)
+            && !cover_building_hit(avoid.rects.view_of(), p[0], p[2], COVER_BUILDING_CLEAR_M + 0.3)
+            && cover_slope(hf_opt, p[0], p[2]) <= COVER_MAX_SLOPE
+        if ok {
+            let rs = 0.55 + 0.65 * flora.hash_unit(seed, i, 0xD1D1u64)
+            let ryaw = flora.hash_unit(seed, i, 0xD1D2u64) * flora.TAU
+            let rtint = flora.rock_tint(flora.hash_u(seed, i, 0xD1D3u64))
+            let ry = GROUND_Y + cover_y(hf_opt, p[0], p[2]) - 0.08 * rs
+            cover_push(mut out, p[0], ry, p[2], ryaw, rs, rtint, false)
+            mut_kept += 1u64
+        }
+        i += 1u64
+    }
+    (out, mut_kept)
+}
+
 /// Builds the deterministic ground-cover layout around the observer: grass
 /// tufts (only when `tufts_on` — the improved `SKY_GROUND_COVER=tufts` probe)
 /// clumped in near patches within `COVER_TUFT_RADIUS_M`, plus ~6–14 boulders

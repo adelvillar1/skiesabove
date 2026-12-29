@@ -1,4 +1,111 @@
-# Skies Above — Blood app (Wave 13 Phase 3b golden-hour sky calibration + glass env recovery 2026-12-28; on Phase 3 engine integration gpu3d v0.16.0, radiance dome, FrameBatch, probes; pins: gpu3d v0.16.0 `a349bbd`, facade v0.7.0 `0df7e32`, terrain v0.6.0 `caa0ada`, flora v0.8.0 `2df6827`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; version 1.3.0, DMG `dist/SkiesAbove-1.3.0.dmg` 133,364,311 B sha256 `2cb2697c…` UNTOUCHED — no DMG rebuild; 314 tests, selftest 97)
+# Skies Above — Blood app (Wave 13 Phase 4 content integration B — facade v0.8.0 relief/masks, terrain v0.7.0 scanned sets/road wear, flora v0.9.0 hero trees; on Phase 3b golden-hour calibration + Phase 3 gpu3d v0.16.0 radiance dome/FrameBatch; pins: gpu3d v0.16.0 `a349bbd`, facade v0.8.0 `4ce22cc`, terrain v0.7.0 `e837403`, flora v0.9.0 `1a9e95d`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; version 1.3.0, DMG `dist/SkiesAbove-1.3.0.dmg` 133,364,311 B sha256 `2cb2697c…` UNTOUCHED — no DMG rebuild; 319 tests, selftest 97)
+
+## Wave 13 Phase 4 — app integration B (content): facade v0.8.0, terrain v0.7.0, flora v0.9.0 (2026-12-28)
+
+Pins moved to **terrain v0.7.0 `e837403`**, **facade v0.8.0 `4ce22cc`**,
+**flora v0.9.0 `1a9e95d`** (gpu3d v0.16.0 unchanged). No DMG rebuild.
+
+### Re-bake (app tools)
+
+| asset | tool | output | memory |
+| --- | --- | --- | --- |
+| terrain (chicago + `golden/` dry subdir) | `tools/terrain_bake` | 22 PNGs: 5 rings × albedo/normal/ORM + ring4 hires ×3 + 2 detail + **road_albedo/road_orm** 1024² | upload **64.0 MiB** (terrain 36 + hires 12 + detail 8 + road 8) |
+| facade | `tools/facade_bake` | 171 PNGs (14 sets × 12 + glass audit 3), 15 scanned CC0 substrate PNGs in `data/assets/facade_substrate/` | **148.75 MiB** unchanged |
+| flora | `tools/flora_bake` | 29 PNGs incl. **hero atlas 795,816 B + hero ORM 369,819 B** | decoded **67,371,008 B = 64.25 MiB** (+8 MiB) |
+
+Terrain material sets are 10 kinds (`asphalt` 1024², `concrete`, `dry_ground`
+mix, refreshed rock + lawn_tone_v7); road albedo/ORM bake the v0.7.0
+`road_wear_for(8 m, 32 m)` wheel-polish roughness (−0.128), kerb grime and
+gutter streaks into texture space. Manifests/`NOTES.md` pin every tile hash.
+
+### Wiring (app)
+
+- **Terrain v0.7.0:** `terrain_material_kinds()` loads 10 sets; site palette is
+  `biome_ground_for(CLASS_SCRUB)` for Golden (dry, R−G ≥ +8 DN) and
+  `GroundPalette.lush()` elsewhere (lawn_v7 capture G−R +14.34 DN); the legacy
+  R×0.88/G×1.02/B×0.94 capture tone is applied only to the lush palette (a dry
+  tile with R>G would lose its warm balance). Road material binds
+  `road_albedo.png` + `road_orm.png` (ORM G drives roughness) with the existing
+  UVs; procedural 512² fallback only when tiles are absent.
+- **Facade v0.8.0:** `add_building_polygon_relief` on `LOD_NEAR` buildings
+  whose centre is **≤ 80 m** (the 130 m near diorama radius is not extended):
+  res 8,900 relief tris / 890 units / 29 AC; loop 75,200 / 7,520 / 241;
+  golden 31,500 / 3,150 / 123; ind 0 (no building centre ≤ 80 m). Near walls
+  are split into `OSM_GROUP_UPPER_NEAR` and drawn `alpha_test` 0.5 in colour
+  **and** shadow passes; relief/unit groups never cast shadows; panes stay
+  opaque painted units (`alpha_from_orm` room opt-in default OFF). Roofline
+  checker 995/995 (unchanged).
+- **Flora v0.9.0:** hero trees use the two-scale build on the **≤ 25 m** band
+  (res 1 hero tree / 22,688 tris; other sites 0), hero atlas slot 14 + linear
+  hero ORM slot 15 with ORM-alpha transmission; crown C mid count_k 1.0
+  (tri-neutral); sward blend 12–22 m @ 3.0/m² + 22–26 m feather @ 0.9/m²
+  (res 1,328 clumps / 21,248 tris; loop 321 / 5,136; ind 1,408 / 22,528;
+  golden 352 / 5,632 — road/building/tree rejects remove the rest); dry tufts
+  301 + rocks 4 on Golden; seasonal tint summer identity only.
+
+### Measured tris / memory / budget
+
+| site | ground_tris | relief tris | hero trees | sward blend clumps | mem_texture_base_mib |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| chicago_res | 836,055 | 8,900 | 1 | 1,328 | 201.19 |
+| chicago | 423,965 | 75,200 | 0 | 321 | 203.19 |
+| chicago_ind | 282,387 | 0 | 0 | 1,408 | 160.06 |
+| golden | 962,760 | 31,500 | 0 | 352 | 206.19 |
+
+Textured base upload stays well under the **500 MiB** ceiling (the formula sums
+terrain/facade/flora/leaf-ORM/hero-ORM/road/pavement; env faces, probes,
+shadow map and HDR targets excluded). Per-site relief tris differ from the
+Phase 2 spike estimates (res 26,980 / loop 48,700 / golden 17,540 / ind 3,040)
+because the shipped gate is the explicit **80 m** band, not the 130 m near
+band; measured values above are authoritative.
+
+### KI-37 (golden ridge pale seam) — open
+
+Retry with terrain v0.7.0 tiles did not reach 0: the guarded `golden_day`
+seam metric is **≤ 150 px** (baseline 178 px; guard ≤ 186), so KI-37 remains
+open with the specular-grazing diagnosis from Phase 3 (library-side 0/144 ray
+drops). Target 0 not reached; guard stays.
+
+### Captures / QA
+
+Global content regen pass 2: **90 / 111 rows affected** (every row that renders
+ground/buildings/vegetation, including night), **87 changed** (84 tracked + 3
+new phase19); pure-sky rows guard byte-identical. New `phase19/*_closeup` rows
+(3) tagged `facade/terrain/flora/trees/roads/kerbs/materials/tone`;
+`aa_edges_closeup` skipped because AA is out of the shipped change set. Matrix
+re-pinned once (empty baseline → refill; second run 6/6 byte-identical, all
+rows `bytes_identical=true`). New QA verbs
+`ground_relief_tris`, `ground_unit_tris`, `ground_ac_units`,
+`ground_hero_trees`, `ground_hero_tris`, `ground_sward_blend`,
+`ground_sward_blend_tris`, `ground_dry_tufts`, `ground_dry_rocks`,
+`mem_texture_base_mib`; `tests/fixtures/phase19/qa_p4.script` asserts the table.
+
+### Bench / budget (loaded host — NOT QUALIFIED)
+
+`bench_quiet.sh` 2 runs, `chicago_res`, 1280×880, `load1` **2.74–2.80** (gate
+2.0; annotated **LOADED**, not a budget run): steady day/dusk/night wall
+**4.8/3.7/5.2 ms**, GPU **2.6/2.3/3.7 ms**, scene 2.4/2.0/3.5, AO 0.3/0/0,
+post 0.2, tris 836,055; first frame 703–730 ms (gate 900 PASS); hard 16 ms PASS.
+The loaded host and changed per-pass frame timing make a clean GPU delta vs
+Phase 3b impossible to isolate; the Phase 3 0F spike estimate (+1.5 ms) is not
+confirmed or refuted. `H` not re-derived (host never < 2.0); **NOT QUALIFIED**.
+
+### Vision (honest)
+
+| capture | criterion | Q | defects |
+|---|---|---|---|
+| `phase19/res_street_closeup` | Q1/Q6 | **2/5** | relief/sills read, panes black voids, repetitive low-res textures, weak contact AO |
+| `phase19/res_tree_closeup` | Q4 | **2.5/5** | sparse card crown, flat sward + one tuft patch, billboard tufts |
+| `phase19/roads_closeup` | Q5/Q1 | **2/5** | wear invisible, flat kerb/no gutter, fanned corner UVs, decal markings |
+| `phase18/golden_day` | Q5/Q6 dry | **1/5** | ground cool green (dry palette not visually warm), cyan ridge seam streaks |
+| `phase18/golden_scrub` | Q5 | **2/5** | blobby/unrooted scrub, black tuft alpha artifacts, sparse rocks |
+| `phase18/golden_goldenhour` | Q6/Q-SKY | **4/5** | holds Phase 3b warm horizon + blue top; muddy lavender mid-band |
+| `phase18/res_day` | Q6 | **2/5** | black windows, warped oversized slabs, asphalt wedges, weak AO |
+| `phase18/loop_day` | Q6 | **2/5** | skeletal transparent/black glass tower, hollow mid-rise |
+| `phase17/junction_res` | terrain/roads | **2/5** | no wear, flat kerb rim, pinched side arms, fanned paver UVs |
+| `phase18/res_night` | Q-NIGHT | **1/5** | near windows black voids, only distant amber — **night regression** |
+
+These do not meet the owner's high-end-CG bar; no photoreal claim.
 
 ## Wave 13 Phase 3b — golden-hour sky calibration + glass env recovery (2026-12-28)
 

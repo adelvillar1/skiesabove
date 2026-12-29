@@ -49,10 +49,10 @@ priv fn decode_or_empty(bytes: Vec<u8>) -> png.Image {
 
 /// Loads the 7 CC0 material tile sets (`mat_<kind>_{albedo,normal,orm}.png`).
 priv fn load_mat_set(materials_dir: str) -> terrain.MatSet needs { std.sys.Fs } {
-    let kinds: [str; 7] = ["grass", "dry", "soil", "scree", "rock", "gravel", "snow"]
-    let tiles = Vec.with_capacity<terrain.MatTile>(7u64)
+    let kinds = sky.gpu.terrain_material_kinds()
+    let tiles = Vec.with_capacity<terrain.MatTile>(10u64)
     let k = 0u64
-    while k < 7u64 {
+    while k < 10u64 {
         let name = kinds[k]
         let pa = std.path.join(materials_dir.clone(), "mat_${name}_albedo.png".clone())
         let pn = std.path.join(materials_dir.clone(), "mat_${name}_normal.png".clone())
@@ -74,6 +74,55 @@ priv fn load_mat_set(materials_dir: str) -> terrain.MatSet needs { std.sys.Fs } 
         k += 1u64
     }
     terrain.mat_set_from_tiles(tiles)
+}
+
+/// Wave 13 Phase 4 (terrain v0.7.0 road wear): bakes the 1024² road surface
+/// albedo + ORM from the scanned `asphalt` tile with the pure road-wear rules
+/// applied (`road_wear_for(8 m, 32 m, 4242)` → wheel polish roughness −0.128,
+/// kerb grime, gutter streaks). Texture axes: u = across the carriageway
+/// 0..1 (matches app road UVs), v = along 32 m (asphalt tile repeats 4×).
+priv fn bake_road_textures(materials_dir: str, dir: str) -> bool needs { std.sys.Fs } {
+    let n = 1024u64
+    let ba = std.sys.Fs.read(std.path.join(materials_dir.clone(), "mat_asphalt_albedo.png".clone())) ?? Vec.new<u8>()
+    let bo = std.sys.Fs.read(std.path.join(materials_dir.clone(), "mat_asphalt_orm.png".clone())) ?? Vec.new<u8>()
+    if ba.len() == 0u64 || bo.len() == 0u64 { return false }
+    let ia = decode_or_empty(ba)
+    let io = decode_or_empty(bo)
+    if ia.w == 0u64 || io.w != ia.w { return false }
+    let w = terrain.road_wear_for(8.0, 32.0, 4242u64)
+    let alb = Vec.with_capacity<u8>(n * n * 4u64)
+    let orm = Vec.with_capacity<u8>(n * n * 4u64)
+    let py = 0u64
+    while py < n {
+        let v_m = (py.to_f64() + 0.5) / n.to_f64() * 32.0
+        let vt = ((py.to_f64() + 0.5) / n.to_f64() * 4.0) % 1.0
+        let px = 0u64
+        while px < n {
+            let u = (px.to_f64() + 0.5) / n.to_f64()
+            let s = terrain.road_wear_at(w, u, v_m)
+            let ca = terrain.tile_sample_rgba(ia.rgba.view_of(), ia.w, u, vt)
+            let co = terrain.tile_sample_rgba(io.rgba.view_of(), io.w, u, vt)
+            let r = terrain.road_wear_apply_albedo(s, ca[0]) * 255.0
+            let g = terrain.road_wear_apply_albedo(s, ca[1]) * 255.0
+            let b = terrain.road_wear_apply_albedo(s, ca[2]) * 255.0
+            alb.push(std.f64.round(sky.gpu.clamp(r, 0.0, 255.0)).to_u8())
+            alb.push(std.f64.round(sky.gpu.clamp(g, 0.0, 255.0)).to_u8())
+            alb.push(std.f64.round(sky.gpu.clamp(b, 0.0, 255.0)).to_u8())
+            alb.push(255u8)
+            let ao = co[0] * 255.0
+            let rough = terrain.road_wear_apply_roughness(s, co[1]) * 255.0
+            orm.push(std.f64.round(sky.gpu.clamp(ao, 0.0, 255.0)).to_u8())
+            orm.push(std.f64.round(sky.gpu.clamp(rough, 0.0, 255.0)).to_u8())
+            orm.push(0u8)
+            orm.push(255u8)
+            px += 1u64
+        }
+        py += 1u64
+    }
+    let mut_ok = true
+    if !save_bytes(std.path.join(dir.clone(), "road_albedo.png".clone()), png.encode(png.Image { w: n, h: n, rgba: alb })) { mut_ok = false }
+    if !save_bytes(std.path.join(dir.clone(), "road_orm.png".clone()), png.encode(png.Image { w: n, h: n, rgba: orm })) { mut_ok = false }
+    mut_ok
 }
 
 priv fn snow_fraction(hf: terrain.Heightfield, params: terrain.MaterialParamsV4, sm: view terrain.SurfaceMaps) -> f64 {
@@ -133,13 +182,14 @@ priv fn write_tiles(dir: str, materials_dir: str, site: str) -> bool needs { std
     let sm = terrain.surface_maps(bake_hf)
     let sm_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
     let params = sky.gpu.terrain_material_params_v4(site.clone())
+    let pal = sky.gpu.terrain_palette_for_site(site.clone())
     let snow_abs = snow_fraction(bake_hf, params, sm)
     let snow_shift = snow_fraction(hf, params, sm)
     let i = 0u64
     while i < n {
         let ch = chunks[i]
         let spec = specs[i]
-        let tex = sky.gpu.app_terrain_bake_v4(bake_hf, ch, mset, sm, params)
+        let tex = sky.gpu.app_terrain_bake_v4_palette(bake_hf, ch, mset, sm, params, pal)
         let alb_img = terrain.chunk_albedo_png(tex)
         let alb_bytes = png.encode(alb_img)
         let fn_a = sky.gpu.terrain_tile_name(spec.ring_id, "albedo".clone())
@@ -163,7 +213,7 @@ priv fn write_tiles(dir: str, materials_dir: str, site: str) -> bool needs { std
     let hspecs = sky.gpu.app_terrain_ring_specs_hires()
     let hspec = hspecs[4u64]
     let hch = terrain.chunk_mesh_ring(hf, hspec, 0.0, 0.0)
-    let htex = sky.gpu.app_terrain_bake_v4(bake_hf, hch, mset, sm, params)
+    let htex = sky.gpu.app_terrain_bake_v4_palette(bake_hf, hch, mset, sm, params, pal)
     let hkinds: [str; 3] = ["albedo", "normal", "orm"]
     let hki = 0u64
     while hki < 3u64 {
@@ -189,6 +239,11 @@ priv fn write_tiles(dir: str, materials_dir: str, site: str) -> bool needs { std
         dk += 1u64
     }
     let det_ms = (std.perf.now_ns() - t_det).to_f64() / 1_000_000.0
+    // Wave 13 Phase 4: scanned asphalt road surface + wear (road_albedo/orm).
+    let t_road = std.perf.now_ns()
+    let road_ok = bake_road_textures(materials_dir.clone(), dir.clone())
+    if !road_ok { mut_ok = false }
+    let road_ms = (std.perf.now_ns() - t_road).to_f64() / 1_000_000.0
     if !save_bytes(std.path.join(dir.clone(), "manifest.tsv".clone()), std.bytes.of_str(mf.to_str() ?? "")) { mut_ok = false }
     let notes = std.bytes.Bytes.new()
     notes.push_str("# Baked terrain chunk textures (`terrain` v0.4.0+ material v4, Wave 11 Phase 6)\n\n")
@@ -208,18 +263,21 @@ priv fn write_tiles(dir: str, materials_dir: str, site: str) -> bool needs { std
     notes.push_str("(roughness in alpha) + ORM RGBA8 linear (R AO / G rough / B metal) = 15 PNGs,\n")
     notes.push_str("plus 2 × 1024² detail normal+height PNGs (`detail_ground.png` grass-soil,\n")
     notes.push_str("`detail_rock.png`; RGB normal, A height; gpu3d v0.14 slot 9 `detail_normal`\n")
-    notes.push_str("world-UV 32 m tile) and the Wave 12 Phase 5a terrain v0.6.0 far-ring hires\n")
+    notes.push_str("world-UV 32 m tile), the Wave 12 Phase 5a terrain v0.6.0 far-ring hires\n")
     notes.push_str("bake (`ring4_hires_{albedo,normal,orm}.png` 2048×512, `ring_specs_far_hires`)\n")
-    notes.push_str("= 20 PNGs. Upload albedo+normal+ORM 36.0 MiB + ring4 hires 12.0 MiB + detail\n")
-    notes.push_str("8.0 MiB = 56.0 MiB base (58,720,256 B; +33 % mips). Material v6: Grass004\n")
-    notes.push_str("lawn tile (shas in `data/assets/terrain_materials/SOURCES.md`), material\n")
-    notes.push_str("bake on the ABSOLUTE heightfield (KI-33), detail tile stays 32 m / 0.5\n")
-    notes.push_str("(KI-35). `manifest.tsv` pins ring,\n")
-    notes.push_str("dimensions, bytes, sha256 and mean roughness.\n")
+    notes.push_str("and the Wave 13 Phase 4 road surface pair (`road_albedo.png` / `road_orm.png`\n")
+    notes.push_str("1024²: scanned asphalt_05 + `road_wear_for(8 m, 32 m)` wheel polish / kerb\n")
+    notes.push_str("grime / gutter streaks) = 22 PNGs. Upload albedo+normal+ORM 36.0 MiB +\n")
+    notes.push_str("ring4 hires 12.0 MiB + detail 8.0 MiB + road 8.0 MiB = 64.0 MiB base.\n")
+    notes.push_str("Material v0.7.0: 10 kinds (asphalt 1024² + concrete + dry_ground mix),\n")
+    notes.push_str("lawn tone v7 (`mat_grass_*` shas in `data/assets/terrain_materials/SOURCES.md`),\n")
+    notes.push_str("biome palette (golden subdir = `GroundPalette.dry_biome()`), material bake on\n")
+    notes.push_str("the ABSOLUTE heightfield (KI-33), detail tile stays 32 m / 0.5 (KI-35).\n")
+    notes.push_str("`manifest.tsv` pins ring, dimensions, bytes, sha256 and mean roughness.\n")
     if !save_bytes(std.path.join(dir.clone(), "NOTES.md".clone()), std.bytes.of_str(notes.to_str() ?? "")) { mut_ok = false }
     let out = std.bytes.Bytes.new()
     out.push_str("terrain tiles written to ${dir} (site=${site})\n")
-    out.push_str("mat_set_ms=${f3(set_ms)} surface_maps_ms=${f3(sm_ms)} bake_ms=${f3(bake_ms)} detail_ms=${f3(det_ms)} rings=${n}\n")
+    out.push_str("mat_set_ms=${f3(set_ms)} surface_maps_ms=${f3(sm_ms)} bake_ms=${f3(bake_ms)} detail_ms=${f3(det_ms)} road_ms=${f3(road_ms)} rings=${n}\n")
     out.push_str("mat_set_bytes=${terrain.mat_set_bytes(mset)}\n")
     out.push_str("snow_frac_vs_abs_hf=${f3(snow_abs)} snow_frac_vs_shifted_hf=${f3(snow_shift)} abs_min=${f3(bake_hf.min_h)} abs_max=${f3(bake_hf.max_h)} shifted_min=${f3(hf.min_h)} shifted_max=${f3(hf.max_h)}\n")
     out.push_str("hf: min=${f3(hf.min_h)} max=${f3(hf.max_h)} origin=${f3(terrain.height_at(hf, 0.0, 0.0))} relief=${f3(hf.max_h - hf.min_h)}\n")

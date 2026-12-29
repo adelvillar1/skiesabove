@@ -19,11 +19,14 @@ Five polar rings (105,376 tris): albedo RGBA8 sRGB + normal RGBA8 linear
 (roughness in alpha) + ORM RGBA8 linear (R AO / G rough / B metal) = 15 PNGs,
 plus 2 × 1024² detail normal+height PNGs (`detail_ground.png` grass-soil,
 `detail_rock.png`; RGB normal, A height; gpu3d v0.14 slot 9 `detail_normal`
-world-UV 32 m tile) and the Wave 12 Phase 5a terrain v0.6.0 far-ring hires
+world-UV 32 m tile), the Wave 12 Phase 5a terrain v0.6.0 far-ring hires
 bake (`ring4_hires_{albedo,normal,orm}.png` 2048×512, `ring_specs_far_hires`)
-= 20 PNGs. Upload albedo+normal+ORM 36.0 MiB + ring4 hires 12.0 MiB + detail
-8.0 MiB = 56.0 MiB base (58,720,256 B; +33 % mips). Material v6: Grass004
-lawn tile (shas in `data/assets/terrain_materials/SOURCES.md`), material
-bake on the ABSOLUTE heightfield (KI-33), detail tile stays 32 m / 0.5
-(KI-35). `manifest.tsv` pins ring,
-dimensions, bytes, sha256 and mean roughness.
+and the Wave 13 Phase 4 road surface pair (`road_albedo.png` / `road_orm.png`
+1024²: scanned asphalt_05 + `road_wear_for(8 m, 32 m)` wheel polish / kerb
+grime / gutter streaks) = 22 PNGs. Upload albedo+normal+ORM 36.0 MiB +
+ring4 hires 12.0 MiB + detail 8.0 MiB + road 8.0 MiB = 64.0 MiB base.
+Material v0.7.0: 10 kinds (asphalt 1024² + concrete + dry_ground mix),
+lawn tone v7 (`mat_grass_*` shas in `data/assets/terrain_materials/SOURCES.md`),
+biome palette (golden subdir = `GroundPalette.dry_biome()`), material bake on
+the ABSOLUTE heightfield (KI-33), detail tile stays 32 m / 0.5 (KI-35).
+`manifest.tsv` pins ring, dimensions, bytes, sha256 and mean roughness.

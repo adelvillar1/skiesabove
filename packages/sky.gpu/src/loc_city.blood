@@ -151,6 +151,12 @@ pub struct LocCityStats {
     pub pitched_tris: u64,
     pub gable_tris: u64,
     pub extra_tris: u64,
+    /// Wave 13 Phase 4 (facade v0.8.0): window relief reveal ring + sill
+    /// ledge tris, recessed painted-unit quads and AC condenser extras on
+    /// the 80 m near band.
+    pub relief_tris: u64,
+    pub unit_tris: u64,
+    pub ac_units: u64,
     /// Wave 12 Phase 4: flat-roof `facade.roof_check.ok` tally over the built
     /// buildings (v0.7.0 tolerance → `roof_ok == roof_checked`, ratio 1.0).
     pub roof_checked: u64,
@@ -173,6 +179,9 @@ pub fn loc_city_stats_new() -> LocCityStats {
         pitched_tris: 0u64,
         gable_tris: 0u64,
         extra_tris: 0u64,
+        relief_tris: 0u64,
+        unit_tris: 0u64,
+        ac_units: 0u64,
         roof_checked: 0u64,
         roof_ok: 0u64
     }
@@ -542,6 +551,15 @@ pub fn loc_build_one(mut cm: facade.CityMesh, s: LocBldgSpec) -> (facade.PolySta
     let rings = Vec.with_capacity<Vec<facade.P2>>(1u64)
     rings.push(ring.clone())
     let st = facade.add_building_polygon(mut cm, rings.view_of(), spec.clone())
+    // Wave 13 Phase 4 (facade v0.8.0): geometric window relief only on the
+    // 80 m near band (do NOT extend relief to the 130 m LOD_NEAR diorama
+    // radius); reveal/sill into cm.relief, painted unit into cm.units, AC
+    // condenser extras into cm.extras (extras density table), plus wall
+    // opening masks in the baked wall albedo alpha. No rooms (default).
+    if s.lod == facade.LOD_NEAR && s.dist_m <= facade.RELIEF_NEAR_ONLY_M {
+        let rspec = facade.WindowRelief.default()
+        let _rs = facade.add_building_polygon_relief(mut cm, rings.view_of(), spec.clone(), rspec)
+    }
     // Wave 12 Phase 4: facade v0.7.0 anchors extras to the footprint ring
     // (0 extras > 2.6 m outside over the 995 real rings) — the Wave 11
     // app-side `loc_filter_extras` + plinth-drop workaround is deleted.
@@ -605,7 +623,11 @@ pub fn build_loc_ground(
         let ra = loc_roof_audit_one(cm, s.clone(), st)
         mut_stats.roof_checked += ra.flat_checked
         mut_stats.roof_ok += ra.flat_ok
-        for bg in city_mesh_groups_shifted(mut cm, s.variant, (GROUND_Y + base).to_f32()) {
+        mut_stats.relief_tris += cm.relief_tris
+        mut_stats.unit_tris += cm.unit_tris
+        mut_stats.ac_units += cm.n_ac_units
+        let near_b = s.lod == facade.LOD_NEAR && s.dist_m <= facade.RELIEF_NEAR_ONLY_M
+        for bg in city_mesh_groups_shifted_near(mut cm, s.variant, (GROUND_Y + base).to_f32(), near_b) {
             append_osm_group(mut groups, bg)
         }
         add_plinth_skirt(mut groups, s.cx, s.cz, s.w, s.d, base, fill)

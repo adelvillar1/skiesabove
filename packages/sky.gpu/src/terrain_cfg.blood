@@ -111,17 +111,61 @@ pub fn app_terrain_bake_v4(
     sm: view terrain.SurfaceMaps,
     params: terrain.MaterialParamsV4
 ) -> terrain.ChunkTex {
-    let tex = terrain.bake_chunk_material_v4(hf, ch, params, m, sm)
+    app_terrain_bake_v4_palette(hf, ch, m, sm, params, terrain.GroundPalette.lush())
+}
+
+/// Wave 13 Phase 4 (terrain v0.7.0): biome-aware ground bake.
+/// `biome_ground_for` maps the WorldCover dominant class to the lush (grass
+/// v7 + dry) or dry (`dry_ground` mix) palette; the legacy capture tone
+/// (R×0.88/G×1.02/B×0.94) was calibrated for the green lawn tile and is
+/// applied only to the lush palette — the dry palette keeps its warm R>G
+/// balance (`R−G ≥ +8 DN`). `.lush()` is byte-identical to the v0.6 wrapper.
+pub fn app_terrain_bake_v4_palette(
+    hf: terrain.Heightfield,
+    ch: terrain.ChunkMesh,
+    m: view terrain.MatSet,
+    sm: view terrain.SurfaceMaps,
+    params: terrain.MaterialParamsV4,
+    pal: terrain.GroundPalette
+) -> terrain.ChunkTex {
+    let tex = terrain.bake_chunk_material_v4_palette(hf, ch, params, m, sm, pal)
     let terrain.ChunkTex { w: tw, h: th, albedo_rgba: alb, normal_rgba: nrm, roughness_rgba: rough, orm_rgba: orm, mean_roughness: mr } = tex
+    let alb_out = if pal.dry {
+        let out = Vec.with_capacity<u8>(alb.len())
+        let i = 0u64
+        while i < alb.len() {
+            out.push(alb[i])
+            i += 1u64
+        }
+        out
+    } else {
+        terrain_v4_tone_albedo(alb.view_of())
+    }
     terrain.ChunkTex {
         w: tw,
         h: th,
-        albedo_rgba: terrain_v4_tone_albedo(alb.view_of()),
+        albedo_rgba: alb_out,
         normal_rgba: nrm,
         roughness_rgba: rough,
         orm_rgba: orm,
         mean_roughness: mr
     }
+}
+
+/// Ground palette for site `site`: Golden CO (dry WorldCover biome) maps to
+/// `GroundPalette.dry_biome()`; every Chicago site keeps the lush palette.
+pub fn terrain_palette_for_site(site: str) -> terrain.GroundPalette {
+    if site == "golden" {
+        terrain.biome_ground_for(terrain.CLASS_SCRUB)
+    } else {
+        terrain.GroundPalette.lush()
+    }
+}
+
+/// Material kinds loaded from `data/assets/terrain_materials/` in the
+/// terrain v0.7.0 10-kind order (MAT_GRASS 0 .. MAT_DRY_GROUND 9).
+pub fn terrain_material_kinds() -> [str; 10] {
+    ["grass", "dry", "soil", "scree", "rock", "gravel", "snow", "asphalt", "concrete", "dry_ground"]
 }
 
 /// Wave 11 Phase 6 app tone calibration for the CC0 material-v4 albedo: the

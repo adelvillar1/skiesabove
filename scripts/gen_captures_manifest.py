@@ -38,7 +38,7 @@ VOCAB = [
     "sky-radiance", "aerial", "frame-graph",
     "sky-points", "milky", "sky-lines", "planets", "stars", "moon",
     "weather", "clouds", "night-sky", "glass", "facade", "terrain",
-    "flora", "trees", "sward", "shrubs", "roads", "kerbs", "markings",
+    "flora", "trees", "sward", "shrubs", "roads", "kerbs", "materials", "tone", "markings",
     "dem", "sites", "hud", "panels", "chips", "about", "toggles",
     "envelope", "matrix",
 ]
@@ -237,6 +237,21 @@ put(["phase18/tod_strip.png"], [
     "kerbs", "markings", "dem", "sites", "ssr", "stars", "sky-lines",
 ])
 
+# --- Wave 13 Phase 4: content closeups (phase19) ---------------------------
+PHASE19 = SITE_DAY + ["materials", "tone"]
+put(["phase19/res_street_closeup.png", "phase19/res_tree_closeup.png",
+     "phase19/roads_closeup.png"], PHASE19)
+
+# Wave 13 Phase 4: every capture that renders the ground scene depends on the
+# terrain/facade/flora material + tone change set (even at night: terrain and
+# lit buildings remain visible); pure-sky rows keep their byte-identical guard.
+for _p in list(TAGS.keys()):
+    _ts = TAGS[_p]
+    if any(_t in _ts for _t in ("facade", "terrain", "flora", "trees", "roads", "kerbs")):
+        for _t in ("materials", "tone"):
+            if _t not in _ts:
+                _ts.append(_t)
+
 # --- Wave 13 Phase 3: lit-capture tags -------------------------------------
 # The physical radiance dome, luminance-keyed exposure and aerial sky-sample
 # change every capture whose rendered Sun altitude is > 0° (day/golden-hour
@@ -306,6 +321,14 @@ P18_BASE = ("SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_SITE=%s SKY_LAYERS=osm
 def p18(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
     status = "SKY_STATUS=off " if status_off else ""
     return P18_BASE % (site, status, vx, vz, yaw, pitch, fov, eye, jd, extra, png)
+
+
+P19_BASE = P18_BASE.replace("phase18/", "phase19/")
+
+
+def p19(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
+    status = "SKY_STATUS=off " if status_off else ""
+    return P19_BASE % (site, status, vx, vz, yaw, pitch, fov, eye, jd, extra, png)
 
 
 P3_OSM = "SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase3 SKY_LAYERS=osm,horizon "
@@ -515,6 +538,19 @@ COMMANDS = {
     # Composite of six chicago_res frames at fixed JDs (mosaic helper is not
     # in the repo — command intentionally null, see captures_NOTES.md).
     "phase18/tod_strip.png": None,
+    # --- Wave 13 Phase 4: content closeups (phase19) -----------------------
+    # Street eye on chicago_res: near-band relief + wall opening mask,
+    # scanned substrate, lawns/tone, road wear.
+    "phase19/res_street_closeup.png": p19(
+        "res_street_closeup.png", "chicago_res", "267", "105", "180", "5", "55", "1.7", "2461213.333333"),
+    # Hero tree at ~15-25 m on chicago_res (hero atlas + hero ORM transmission,
+    # sward blend ring, 16-tri clump lawn).
+    "phase19/res_tree_closeup.png": p19(
+        "res_tree_closeup.png", "chicago_res", "121", "108", "70", "6", "50", "1.6", "2461213.333333"),
+    # Road surface closeup: scanned asphalt wear (wheel polish / kerb grime /
+    # gutter streaks), kerb, markings.
+    "phase19/roads_closeup.png": p19(
+        "roads_closeup.png", "chicago_res", "125.36", "114.42", "72.7", "-13", "56", "2.0", "2461213.333333"),
 }
 
 # Matrix baselines are produced by the golden matrix run (all six at once).

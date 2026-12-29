@@ -1322,6 +1322,8 @@ pub fn flora_atlas_name(kind: u64) -> str {
     else if kind == flora.ATLAS_GRASS_BLADES { "grass_blades" }
     else if kind == flora.ATLAS_BLADE_GEO { "blade_geo" }
     else if kind == flora.ATLAS_SHRUB_DRY { "shrub_dry" }
+    else if kind == flora.ATLAS_LEAF_HERO { "leaf_hero" }
+    else if kind == flora.ATLAS_LEAF_HERO_ORM { "leaf_hero_orm" }
     else { "rock" }
 }
 
@@ -1756,6 +1758,70 @@ pub fn flora_instance_records_within(
     out
 }
 
+/// Wave 13 Phase 4 (flora v0.9.0): hero near-tree band (≤ 25 m) species —
+/// broadleaf, maple, conifer (the three hero builds in flora v0.9.0).
+pub const HERO_TREE_BAND_M: f64 = 25.0;
+
+pub fn tree_site_is_hero(st: TreeSite) -> bool {
+    let sp = if st.species < flora.SPECIES_COUNT { st.species } else { flora.SPECIES_BROADLEAF }
+    let hero_sp = sp == flora.SPECIES_BROADLEAF || sp == flora.SPECIES_MAPLE || sp == flora.SPECIES_CONIFER
+    hero_sp && st.lod == flora.LOD_NEAR && std.f64.hypot(st.x, st.z) <= HERO_TREE_BAND_M
+}
+
+/// Hero instance records (layout sites in the ≤ 25 m hero band) with y
+/// patched to GROUND_Y + site.y; Order matches `hero_ti` placements.
+pub fn flora_instance_records_hero(
+    layout: FloraLayout,
+    ti: flora.TreeInstances,
+    species: u64
+) -> Vec<f32> {
+    let src = flora.export_instance_records(ti, species, flora.LOD_NEAR)
+    let out = Vec.with_capacity<f32>(src.len())
+    let rec = 0u64
+    for st in layout.sites.view_of() {
+        if tree_site_is_hero(st) && st.species == species && (rec * 20u64 + 20u64) <= src.len() {
+            let base = rec * 20u64
+            let i = 0u64
+            while i < 20u64 {
+                let v = src[base + i]
+                if i == 13u64 { out.push(v + (GROUND_Y + st.y).to_f32()) } else { out.push(v) }
+                i += 1u64
+            }
+            rec += 1u64
+        }
+    }
+    out
+}
+
+/// Non-hero instance records: all layout sites matching `(species, lod)`
+/// except the ≤ 25 m hero band (which draws the hero mesh instead). Order
+/// matches a `ti` built by adding only non-hero sites.
+pub fn flora_instance_records_nonhero(
+    layout: FloraLayout,
+    ti: flora.TreeInstances,
+    species: u64,
+    lod: u64
+) -> Vec<f32> {
+    let src = flora.export_instance_records(ti, species, lod)
+    let out = Vec.with_capacity<f32>(src.len())
+    let rec = 0u64
+    for st in layout.sites.view_of() {
+        let sp = if st.species < flora.SPECIES_COUNT { st.species } else { flora.SPECIES_BROADLEAF }
+        if tree_site_is_hero(st) { continue }
+        if sp == species && st.lod == lod && (rec * 20u64 + 20u64) <= src.len() {
+            let base = rec * 20u64
+            let i = 0u64
+            while i < 20u64 {
+                let v = src[base + i]
+                if i == 13u64 { out.push(v + (GROUND_Y + st.y).to_f32()) } else { out.push(v) }
+                i += 1u64
+            }
+            rec += 1u64
+        }
+    }
+    out
+}
+
 /// Builds the legacy-v4 flora batch for a layout (frozen `flora.build_tree_v4`
 /// per-tree merged geometry; used by the `SKY_FLORA=legacy4` A/B path and the
 /// ground tests — the shipped v5.1 path instances canonical `(species, lod)`
@@ -2012,6 +2078,12 @@ pub const OSM_GROUP_PITCHED: u64 = 3
 pub const OSM_GROUP_EXTRA: u64 = 4
 /// Wall-base textured pitched-roof gable ends (facade v0.3.1).
 pub const OSM_GROUP_GABLE: u64 = 5
+/// Wave 13 Phase 4 (facade v0.8.0): near-band (<= 80 m) wall group drawn with
+/// `alpha_test` 0.5 so the wall opening mask in albedo alpha reveals the
+/// recessed painted unit; relief reveal/sill tint mesh and painted unit mesh.
+pub const OSM_GROUP_UPPER_NEAR: u64 = 6
+pub const OSM_GROUP_RELIEF: u64 = 7
+pub const OSM_GROUP_UNIT: u64 = 8
 
 /// One batched facade mesh group: `upper`/`front`/`roofs`/`pitched`/`gables`
 /// per (style, variant) (`slot` 0) or a tint-only `extras` slot (`style` 0,
@@ -2493,7 +2565,7 @@ pub fn facade_group_totals(groups: [OsmFacadeGroup]) -> (u64, u64, u64, u64, u64
     let gable = 0u64
     let extra = 0u64
     for g in groups {
-        if g.kind == OSM_GROUP_UPPER || g.kind == OSM_GROUP_FRONT { wall += g.tris }
+        if g.kind == OSM_GROUP_UPPER || g.kind == OSM_GROUP_FRONT || g.kind == OSM_GROUP_UPPER_NEAR { wall += g.tris }
         else if g.kind == OSM_GROUP_ROOF { roof += g.tris }
         else if g.kind == OSM_GROUP_PITCHED { pitched += g.tris }
         else if g.kind == OSM_GROUP_GABLE { gable += g.tris }
@@ -3087,6 +3159,16 @@ pub fn append_osm_group(mut groups: Vec<OsmFacadeGroup>, src: OsmFacadeGroup) ->
 /// `city_mesh_groups` variant translating every vertex by the absolute world
 /// offset `y_off` (GROUND_Y + terrain base) instead of a fixed GROUND_Y.
 pub fn city_mesh_groups_shifted(mut cm: facade.CityMesh, variant: u64, y_off: f32) -> Vec<OsmFacadeGroup> {
+    city_mesh_groups_shifted_opts(mut cm, variant, y_off, false)
+}
+
+/// Wave 13 Phase 4: as `city_mesh_groups_shifted` with a flag splitting the
+/// upper-wall group into `OSM_GROUP_UPPER_NEAR` (alpha_test 0.5 wall mask).
+pub fn city_mesh_groups_shifted_near(mut cm: facade.CityMesh, variant: u64, y_off: f32, split_upper: bool) -> Vec<OsmFacadeGroup> {
+    city_mesh_groups_shifted_opts(mut cm, variant, y_off, split_upper)
+}
+
+fn city_mesh_groups_shifted_opts(mut cm: facade.CityMesh, variant: u64, y_off: f32, split_upper: bool) -> Vec<OsmFacadeGroup> {
     let groups = Vec.with_capacity<OsmFacadeGroup>(40u64)
     let upper_vec = std.mem.replace(mut cm.upper, Vec.new<facade.MeshBuf>())
     let front_raw = std.mem.replace(mut cm.front, Vec.new<facade.MeshBuf>())
@@ -3097,7 +3179,8 @@ pub fn city_mesh_groups_shifted(mut cm: facade.CityMesh, variant: u64, y_off: f3
         if nt > 0u64 {
             let mb = MeshBuf.new()
             append_facade_mesh(mut mb, fm, y_off)
-            groups.push(OsmFacadeGroup { kind: OSM_GROUP_UPPER, style: sg, variant: variant, slot: 0u64, tris: nt, mesh: mb })
+            let uk = if split_upper { OSM_GROUP_UPPER_NEAR } else { OSM_GROUP_UPPER }
+            groups.push(OsmFacadeGroup { kind: uk, style: sg, variant: variant, slot: 0u64, tris: nt, mesh: mb })
         }
         sg += 1u64
     }
@@ -3155,6 +3238,30 @@ pub fn city_mesh_groups_shifted(mut cm: facade.CityMesh, variant: u64, y_off: f3
             groups.push(OsmFacadeGroup { kind: OSM_GROUP_EXTRA, style: 0u64, variant: 0u64, slot: ex, tris: nt, mesh: mb })
         }
         ex += 1u64
+    }
+    // Wave 13 Phase 4 (facade v0.8.0): near-band window relief reveal ring
+    // (tint mesh) and recessed painted unit (wall-tile UVs) groups per style.
+    let relief_vec = std.mem.replace(mut cm.relief, Vec.new<facade.MeshBuf>())
+    let sr = 0u64
+    for fm in relief_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            let mb = MeshBuf.new()
+            append_facade_mesh(mut mb, fm, y_off)
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_RELIEF, style: sr, variant: variant, slot: 0u64, tris: nt, mesh: mb })
+        }
+        sr += 1u64
+    }
+    let units_vec = std.mem.replace(mut cm.units, Vec.new<facade.MeshBuf>())
+    let su2 = 0u64
+    for fm in units_vec {
+        let nt = fm.indices.len() / 3u64
+        if nt > 0u64 {
+            let mb = MeshBuf.new()
+            append_facade_mesh(mut mb, fm, y_off)
+            groups.push(OsmFacadeGroup { kind: OSM_GROUP_UNIT, style: su2, variant: variant, slot: 0u64, tris: nt, mesh: mb })
+        }
+        su2 += 1u64
     }
     groups
 }

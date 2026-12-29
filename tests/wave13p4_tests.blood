@@ -1,0 +1,118 @@
+// Wave 13 Phase 4 tests — content integration B:
+// facade v0.8.0 relief / opening alpha / AC extras, terrain v0.7.0 scanned sets
+// + road wear bake, flora v0.9.0 hero atlas / hero tree / sward blend / dry
+// tufts, QA verbs, memory report.
+
+test "w13p4 pins: atlas slots 16, hero atlas/ORM PNG bytes, scanned tiles present" {
+    assert sky.gpu.FLORA_ATLAS_SLOTS == 16u64
+    provide { std.sys.Host } {
+        let hero = std.sys.Fs.read("../data/assets/flora_tiles/atlas_leaf_hero.png")?
+        let heromo = std.sys.Fs.read("../data/assets/flora_tiles/atlas_leaf_hero_orm.png")?
+        assert hero.len() == 795816u64
+        assert heromo.len() == 369819u64
+        // terrain v0.7.0 scanned CC0 sets + road wear bake outputs.
+        let mats = sky.gpu.terrain_material_kinds()
+        assert mats.len() == 10u64
+        assert mats[7u64] == "asphalt" && mats[8u64] == "concrete" && mats[9u64] == "dry_ground"
+        let asph = std.sys.Fs.read("../data/assets/terrain_materials/mat_asphalt_albedo.png")?
+        let conc = std.sys.Fs.read("../data/assets/terrain_materials/mat_concrete_albedo.png")?
+        let dryg = std.sys.Fs.read("../data/assets/terrain_materials/mat_dry_ground_albedo.png")?
+        assert asph.len() > 100000u64 && conc.len() > 100000u64 && dryg.len() > 100000u64
+        let ra = std.sys.Fs.read("../data/assets/terrain_tiles/road_albedo.png")?
+        let ro = std.sys.Fs.read("../data/assets/terrain_tiles/road_orm.png")?
+        assert ra.len() > 100000u64 && ro.len() > 100000u64
+        // facade v0.8.0 scanned substrate (15 PNGs: 5 tiles x albedo/normal/orm).
+        let names: [str; 5] = ["wall_brick", "wall_stone", "wall_plaster", "roof_slate", "roof_bitumen"]
+        let i = 0u64
+        while i < 5u64 {
+            let a = std.sys.Fs.read("../data/assets/facade_substrate/${names[i]}_albedo.png")?
+            let n = std.sys.Fs.read("../data/assets/facade_substrate/${names[i]}_normal.png")?
+            let o = std.sys.Fs.read("../data/assets/facade_substrate/${names[i]}_orm.png")?
+            assert a.len() > 1000u64 && n.len() > 1000u64 && o.len() > 1000u64
+            i += 1u64
+        }
+    }
+}
+
+test "w13p4 terrain v0.7.0 palettes: dry tile R-G >= +8 DN, lawn v7 G-R +12..20" {
+    provide { std.sys.Host } {
+        let img = png.decode(std.sys.Fs.read("../data/assets/terrain_materials/mat_dry_ground_albedo.png")?)? 
+        let sr = 0.0
+        let sg = 0.0
+        let n = img.w * img.h
+        let i = 0u64
+        while i < n {
+            sr += img.rgba[i * 4u64].to_f64()
+            sg += img.rgba[i * 4u64 + 1u64].to_f64()
+            i += 1u64
+        }
+        assert (sr / n.to_f64()) - (sg / n.to_f64()) >= 8.0
+        let pal_d = sky.gpu.terrain_palette_for_site("golden".clone())
+        let pal_l = sky.gpu.terrain_palette_for_site("chicago_res".clone())
+        assert pal_d.dry && !pal_l.dry
+        assert pal_l.grass_kind == 0u64
+    }
+}
+
+test "w13p4 flora v0.9.0: hero tree tri budget, crown C mid, sward blend, dry scatter" {
+    // Hero two-scale tree ≤ 25k tris (broadleaf/maple/conifer), deterministic.
+    let sps: [u64; 3] = [flora.SPECIES_BROADLEAF, flora.SPECIES_MAPLE, flora.SPECIES_CONIFER]
+    let si = 0u64
+    while si < 3u64 {
+        let sp = sps[si]
+        let t = flora.build_tree_v9_hero_two_scale(sp, flora.canonical_seed(sp),
+            flora.HERO_CARD_TARGET_K, flora.HERO_SIZE_K, flora.HERO_TWIG_CAP,
+            flora.HERO_BIG_K, flora.HERO_BIG_EVERY)
+        let nt = (t.bark.indices.len() + t.cards.indices.len()) / 3u64
+        assert nt > 15000u64 && nt <= 25000u64
+        si += 1u64
+    }
+    // Crown C mid count_k 1.0 returns bark + cards; count_k raises tris.
+    let c1 = flora.build_crown_c_lod(flora.SPECIES_BROADLEAF, flora.canonical_seed(flora.SPECIES_BROADLEAF), flora.LOD_MID, 1.0)
+    let c2 = flora.build_crown_c_lod(flora.SPECIES_BROADLEAF, flora.canonical_seed(flora.SPECIES_BROADLEAF), flora.LOD_MID, 1.2)
+    assert c1.cards.indices.len() > 0u64 && c1.bark.indices.len() > 0u64
+    assert c2.cards.indices.len() >= c1.cards.indices.len()
+    // Sward blend rings: 12–22 m @ 3.0/m² = 3,204 clumps; 22–26 m @ 0.9 = 542.
+    assert flora.sward_blend_clump_count(12.0, 22.0, 3.0) == 3204u64
+    assert flora.sward_blend_clump_count(22.0, 26.0, 0.9) == 542u64
+    assert flora.sward_blend_tris(12.0, 22.0, 3.0) == 51270u64
+    assert flora.sward_blend_tris(22.0, 26.0, 0.9) == 8685u64
+    // Dry scatter: 80 m radius → 301 tufts dry / 603 scrub; 18 rocks.
+    let area = std.f64.PI * 80.0 * 80.0
+    assert flora.dry_scatter_count(area, 0.0) == 301u64
+    assert flora.dry_scatter_count(area, 0.5) == 603u64
+    assert flora.dry_tuft_scatter_for_cell(0.0, true, 80.0, 500u64) == 301u64
+    assert flora.dry_tuft_scatter_for_cell(0.0, false, 80.0, 500u64) == 0u64
+    assert flora.dry_rock_positions(1u64, 80.0, 18u64).len() == 18u64
+}
+
+test "w13p4 facade v0.8.0 relief + alpha contract constants and near-band gate" {
+    assert facade.RELIEF_REVEAL_DEPTH_M == 0.30
+    assert facade.RELIEF_NEAR_ONLY_M == 80.0
+    assert facade.RELIEF_TRIS_WINDOW == 20u64
+    assert facade.RELIEF_TRIS_REVEAL == 18u64
+    assert facade.RELIEF_TRIS_UNIT == 2u64
+    let wr = facade.WindowRelief.default()
+    assert wr.reveal_depth_m == 0.30 && wr.sill_out_m == 0.08 && wr.sill_h_m == 0.10
+    assert sky.gpu.OSM_GROUP_UPPER_NEAR == 6u64
+    assert sky.gpu.OSM_GROUP_RELIEF == 7u64 && sky.gpu.OSM_GROUP_UNIT == 8u64
+    // Near-band rule: hero band ≤ 25 m, relief only within 80 m.
+    assert sky.gpu.HERO_TREE_BAND_M == 25.0
+    // Extras density table: brick has AC probability > 0.
+    assert facade.extras_density_for(facade.STYLE_BRICK).ac_prob > 0.0
+}
+
+test "w13p4 QA verbs + phase19 script present, memory report helper" {
+    provide { std.sys.Host } {
+        let s = std.sys.Fs.read_text("../tests/fixtures/phase19/qa_p4.script")?
+        assert s.contains("expect ground_relief_tris 8900")
+        assert s.contains("expect ground_hero_trees 1")
+        assert s.contains("expect ground_hero_tris 22688")
+        assert s.contains("expect ground_sward_blend 1328")
+        assert s.contains("expect ground_dry_tufts 301")
+        assert s.contains("expect mem_texture_base_mib")
+    }
+    let g = sky.gpu.ground_gpu_new()
+    assert sky.gpu.mem_texture_base_bytes(g) == 0u64
+    assert sky.gpu.mem_texture_base_mib(g) == 0.0
+}
