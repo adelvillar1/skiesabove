@@ -490,6 +490,7 @@ pub struct GroundGpu {
     /// reflection term (`FACADE_ENV_BOOST_GLASS`), default `GLASS_ENV_SCALE`.
     /// `SKY_GLASS_SCALE=1.0` restores the Wave 12 value for A/B probes.
     pub glass_env_scale: f32,
+    pub glass_env_scale_rad: f32,
     pub shadow_sun_alt: f64
     pub shadow_sun_az: f64
     pub shadow_terrain: bool
@@ -826,6 +827,7 @@ pub fn ground_gpu_new() -> GroundGpu {
         ssr_strength: SSR_STRENGTH,
         emissive_scale: 1.0f32,
         glass_env_scale: GLASS_ENV_SCALE,
+        glass_env_scale_rad: GLASS_ENV_SCALE_RAD,
         shadow_sun_alt: 0.0,
         shadow_sun_az: 0.0,
         shadow_terrain: false,
@@ -3550,6 +3552,15 @@ pub const FACADE_ENV_BOOST_GLASS: f32 = 2.8f32
 /// ≥ 50 % with the reflection Sobel/hit-rate intact; `SKY_GLASS_SCALE=1.0`
 /// restores the Wave 12 term for A/B (see phase19 NOTES).
 pub const GLASS_ENV_SCALE: f32 = 0.78f32
+/// Wave 13 Phase 3b: glass env scale while the sky-radiance path is active
+/// (sun above the horizon). The radiance dome is brighter and bluer than the
+/// keyed palette, so the Phase A 0.78 term pushed the bright right face of
+/// `glass_closeup` into a near-white sheen (p50 luma 117.8 vs Phase A 91.9).
+/// 0.74 restores the Phase A reflection-contrast metrics on the radiance dome
+/// (tower hit >8 DN 82.3 %, p5a_tower Sobel 2.372x vs Phase A 2.358x, grid
+/// Sobel 1.74x vs 1.747x; glass-mask px >= 235 = 0, max 227); the keyed/
+/// night/dusk path keeps `GLASS_ENV_SCALE` so night captures stay byte-identical.
+pub const GLASS_ENV_SCALE_RAD: f32 = 0.74f32
 /// Wave 10 Phase 5 detail-normal tile (facade v0.5.0 512² 2.4 m brick detail
 /// tile, gpu3d v0.13.1 `detail_normal` mode): the merged per-style upper wall
 /// group's UV unit is one 1024² wall tile = 4 bays × 4 floors ≈ 12 m, so
@@ -3640,6 +3651,13 @@ pub fn facade_group_material(style: u64, kind: u64) -> FacadeMatParams {
 /// - extras: matte tint defaults (`EXTRA_ROUGHNESS`/`SPECULAR`/`ENV`).
 /// `normal_on = false` (`SKY_NORMAL=off` probe) skips only the normal map.
 /// Returns the number of triangles submitted; fails on a GPU draw error.
+/// Wave 13 Phase 3b: effective glass environment scale for the current
+/// frame — the radiance-path value while the physical dome is active (sun
+/// above the horizon), else the keyed Phase A value (night/dusk unchanged).
+pub fn glass_env_effective(g: GroundGpu, render_sun_alt_deg: f64) -> f32 {
+    if g.sky_rad_on && render_sun_alt_deg > 0.0 { g.glass_env_scale_rad } else { g.glass_env_scale }
+}
+
 priv fn draw_facade_groups(
     rt: gpu3d.RenderTarget,
     cam: gpu3d.Camera,
@@ -4924,12 +4942,12 @@ priv fn env_scene_capture_step(
                 let _ = draw_flora_bark_inst(rt0, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_barks.view_of(), g.flora_bark_normals.view_of(), light, hemi, flora_fog, sun_dir, false, g.normal_on)?
                 let _ = draw_flora_cards_inst(rt0, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_atlases.view_of(), g.flora_orms.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.translucency_on, false, g.leaf_orm_on && g.leaf_transmission_on)?
             }
-            let _ = draw_facade_groups(rt0, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, g.glass_env_scale)?
+            let _ = draw_facade_groups(rt0, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_env_effective(g, render_sun_alt_deg))?
         }
         if osm_on {
             let _ = draw_roads(rt0, cam, g.roads_mesh, g.road_tex, light, hemi, fog, sun_dir, false, false)?
             let _ = draw_kerb_sidewalk(rt0, cam, g.kerb_mesh, g.kerb_tex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, false, false)?
-            let _ = draw_facade_groups(rt0, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, g.glass_env_scale)?
+            let _ = draw_facade_groups(rt0, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_env_effective(g, render_sun_alt_deg))?
         }
         rt0.end_frame()?
         .Some(rt0.readback_rgba8()?)
@@ -5524,7 +5542,7 @@ pub fn ground_pump(
                 mut_acc
             }
             tris += mut_ft_fl
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg))?
             tris += ft_st
         }
         // 2. OSM roads (draped) + building aprons + buildings (facade albedo,
@@ -5539,13 +5557,13 @@ pub fn ground_pump(
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg))?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg))?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg))?
                     tris += ft
                 }
             }
@@ -6104,7 +6122,7 @@ pub fn ground_draw_prepared(
             }
             tris += mut_ft_fl
             let fl0 = std.perf.now_ns()
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg))?
             tris += ft_st
             g.cpu_flora_ms = (fl0 - tt0).to_f64() / 1_000_000.0 - g.cpu_terrain_ms
             g.cpu_facade_ms = (std.perf.now_ns() - fl0).to_f64() / 1_000_000.0
@@ -6127,13 +6145,13 @@ pub fn ground_draw_prepared(
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg))?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg))?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, g.glass_env_scale)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg))?
                     tris += ft
                 }
             }

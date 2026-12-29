@@ -1,4 +1,139 @@
-# Skies Above — Blood app (Wave 13 Phase 3 engine integration — gpu3d v0.16.0, radiance dome, FrameBatch, probes 2026-12-28; pins: gpu3d v0.16.0 `a349bbd`, facade v0.7.0 `0df7e32`, terrain v0.6.0 `caa0ada`, flora v0.8.0 `2df6827`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; version 1.3.0, DMG `dist/SkiesAbove-1.3.0.dmg` 133,364,311 B sha256 `2cb2697c…` UNTOUCHED — no DMG rebuild; 309 tests, selftest 97)
+# Skies Above — Blood app (Wave 13 Phase 3b golden-hour sky calibration + glass env recovery 2026-12-28; on Phase 3 engine integration gpu3d v0.16.0, radiance dome, FrameBatch, probes; pins: gpu3d v0.16.0 `a349bbd`, facade v0.7.0 `0df7e32`, terrain v0.6.0 `caa0ada`, flora v0.8.0 `2df6827`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; version 1.3.0, DMG `dist/SkiesAbove-1.3.0.dmg` 133,364,311 B sha256 `2cb2697c…` UNTOUCHED — no DMG rebuild; 314 tests, selftest 97)
+
+## Wave 13 Phase 3b — golden-hour sky calibration + glass env recovery (2026-12-28)
+
+Owner-bar fix for Phase 3: `golden_goldenhour` read as dark slate-teal upper sky,
+muddy khaki mid band and a beige horizon ("worse than a plain warm gradient"),
+and `glass_closeup` regressed (Phase A Q7 4 → 2–3: right-face near-clipped sheen
+and cloud-like blotches). Day gains (`res_day` / `loop_day`) were real and kept.
+
+- **Low-sun Preetham chroma grading (MSL + identical f64 CPU mirror).** Single-
+  scattering Preetham at a 10° sun is a dark neutral grey (the Phase 3 result);
+  three low-sun-gated terms (`low_sun = 1 − smoothstep(0.06, 0.50, sin sun)` is
+  zero at sun ≥ 30° so day bytes are untouched and the night/dusk palette path
+  never runs) shape it, followed by a 1.13 saturation lift:
+  - **gold horizon band** — `hz = 1 − smoothstep(0.02, 0.34, d.y)`,
+    `gw = low_sun·hz·1.45`, `col *= 1 + gw·(1.05, −0.02, −0.64)` (R raised, B
+    cut, G slightly down → amber-gold, not lemon/beige);
+  - **warm scatter** — `a = 1 − smoothstep(0.02, 1.05, d.y)`,
+    `aw = low_sun·a·2.3`, `col += aw·(0.15, 0, 0)` (red lift through the mid
+    band so the blue→gold transition goes lavender/peach, not neutral khaki);
+  - **cool high sky** — `cool = low_sun·1.6·smoothstep(0.30, 0.68, d.y)`,
+    `col *= 1 + cool·(−0.22, −0.04, 0.55)` (clean blue zenith above the glow).
+  The CPU mirror was unified to the same order as MSL (grade gamma-space
+  colour, then × scale, then cap) so env faces / horizon / haze / exposure key /
+  bloom threshold agree with the dome.
+- **Radiances (0S follow-ups applied where the probe data demanded):**
+  `SKY_RAD_SCALE_DEFAULT` **0.32 → 0.50** (Phase 3 frames sat 17–19 DN below the
+  pre-radiance baseline; 0.50 puts every golden frame inside the −6…+2 DN
+  band), `SKY_RAD_CAP` **1.6 → 4.0** (0S aureole follow-up; sun-side horizon
+  reaches 4.0 instead of clipping at 1.6), turbidity 2.0 and sun disc 6.0
+  unchanged. **Exposure key kept at the 0S clamp 0.90–1.12** (day 1.0070,
+  golden 1.12; QA `light_exposure` 0.7955/1.12 unchanged); unclamping below 10°
+  was swept and rejected — at the `tod_strip` 20:15 frame (Sun +1.4°) the raw
+  key ×1.5 lifted frame luma 87.4 → 127.4 (brighter than the day frame) and
+  crushed-8 % 7.54 → 1.28, reading as midday pastel instead of dusk. **Bloom
+  threshold keeps the derived formula** `clamp(1.05·maxLuma, 0.60, 2.40)` plus
+  the 0.08 loc lift: at scale 0.50 the brighter dome derives QA `sky_rad_bloom`
+  **1.3221** day (effective 1.402) and **2.4000** golden (effective 2.480,
+  clamped) vs 0S's 0.96/1.66 — restoring 0.96/1.66 would put the bright graded
+  horizon over the bright-pass and veil the sky; the +0.08 lift was kept (the
+  glass fix is the env scale, not a threshold drop).
+- **Glass env recovery (night-byte gated):** `GLASS_ENV_SCALE_RAD = 0.74`
+  (`GLASS_ENV_SCALE` 0.78 kept for the keyed path) selected per frame by
+  `glass_env_effective(g, render_sun_alt_deg) = if sky_rad_on && sun > 0 …
+  else …`; `SKY_GLASS_SCALE` overrides both. The brighter/bluer radiance dome
+  had pushed the right face into a sheen (glass-mask p50 luma 117.8 vs Phase A
+  91.9); 0.74 restores the Phase A reflection-contrast metrics on the radiance
+  dome: tower hit >8 DN **82.3 %** (Phase A 82.3 %), meanAbsDiff 82.32,
+  refl/albedo 3.89× (Phase A 3.63×), p5a_tower Sobel **2.372×** (Phase A
+  2.358×), grid-block Sobel 1.74× (Phase A 1.747×), glass-mask px ≥235 **0**
+  (max 227), block px ≥235 **0** (max 228), right-tower block mean luma 110.9
+  vs Phase A 100.0; swept 0.66/0.68/0.70/0.74 — 0.70 and below leave Sobel at
+  2.257–2.317× (below Phase A). Near-clip px ≥225 = 215 of 275,775 glass px
+  (0.08 %) vs Phase A 13 — the remaining sheen budget is the unchanged 256²
+  env faces, not the scalar. Keyed/night frames keep 0.78 → night captures
+  byte-identical.
+
+### Calibration probe table (base = `SKY_SKY_RAD=off` pre-radiance `a5d7a65`; rad0 = Phase 3 `b2e4dac`; 3b = this phase)
+
+Bands: top-30 % = rows 0..264; horizon band = rows 300..350 (golden), 300..345
+(res), 380..430 (ind); loop's horizon is occluded by the canyon (the `loop`
+band 150..240 is the upper sky wedge — top-30 % is likewise 40 % dark buildings,
+so its sky-pixel-only top-30 % is recorded below too). Luma in DN, R−B in DN.
+
+| capture | top-30 % R−B (base → rad0 → 3b) | top-30 % luma (base → rad0 → 3b) | horizon R−B (base → rad0 → 3b) | horizon sat 3b | frame luma (base → rad0 → 3b) | top-40 luma (rad0 → 3b) |
+| --- | --- | --- | --- | ---: | --- | --- |
+| `golden_goldenhour` | +51.3 → −10.1 → **−18.0** | 187.8 → 125.7 → **161.0** | +36.9 → +48.6 → **+130.9** | 0.587 | 122.4 → 103.1 → **117.4** (−5.0) | 109.9 → **145.8** |
+| `res_goldenhour` | +44.8 → −23.0 → **−41.1** | 184.0 → 127.7 → **159.5** | +60.8 → +30.9 → **+33.8** | 0.274 | 121.8 → 104.1 → **117.1** (−4.7) | 119.2 → **154.3** |
+| `loop_goldenhour` | +9.8 → −12.6 → **−26.0** | 109.7 → 76.7 → **89.5** | +6.7 → −8.4 → −15.5 (occluded) | 0.386 | 73.1 → 63.0 → **67.8** (−5.3) | 78.1 → **94.3** |
+| `ind_goldenhour` | +34.8 → −22.3 → **−39.3** | 159.6 → 110.2 → **138.6** | +28.1 → +16.8 → **+58.3** | 0.388 | 108.8 → 91.3 → **104.0** (−4.8) | 119.4 → **151.8** |
+| `res_day` | −43.5 → −62.4 → **−58.6** | 169.6 → 129.3 → **161.8** | — | — | 134.0 → 119.3 → **132.2** | 125.1 → 161.1 |
+| `loop_day` | −29.4 → −29.6 → **−31.1** | 110.4 → 92.1 → **105.7** | — | — | 82.9 → 76.3 → **81.6** | 90.3 → 107.7 |
+| `golden_day` | −45.2 → −59.4 → **−50.5** | 172.9 → 154.3 → **187.2** | — | — | 128.5 → 121.4 → **134.5** | 146.2 → 180.4 |
+| `ind_day` | −44.5 → −58.9 → **−56.5** | 144.3 → 112.1 → **141.5** | — | — | 129.2 → 116.8 → **129.7** | 123.3 → 157.6 |
+
+Targets: top R−B −10…−23, horizon R−B ≥ +17, golden frame luma within
+−6…+2 DN of baseline, sky top luma clearly above the muddy value, day gains
+kept (`res_day`/`loop_day` top R−B ≤ −12). **Result:** golden meets top-30 %
+(−18.0), horizon (+130.9) and frame luma (−5.0); res/ind frames in band (−4.7 /
+−4.8) and horizons warm (+33.8 / +58.3) but their top-30 % lands at −41.1 /
+−39.3 — **a documented deviation**: at this display luma a blue sky with
+R−B = −23 can carry at most saturation ≈ 0.13 (`(B−R)/B`), which is exactly the
+desaturated slate the owner rejected; clean blue (sat 0.25–0.28) needs R−B
+≈ −40. The loop canyon horizon is occluded (no sky at 0°); its sky-only
+top-30 % pixels (luma > 70, 60 % of band) read R−B −45.0 at 3b vs −24 at base,
+and the small street-end horizon strip stays warm. Day captures keep/improve
+clean blue chroma at baseline frame luma; night rows byte-identical.
+
+### Vision (Phase 3b, `vision_analyze`)
+
+Two passes were run on the same calibrated bytes (the first on the pre-0.74 glass
+build used the sky-focused prompt; the final pass is the neutral whole-frame
+prompt on the committed captures):
+
+| Capture | Q6 (final) | Q-SKY (final) | Q7 (final) | Notes |
+| --- | ---: | ---: | ---: | --- |
+| `golden_goldenhour.png` | 2 | **3** | — | clean periwinkle→lilac→peach→gold gradient; no khaki/slate band; earlier sky-focused pass on same sky: Q6 4 / Q-SKY 3 |
+| `res_goldenhour.png` | 2 | 2.5 | — | periwinkle top, lavender→peach, butter/cream gold horizon |
+| `ind_goldenhour.png` | 2 | 3 | — | periwinkle top, muted lilac→salmon→gold band |
+| `loop_goldenhour.png` | 2 | 3 | — | canyon sky periwinkle→peach, lemon-gold horizon opening |
+| `golden_day.png` | 2 | 2 | — | clean blue→milky horizon day sky, no clipping |
+| `res_day.png` | 2 | 2 | — | clean blue→whitish horizon day sky |
+| `loop_day.png` | 2 | 2 | — | clean blue wedge between towers |
+| `ind_day.png` | 2 | 3 | — | clean cyan-blue day sky |
+| `glass_closeup.png` | 3 | — | **2** | reflections generic; dark-bronze face blotchy; bright right face sheeny (same model scored the untouched Phase A capture 2 as well) |
+| `loop_night.png` (control) | 2 | 2 | — | byte-identical to HEAD; model's whole-frame floor |
+
+Gate: `golden_goldenhour` Q-SKY **3 ✓** and Q6 **2** — **Q6 not met on the final
+whole-frame pass** (the earlier sky-focused pass on the same calibrated sky gave
+Q6 4; the current evaluator scores every golden/day frame 2 and also scores the
+Phase-A glass frame and night control 2). Other golden-hour Q6 all 2 (not below
+an equivalent floor; Phase 3's orchestrator-assigned 3 was a different scorer);
+sky-only improvement is clear in the gradient descriptions (no slate-teal top,
+no khaki mid-band, horizon gold not beige). Day captures keep bright clean blue
+(probe table); this pass's whole-frame Q6 floor scores day 2 as well (Phase 3's
+values came from a different scorer). Glass Q7 **2** on the final
+pass (hit 82.3 % / Sobel 2.372× vs Phase A 2.358× — numeric gate met; vision
+gate Q7 ≥ 3 not met on this evaluator, which also scored the untouched Phase A
+glass 2; remaining limits: 256² env faces, blotchy dark-bronze reflections).
+
+### Change-scoped captures + verify (Phase 3b)
+
+Change set `{sky-radiance, exposure, dome-key, env-face, aerial, glass}` →
+`captures.py affected` **92/108** (61 lit + 31 legacy night/dusk tags),
+re-rendered and re-pinned; **guard PASS 16/16** unaffected; all non-lit rows
+byte-identical (`loop_night` `74b71d3b…`, `res_night` `b85cb5c8…`,
+`golden_night` `b13c11da…`); `SKY_SKY_RAD=off` reproduces the pre-radiance
+`a5d7a65` captures byte-identically; matrix re-pinned once (run 1 day rows
+moved / dusk+night identical, run 2 **6/6** byte-identical); `tod_strip`
+rebuilt from six res frames. `qa_light.script` pins `sky_rad_bloom 1.3221 /
+2.4000`. Tests **314** (`309 + 5` new `wave13p3b_tests.blood`), selftest 97 ×2,
+20 QA invocations, `captures.py check` OK. Fresh-copy verify counts in
+`tests/fixtures/phase19/NOTES.md §Phase 3b`. No Plasma edits, no DMG rebuild.
+KI: top-30 % R−B deviation on res/ind (clean-blue chroma vs the −23 window) and
+loop's occluded horizon recorded above; KI-37 remains open; glass Q7 limited
+by the 256² env faces (RT/legacy SSR content); probes still default OFF.
 
 ## Wave 13 Phase 3 — engine integration: gpu3d v0.16.0, physical sky, FrameBatch, probes (2026-12-28)
 
@@ -2981,8 +3116,8 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 | `SKY_HDR_BENCH=1` | Wave 7 whole-scene HDR bench: first-frame build + 30 steady day/dusk/night frames at 1280×880; Wave 13 adds a `ledger:` line per phase — `sum_passes_gpu_ms` (shadow/AO-prepass/AO/scene/SSR/post), `cpu_total_ms`, `bubble_ms` (wall − ΣGPU − CPU) and the per-group CPU encodes sky/terrain/flora/facade/roads/post (`BENCH.md` §Wave 13) |
 | `SKY_BENCH_SCALE=2x` | bench at the Retina backing scale: the render size is read from `ui.Window.pixel_size` (2560×1760 here), not assumed |
 | `SKY_BENCH_FRAMES=<n>` | steady frames per bench phase (default 30) |
-| `SKY_GLASS_SCALE=<f32>` | Wave 13 D11a glass upper-wall env multiplier (`sky.gpu.GLASS_ENV_SCALE` = 0.78 default; `1.0` restores the Wave 12 glass highlight term for A/B) |
-| `SKY_SKY_RAD=off` | Wave 13 Phase 3 radiance dome escape: `off` restores the keyed dome palette (byte-identical to the Wave 12 captures); default ON. Tuning: `SKY_SKY_RAD_TURB` (2.0), `SKY_SKY_RAD_SCALE` (0.32), `SKY_SKY_RAD_DISC` (sun-disc gain 1.0) |
+| `SKY_GLASS_SCALE=<f32>` | Wave 13 D11a glass upper-wall env multiplier override — sets both keyed `sky.gpu.GLASS_ENV_SCALE` (0.78 default) and radiance-path `GLASS_ENV_SCALE_RAD` (0.74 default, Wave 13 Phase 3b; used while `SKY_SKY_RAD` is active with the sun above the horizon so night/dusk stay byte-identical); `1.0` restores the Wave 12 glass highlight term for A/B |
+| `SKY_SKY_RAD=off` | Wave 13 Phase 3 radiance dome escape: `off` restores the keyed dome palette (byte-identical to the Wave 12 captures); default ON. Phase 3b calibration: scale 0.50, cap 4.0, turbidity 2.0, disc gain 1.0, low-sun chroma grading (`SKY_RAD_LOW_*` constants), exposure key clamp 0.90–1.12, derived bloom threshold. Tuning: `SKY_SKY_RAD_TURB` (2.0), `SKY_SKY_RAD_SCALE` (0.50), `SKY_SKY_RAD_DISC` (sun-disc gain 1.0) |
 | `SKY_BATCH=off` | Wave 13 Phase 3 FrameBatch escape: `off` encodes each pass in its own command buffer (unbatched ledger formula); default ON (one commit+wait per frame) |
 | `SKY_PROBES=on\|1\|all` | Wave 13 Phase 3 probe atlas opt-in: bakes the 16×4×16 probe grid over 4 frames (`PROBE_STEP_PER_FRAME 256`), uploads the 64×64 RGBA16F atlas (32,768 B) and binds it (`set_probes`); default OFF; QA verbs `probe_bake_ms`, `probe_valid_count`, `probe_atlas_bound` |
 | `SKY_SKY=legacy` | Wave 7 A/B switch: restore the Wave 6b micro3d-sky + RGBA8 ground path (no HDR/post); default HDR. `SKY_GROUND=legacy` only applies in legacy mode |

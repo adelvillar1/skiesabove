@@ -649,19 +649,25 @@ inline float3 sb_sky_radiance(float3 d, float3 sunDir, float4 p) {
     float3 L0 = float3(0.1f) * Fex;
     float3 rad = (Lin + L0) * 0.04f;
     float3 colg = pow(max(rad, float3(0.0f)), float3(0.41666666f));
-    // Single-scattering Preetham under-warms the low-sun horizon (no multiple
-    // scattering / aerosol bloom); add a documented horizon chroma warm-up at
-    // low sun so the anti-solar horizon reads golden instead of neutral grey.
-    // Luminance is only mildly affected (R +22 %, B -17 % at full weight).
+    // Single-scattering Preetham under-warms and under-saturates a low sun (no
+    // multiple scattering / aerosol bloom). The Phase 3b calibration below
+    // grades the low-sun dome into a gold horizon band + warm scatter + cool
+    // high sky (constants `SKY_RAD_LOW_*`; CPU mirror identical).
     float lowSun = 1.0f - smoothstep(0.06f, 0.50f, sunDir.y);
-    float hzBand = 1.0f - smoothstep(0.02f, 0.80f, d.y);
-    float gw = lowSun * hzBand * 1.15f;
-    colg = colg * (float3(1.0f) + gw * float3(0.55f, 0.06f, -0.38f)) + gw * float3(0.09f, 0.03f, 0.0f);
+    float hzBand = 1.0f - smoothstep(0.02f, 0.34f, d.y);
+    float gw = lowSun * hzBand * 1.45f;
+    float aBand = 1.0f - smoothstep(0.02f, 1.05f, d.y);
+    float aw = lowSun * aBand * 2.3f;
+    colg = colg * (float3(1.0f) + gw * float3(1.05f, -0.02f, -0.64f)) + aw * float3(0.15f, 0.0f, 0.0f);
+    float cool = lowSun * 1.6f * smoothstep(0.30f, 0.68f, d.y);
+    colg = colg * (float3(1.0f) + cool * float3(-0.22f, -0.04f, 0.55f));
+    float skyLum = dot(colg, float3(0.2126f, 0.7152f, 0.0722f));
+    colg = max(float3(0.0f), float3(skyLum) + (colg - float3(skyLum)) * 1.13f);
     float sundisk = smoothstep(0.9999566769464484f, 0.9999766769464484f, ct);
     float3 disc = sunE * 19000.0f * Fex * sundisk * 0.04f;
     disc = pow(max(disc, float3(0.0f)), float3(0.41666666f));
     disc = min(disc, float3(6.0f)) * p.w;
-    return min(colg * scale, float3(1.6f)) + disc;
+    return min(colg * scale, float3(4.0f)) + disc;
 }
 fragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]],
                               texture2d<float> u_tex0 [[texture(0)]], sampler u_samp0 [[sampler(0)]]) {
@@ -1972,11 +1978,37 @@ pub const SKY_RAD_TURBIDITY_DEFAULT: f64 = 2.0
 pub const SKY_RAD_RAYLEIGH: f64 = 1.0
 pub const SKY_RAD_MIE_C: f64 = 0.005
 pub const SKY_RAD_MIE_G: f64 = 0.8
-pub const SKY_RAD_SCALE_DEFAULT: f64 = 0.32
-pub const SKY_RAD_CAP: f64 = 1.6
+pub const SKY_RAD_SCALE_DEFAULT: f64 = 0.50
+pub const SKY_RAD_CAP: f64 = 4.0
 pub const SKY_RAD_DISC_CAP: f64 = 6.0
 pub const SKY_RAD_GAMMA: f64 = 0.4166666666666667
 pub const SKY_RAD_DISC_GAIN_DEFAULT: f64 = 1.0
+/// Low-sun chroma calibration (Wave 13 Phase 3b). Single-scattering Preetham
+/// under-saturates a low sun: at 10 deg the model sky is a dark neutral grey,
+/// which after ACES reads slate-teal / muddy khaki. Three documented grading
+/// terms, all gated to a low sun (`low_sun`, zero at sun >= 30 deg and for the
+/// night/dusk palette path) shape it into a sunrise/sunset gradient:
+///  * gold horizon band  — warm multiplicative band below ~19 deg (`warm`),
+///  * warm scatter       — additive red lift over the lower ~58 deg (`add`),
+///  * cool high-sky tint — blue boost / red cut above ~18 deg (`cool`),
+/// followed by a 1.13 saturation lift. Day (sun >= 30 deg) is untouched.
+pub const SKY_RAD_LOW_WARM_W: f64 = 1.45
+pub const SKY_RAD_LOW_WARM_R: f64 = 1.05
+pub const SKY_RAD_LOW_WARM_G: f64 = -0.02
+pub const SKY_RAD_LOW_WARM_B: f64 = -0.64
+pub const SKY_RAD_LOW_GOLD_LO: f64 = 0.02
+pub const SKY_RAD_LOW_GOLD_HI: f64 = 0.34
+pub const SKY_RAD_LOW_ADD_W: f64 = 2.3
+pub const SKY_RAD_LOW_ADD_R: f64 = 0.15
+pub const SKY_RAD_LOW_ADD_LO: f64 = 0.02
+pub const SKY_RAD_LOW_ADD_HI: f64 = 1.05
+pub const SKY_RAD_LOW_COOL_W: f64 = 1.6
+pub const SKY_RAD_LOW_COOL_LO: f64 = 0.30
+pub const SKY_RAD_LOW_COOL_HI: f64 = 0.68
+pub const SKY_RAD_LOW_COOL_R: f64 = -0.22
+pub const SKY_RAD_LOW_COOL_G: f64 = -0.04
+pub const SKY_RAD_LOW_COOL_B: f64 = 0.55
+pub const SKY_RAD_LOW_SAT: f64 = 1.13
 /// Reference sun altitude for the exposure key (the Wave 12 rig's 57.7° day).
 pub const SKY_RAD_EXPO_REF_ALT_DEG: f64 = 60.0
 
@@ -2049,16 +2081,27 @@ pub fn sky_radiance(
     let sun_sin = std.f64.sin(sun_alt_deg * sky.scene.DEG)
     let d_sin = std.f64.sin(alt_deg * sky.scene.DEG)
     let low_sun = 1.0 - std.f64.smoothstep(0.06, 0.50, sun_sin)
-    let hz_band = 1.0 - std.f64.smoothstep(0.02, 0.80, d_sin)
-    let gw = low_sun * hz_band * 1.15
+    let hz_band = 1.0 - std.f64.smoothstep(SKY_RAD_LOW_GOLD_LO, SKY_RAD_LOW_GOLD_HI, d_sin)
+    let gw = low_sun * hz_band * SKY_RAD_LOW_WARM_W
+    let a_band = 1.0 - std.f64.smoothstep(SKY_RAD_LOW_ADD_LO, SKY_RAD_LOW_ADD_HI, d_sin)
+    let aw = low_sun * a_band * SKY_RAD_LOW_ADD_W
+    let cool = low_sun * SKY_RAD_LOW_COOL_W * std.f64.smoothstep(SKY_RAD_LOW_COOL_LO, SKY_RAD_LOW_COOL_HI, d_sin)
     let out: [f64; 3] = [0.0, 0.0, 0.0]
     let i = 0u64
     while i < 3u64 {
-        let c = std.f64.pow(std.f64.max(raw[i], 0.0), SKY_RAD_GAMMA) * scale
-        let warm = if i == 0u64 { 0.55 } else if i == 1u64 { 0.06 } else { -0.38 }
-        let add = if i == 0u64 { 0.09 } else if i == 1u64 { 0.03 } else { 0.0 }
-        out[i] = std.f64.min(c * (1.0 + gw * warm) + gw * add, SKY_RAD_CAP)
+        let c0 = std.f64.pow(std.f64.max(raw[i], 0.0), SKY_RAD_GAMMA)
+        let warm = if i == 0u64 { SKY_RAD_LOW_WARM_R } else if i == 1u64 { SKY_RAD_LOW_WARM_G } else { SKY_RAD_LOW_WARM_B }
+        let add = if i == 0u64 { SKY_RAD_LOW_ADD_R } else { 0.0 }
+        let cf = if i == 0u64 { SKY_RAD_LOW_COOL_R } else if i == 1u64 { SKY_RAD_LOW_COOL_G } else { SKY_RAD_LOW_COOL_B }
+        let graded = (c0 * (1.0 + gw * warm) + aw * add) * (1.0 + cool * cf)
+        out[i] = std.f64.min(graded * scale, SKY_RAD_CAP)
         i += 1u64
+    }
+    let lum = 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2]
+    let s0 = 0u64
+    while s0 < 3u64 {
+        out[s0] = std.f64.min(std.f64.max(0.0, lum + (out[s0] - lum) * SKY_RAD_LOW_SAT), SKY_RAD_CAP)
+        s0 += 1u64
     }
     out
 }

@@ -8,11 +8,12 @@
 //    probe atlas 64×64 RGBA16F = 32,768 B, `Aerial.new_sky().sky_sample`,
 //    `MeshOpts.default().probes == false`.
 //  * Preetham radiance dome mirror: day zenith blue (R < B), golden-hour
-//    horizon warm (R > G > B), cap 1.6, disc zero away from the sun and
-//    positive on it (≤ 6.0).
-//  * exposure key: 1.0 at/below the horizon, 1.12 clamp at 10°, ~1.0 at 60°;
-//    derived bloom threshold ~0.85 at day, > 1.5 at golden hour; monotone
-//    golden > day.
+//    horizon warm (R > G > B), Phase 3b low-sun grading (gold horizon band +
+//    warm scatter + cool high sky + 1.13 saturation), cap 4.0, disc zero away
+//    from the sun and positive on it (≤ 6.0).
+//  * exposure key: 1.0 at/below the horizon, ≤ 1.12 clamp at 10°, ~1.0 at 60°;
+//    derived bloom threshold ~0.88 at scale 0.32 (app QA: 1.3221 day /
+//    2.4000 golden at the shipped 0.50 scale); monotone golden > day.
 //  * radiance env face set / horizon / ground lighting keep the sky terms
 //    and take the haze from the dome horizon.
 //  * `probe_bake_begin` + `probe_bake_step(PROBE_STEP_PER_FRAME)` finishes a
@@ -50,10 +51,13 @@ test "w13p3 radiance dome: day zenith blue, golden-hour horizon warm, cap and di
     assert day[2] > day[0] && day[1] > day[0]
     assert day[2] - day[0] > 0.15
     // Golden-hour anti-solar horizon (sun at alt 10°, az 180; looking az 0):
-    assert sky.gpu.sky_radiance(10.0, 180.0, 2.0, 0.32, 2.0, 180.0)[0] < 1.61
     let hz = sky.gpu.sky_radiance(10.0, 180.0, 2.0, 0.32, 2.0, 0.0)
     assert hz[0] > hz[1] && hz[1] > hz[2]
     assert hz[0] - hz[2] > 0.15
+    // Toward the sun the graded aurora/aureole rises above the old 1.6 cap
+    // (Phase 3b cap = 4.0) but stays under it.
+    let sunside = sky.gpu.sky_radiance(10.0, 180.0, 2.0, 0.32, 2.0, 180.0)
+    assert sunside[0] > 1.6 && sunside[0] <= sky.gpu.SKY_RAD_CAP + 1.0e-12
     // Cap: every channel ≤ SKY_RAD_CAP, every sampled direction finite ≥ 0.
     let c = sky.gpu.sky_radiance(10.0, 180.0, 2.0, 0.32, 2.0, 180.0)
     let i = 0u64
@@ -71,19 +75,21 @@ test "w13p3 exposure key and derived bloom threshold" {
     // Below the horizon the key is inert and the callers keep the v12 table.
     assert sky.gpu.sky_rad_exposure_scale(-4.0, 180.0, 2.0, 0.32) == 1.0
     assert sky.gpu.sky_rad_exposure_scale(0.0, 180.0, 2.0, 0.32) == 1.0
-    // Golden hour (10°): clamped high (~×1.12); 60° reference ≈ ×1.00.
+    // Golden hour (10°): the Phase 3b low-sun grading shifts the sky luma
+    // ratio, so the key lands ~×1.05 at az 180 (app QA at the capture sun az:
+    // ×1.12, clamped) — inside the ×1.12 clamp; 60° reference ≈ ×1.00.
     let g10 = sky.gpu.sky_rad_exposure_scale(10.0, 180.0, 2.0, 0.32)
     let d60 = sky.gpu.sky_rad_exposure_scale(60.0, 180.0, 2.0, 0.32)
-    assert g10 > 1.08 && g10 <= 1.12 + 1.0e-9
+    assert g10 > 1.02 && g10 <= 1.12 + 1.0e-9
     let d60d = if d60 > 1.0 { d60 - 1.0 } else { 1.0 - d60 }
     assert d60d < 0.03
     assert g10 > d60
-    // Bloom threshold: day ~0.85 (effective +0.08 loc lift ≈ 0.93), golden
-    // hour > 1.5 (effective ≈ 1.62); golden > day; bounded.
+    // Bloom threshold: day ~0.88 at scale 0.32, golden hour ~1.72 (clamped
+    // 2.40 at the shipped scale 0.50); golden > day; bounded.
     let bd = sky.gpu.sky_rad_bloom_threshold(57.7, 180.0, 2.0, 0.32)
     let bg = sky.gpu.sky_rad_bloom_threshold(10.0, 180.0, 2.0, 0.32)
     assert bd > 0.80 && bd < 0.95
-    assert bg > 1.45 && bg < 1.72
+    assert bg > 1.60 && bg < 1.80
     assert bg > bd
 }
 
