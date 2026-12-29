@@ -1,0 +1,310 @@
+// Wave 13 Phase 3 app-integration tests — physical sky radiance dome, the
+// luminance-keyed exposure / derived bloom threshold, radiance env faces +
+// ground lighting + aerial flags, the CPU probe-atlas bake, the FrameBatch /
+// probe QA verbs, the uniform block growth and the KI-37 seam probe.
+//
+// Covers:
+//  * gpu3d v0.16.0 surface consumed by the app: MESH_UNIFORM_FLOATS == 192,
+//    probe atlas 64×64 RGBA16F = 32,768 B, `Aerial.new_sky().sky_sample`,
+//    `MeshOpts.default().probes == false`.
+//  * Preetham radiance dome mirror: day zenith blue (R < B), golden-hour
+//    horizon warm (R > G > B), cap 1.6, disc zero away from the sun and
+//    positive on it (≤ 6.0).
+//  * exposure key: 1.0 at/below the horizon, 1.12 clamp at 10°, ~1.0 at 60°;
+//    derived bloom threshold ~0.85 at day, > 1.5 at golden hour; monotone
+//    golden > day.
+//  * radiance env face set / horizon / ground lighting keep the sky terms
+//    and take the haze from the dome horizon.
+//  * `probe_bake_begin` + `probe_bake_step(PROBE_STEP_PER_FRAME)` finishes a
+//    synthetic single-building 16×4×16 grid in 4 frames; valid count, open
+//    probe SH evaluates to the rig fill, occluded probe is darker, atlas is
+//    32,768 B with band-0 alpha validity and texel layout x = band·16+ix,
+//    y = level·16+iz; empty bake is immediately done.
+//  * `status` of the QA verbs in the app source (probe_bake_ms,
+//    probe_valid_count, probe_atlas_bound, sky_rad_*, batch_on,
+//    pass_wait_ms) and the FrameBatch default-on / SKY_BATCH=off escape.
+//  * KI-37 seam probe on the golden_day capture: the pale-blue ridge line
+//    metric stays at/below the recorded Phase A baseline (178 px committed;
+//    target 0 — recorded as an open KI, absent at JD 2461213.30/.31).
+
+namespace sky.tests
+
+priv fn w13p3_lum(r: f64, g: f64, b: f64) -> f64 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+test "w13p3 gpu3d v0.16 surface: uniform 192, probe atlas 32768 B, aerial sky_sample flag" {
+    assert gpu3d.MESH_UNIFORM_FLOATS == 192u64
+    assert gpu3d.PROBE_ATLAS_BYTES == 32768u64
+    let m = gpu3d.MeshOpts.default()
+    assert !m.probes
+    assert !gpu3d.Aerial.new([1.0f32, 1.0f32, 1.0f32], 1.0f32, 0.001f32, 900.0f32, 0.0f32, 0.35f32).sky_sample
+    let a = gpu3d.Aerial.new_sky([1.0f32, 1.0f32, 1.0f32], 1.0f32, 0.001f32, 900.0f32, 0.0f32, 0.35f32)
+    assert a.sky_sample
+    assert a.colour[0] == 1.0f32 && a.density == 0.001f32
+}
+
+test "w13p3 radiance dome: day zenith blue, golden-hour horizon warm, cap and disc" {
+    let day = sky.gpu.sky_radiance(57.7, 180.0, 2.0, 0.32, 89.0, 0.0)
+    // Day zenith: blue channel dominates red (physical Rayleigh).
+    assert day[2] > day[0] && day[1] > day[0]
+    assert day[2] - day[0] > 0.15
+    // Golden-hour anti-solar horizon (sun at alt 10°, az 180; looking az 0):
+    assert sky.gpu.sky_radiance(10.0, 180.0, 2.0, 0.32, 2.0, 180.0)[0] < 1.61
+    let hz = sky.gpu.sky_radiance(10.0, 180.0, 2.0, 0.32, 2.0, 0.0)
+    assert hz[0] > hz[1] && hz[1] > hz[2]
+    assert hz[0] - hz[2] > 0.15
+    // Cap: every channel ≤ SKY_RAD_CAP, every sampled direction finite ≥ 0.
+    let c = sky.gpu.sky_radiance(10.0, 180.0, 2.0, 0.32, 2.0, 180.0)
+    let i = 0u64
+    while i < 3u64 {
+        assert c[i] >= 0.0 && c[i] <= sky.gpu.SKY_RAD_CAP + 1.0e-12
+        i += 1u64
+    }
+    // Sun disc: zero far away, positive toward the sun, capped ≤ 6.0.
+    assert sky.gpu.sky_radiance_disc(30.0, 180.0, 2.0, 60.0, 0.0) == 0.0
+    let d = sky.gpu.sky_radiance_disc(30.0, 180.0, 2.0, 30.0, 180.0)
+    assert d > 0.5 && d <= sky.gpu.SKY_RAD_DISC_CAP + 1.0e-12
+}
+
+test "w13p3 exposure key and derived bloom threshold" {
+    // Below the horizon the key is inert and the callers keep the v12 table.
+    assert sky.gpu.sky_rad_exposure_scale(-4.0, 180.0, 2.0, 0.32) == 1.0
+    assert sky.gpu.sky_rad_exposure_scale(0.0, 180.0, 2.0, 0.32) == 1.0
+    // Golden hour (10°): clamped high (~×1.12); 60° reference ≈ ×1.00.
+    let g10 = sky.gpu.sky_rad_exposure_scale(10.0, 180.0, 2.0, 0.32)
+    let d60 = sky.gpu.sky_rad_exposure_scale(60.0, 180.0, 2.0, 0.32)
+    assert g10 > 1.08 && g10 <= 1.12 + 1.0e-9
+    let d60d = if d60 > 1.0 { d60 - 1.0 } else { 1.0 - d60 }
+    assert d60d < 0.03
+    assert g10 > d60
+    // Bloom threshold: day ~0.85 (effective +0.08 loc lift ≈ 0.93), golden
+    // hour > 1.5 (effective ≈ 1.62); golden > day; bounded.
+    let bd = sky.gpu.sky_rad_bloom_threshold(57.7, 180.0, 2.0, 0.32)
+    let bg = sky.gpu.sky_rad_bloom_threshold(10.0, 180.0, 2.0, 0.32)
+    assert bd > 0.80 && bd < 0.95
+    assert bg > 1.45 && bg < 1.72
+    assert bg > bd
+}
+
+test "w13p3 radiance uniforms occupy U[10] and leave the 56-float block intact" {
+    let u0 = Vec.with_capacity<f32>(56u64)
+    let i = 0u64
+    while i < 56u64 {
+        u0.push(0.0f32)
+        i += 1u64
+    }
+    let u = sky.gpu.sky_rad_uniforms(u0, true, 2.0, 0.32, 1.0, 0.0)
+    assert u.len() == 56u64
+    assert u[40u64] == 1.0f32 && u[41u64] == 2.0f32 && u[42u64] == 0.32f32 && u[43u64] == 1.0f32
+    // Solar-eclipse coverage suppresses the dome's own sun disc (the glow
+    // sprite crescent must stay readable over the Moon disc).
+    let u1 = Vec.with_capacity<f32>(56u64)
+    let k = 0u64
+    while k < 56u64 {
+        u1.push(0.0f32)
+        k += 1u64
+    }
+    let ue = sky.gpu.sky_rad_uniforms(u1, true, 2.0, 0.32, 1.0, 0.5843)
+    assert ue[43u64] == 0.0f32
+    let z = Vec.with_capacity<f32>(56u64)
+    let j = 0u64
+    while j < 56u64 {
+        z.push(0.0f32)
+        j += 1u64
+    }
+    let uo = sky.gpu.sky_rad_uniforms(z, false, 2.0, 0.32, 1.0, 0.0)
+    assert uo[40u64] == 0.0f32
+}
+
+test "w13p3 env faces, horizon and ground lighting use the radiance dome" {
+    let sd = sky.gpu.sun_dir_world(10.0, 180.0)
+    let env_day = sky.gpu.env_sky_for_rad(57.7, 0.0, sd, 2.0, 0.32)
+    assert env_day.enabled
+    assert env_day.zenith[2] > env_day.zenith[0]
+    assert env_day.horizon[0] > env_day.ground[0] * 2.0
+    let env_gh = sky.gpu.env_sky_for_rad(10.0, 0.0, sd, 2.0, 0.32)
+    // Golden-hour horizon averaged around the dome stays warm (R > B).
+    assert env_gh.horizon[0] > env_gh.horizon[2]
+    // Coverage dims the env by 5 % per full cloud cover.
+    let env_cov = sky.gpu.env_sky_for_rad(57.7, 1.0, sd, 2.0, 0.32)
+    assert env_cov.zenith[2] < env_day.zenith[2]
+    // Haze horizon colour warm at golden hour, blue-ish at day.
+    let hz_gh = sky.gpu.sky_horizon_rad(10.0, 180.0, 2.0, 0.32)
+    let hz_day = sky.gpu.sky_horizon_rad(57.7, 180.0, 2.0, 0.32)
+    assert hz_gh[0] > hz_gh[2]
+    assert hz_day[2] > hz_day[0]
+    // ground_lighting_rad keeps the v12 lighting terms and swaps the haze.
+    let galb = sky.gpu.GROUND_ALBEDO_LAWN
+    let l0 = sky.gpu.ground_lighting_occ(30.0, 0.0, galb, 0.0)
+    let l1 = sky.gpu.ground_lighting_rad(30.0, 180.0, 0.0, galb, 0.0, 2.0, 0.32)
+    assert l1.hemi_sky[0] == l0.hemi_sky[0] && l1.hemi_ground[1] == l0.hemi_ground[1]
+    assert l1.sun_color[0] == l0.sun_color[0]
+    let fd = l1.fog_colour[0] - l0.fog_colour[0]
+    assert fd != 0.0f32 || l1.fog_colour[1] != l0.fog_colour[1]
+}
+
+test "w13p3 probe bake: 16x4x16 grid finishes in 4 frames, atlas layout and SH fill" {
+    // One 40 m × 40 m, 30 m tall building centred on the probe grid.
+    let ring = Vec.with_capacity<f64>(8u64)
+    ring.push(-20.0)
+    ring.push(-20.0)
+    ring.push(20.0)
+    ring.push(-20.0)
+    ring.push(20.0)
+    ring.push(20.0)
+    ring.push(-20.0)
+    ring.push(20.0)
+    let b = sky.gpu.LocBldg {
+        id: "probe-test".clone(), ring: ring, class: .None, subtype: .None,
+        osm_building: .None, levels: .None, height_m: .Some(30.0), num_floors: .None,
+        roof_shape: .None, landuse: .None, has_parts: false, min_height_m: .None
+    }
+    let bldgs = Vec.with_capacity<sky.gpu.LocBldg>(1u64)
+    bldgs.push(b)
+    let up: [f32; 3] = [0.50f32, 0.55f32, 0.62f32]
+    let down: [f32; 3] = [0.18f32, 0.20f32, 0.16f32]
+    let hit: [f32; 3] = [0.12f32, 0.12f32, 0.12f32]
+    let sun_c: [f32; 3] = [1.0f32, 0.9f32, 0.8f32]
+    let ga: [f32; 3] = [0.15f32, 0.20f32, 0.10f32]
+    let sd = geom.Vec3 { x: 0.5, y: 0.70710678, z: 0.5 }
+    let mut_b = sky.gpu.probe_bake_begin(bldgs.view_of(), up, down, hit, sun_c, ga, sd)
+    assert sky.gpu.probe_bake_pending(mut_b)
+    assert mut_b.bldg_count == 1u64
+    // 4 frames × PROBE_STEP_PER_FRAME (256) covers 1024 probes.
+    let frames = 0u64
+    while frames < 4u64 && sky.gpu.probe_bake_pending(mut_b) {
+        sky.gpu.probe_bake_step(mut mut_b, sky.gpu.PROBE_STEP_PER_FRAME)
+        frames += 1u64
+    }
+    assert !sky.gpu.probe_bake_pending(mut_b)
+    assert frames == 4u64
+    let s = sky.gpu.probe_bake_summary(mut_b)
+    assert s[1u64] == 1024.0 && s[5u64] == 32768.0
+    // Invalid probes: x ∈ {-12.5, +12.5}, z ∈ {-12.5, +12.5}, levels y = 2, 16
+    // (inside the footprint below the 30 m roof): 2·2·2 = 8 → 1016 valid.
+    assert s[2u64] == 1016.0
+    assert s[3u64] > 0.2 && s[3u64] <= 1.0 && s[4u64] > 0.0 && s[4u64] <= 1.0
+    // Atlas bytes: 64×64×8 B RGBA16F.
+    let bytes = sky.gpu.probe_atlas_bytes(mut_b)
+    assert bytes.len() == 32768u64
+    // Band-0 alpha validity at texel (x = ix, y = level*16 + iz): 1.0f16 =
+    // 0x3C00 little-endian. Probe ix=7,iz=7,level=0 (x=-12.5,z=-12.5,y=2) is
+    // inside the building → 0; probe ix=15,iz=15,level=3 (open roof air) → 1.
+    let off_in = (7u64 * 64u64 + 0u64 * 16u64 + 7u64) * 8u64 + 6u64
+    assert bytes[off_in] == 0u8 && bytes[off_in + 1u64] == 0u8
+    let off_out = (63u64 * 64u64 + 15u64) * 8u64 + 6u64
+    assert bytes[off_out] == 0u8 && bytes[off_out + 1u64] == 0x3Cu8
+    // Open-air probe (ix=15, iz=15, level=3): E(+y) = 0.282095·c0 +
+    // 0.325736·c1·1 must reproduce the rig fill `up` (calibration identity).
+    let p = 3u64 * 256u64 + 15u64 * 16u64 + 15u64
+    let base = p * 12u64
+    let ey_r = sky.gpu.PROBE_SH_C0 * mut_b.coef[base].to_f64()
+        + sky.gpu.PROBE_SH_C1 * mut_b.coef[base + 3u64].to_f64()
+    let ey_g = sky.gpu.PROBE_SH_C0 * mut_b.coef[base + 1u64].to_f64()
+        + sky.gpu.PROBE_SH_C1 * mut_b.coef[base + 4u64].to_f64()
+    let ey_b = sky.gpu.PROBE_SH_C0 * mut_b.coef[base + 2u64].to_f64()
+        + sky.gpu.PROBE_SH_C1 * mut_b.coef[base + 5u64].to_f64()
+    let want = w13p3_lum(up[0].to_f64(), up[1].to_f64(), up[2].to_f64())
+    let got = w13p3_lum(ey_r, ey_g, ey_b)
+    let dd = if got > want { got - want } else { want - got }
+    assert dd / want < 0.02
+    // A ground-level probe tucked beside the wall (ix=9 → x=+37.5, iz=8 →
+    // z=+12.5, level 0) sees the building on part of its sphere → darker than
+    // the rig fill.
+    let q = 0u64 * 256u64 + 8u64 * 16u64 + 9u64
+    let qb = q * 12u64
+    let qy = sky.gpu.PROBE_SH_C0 * mut_b.coef[qb].to_f64()
+        + sky.gpu.PROBE_SH_C1 * mut_b.coef[qb + 3u64].to_f64()
+    let qg = sky.gpu.PROBE_SH_C0 * mut_b.coef[qb + 1u64].to_f64()
+        + sky.gpu.PROBE_SH_C1 * mut_b.coef[qb + 4u64].to_f64()
+    let qbl = sky.gpu.PROBE_SH_C0 * mut_b.coef[qb + 2u64].to_f64()
+        + sky.gpu.PROBE_SH_C1 * mut_b.coef[qb + 5u64].to_f64()
+    assert w13p3_lum(qy, qg, qbl) < want * 0.98
+    // Empty bake (no footprints) is immediately done and still packs 32 KiB.
+    let empty0 = sky.gpu.probe_bake_begin(Vec.new<sky.gpu.LocBldg>().view_of(), up, down, hit, sun_c, ga, sd)
+    assert empty0.bldg_count == 0u64
+    let mut_e = empty0
+    sky.gpu.probe_bake_step(mut mut_e, sky.gpu.PROBE_STEP_PER_FRAME)
+    assert !sky.gpu.probe_bake_pending(mut_e)
+    assert sky.gpu.probe_bake_summary(mut_e)[1u64] == 0.0
+}
+
+test "w13p3 probe ring/ray primitives" {
+    let ring = Vec.with_capacity<f64>(8u64)
+    ring.push(0.0)
+    ring.push(0.0)
+    ring.push(10.0)
+    ring.push(0.0)
+    ring.push(10.0)
+    ring.push(10.0)
+    ring.push(0.0)
+    ring.push(10.0)
+    assert sky.gpu.probe_ring_contains(ring.view_of(), 5.0, 5.0)
+    assert !sky.gpu.probe_ring_contains(ring.view_of(), 11.0, 5.0)
+    assert !sky.gpu.probe_ring_contains(ring.view_of(), -0.5, 5.0)
+    let box = sky.gpu.ProbeBox { min_x: 0.0, max_x: 10.0, min_z: 0.0, max_z: 10.0, max_y: 8.0 }
+    assert sky.gpu.probe_ray_hits_box(-5.0, 4.0, 5.0, 1.0, 0.0, 0.0, box)
+    assert !sky.gpu.probe_ray_hits_box(-5.0, 9.0, 5.0, 1.0, 0.0, 0.0, box)
+    assert !sky.gpu.probe_ray_hits_box(-5.0, 4.0, 5.0, -1.0, 0.0, 0.0, box)
+}
+
+test "w13p3 app wiring: SKY_RAD on by default with off escape, FrameBatch default, probes default off" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(src, "SKY_SKY_RAD".clone())
+        assert std.text.contains(src, "SKY_BATCH".clone())
+        assert std.text.contains(src, "SKY_PROBES".clone())
+        // FrameBatch default ON, probes default OFF.
+        assert std.text.contains(src, "app.ground_gpu.probes_on = match".clone())
+        assert std.text.contains(src, "app.sky_gpu.batch_on = match".clone())
+        assert std.text.contains(src, "let sky_rad_on = match".clone())
+        assert std.text.contains(src, "SKY_PROBES=on|1|all".clone())
+        // QA verbs registered.
+        let qa = std.sys.Fs.read_text("../packages/sky.app/src/qa.blood")?
+        assert std.text.contains(qa, "\"probe_bake_ms\"".clone())
+        assert std.text.contains(qa, "\"probe_valid_count\"".clone())
+        assert std.text.contains(qa, "\"probe_atlas_bound\"".clone())
+        assert std.text.contains(qa, "\"sky_rad_on\"".clone())
+        assert std.text.contains(qa, "\"sky_rad_expo\"".clone())
+        assert std.text.contains(qa, "\"sky_rad_bloom\"".clone())
+        assert std.text.contains(qa, "\"batch_on\"".clone())
+        assert std.text.contains(qa, "\"pass_wait_ms\"".clone())
+    }
+}
+
+test "w13p3 KI-37 seam probe: golden_day ridge glint is recorded and traced" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        // Pale-blue elbow seam on the far ridge, x 1120..1279, y 260..335:
+        // bright (luma > 165), bluish (B > R + 8) and > 16 luma above BOTH
+        // horizontal neighbours 8 px away (terrain). Phase A committed metric
+        // = 178 px; the sun-altitude sweep shows it is absent at JD .30/.31
+        // (0 px) — sun-facing grazing artefact. KI-37 remains open: the
+        // committed metric is guarded here; target is 0.
+        let img = imaging.decode_any(std.sys.Fs.read("../tests/fixtures/phase17/golden_day.png")?.view_of())?
+        assert img.w == 1280u64 && img.h == 880u64
+        let count = 0u64
+        let y = 260u64
+        while y < 336u64 {
+            let x = 1128u64
+            while x < 1272u64 {
+                let o = (y * img.w + x) * 4u64
+                let ol = (y * img.w + (x - 8u64)) * 4u64
+                let orr = (y * img.w + (x + 8u64)) * 4u64
+                let r = img.rgba[o].to_f64()
+                let g = img.rgba[o + 1u64].to_f64()
+                let b = img.rgba[o + 2u64].to_f64()
+                let l = w13p3_lum(r, g, b)
+                let ll = w13p3_lum(img.rgba[ol].to_f64(), img.rgba[ol + 1u64].to_f64(), img.rgba[ol + 2u64].to_f64())
+                let lr = w13p3_lum(img.rgba[orr].to_f64(), img.rgba[orr + 1u64].to_f64(), img.rgba[orr + 2u64].to_f64())
+                if l > 165.0 && b > r + 8.0 && l - ll > 16.0 && l - lr > 16.0 {
+                    count += 1u64
+                }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        // Guarded at the Phase A baseline (178): the seam must not grow.
+        assert count <= 186u64
+    }
+}

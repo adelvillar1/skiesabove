@@ -271,6 +271,53 @@ pub fn ground_lighting_occ(render_sun_alt_deg: f64, coverage: f64, ground_albedo
     light
 }
 
+/// Mean horizon colour of the radiance dome (4 azimuths at 2° elevation).
+pub fn sky_horizon_rad(
+    render_sun_alt_deg: f64,
+    sun_az_deg: f64,
+    turbidity: f64,
+    scale: f64
+) -> [f64; 3] {
+    let h0 = sky.gpu.sky_radiance(render_sun_alt_deg, sun_az_deg, turbidity, scale, 2.0, 0.0)
+    let h1 = sky.gpu.sky_radiance(render_sun_alt_deg, sun_az_deg, turbidity, scale, 2.0, 90.0)
+    let h2 = sky.gpu.sky_radiance(render_sun_alt_deg, sun_az_deg, turbidity, scale, 2.0, 180.0)
+    let h3 = sky.gpu.sky_radiance(render_sun_alt_deg, sun_az_deg, turbidity, scale, 2.0, 270.0)
+    [
+        (h0[0] + h1[0] + h2[0] + h3[0]) * 0.25,
+        (h0[1] + h1[1] + h2[1] + h3[1]) * 0.25,
+        (h0[2] + h1[2] + h2[2] + h3[2]) * 0.25
+    ]
+}
+
+/// Wave 13 Phase 3 (0S): `ground_lighting_occ` with the haze/fog colour and
+/// the ridge palette taken from the radiance dome horizon (sun above the
+/// horizon), so distant haze, ridges and the sky share one colour. Lighting
+/// terms are unchanged (the global rig re-calibration is recorded as
+/// follow-up scope).
+pub fn ground_lighting_rad(
+    render_sun_alt_deg: f64,
+    sun_az_deg: f64,
+    coverage: f64,
+    ground_albedo: [f64; 3],
+    occ: f64,
+    turbidity: f64,
+    scale: f64
+) -> GroundLight {
+    let light = ground_lighting_occ(render_sun_alt_deg, coverage, ground_albedo, occ)
+    let hz = sky_horizon_rad(render_sun_alt_deg, sun_az_deg, turbidity, scale)
+    light.fog_colour = [
+        (hz[0] * HAZE_GAIN).to_f32(), (hz[1] * HAZE_GAIN).to_f32(), (hz[2] * HAZE_GAIN).to_f32()
+    ]
+    let (rfl, rfh, rnl, rnh, hlo, hhi) = aerial_gradients_with(hz, light.day_amt)
+    light.ridge_far_low = rfl
+    light.ridge_far_high = rfh
+    light.ridge_near_low = rnl
+    light.ridge_near_high = rnh
+    light.horizon_low = hlo
+    light.horizon_high = hhi
+    light
+}
+
 /// `day_amt` below which the literal web rig is untouched (dusk day_amt 0.2).
 pub const DAY_BALANCE_START_AMT: f64 = 0.2
 /// Aerial perspective for the GPU ridges/horizon (Phase 3a.2): the literal web
@@ -674,7 +721,16 @@ pub fn aerial_gradients(
     coverage: f64,
     day_amt: f64
 ) -> (sky.scene.Rgb, sky.scene.Rgb, sky.scene.Rgb, sky.scene.Rgb, sky.scene.Rgb, sky.scene.Rgb) {
-    let sky = sky_horizon_linear(render_sun_alt_deg, coverage)
+    aerial_gradients_with(sky_horizon_linear(render_sun_alt_deg, coverage), day_amt)
+}
+
+/// Wave 13 Phase 3 (0S): the same aerial-perspective ridge palette computed
+/// against a caller-supplied horizon colour (the radiance dome's horizon), so
+/// ridges, horizon curtain and terrain haze agree with the physical sky.
+pub fn aerial_gradients_with(
+    sky: [f64; 3],
+    day_amt: f64
+) -> (sky.scene.Rgb, sky.scene.Rgb, sky.scene.Rgb, sky.scene.Rgb, sky.scene.Rgb, sky.scene.Rgb) {
     let lift_w = clamp((DAY_BALANCE_START_AMT - day_amt) / DAY_BALANCE_START_AMT, 0.0, 1.0)
     let lift = 1.0 + (AERIAL_NIGHT_LIFT - 1.0) * lift_w
     // Wave 8 Phase 3c: dusk/twilight ridge blend — the non-glow ring palette
@@ -2785,6 +2841,38 @@ pub fn env_sky_for(render_sun_alt_deg: f64, coverage: f64, sun_dir: geom.Vec3) -
         zenith: [(zr + 0.050 * dusk).to_f32(), (zg + 0.060 * dusk).to_f32(), (zb + 0.095 * dusk).to_f32()],
         horizon: [(hr + 0.55 * dusk).to_f32(), (hg + 0.26 * dusk).to_f32(), (hb + 0.10 * dusk).to_f32()],
         ground: [((hr + 0.55 * dusk) * 0.30).to_f32(), ((hg + 0.26 * dusk) * 0.29).to_f32(), ((hb + 0.10 * dusk) * 0.25).to_f32()],
+        sun_dir: [sun_dir.x.to_f32(), sun_dir.y.to_f32(), sun_dir.z.to_f32()],
+        enabled: true
+    }
+}
+
+/// Wave 13 Phase 3 (0S): analytic `EnvSky` sampled from the Preetham radiance
+/// dome (used for material reflections before the first env-face capture, and
+/// for `SKY_ENV=analytic`). Zenith is the model at 90°, horizon the mean of
+/// four horizon azimuths, ground bounce = horizon × (0.30, 0.29, 0.25) (same
+/// ratio as the keyed `env_sky_for`). No dusk lift — the model produces the
+/// warm horizon itself.
+pub fn env_sky_for_rad(
+    render_sun_alt_deg: f64,
+    coverage: f64,
+    sun_dir: geom.Vec3,
+    turbidity: f64,
+    scale: f64
+) -> gpu3d.EnvSky {
+    let dim = 1.0 - clamp(coverage, 0.0, 1.0) * 0.95
+    let sun_az = std.f64.atan2(sun_dir.x, -sun_dir.z) / sky.scene.DEG
+    let zen = sky.gpu.sky_radiance(render_sun_alt_deg, sun_az, turbidity, scale, 90.0, 0.0)
+    let h0 = sky.gpu.sky_radiance(render_sun_alt_deg, sun_az, turbidity, scale, 2.0, 0.0)
+    let h1 = sky.gpu.sky_radiance(render_sun_alt_deg, sun_az, turbidity, scale, 2.0, 90.0)
+    let h2 = sky.gpu.sky_radiance(render_sun_alt_deg, sun_az, turbidity, scale, 2.0, 180.0)
+    let h3 = sky.gpu.sky_radiance(render_sun_alt_deg, sun_az, turbidity, scale, 2.0, 270.0)
+    let hr = (h0[0] + h1[0] + h2[0] + h3[0]) * 0.25 * dim
+    let hg = (h0[1] + h1[1] + h2[1] + h3[1]) * 0.25 * dim
+    let hb = (h0[2] + h1[2] + h2[2] + h3[2]) * 0.25 * dim
+    gpu3d.EnvSky {
+        zenith: [(zen[0] * dim).to_f32(), (zen[1] * dim).to_f32(), (zen[2] * dim).to_f32()],
+        horizon: [hr.to_f32(), hg.to_f32(), hb.to_f32()],
+        ground: [(hr * 0.30).to_f32(), (hg * 0.29).to_f32(), (hb * 0.25).to_f32()],
         sun_dir: [sun_dir.x.to_f32(), sun_dir.y.to_f32(), sun_dir.z.to_f32()],
         enabled: true
     }

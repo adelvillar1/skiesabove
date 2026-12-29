@@ -233,6 +233,20 @@ pub struct GroundGpu {
     /// Deferred env face capture threshold (frames_pumped must reach this;
     /// default `ENV_CAPTURE_MIN_FRAME` = 2, tests may set 0 for a single pump).
     pub env_min_frame: u64,
+    /// Wave 13 Phase 3 (0B, `SKY_PROBES=on` default OFF): irradiance probe
+    /// atlas — incremental bake state, uploaded 64×64 RGBA16F atlas texture
+    /// and bound flag, plus QA counters.
+    pub probes_on: bool,
+    pub probe_bake: ProbeBake,
+    pub probe_tex: Option<gpu3d.Texture>,
+    pub probe_bound: bool,
+    pub probe_bake_ms: f64,
+    pub probe_bytes: u64,
+    pub probe_valid: u64,
+    pub probe_sky_vis: f64,
+    pub probe_sun_vis: f64,
+    pub probe_steps: u64,
+    pub probe_bld_albedo: f32,
     /// Wave 10 Phase 5: per-style 512² 2.4 m detail-normal tiles (6 slots).
     pub facade_details: Vec<Option<gpu3d.Texture>>,
     pub facade_detail_png: u64,
@@ -285,6 +299,12 @@ pub struct GroundGpu {
     /// observation (0 = no data / WEATHER off → rig unchanged). Consumed by
     /// `rig_light` → `ground_lighting_occ`.
     pub sky_occ: f64,
+    /// Wave 13 Phase 3 (0S, `SKY_SKY_RAD=off` A/B): physical radiance dome
+    /// for the env faces / analytic env + aerial sky sample + haze colours.
+    pub sky_rad_on: bool
+    pub sky_rad_turbidity: f64
+    pub sky_rad_scale: f64
+    pub sky_rad_disc_gain: f64
     pub foliage_receive_shadow: bool,
     /// Ground cover (Wave 9 Phase 4b): instanced grass-tuft + boulder records
     /// (`SKY_GROUND_COVER=off` disables; Wave 9 Phase 4b.1: tufts default OFF
@@ -650,6 +670,17 @@ pub fn ground_gpu_new() -> GroundGpu {
         env_cap_rt: .None,
         frames_pumped: 0u64,
         env_min_frame: ENV_CAPTURE_MIN_FRAME,
+        probes_on: false,
+        probe_bake: probe_bake_empty(),
+        probe_tex: .None,
+        probe_bound: false,
+        probe_bake_ms: 0.0,
+        probe_bytes: 0u64,
+        probe_valid: 0u64,
+        probe_sky_vis: 0.0,
+        probe_sun_vis: 0.0,
+        probe_steps: 0u64,
+        probe_bld_albedo: 0.45f32,
         facade_details: none_textures(facade.STYLE_COUNT),
         facade_detail_png: 0u64,
         road_tex: .None,
@@ -682,6 +713,10 @@ pub fn ground_gpu_new() -> GroundGpu {
         flora_legacy4: false,
         vegetation_on: true,
         sky_occ: 0.0,
+        sky_rad_on: true,
+        sky_rad_turbidity: sky.gpu.SKY_RAD_TURBIDITY_DEFAULT,
+        sky_rad_scale: sky.gpu.SKY_RAD_SCALE_DEFAULT,
+        sky_rad_disc_gain: sky.gpu.SKY_RAD_DISC_GAIN_DEFAULT,
         foliage_receive_shadow: true,
         cover_on: true,
         cover_tufts_on: false,
@@ -1427,9 +1462,19 @@ priv fn ensure_terrain(
 }
 
 /// Wave 12: select v12 (sun-elevation keyed) or v11 rig per `g.light_v12`.
-pub fn rig_light(g: GroundGpu, render_sun_alt_deg: f64, coverage: f64) -> GroundLight {
+/// Wave 13 Phase 3 (0S): when `sky_rad_on` and the sun is above the horizon,
+/// `ground_lighting_rad` takes the haze/fog + ridge palette from the physical
+/// dome horizon (lighting terms unchanged); otherwise the keyed rig.
+pub fn rig_light(g: GroundGpu, render_sun_alt_deg: f64, sun_az_deg: f64, coverage: f64) -> GroundLight {
     if g.light_v12 {
-        ground_lighting_occ(render_sun_alt_deg, coverage, g.ground_albedo, g.sky_occ)
+        if g.sky_rad_on && render_sun_alt_deg > 0.0 {
+            ground_lighting_rad(
+                render_sun_alt_deg, sun_az_deg, coverage, g.ground_albedo, g.sky_occ,
+                g.sky_rad_turbidity, g.sky_rad_scale
+            )
+        } else {
+            ground_lighting_occ(render_sun_alt_deg, coverage, g.ground_albedo, g.sky_occ)
+        }
     } else {
         ground_lighting(render_sun_alt_deg, coverage)
     }
@@ -1443,7 +1488,7 @@ priv fn ensure_gradients(mut g: GroundGpu, ctx: gpu3d.GpuContext, render_sun_alt
     }
     // Wave 8 Phase 3a.2: aerial-perspective ridge/horizon gradients blended
     // toward the sky horizon (no dark navy stripe; see `aerial_gradients`).
-    let light = rig_light(g, render_sun_alt, coverage)
+    let light = rig_light(g, render_sun_alt, 0.0, coverage)
     let far_t = gradient_texture(light.ridge_far_low, light.ridge_far_high)
     let near_t = gradient_texture(light.ridge_near_low, light.ridge_near_high)
     let hor_t = gradient_texture(light.horizon_low, light.horizon_high)
@@ -3290,6 +3335,15 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.shadow_osm_rev = 0u64
     g.shadow_trees_key = 0u64
     g.shadow_gpu_ms = 0.0
+    g.probe_tex = .None
+    g.probe_bound = false
+    g.probe_bake = probe_bake_empty()
+    g.probe_bake_ms = 0.0
+    g.probe_bytes = 0u64
+    g.probe_valid = 0u64
+    g.probe_sky_vis = 0.0
+    g.probe_sun_vis = 0.0
+    g.probe_steps = 0u64
     g.hdr_ctx_gen = 0u64
     g.building_count = 0u64
     g.wall_tris = 0u64
@@ -3431,6 +3485,21 @@ pub fn ground_site_reset(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { 
     g.env_cap_cov = -1.0
     g.env_cap_ms_acc = 0.0
     env_stats_reset(mut g)
+    // Wave 13 Phase 3 (0B): probe atlas belongs to the old site.
+    match g.probe_tex {
+        .Some(t) => release_tex(.Some(t), ctx),
+        .None => ()
+    }
+    g.probe_tex = .None
+    g.probe_bound = false
+    g.probe_bake = probe_bake_empty()
+    g.probe_bake_ms = 0.0
+    g.probe_bytes = 0u64
+    g.probe_valid = 0u64
+    g.probe_sky_vis = 0.0
+    g.probe_sun_vis = 0.0
+    g.probe_steps = 0u64
+    let _ = try { ctx.clear_probes()?; true } catch { _ => false }
     g.loc_stats = loc_city_stats_new()
     g.r_valid = false
     g.site_applied_rev = g.site_rev
@@ -3604,6 +3673,8 @@ priv fn draw_facade_groups(
             // Tint-only extras slot: no style textures needed.
             let o = gpu3d.MeshOpts.default()
             o.tint = facade.extra_tint(grp.slot)
+            // Wave 13 Phase 3 (0B): opt into the probe atlas (no-op unbound).
+            o.probes = true
             // Wave 9 Phase 3b: matte default material params for tint extras.
             o.roughness = EXTRA_ROUGHNESS
             o.specular = EXTRA_SPECULAR
@@ -3764,6 +3835,12 @@ priv fn draw_facade_groups(
                         o.ao = false
                         o.fog = .None
                         o.emissive_strength = 0.0f32
+                        o.probes = false
+                    }
+                    // Wave 13 Phase 3 (0B): facade walls opt into the probe
+                    // atlas (no-op unless `GpuContext.set_probes` bound one).
+                    if mask == 0u8 {
+                        o.probes = true
                     }
                     rt.draw_mesh(grp.mesh, cam, o)?
                     tris += grp.tris
@@ -4465,12 +4542,16 @@ priv fn draw_terrain(
         o.ambient = add_rgb(light.ambient, light.floor)
         o.hemi = .Some(hemi)
         o.fog = .Some(fog_t)
+        o.aerial = .Some(aerial)
         o.receive_shadow = shadows_on
         o.cull_back = false
         o.depth_test = true
         // Wave 9 Phase 4b.1 perf: SSAO only on the near rings (0–2, ≤400 m);
         // far rings 3–4 cover tiny screen areas and skip AO sampling.
         o.ao = ao && ch.ring_id <= 2u64
+        // Wave 13 Phase 3 (0B): ground opts into the probe atlas (no-op
+        // when unbound).
+        o.probes = true
         rt.draw_mesh(ch.mesh, cam, o)?
         tris += ch.tris
     }
@@ -4688,6 +4769,22 @@ priv fn env_stats_record(mut g: GroundGpu, face: u64, img: png.Image) -> () {
     if mut_nr > 0.0 { g.env_face_rhalf[face] = mut_rr / mut_nr }
 }
 
+/// Wave 13 Phase 3 (0S): analytic `EnvSky` for the first frames / analytic
+/// mode — the Preetham radiance dome when the switch is on (sun above the
+/// horizon), the keyed palette otherwise.
+priv fn env_sky_pick(
+    g: GroundGpu,
+    render_sun_alt_deg: f64,
+    coverage: f64,
+    sun_dir: geom.Vec3
+) -> gpu3d.EnvSky {
+    if g.sky_rad_on && render_sun_alt_deg > 0.0 {
+        sky.gpu.env_sky_for_rad(render_sun_alt_deg, coverage, sun_dir, g.sky_rad_turbidity, g.sky_rad_scale)
+    } else {
+        env_sky_for(render_sun_alt_deg, coverage, sun_dir)
+    }
+}
+
 /// Wave 11 Phase 6: renders ONE cube face of the reflection environment with
 /// the real sky dome + the LOD'd ground scene (terrain, roads, buildings,
 /// tree bark + leaf cards) from the camera eye with a 90° face camera, reads
@@ -4722,7 +4819,7 @@ priv fn env_scene_capture_step(
         return true
     }
     if !g.env_cap_pending && g.frames_pumped < g.env_min_frame {
-        let env = env_sky_for(render_sun_alt_deg, cov, sun_dir_world(sun_alt_deg, sun_az_deg))
+        let env = env_sky_pick(g, render_sun_alt_deg, cov, sun_dir_world(sun_alt_deg, sun_az_deg))
         let _ = try {
             ctx.set_env(env.zenith, env.horizon, env.ground, env.sun_dir)?;
             true
@@ -4774,13 +4871,18 @@ priv fn env_scene_capture_step(
     // Wave 12 Phase 5b: the dome shader reads U[0..13] (56 floats); the env
     // faces are cloud-free (analytic off, data off) but must bind the full
     // uniform block — a 32-float block would read U[8]/U[9] out of bounds.
-    let u = dome_uniforms_cloud_data(
-        sun_alt_deg, sun_az_deg, render_sun_alt_deg, cov,
-        fyaw, fpitch, 90.0, px, px,
-        30.0, 0.38, 1.0, false, false,
-        1.0f32, 1.0f32, 2.0f32, 1.0f32, 1.5f32
+    // Wave 13 Phase 3 (0S): radiance lanes on with disc gain 0 (a 6.0 sun disc
+    // in a 256² face would spread into a fake glint in every reflection).
+    let u = sky_rad_uniforms(
+        move dome_uniforms_cloud_data(
+            sun_alt_deg, sun_az_deg, render_sun_alt_deg, cov,
+            fyaw, fpitch, 90.0, px, px,
+            30.0, 0.38, 1.0, false, false,
+            1.0f32, 1.0f32, 2.0f32, 1.0f32, 1.5f32
+        ),
+        g.sky_rad_on, g.sky_rad_turbidity, g.sky_rad_scale, 0.0, cov
     )
-    let light = rig_light(g, render_sun_alt_deg, coverage)
+    let light = rig_light(g, render_sun_alt_deg, sun_az_deg, coverage)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
     let fog = if g.loc_haze {
@@ -4790,16 +4892,33 @@ priv fn env_scene_capture_step(
     } else {
         gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
     }
-    let terrain_fog = terrain_fog_for(view, render_sun_alt_deg, coverage)
+    let terrain_fog = if g.sky_rad_on && render_sun_alt_deg > 0.0 {
+        let hz = sky.gpu.sky_horizon_rad(render_sun_alt_deg, sun_az_deg, g.sky_rad_turbidity, g.sky_rad_scale)
+        let col: [f32; 3] = [(hz[0] * 0.98).to_f32(), (hz[1] * 0.98).to_f32(), (hz[2] * 0.98).to_f32()]
+        if view.eye_y_m > 50.0 {
+            gpu3d.Fog.new(col, 20000.0, 40000.0)
+        } else {
+            gpu3d.Fog.new(col, TERRAIN_FOG_NEAR_M, TERRAIN_FOG_FAR_M)
+        }
+    } else {
+        terrain_fog_for(view, render_sun_alt_deg, coverage)
+    }
     let flora_fog = gpu3d.Fog.new(flora_fog_colour(render_sun_alt_deg, coverage), FLORA_FOG_NEAR_M, FLORA_FOG_FAR_M)
     let img_opt: Option<png.Image> = try {
         let _ = rt0.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
         rt0.draw_custom_fullscreen(sh, u.view_of())?
         if terrain {
-            let aerial_t = gpu3d.Aerial.new(
-                sky_horizon_f32(render_sun_alt_deg, coverage), 1.0f32,
-                TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), TERRAIN_AERIAL_SUN_HINT
-            )
+            let aerial_t = if g.sky_rad_on && render_sun_alt_deg > 0.0 {
+                gpu3d.Aerial.new_sky(
+                    sky_horizon_f32(render_sun_alt_deg, coverage), 1.0f32,
+                    TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), TERRAIN_AERIAL_SUN_HINT
+                )
+            } else {
+                gpu3d.Aerial.new(
+                    sky_horizon_f32(render_sun_alt_deg, coverage), 1.0f32,
+                    TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), TERRAIN_AERIAL_SUN_HINT
+                )
+            }
             let _ = draw_terrain(rt0, cam, g.terrain_chunks.view_of(), if g.detail_on { g.terrain_detail } else { .None }, aerial_t, light, hemi, terrain_fog, sun_dir, false, false)?
             if !g.flora_legacy4 && g.vegetation_on {
                 let _ = draw_flora_bark_inst(rt0, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_barks.view_of(), g.flora_bark_normals.view_of(), light, hemi, flora_fog, sun_dir, false, g.normal_on)?
@@ -4889,7 +5008,7 @@ priv fn env_dome_capture_step(
         return true
     }
     if !cap_active && g.frames_pumped < g.env_min_frame {
-        let env = env_sky_for(render_sun_alt_deg, cov, sun_dir)
+        let env = env_sky_pick(g, render_sun_alt_deg, cov, sun_dir)
         let _ = try {
             ctx.set_env(env.zenith, env.horizon, env.ground, env.sun_dir)?;
             true
@@ -4912,7 +5031,7 @@ priv fn env_dome_capture_step(
     }
     if !still {
         if !need { return true }
-        let env = env_sky_for(render_sun_alt_deg, cov, sun_dir)
+        let env = env_sky_pick(g, render_sun_alt_deg, cov, sun_dir)
         let made: Option<gpu3d.EnvCapture> = try { .Some(ctx.env_capture_begin(g.env_face_px)?) } catch { _ => .None }
         match made {
             .Some(cap) => {
@@ -4933,7 +5052,7 @@ priv fn env_dome_capture_step(
     }
     let opt = std.mem.replace(mut g.env_cap, .None)
     let mut_cap = match opt { .Some(c) => c, .None => return false }
-    let env = env_sky_for(render_sun_alt_deg, cov, sun_dir)
+    let env = env_sky_pick(g, render_sun_alt_deg, cov, sun_dir)
     let t0 = std.perf.now_ns()
     let st_opt: Option<gpu3d.EnvCaptureStatus> = try {
         .Some(mut_cap.step(ctx, env.zenith, env.horizon, env.ground, env.sun_dir)?)
@@ -5014,7 +5133,7 @@ priv fn apply_env(
         return
     }
     if g.env_mode == 1u8 {
-        let env = env_sky_for(render_sun_alt_deg, coverage, sun_dir)
+        let env = env_sky_pick(g, render_sun_alt_deg, coverage, sun_dir)
         let _ = try {
             ctx.set_env(env.zenith, env.horizon, env.ground, env.sun_dir)?
             true
@@ -5027,7 +5146,7 @@ priv fn apply_env(
     if need && g.frames_pumped < g.env_min_frame {
         // Deferred capture (Wave 11 Phase 5): the first frames render with the
         // analytic EnvSky so the 6-face capture never blocks the first frame.
-        let env = env_sky_for(render_sun_alt_deg, cov, sun_dir)
+        let env = env_sky_pick(g, render_sun_alt_deg, cov, sun_dir)
         let _ = try {
             ctx.set_env(env.zenith, env.horizon, env.ground, env.sun_dir)?
             true
@@ -5035,7 +5154,7 @@ priv fn apply_env(
         return
     }
     if need {
-        let env = env_sky_for(render_sun_alt_deg, cov, sun_dir)
+        let env = env_sky_pick(g, render_sun_alt_deg, cov, sun_dir)
         let cap: Option<(gpu3d.EnvFaceSet, f64)> = try {
             .Some(gpu3d.capture_env_faces(ctx, env.zenith, env.horizon, env.ground, env.sun_dir, g.env_face_px)?)
         } catch { _ => .None }
@@ -5068,6 +5187,88 @@ priv fn apply_env(
         match g.env_faces {
             .Some(set) => { let _ = try { ctx.set_env_faces(set)?; true } catch { _ => false } }
             .None => ()
+        }
+    }
+}
+
+/// Wave 13 Phase 3 (0B): performs the incremental irradiance-probe bake one
+/// step per frame (PROBE_STEP_PER_FRAME probes/frame → the 1024-probe grid
+/// completes in 4 frames) and, once complete, uploads the 64×64 RGBA16F
+/// atlas (`ctx.texture_f16`) and binds it (`ctx.set_probes`). No-op without
+/// building footprints (non-loc sites) or once bound.
+pub const PROBE_STEP_PER_FRAME: u64 = 256u64
+/// Probe blend strength over the analytic hemisphere fill.
+pub const PROBE_INTENSITY: f32 = 1.0f32
+
+priv fn probe_pump(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    light: GroundLight,
+    sun_dir: geom.Vec3
+) -> () needs { gpu3d.GpuMetal } {
+    if g.loc_bldgs.len() == 0u64 {
+        return
+    }
+    if g.probe_bake.done && g.probe_bound {
+        return
+    }
+    if g.probe_bake.done && g.probe_bake.bldg_count == 0u64 {
+        // First call after a site change: start the bake. The radiance terms
+        // mirror the analytic fill (`ambient + hemi`) so an unoccluded probe
+        // reproduces today's lighting exactly and only geometry varies.
+        let amb = light.ambient
+        // `up` also carries the low-sun ground floor so an up-facing lawn keeps
+        // the rig's calibrated floor irradiance.
+        let up: [f32; 3] = [
+            amb[0] + light.hemi_sky[0] + light.floor[0],
+            amb[1] + light.hemi_sky[1] + light.floor[1],
+            amb[2] + light.hemi_sky[2] + light.floor[2]
+        ]
+        let down: [f32; 3] = [
+            amb[0] + light.hemi_ground[0] + light.floor[0],
+            amb[1] + light.hemi_ground[1] + light.floor[1],
+            amb[2] + light.hemi_ground[2] + light.floor[2]
+        ]
+        let hit: [f32; 3] = [
+            (amb[0] + 0.5f32 * (light.hemi_sky[0] + light.hemi_ground[0])) * g.probe_bld_albedo,
+            (amb[1] + 0.5f32 * (light.hemi_sky[1] + light.hemi_ground[1])) * g.probe_bld_albedo,
+            (amb[2] + 0.5f32 * (light.hemi_sky[2] + light.hemi_ground[2])) * g.probe_bld_albedo
+        ]
+        let sun_c: [f32; 3] = light.sun_color
+        let ga: [f32; 3] = [g.ground_albedo[0].to_f32(), g.ground_albedo[1].to_f32(), g.ground_albedo[2].to_f32()]
+        g.probe_bake = probe_bake_begin(g.loc_bldgs.view_of(), up, down, hit, sun_c, ga, sun_dir)
+        g.probe_steps = 0u64
+    }
+    if !g.probe_bake.done {
+        probe_bake_step(mut g.probe_bake, PROBE_STEP_PER_FRAME)
+        g.probe_steps += 1u64
+    }
+    if g.probe_bake.done {
+        let s = probe_bake_summary(g.probe_bake)
+        g.probe_bake_ms = s[0]
+        g.probe_valid = s[2].to_u64()
+        g.probe_sky_vis = s[3]
+        g.probe_sun_vis = s[4]
+        g.probe_bytes = s[5].to_u64()
+        if !g.probe_bound {
+            let bytes = probe_atlas_bytes(g.probe_bake)
+            let tex_opt: Option<gpu3d.Texture> = try {
+                .Some(ctx.texture_f16(bytes.view_of(), PROBE_ATLAS_W, PROBE_ATLAS_H)?)
+            } catch { _ => .None }
+            match tex_opt {
+                .Some(t) => {
+                    let origin: [f32; 3] = [PROBE_ORIGIN_XZ.to_f32(), PROBE_ORIGIN_Y.to_f32(), PROBE_ORIGIN_XZ.to_f32()]
+                    let cell: [f32; 3] = [PROBE_CELL_XZ.to_f32(), PROBE_CELL_Y.to_f32(), PROBE_CELL_XZ.to_f32()]
+                    let dims: [u32; 3] = [PROBE_NX.to_u32(), PROBE_NY.to_u32(), PROBE_NZ.to_u32()]
+                    let p = gpu3d.probes_new(t, origin, cell, dims, PROBE_INTENSITY)
+                    let ok = try { ctx.set_probes(.Some(p))?; true } catch { _ => false }
+                    if ok {
+                        g.probe_tex = .Some(t)
+                        g.probe_bound = true
+                    }
+                }
+                .None => ()
+            }
         }
     }
 }
@@ -5213,9 +5414,13 @@ pub fn ground_pump(
     g.build_ms = (b1 - b0).to_f64() / 1_000_000.0
     if site_changed { g.site_rebuild_ms = g.build_ms }
 
-    let light = rig_light(g, render_sun_alt_deg, coverage)
+    let light = rig_light(g, render_sun_alt_deg, sun_az_deg, coverage)
     let cam = camera_for_view(view)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
+    // Wave 13 Phase 3 (0B): incremental probe bake, then atlas upload + bind.
+    if g.probes_on {
+        probe_pump(mut g, ctx, light, sun_dir)
+    }
     if g.env_on {
         if g.env_mode == 2u8 {
             if g.env_scene_on {
@@ -5245,7 +5450,17 @@ pub fn ground_pump(
     } else {
         gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
     }
-    let terrain_fog = terrain_fog_for(view, render_sun_alt_deg, coverage)
+    let terrain_fog = if g.sky_rad_on && render_sun_alt_deg > 0.0 {
+        let hz = sky.gpu.sky_horizon_rad(render_sun_alt_deg, sun_az_deg, g.sky_rad_turbidity, g.sky_rad_scale)
+        let col: [f32; 3] = [(hz[0] * 0.98).to_f32(), (hz[1] * 0.98).to_f32(), (hz[2] * 0.98).to_f32()]
+        if view.eye_y_m > 50.0 {
+            gpu3d.Fog.new(col, 20000.0, 40000.0)
+        } else {
+            gpu3d.Fog.new(col, TERRAIN_FOG_NEAR_M, TERRAIN_FOG_FAR_M)
+        }
+    } else {
+        terrain_fog_for(view, render_sun_alt_deg, coverage)
+    }
     let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
     // Wave 9 Phase 2b.1: capped green-grey foliage haze (260..480 m, max blend
     // ~0.4 on the 350 m scatter radius) instead of the pale sky colour; top-down
@@ -5281,10 +5496,17 @@ pub fn ground_pump(
         rt.begin_frame([0.0, 0.0, 0.0, 0.0], 1.0)?
         // 1. Wave 9 Phase 2b: terrain chunks (five polar rings, material v2).
         if terrain {
-            let aerial_t = gpu3d.Aerial.new(
-                sky_horizon_f32(render_sun_alt_deg, coverage), 1.0f32,
-                TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), TERRAIN_AERIAL_SUN_HINT
-            )
+            let aerial_t = if g.sky_rad_on && render_sun_alt_deg > 0.0 {
+                gpu3d.Aerial.new_sky(
+                    sky_horizon_f32(render_sun_alt_deg, coverage), 1.0f32,
+                    TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), TERRAIN_AERIAL_SUN_HINT
+                )
+            } else {
+                gpu3d.Aerial.new(
+                    sky_horizon_f32(render_sun_alt_deg, coverage), 1.0f32,
+                    TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), TERRAIN_AERIAL_SUN_HINT
+                )
+            }
             let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), if g.detail_on { g.terrain_detail } else { .None }, aerial_t, light, hemi, terrain_fog, sun_dir, shadows_on, false)?
             tris += t_tris
             // opaque flora bark + far silhouettes (legacy4) or instanced v5.1
@@ -5467,6 +5689,12 @@ pub fn ground_prepare(
     let b1 = std.perf.now_ns()
     g.build_ms = (b1 - b0).to_f64() / 1_000_000.0
     if site_changed { g.site_rebuild_ms = g.build_ms }
+    // Wave 13 Phase 3 (0B): probe bake on the shared HDR path (the capture
+    // renders one frame, so the step budget covers the grid in four frames).
+    if g.probes_on {
+        let pl = rig_light(g, render_sun_alt_deg, sun_az_deg, coverage)
+        probe_pump(mut g, ctx, pl, sun_dir_world(sun_alt_deg, sun_az_deg))
+    }
     if g.env_on {
         if g.env_mode == 2u8 {
             if g.env_scene_on {
@@ -5806,7 +6034,7 @@ pub fn ground_draw_prepared(
     horizon_on: bool,
     ao: bool
 ) -> bool needs { gpu3d.GpuMetal } {
-    let light = rig_light(g, render_sun_alt_deg, coverage)
+    let light = rig_light(g, render_sun_alt_deg, sun_az_deg, coverage)
     let cam = camera_for_view(view)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     let map_view = view.eye_y_m > 50.0
@@ -5819,7 +6047,17 @@ pub fn ground_draw_prepared(
     } else {
         gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
     }
-    let terrain_fog = terrain_fog_for(view, render_sun_alt_deg, coverage)
+    let terrain_fog = if g.sky_rad_on && render_sun_alt_deg > 0.0 {
+        let hz = sky.gpu.sky_horizon_rad(render_sun_alt_deg, sun_az_deg, g.sky_rad_turbidity, g.sky_rad_scale)
+        let col: [f32; 3] = [(hz[0] * 0.98).to_f32(), (hz[1] * 0.98).to_f32(), (hz[2] * 0.98).to_f32()]
+        if view.eye_y_m > 50.0 {
+            gpu3d.Fog.new(col, 20000.0, 40000.0)
+        } else {
+            gpu3d.Fog.new(col, TERRAIN_FOG_NEAR_M, TERRAIN_FOG_FAR_M)
+        }
+    } else {
+        terrain_fog_for(view, render_sun_alt_deg, coverage)
+    }
     let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
     // Wave 9 Phase 2b.1: capped green-grey foliage haze; skipped for map views.
     let flora_fog = if map_view {
@@ -5833,10 +6071,17 @@ pub fn ground_draw_prepared(
     let _ = horizon_on
     let w0 = std.perf.now_ns()
     let tris = 0u64
-    let aerial_h = gpu3d.Aerial.new(
-        sky_horizon_f32(render_sun_alt_deg, coverage), 1.0f32,
-        TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), TERRAIN_AERIAL_SUN_HINT
-    )
+    let aerial_h = if g.sky_rad_on && render_sun_alt_deg > 0.0 {
+        gpu3d.Aerial.new_sky(
+            sky_horizon_f32(render_sun_alt_deg, coverage), 1.0f32,
+            TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), TERRAIN_AERIAL_SUN_HINT
+        )
+    } else {
+        gpu3d.Aerial.new(
+            sky_horizon_f32(render_sun_alt_deg, coverage), 1.0f32,
+            TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), TERRAIN_AERIAL_SUN_HINT
+        )
+    }
     let draw_res: Option<u64> = try {
         if terrain {
             let tt0 = std.perf.now_ns()

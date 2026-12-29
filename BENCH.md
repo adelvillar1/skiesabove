@@ -240,3 +240,87 @@ loc gate, synthetic/chicago inside 900), 2× 705–1501 ms.
 
 Bench log: `~/.hermes/cache/scratch/w13-phase-a/out/bench_w13.log`
 (script `scripts/bench_w13.sh` in the same dir, not committed).
+
+## Wave 13 Phase 3 — engine integration: FrameBatch + radiance dome + probes (2026-12-28)
+
+`SKY_HDR_BENCH=1` ledger on the batched path: the frame is one `FrameBatch`
+(gpu3d v0.16.0, default ON; `SKY_BATCH=off` A/B), so the ledger fields come
+from `PassTimings`: `sum_passes_gpu_ms` = Σ tagged spans, `wait_ms` = the
+single commit + `waitUntilCompleted`, `bubble_ms = wait_ms − total_ms`
+(replaces wall − ΣGPU − CPU on the unbatched path; the unbatched path keeps
+the Wave 13 Phase A formula). `steady:`/`ledger:` lines also print `wait_ms`,
+`pass_total_ms`, per-pass spans (`pass_shadow/prepass/ao/scene/ssr/post_ms`),
+`batch=on batch_spans=<n> batch_counters_ok=on`.
+
+Protocol identical to Phase A: 5 sites × day/dusk/night × {1x, 2x}, 3 runs per
+block, fresh `SKY_STORE_DIR`, `SKY_OFFLINE=1`, `SKY_SITE=<site>
+SKY_LAYERS=osm,horizon`, `SKY_BENCH_FRAMES=20` (19 steady frames), site view
+envs as in the site captures, radiance dome + FrameBatch defaults ON.
+
+> **NOT QUALIFIED.** `load1` 3.43 / 4.37 / 6.16 (min / median / max) across the
+> 30 run blocks (polled; never below the 2.0 gate — peers still active). Every
+> number below is a **loaded upper bound**, annotated as such; `H` is
+> **provisional** until a quiet-host retry.
+
+| Site | size | phase | wall ms min/med | ΣGPU min/med | CPU med | bubble med | wait med | first med |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| synthetic | 1x | day | 3.6 / 3.6 | 2.4 / 2.4 | 0.2 | 0.6 | 3.2 | 570 |
+| synthetic | 1x | dusk | 4.5 / 4.6 | 3.5 / 3.5 | 0.2 | 0.5 | 4.3 | 579 |
+| synthetic | 1x | night | 5.3 / 5.3 | 4.3 / 4.3 | 0.2 | 0.4 | 4.6 | 558 |
+| chicago | 1x | day | 4.1 / 4.1 | 2.7 / 2.7 | 0.4 | 0.6 | 3.0 | 748 |
+| chicago | 1x | dusk | 5.0 / 5.1 | 3.8 / 3.8 | 0.5 | 0.6 | 4.6 | 719 |
+| chicago | 1x | night | 5.0 / 5.0 | 3.7 / 3.8 | 0.5 | 0.6 | 4.4 | 717 |
+| chicago_res | 1x | day | 5.5 / 5.6 | 3.6 / 3.7 | 0.6 | 0.6 | 4.5 | 962 |
+| chicago_res | 1x | dusk | 6.3 / 6.4 | 4.7 / 4.8 | 0.9 | 0.6 | 5.4 | 901 |
+| chicago_res | 1x | night | 6.4 / 6.7 | 4.7 / 4.7 | 0.9 | 0.6 | 5.8 | 948 |
+| chicago_ind | 1x | day | 4.7 / 4.7 | 3.3 / 3.3 | 0.4 | 0.6 | 3.7 | 585 |
+| chicago_ind | 1x | dusk | 5.3 / 5.3 | 4.2 / 4.2 | 0.4 | 0.6 | 4.8 | 583 |
+| chicago_ind | 1x | night | 5.0 / 5.0 | 4.1 / 4.1 | 0.4 | 0.4 | 4.8 | 570 |
+| golden | 1x | day | **6.1 / 6.3** | 4.5 / 4.6 | 0.5 | 0.6 | 5.4 | 879 |
+| golden | 1x | dusk | 6.2 / 6.5 | 4.5 / 4.6 | 0.6 | 0.6 | 5.5 | 860 |
+| golden | 1x | night | 6.3 / 6.6 | 5.0 / 5.0 | 0.6 | 0.6 | 5.8 | 853 |
+| synthetic | 2x | day | 12.3 / 13.5 | 9.4 / 9.4 | 0.5 | 0.8 | 10.3 | 1201 |
+| synthetic | 2x | dusk | 8.2 / 8.2 | 6.5 / 6.6 | 0.5 | 0.8 | 7.7 | 1143 |
+| synthetic | 2x | night | 8.8 / 9.1 | 7.1 / 7.1 | 0.5 | 0.8 | 8.0 | 1168 |
+| chicago | 2x | day | 13.0 / 13.5 | 9.6 / 9.7 | 0.6 | 0.8 | 13.0 | 1219 |
+| chicago | 2x | dusk | 9.4 / 9.4 | 7.7 / 7.7 | 0.7 | 0.8 | 8.5 | 1107 |
+| chicago | 2x | night | 9.9 / 10.5 | 7.7 / 7.7 | 0.9 | 0.8 | 11.5 | 1133 |
+| chicago_res | 2x | day | 14.5 / 14.6 | 10.3 / 10.9 | 0.8 | 0.8 | 11.7 | 1299 |
+| chicago_res | 2x | dusk | 10.6 / 11.3 | 8.0 / 8.2 | 1.2 | 0.8 | 9.2 | 1377 |
+| chicago_res | 2x | night | 11.6 / 12.5 | 8.2 / 8.4 | 1.2 | 0.8 | 9.5 | 1366 |
+| chicago_ind | 2x | day | 14.6 / 15.2 | 12.0 / 12.2 | 0.5 | 0.4 | 12.9 | 829 |
+| chicago_ind | 2x | dusk | 10.0 / 11.5 | 8.4 / 8.5 | 0.7 | 0.5 | 12.2 | 855 |
+| chicago_ind | 2x | night | 9.9 / 10.8 | 8.2 / 8.9 | 0.6 | 0.4 | 10.1 | 795 |
+| golden | 2x | day | 15.6 / 16.0 | 11.7 / 11.8 | 0.7 | 0.8 | 12.8 | 1208 |
+| golden | 2x | dusk | 15.4 / 15.9 | 11.9 / 11.9 | 0.9 | 0.8 | 13.0 | 1230 |
+| golden | 2x | night | 12.5 / 12.6 | 8.8 / 9.1 | 1.0 | 0.8 | 11.6 | 1434 |
+
+Per-group CPU encode (1x medians, ms — sky / terrain / flora / facade / roads / post):
+
+| Site | day | dusk | night |
+| --- | --- | --- | --- |
+| synthetic | 0.10 / 0.00 / 0.10 / 0.00 / 0.00 / 0.00 | 0.00 / 0.00 / 0.10 / 0.00 / 0.00 / 0.00 | 0.10 / 0.00 / 0.10 / 0.00 / 0.00 / 0.10 |
+| chicago | 0.10 / 0.00 / 0.10 / 0.20 / 0.00 / 0.10 | 0.10 / 0.00 / 0.10 / 0.30 / 0.00 / 0.10 | 0.10 / 0.00 / 0.10 / 0.30 / 0.00 / 0.10 |
+| chicago_res | 0.10 / 0.00 / 0.20 / 0.30 / 0.00 / 0.10 | 0.10 / 0.00 / 0.10 / 0.60 / 0.00 / 0.10 | 0.10 / 0.00 / 0.10 / 0.60 / 0.00 / 0.10 |
+| chicago_ind | 0.10 / 0.00 / 0.10 / 0.20 / 0.00 / 0.10 | 0.10 / 0.00 / 0.10 / 0.20 / 0.00 / 0.10 | 0.10 / 0.00 / 0.10 / 0.20 / 0.00 / 0.10 |
+| golden | 0.10 / 0.00 / 0.10 / 0.20 / 0.00 / 0.10 | 0.00 / 0.00 / 0.10 / 0.30 / 0.00 / 0.10 | 0.10 / 0.00 / 0.10 / 0.40 / 0.00 / 0.10 |
+
+**Reading.** On the batched path each frame is one commit + wait: `wait_ms`
+3.0–5.8 ms (1x) and the bubble (`wait − total GPU`) is 0.4–0.8 ms, down from
+the Phase A loaded 0.0–1.2 (synchronous commits). Loaded 1x day walls:
+synthetic 3.6, chicago 4.1, res 5.6, ind 4.7, golden 6.3 ms (Phase A loaded:
+4.3/5.3/6.4/5.4/7.2), i.e. ~0.7–1.2 ms lower with radiance dome ON + FrameBatch.
+`H = 8.0 − day_wall(quiet)` cannot be qualified at load1 ≥ 3.43;
+**`H_provisional = 1.7 ms`** (8.0 − 6.3 golden, loaded). The first-frame
+medians are 558–962 ms (1x; synthetic 570, chicago 748, res 962, ind 585,
+golden 879) and 795–1434 ms (2x, live backing 2560×1760).
+
+Probes (`SKY_PROBES=on`, default OFF): bake 1024 probes over 4 frames
+(`PROBE_STEP_PER_FRAME 256`), loaded 66–178 ms total in QA runs (variance from
+host load), atlas 32,768 B, `probe_valid 921–949` (site/fixture load order),
+`bound=true`. gpu3d v0.16.0 measured the sampling cost at +0.125 ms (library
+bench, load 7–18); the default stays OFF until a quiet-host run confirms
+≤ +0.15 ms and the low-sun vegetation exposure row closes.
+
+Bench log: `~/.hermes/cache/scratch/w13-p3/out/bench/bench_raw.log`
+(script `scripts/bench_run.py`; not committed).

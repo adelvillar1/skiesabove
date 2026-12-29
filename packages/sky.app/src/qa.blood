@@ -381,6 +381,16 @@ pub enum QaExpect {
     EnvFaceLr(u64, f64, f64, f64),
     SsrMode(str),
     LocRoofCheckOk(f64, f64),
+    // Wave 13 Phase 3: sky radiance / exposure key / bloom threshold,
+    // FrameBatch and probe atlas verbs.
+    SkyRadOn(bool),
+    SkyRadExpo(f64, f64),
+    SkyRadBloom(f64, f64),
+    BatchOn(bool),
+    PassWaitMs(f64, f64),
+    ProbeBakeMs(f64, f64),
+    ProbeValidCount(u64),
+    ProbeAtlasBound(bool),
     // Wave 12 Phase 5b: weather / data-driven clouds / lit-disc planets /
     // WEATHER + VEGETATION layer toggles
     WeatherKind(str),
@@ -1665,6 +1675,34 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     if f == "loc_roof_check_ok" {
         match expect_num(ws, 0.001) { .Some((v, t)) => return .Some(QaExpect.LocRoofCheckOk(v, t)), .None => return .None }
     }
+    if f == "sky_rad_on" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SkyRadOn(b))
+    }
+    if f == "sky_rad_expo" {
+        match expect_num(ws, 0.01) { .Some((v, t)) => return .Some(QaExpect.SkyRadExpo(v, t)), .None => return .None }
+    }
+    if f == "sky_rad_bloom" {
+        match expect_num(ws, 0.02) { .Some((v, t)) => return .Some(QaExpect.SkyRadBloom(v, t)), .None => return .None }
+    }
+    if f == "batch_on" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.BatchOn(b))
+    }
+    if f == "pass_wait_ms" {
+        match expect_num(ws, 50.0) { .Some((v, t)) => return .Some(QaExpect.PassWaitMs(v, t)), .None => return .None }
+    }
+    if f == "probe_bake_ms" {
+        match expect_num(ws, 500.0) { .Some((v, t)) => return .Some(QaExpect.ProbeBakeMs(v, t)), .None => return .None }
+    }
+    if f == "probe_valid_count" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ProbeValidCount(v))
+    }
+    if f == "probe_atlas_bound" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ProbeAtlasBound(b))
+    }
     // ---- Wave 12 Phase 5b: weather, clouds, planets, layer toggles
     if f == "weather_state_kind" { return .Some(QaExpect.WeatherKind(expected.clone())) }
     if f == "weather_status_line" { return .Some(QaExpect.WeatherStatus(expected.clone())) }
@@ -2048,7 +2086,7 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
             text_result(line, "light_rig_kind", got, want)
         }
         .LightSunRgb(wr, wg, wb, tol) => {
-            let light = sky.gpu.rig_light(r.app.ground_gpu, r.app.sky_gpu.r_render_sun, r.app.sky_gpu.r_cov)
+            let light = sky.gpu.rig_light(r.app.ground_gpu, r.app.sky_gpu.r_render_sun, r.app.sky_gpu.r_sun_az, r.app.sky_gpu.r_cov)
             let sr = light.sun_color[0].to_f64()
             let sg = light.sun_color[1].to_f64()
             let sb = light.sun_color[2].to_f64()
@@ -2059,10 +2097,16 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
             }
         }
         .LightExposure(v, t) => {
-            let ex = if r.app.sky_gpu.rig_v12 && r.app.sky_gpu.exposure_table_on {
+            let mut_ex = if r.app.sky_gpu.rig_v12 && r.app.sky_gpu.exposure_table_on {
                 sky.gpu.exposure_for_sun_alt(r.app.sky_gpu.r_render_sun) * r.app.sky_gpu.exposure_scale.to_f64()
             } else { 1.0 }
-            num_result(line, "light_exposure", ex, v, t)
+            if r.app.sky_gpu.sky_rad_on && r.app.sky_gpu.r_render_sun > 0.0 {
+                mut_ex = mut_ex * sky.gpu.sky_rad_exposure_scale(
+                    r.app.sky_gpu.r_render_sun, r.app.sky_gpu.r_sun_az,
+                    r.app.sky_gpu.sky_rad_turbidity, r.app.sky_gpu.sky_rad_scale
+                )
+            }
+            num_result(line, "light_exposure", mut_ex, v, t)
         }
         .LightSoftness(v, t) => {
             let soft = if r.app.ground_gpu.light_v12 {
@@ -2098,6 +2142,14 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
             text_result(line, "ssr_mode", got, want)
         }
         .LocRoofCheckOk(v, t) => num_result(line, "loc_roof_check_ok", sky.gpu.loc_roof_check_ok(r.app.ground_gpu.loc_stats), v, t),
+        .SkyRadOn(b) => bool_result(line, "sky_rad_on", r.app.sky_gpu.sky_rad_on, b),
+        .SkyRadExpo(v, t) => num_result(line, "sky_rad_expo", r.app.sky_gpu.sky_rad_expo, v, t),
+        .SkyRadBloom(v, t) => num_result(line, "sky_rad_bloom", r.app.sky_gpu.sky_rad_bloom, v, t),
+        .BatchOn(b) => bool_result(line, "batch_on", r.app.sky_gpu.batch_on, b),
+        .PassWaitMs(v, t) => num_result(line, "pass_wait_ms", r.app.sky_gpu.pass_wait_ms, v, t),
+        .ProbeBakeMs(v, t) => num_result(line, "probe_bake_ms", r.app.ground_gpu.probe_bake_ms, v, t),
+        .ProbeValidCount(v) => count_result(line, "probe_valid_count", r.app.ground_gpu.probe_valid, v),
+        .ProbeAtlasBound(b) => bool_result(line, "probe_atlas_bound", r.app.ground_gpu.probe_bound, b),
         // ---- Wave 12 Phase 5b: weather / clouds / planets / layer toggles
         .WeatherKind(want) => {
             let got = match r.app.weather_now.kind {

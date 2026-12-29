@@ -1,0 +1,544 @@
+/// Wave 13 Phase 3 — irradiance probe atlas bake (0B, `SKY_PROBES=on`,
+/// default OFF).
+///
+/// CPU-baked L1 spherical-harmonic irradiance probes on a 16×16×4 grid
+/// (25 m × 25 m horizontal cells over ±200 m, vertical levels 2 / 16 / 30 /
+/// 44 m via `origin.y = 2`, `cell.y = 14`), packed into the 64×64 RGBA16F
+/// atlas that `gpu3d.Probes` / `MeshOpts.probes` sample (texture slot 10):
+///   texel x = band * 16 + ix   (band 0 = c0, 1 = c1·y, 2 = c2·z, 3 = c3·x)
+///   texel y = level * 16 + iz
+///   band 0 alpha = probe validity (1 valid, 0 inside a building footprint)
+///
+/// The bake is a multiplicative modulation of the analytic hemisphere fill:
+/// the radiance field is `up = ambient + hemi_sky + floor` above the horizon,
+/// `down = ambient + hemi_ground + floor` below it and `hit` (a building
+/// proxy albedo × fill) for rays blocked by a building AABB, so an open-sky
+/// probe evaluates to `mod ≈ 1` and only occlusion + sun bounce move pixels.
+/// A sun ray toward `sun_dir` adds a ground-bounce fill to the lower
+/// hemisphere and reports `sun_vis`.
+///
+/// The bake is spread across frames (`probe_bake_step(budget)` processes a
+/// budget of probes per call; 256 probes/frame covers the 1024-probe grid in
+/// 4 frames). Native tooling contract: `ProbeBake`, `probe_bake_begin`,
+/// `probe_bake_step`, `probe_bake_pending`, `probe_atlas_bytes`,
+/// `probe_bake_summary`, `probe_bake_empty`.
+namespace sky.gpu
+
+pub const PROBE_NX: u64 = 16u64
+pub const PROBE_NY: u64 = 4u64
+pub const PROBE_NZ: u64 = 16u64
+pub const PROBE_COUNT: u64 = PROBE_NX * PROBE_NY * PROBE_NZ
+pub const PROBE_ATLAS_W: u64 = 64u64
+pub const PROBE_ATLAS_H: u64 = 64u64
+pub const PROBE_ATLAS_BYTES: u64 = PROBE_ATLAS_W * PROBE_ATLAS_H * 8u64
+/// Probe spacing / origin in metres (matches `probes_new` in ground_gpu).
+pub const PROBE_CELL_XZ: f64 = 25.0
+pub const PROBE_CELL_Y: f64 = 14.0
+pub const PROBE_ORIGIN_XZ: f64 = -187.5
+pub const PROBE_ORIGIN_Y: f64 = 2.0
+/// Fibonacci-sphere ray count per probe.
+pub const PROBE_RAYS: u64 = 16u64
+/// Fallback building height when a footprint has no height.
+pub const PROBE_DEFAULT_BLDG_H: f64 = 8.0
+/// Max occlusion ray distance (m).
+pub const PROBE_RAY_MAX_M: f64 = 800.0
+/// Sun-bounce fill weight on the lower hemisphere + wall proxy.
+pub const PROBE_SUN_BOUNCE: f64 = 0.35
+/// SH evaluation weights shared with the gpu3d shader (`g3d_probe_light`).
+pub const PROBE_SH_C0: f64 = 0.282095
+pub const PROBE_SH_C1: f64 = 0.325736
+
+/// One building occluder AABB (ground plane y = 0 .. roof height).
+@derive(Copy)
+pub struct ProbeBox {
+    pub min_x: f64,
+    pub max_x: f64,
+    pub min_z: f64,
+    pub max_z: f64,
+    pub max_y: f64
+}
+
+/// Incremental probe bake state (see module docs).
+pub struct ProbeBake {
+    pub done: bool,
+    /// Number of building footprints in the current bake (0 = not started or
+    /// no loc site buildings).
+    pub bldg_count: u64,
+    pub boxes: Vec<ProbeBox>,
+    pub rings: Vec<Vec<f64>>,
+    pub up: [f32; 3],
+    pub down: [f32; 3],
+    pub hit: [f32; 3],
+    pub sun_c: [f32; 3],
+    pub ga: [f32; 3],
+    pub sun_dir: [f32; 3],
+    /// 12 floats per probe: 4 SH bands × RGB.
+    pub coef: Vec<f32>,
+    /// Per-probe validity (1 = valid, 0 = inside a footprint).
+    pub valid_mask: Vec<u8>,
+    pub next: u64,
+    pub bake_ms: f64,
+    pub valid: u64,
+    pub sky_vis: f64,
+    pub sun_vis: f64,
+    pub t0_ns: u64
+}
+
+/// Empty / completed bake with no buildings (pending = false).
+pub fn probe_bake_empty() -> ProbeBake {
+    ProbeBake {
+        done: true,
+        bldg_count: 0u64,
+        boxes: Vec.new<ProbeBox>(),
+        rings: Vec.new<Vec<f64>>(),
+        up: [0.0f32, 0.0f32, 0.0f32],
+        down: [0.0f32, 0.0f32, 0.0f32],
+        hit: [0.0f32, 0.0f32, 0.0f32],
+        sun_c: [0.0f32, 0.0f32, 0.0f32],
+        ga: [0.0f32, 0.0f32, 0.0f32],
+        sun_dir: [0.0f32, 1.0f32, 0.0f32],
+        coef: Vec.new<f32>(),
+        valid_mask: Vec.new<u8>(),
+        next: 0u64,
+        bake_ms: 0.0,
+        valid: 0u64,
+        sky_vis: 0.0,
+        sun_vis: 0.0,
+        t0_ns: 0u64
+    }
+}
+
+/// True while the incremental bake still has probes to process.
+pub fn probe_bake_pending(b: ProbeBake) -> bool {
+    !b.done
+}
+
+priv fn ring_aabb(ring: [f64]) -> ProbeBox {
+    let min_x = 1e30
+    let max_x = -1e30
+    let min_z = 1e30
+    let max_z = -1e30
+    let n = ring.len() / 2u64
+    let i = 0u64
+    while i < n {
+        let x = ring[i * 2u64]
+        let z = ring[i * 2u64 + 1u64]
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+        if z < min_z { min_z = z }
+        if z > max_z { max_z = z }
+        i += 1u64
+    }
+    ProbeBox { min_x: min_x, max_x: max_x, min_z: min_z, max_z: max_z, max_y: PROBE_DEFAULT_BLDG_H }
+}
+
+/// Even-odd point-in-ring test for a flat `[x0, z0, x1, z1, ...]` footprint.
+pub fn probe_ring_contains(ring: [f64], x: f64, z: f64) -> bool {
+    let n = ring.len() / 2u64
+    if n < 3u64 { return false }
+    let inside = false
+    let j = n - 1u64
+    let i = 0u64
+    while i < n {
+        let xi = ring[i * 2u64]
+        let zi = ring[i * 2u64 + 1u64]
+        let xj = ring[j * 2u64]
+        let zj = ring[j * 2u64 + 1u64]
+        if ((zi > z) != (zj > z)) && (x < (xj - xi) * (z - zi) / (zj - zi) + xi) {
+            inside = !inside
+        }
+        j = i
+        i += 1u64
+    }
+    inside
+}
+
+/// Slab ray-vs-AABB hit test (ray `p + t*d`, t in (0, PROBE_RAY_MAX_M]).
+pub fn probe_ray_hits_box(
+    px: f64, py: f64, pz: f64,
+    dx: f64, dy: f64, dz: f64,
+    b: ProbeBox
+) -> bool {
+    let tmin = 0.001
+    let tmax = PROBE_RAY_MAX_M
+    let mut_t0 = tmin
+    let mut_t1 = tmax
+    // X slab
+    if std.f64.abs(dx) < 1e-9 {
+        if px < b.min_x || px > b.max_x { return false }
+    } else {
+        let inv = 1.0 / dx
+        let mut_a = (b.min_x - px) * inv
+        let mut_c = (b.max_x - px) * inv
+        if mut_a > mut_c {
+            let tmp = mut_a
+            mut_a = mut_c
+            mut_c = tmp
+        }
+        if mut_a > mut_t0 { mut_t0 = mut_a }
+        if mut_c < mut_t1 { mut_t1 = mut_c }
+        if mut_t0 > mut_t1 { return false }
+    }
+    // Y slab (0 .. max_y)
+    if std.f64.abs(dy) < 1e-9 {
+        if py < 0.0 || py > b.max_y { return false }
+    } else {
+        let inv = 1.0 / dy
+        let mut_a = (0.0 - py) * inv
+        let mut_c = (b.max_y - py) * inv
+        if mut_a > mut_c {
+            let tmp = mut_a
+            mut_a = mut_c
+            mut_c = tmp
+        }
+        if mut_a > mut_t0 { mut_t0 = mut_a }
+        if mut_c < mut_t1 { mut_t1 = mut_c }
+        if mut_t0 > mut_t1 { return false }
+    }
+    // Z slab
+    if std.f64.abs(dz) < 1e-9 {
+        if pz < b.min_z || pz > b.max_z { return false }
+    } else {
+        let inv = 1.0 / dz
+        let mut_a = (b.min_z - pz) * inv
+        let mut_c = (b.max_z - pz) * inv
+        if mut_a > mut_c {
+            let tmp = mut_a
+            mut_a = mut_c
+            mut_c = tmp
+        }
+        if mut_a > mut_t0 { mut_t0 = mut_a }
+        if mut_c < mut_t1 { mut_t1 = mut_c }
+        if mut_t0 > mut_t1 { return false }
+    }
+    mut_t1 >= mut_t0
+}
+
+/// Starts a probe bake for the building footprints `bldgs` with the rig's
+/// radiance terms (`up`/`down`/`hit`), sun colour, ground albedo and sun dir.
+pub fn probe_bake_begin(
+    bldgs: [LocBldg],
+    up: [f32; 3],
+    down: [f32; 3],
+    hit: [f32; 3],
+    sun_c: [f32; 3],
+    ga: [f32; 3],
+    sun_dir: geom.Vec3
+) -> ProbeBake {
+    let boxes = Vec.with_capacity<ProbeBox>(bldgs.len())
+    let rings = Vec.with_capacity<Vec<f64>>(bldgs.len())
+    for lb in bldgs {
+        if lb.ring.len() >= 6u64 {
+            let mut_box = ring_aabb(lb.ring.view_of())
+            let h = match lb.height_m {
+                .Some(hv) => if hv > 0.5 { hv } else { PROBE_DEFAULT_BLDG_H },
+                .None => PROBE_DEFAULT_BLDG_H
+            }
+            mut_box.max_y = h
+            boxes.push(mut_box)
+            rings.push(lb.ring.clone())
+        }
+    }
+    let coef = Vec.with_capacity<f32>(PROBE_COUNT * 12u64)
+    let zi = 0u64
+    while zi < PROBE_COUNT * 12u64 {
+        coef.push(0.0f32)
+        zi += 1u64
+    }
+    let valid_mask = Vec.with_capacity<u8>(PROBE_COUNT)
+    let vi = 0u64
+    while vi < PROBE_COUNT {
+        valid_mask.push(0u8)
+        vi += 1u64
+    }
+    ProbeBake {
+        done: false,
+        bldg_count: boxes.len(),
+        boxes: boxes,
+        rings: rings,
+        up: up,
+        down: down,
+        hit: hit,
+        sun_c: sun_c,
+        ga: ga,
+        sun_dir: [sun_dir.x.to_f32(), sun_dir.y.to_f32(), sun_dir.z.to_f32()],
+        coef: coef,
+        valid_mask: valid_mask,
+        next: 0u64,
+        bake_ms: 0.0,
+        valid: 0u64,
+        sky_vis: 0.0,
+        sun_vis: 0.0,
+        t0_ns: std.perf.now_ns()
+    }
+}
+
+/// Advances the bake by up to `budget` probes. Sets `done` (and `bake_ms`)
+/// when the last probe completes.
+pub fn probe_bake_step(mut b: ProbeBake, budget: u64) -> () {
+    if b.done { return }
+    if b.bldg_count == 0u64 {
+        b.done = true
+        b.bake_ms = 0.0
+        return
+    }
+    if b.t0_ns == 0u64 { b.t0_ns = std.perf.now_ns() }
+    let cand = b.next + budget
+    let end = if cand < PROBE_COUNT { cand } else { PROBE_COUNT }
+    let sun_dir = b.sun_dir
+    let sun_x = sun_dir[0].to_f64()
+    let sun_y = sun_dir[1].to_f64()
+    let sun_z = sun_dir[2].to_f64()
+    let sky_acc: f64 = 0.0
+    let sun_acc: f64 = 0.0
+    let mut_valid: u64 = 0u64
+    let mut_p = b.next
+    while mut_p < end {
+        let level = mut_p / (PROBE_NX * PROBE_NZ)
+        let rem = mut_p % (PROBE_NX * PROBE_NZ)
+        let iz = rem / PROBE_NX
+        let ix = rem % PROBE_NX
+        let px = PROBE_ORIGIN_XZ + ix.to_f64() * PROBE_CELL_XZ
+        let pz = PROBE_ORIGIN_XZ + iz.to_f64() * PROBE_CELL_XZ
+        let py = PROBE_ORIGIN_Y + level.to_f64() * PROBE_CELL_Y
+        // Validity: inside a footprint ring below its roof (even-odd + height).
+        let inside = false
+        let bi = 0u64
+        while bi < b.bldg_count && !inside {
+            let box = b.boxes[bi]
+            if px >= box.min_x && px <= box.max_x && pz >= box.min_z && pz <= box.max_z && py < box.max_y {
+                if probe_ring_contains(b.rings[bi].view_of(), px, pz) {
+                    inside = true
+                }
+            }
+            bi += 1u64
+        }
+        let sun_open_p = if sun_y > 0.001 && probe_ray_any_box(px, py, pz, sun_x, sun_y, sun_z, b.boxes.view_of(), b.rings.view_of()) == b.boxes.len() {
+            sun_y
+        } else {
+            0.0
+        }
+        let mut_c0r: f64 = 0.0
+        let mut_c0g: f64 = 0.0
+        let mut_c0b: f64 = 0.0
+        let mut_c1r: f64 = 0.0
+        let mut_c1g: f64 = 0.0
+        let mut_c1b: f64 = 0.0
+        let mut_c2r: f64 = 0.0
+        let mut_c2g: f64 = 0.0
+        let mut_c2b: f64 = 0.0
+        let mut_c3r: f64 = 0.0
+        let mut_c3g: f64 = 0.0
+        let mut_c3b: f64 = 0.0
+        if !inside {
+            mut_valid += 1u64
+            b.valid_mask[mut_p] = 1u8
+            let bounce_g = PROBE_SUN_BOUNCE * sun_open_p
+            let up_c: [f64; 3] = [b.up[0].to_f64(), b.up[1].to_f64(), b.up[2].to_f64()]
+            let down_c: [f64; 3] = [
+                b.down[0].to_f64() + b.sun_c[0].to_f64() * b.ga[0].to_f64() * bounce_g,
+                b.down[1].to_f64() + b.sun_c[1].to_f64() * b.ga[1].to_f64() * bounce_g,
+                b.down[2].to_f64() + b.sun_c[2].to_f64() * b.ga[2].to_f64() * bounce_g
+            ]
+            let hit_c: [f64; 3] = [
+                b.hit[0].to_f64() * (1.0 + bounce_g),
+                b.hit[1].to_f64() * (1.0 + bounce_g),
+                b.hit[2].to_f64() * (1.0 + bounce_g)
+            ]
+            let sky_vis: f64 = 0.0
+            let ri = 0u64
+            while ri < PROBE_RAYS {
+                // Fibonacci sphere direction.
+                let zf = 1.0 - 2.0 * (ri.to_f64() + 0.5) / PROBE_RAYS.to_f64()
+                let rf = std.f64.sqrt(geom.clamp(1.0 - zf * zf, 0.0, 1.0))
+                let th = 2.399963229728653 * ri.to_f64()
+                let dx = rf * std.f64.cos(th)
+                let dy = zf
+                let dz = rf * std.f64.sin(th)
+                let blocked = probe_ray_any_box(px, py, pz, dx, dy, dz, b.boxes.view_of(), b.rings.view_of()) != b.boxes.len()
+                let col_r = if blocked { hit_c[0] } else if dy >= 0.0 { up_c[0] } else { down_c[0] }
+                let col_g = if blocked { hit_c[1] } else if dy >= 0.0 { up_c[1] } else { down_c[1] }
+                let col_b = if blocked { hit_c[2] } else if dy >= 0.0 { up_c[2] } else { down_c[2] }
+                if !blocked && dy >= 0.0 { sky_vis = sky_vis + 1.0 }
+                // Accumulate mean(L) and mean(L * d).
+                mut_c0r += col_r
+                mut_c0g += col_g
+                mut_c0b += col_b
+                mut_c1r += col_r * dy
+                mut_c1g += col_g * dy
+                mut_c1b += col_b * dy
+                mut_c2r += col_r * dz
+                mut_c2g += col_g * dz
+                mut_c2b += col_b * dz
+                mut_c3r += col_r * dx
+                mut_c3g += col_g * dx
+                mut_c3b += col_b * dx
+                ri += 1u64
+            }
+            let inv_n = 1.0 / PROBE_RAYS.to_f64()
+            let base = mut_p * 12u64
+            // c0 = mean(L) / 0.282095 ; c1..3 = 2*mean(L*d) / 0.325736
+            // (L1 fit ⅔·L1 calibrated so an open two-hemisphere field gives
+            // E(+y) = up, E(-y) = down, E(horizontal) = (up+down)/2).
+            let k0 = inv_n / PROBE_SH_C0
+            let k1 = 2.0 * inv_n / PROBE_SH_C1
+            b.coef[base + 0u64] = (mut_c0r * k0).to_f32()
+            b.coef[base + 1u64] = (mut_c0g * k0).to_f32()
+            b.coef[base + 2u64] = (mut_c0b * k0).to_f32()
+            b.coef[base + 3u64] = (mut_c1r * k1).to_f32()
+            b.coef[base + 4u64] = (mut_c1g * k1).to_f32()
+            b.coef[base + 5u64] = (mut_c1b * k1).to_f32()
+            b.coef[base + 6u64] = (mut_c2r * k1).to_f32()
+            b.coef[base + 7u64] = (mut_c2g * k1).to_f32()
+            b.coef[base + 8u64] = (mut_c2b * k1).to_f32()
+            b.coef[base + 9u64] = (mut_c3r * k1).to_f32()
+            b.coef[base + 10u64] = (mut_c3g * k1).to_f32()
+            b.coef[base + 11u64] = (mut_c3b * k1).to_f32()
+            let sky_frac: f64 = sky_vis * (2.0 / PROBE_RAYS.to_f64())
+            sky_acc += sky_frac
+            sun_acc += if sun_open_p > 0.0 { 1.0 } else { 0.0 }
+        }
+        mut_p += 1u64
+    }
+    b.sky_vis += sky_acc
+    b.valid += mut_valid
+    b.sun_vis += sun_acc
+    b.next = end
+    if b.next >= PROBE_COUNT {
+        b.done = true
+        b.bake_ms = (std.perf.now_ns() - b.t0_ns).to_f64() / 1_000_000.0
+    }
+}
+
+/// Exact ray-vs-building-prism test: the AABB slab test rejects cheaply, then
+/// the flat footprint ring edges are intersected in xz and the hit height
+/// checked against the roof (avoids false hits when a probe lies inside a
+/// building's AABB but outside its concave ring).
+priv fn probe_ray_hits_prism(
+    px: f64, py: f64, pz: f64,
+    dx: f64, dy: f64, dz: f64,
+    b: ProbeBox,
+    ring: [f64]
+) -> bool {
+    if !probe_ray_hits_box(px, py, pz, dx, dy, dz, b) {
+        return false
+    }
+    let n = ring.len() / 2u64
+    if n < 3u64 { return true }
+    let i = 0u64
+    while i < n {
+        let j = if i + 1u64 == n { 0u64 } else { i + 1u64 }
+        let x0 = ring[i * 2u64]
+        let z0 = ring[i * 2u64 + 1u64]
+        let x1 = ring[j * 2u64]
+        let z1 = ring[j * 2u64 + 1u64]
+        let sx = x1 - x0
+        let sz = z1 - z0
+        let den = dx * (-sz) - dz * (-sx)
+        if std.f64.abs(den) > 1e-12 {
+            let t = ((x0 - px) * (-sz) - (z0 - pz) * (-sx)) / den
+            let u = (dx * (z0 - pz) - dz * (x0 - px)) / den
+            if t > 0.001 && t < PROBE_RAY_MAX_M && u >= 0.0 && u <= 1.0 {
+                let hy = py + t * dy
+                if hy >= 0.0 && hy <= b.max_y {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Index (0..bldg_count) of the first building prism hit by the ray, or
+/// `box_count` when the ray escapes.
+priv fn probe_ray_any_box(
+    px: f64, py: f64, pz: f64,
+    dx: f64, dy: f64, dz: f64,
+    boxes: [ProbeBox],
+    rings: [Vec<f64>]
+) -> u64 {
+    let i = 0u64
+    while i < boxes.len() {
+        if probe_ray_hits_prism(px, py, pz, dx, dy, dz, boxes[i], rings[i].view_of()) {
+            return i
+        }
+        i += 1u64
+    }
+    boxes.len()
+}
+
+/// Packs the baked coefficients into the 64×64 RGBA16F atlas bytes
+/// (32,768 B): texel x = band*16 + ix, texel y = level*16 + iz; band 0 alpha
+/// carries probe validity. Little-endian half floats.
+pub fn probe_atlas_bytes(b: ProbeBake) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(PROBE_ATLAS_BYTES)
+    let y = 0u64
+    while y < PROBE_ATLAS_H {
+        let x = 0u64
+        while x < PROBE_ATLAS_W {
+            let band = x / 16u64
+            let ix = x % 16u64
+            let level = y / 16u64
+            let iz = y % 16u64
+            let p = level * (PROBE_NX * PROBE_NZ) + iz * PROBE_NX + ix
+            let base = p * 12u64 + band * 3u64
+            let r = if p < PROBE_COUNT && b.coef.len() >= base + 3u64 { b.coef[base] } else { 0.0f32 }
+            let g = if p < PROBE_COUNT && b.coef.len() >= base + 3u64 { b.coef[base + 1u64] } else { 0.0f32 }
+            let bl = if p < PROBE_COUNT && b.coef.len() >= base + 3u64 { b.coef[base + 2u64] } else { 0.0f32 }
+            let valid = if band == 0u64 && probe_valid_at(b, p) { 1.0f32 } else { 0.0f32 }
+            pack_f16(mut out, r)
+            pack_f16(mut out, g)
+            pack_f16(mut out, bl)
+            pack_f16(mut out, valid)
+            x += 1u64
+        }
+        y += 1u64
+    }
+    out
+}
+
+priv fn probe_valid_at(b: ProbeBake, p: u64) -> bool {
+    if p >= b.valid_mask.len() { return false }
+    b.valid_mask[p] != 0u8
+}
+
+priv fn pack_f16(mut out: Vec<u8>, v: f32) {
+    let clamped = std.f32.clamp(v, -60000.0f32, 60000.0f32)
+    let h = std.f32.to_f16(clamped)
+    let bits = std.f16.to_bits(h).to_u32()
+    out.push((bits & 0xFFu32).to_u8())
+    out.push(((bits >> 8u32) & 0xFFu32).to_u8())
+}
+
+/// Summary for QA/logging: `[bake_ms, probes, valid, sky_vis, sun_vis,
+/// atlas_bytes]`.
+pub fn probe_bake_summary(b: ProbeBake) -> [f64; 6] {
+    let probes = if b.bldg_count == 0u64 { 0.0 } else { PROBE_COUNT.to_f64() }
+    let sky = if b.bldg_count == 0u64 { 0.0 } else { b.sky_vis / PROBE_COUNT.to_f64() }
+    let sun = if b.bldg_count == 0u64 { 0.0 } else { b.sun_vis / PROBE_COUNT.to_f64() }
+    [
+        b.bake_ms,
+        probes,
+        b.valid.to_f64(),
+        sky,
+        sun,
+        PROBE_ATLAS_BYTES.to_f64()
+    ]
+}
+
+/// Debug summary `[bldg_count, boxes, box0_min_x, box0_max_x, box0_max_y,
+/// box0_min_z, probe_cell_xz, valid]`.
+pub fn probe_debug(b: ProbeBake) -> [f64; 8] {
+    let b0 = if b.boxes.len() > 0u64 { b.boxes[0] } else { ProbeBox { min_x: 0.0, max_x: 0.0, min_z: 0.0, max_z: 0.0, max_y: 0.0 } }
+    [
+        b.bldg_count.to_f64(),
+        b.boxes.len().to_f64(),
+        b0.min_x,
+        b0.max_x,
+        b0.max_y,
+        b0.min_z,
+        PROBE_CELL_XZ,
+        b.valid.to_f64()
+    ]
+}

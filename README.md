@@ -1,4 +1,132 @@
-# Skies Above — Blood app (Wave 12 Phase 7 closeout + Phase 8 change-scoped QA tooling — COMPLETE 2026-12-28; pins: gpu3d v0.15.0 `fd6e480`, facade v0.7.0 `0df7e32`, terrain v0.6.0 `caa0ada`, flora v0.8.0 `2df6827`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`, plasma root `830e159`; version 1.3.0, DMG `dist/SkiesAbove-1.3.0.dmg` 133,364,311 B sha256 `2cb2697c…`; 294 tests, selftest 97)
+# Skies Above — Blood app (Wave 13 Phase 3 engine integration — gpu3d v0.16.0, radiance dome, FrameBatch, probes 2026-12-28; pins: gpu3d v0.16.0 `a349bbd`, facade v0.7.0 `0df7e32`, terrain v0.6.0 `caa0ada`, flora v0.8.0 `2df6827`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; version 1.3.0, DMG `dist/SkiesAbove-1.3.0.dmg` 133,364,311 B sha256 `2cb2697c…` UNTOUCHED — no DMG rebuild; 309 tests, selftest 97)
+
+## Wave 13 Phase 3 — engine integration: gpu3d v0.16.0, physical sky, FrameBatch, probes (2026-12-28)
+
+App-side integration A of Wave 13 "real light". Only pin change: `plasma/gpu3d`
+→ **v0.16.0 `a349bbd`** (terrain v0.6.0 / facade v0.7.0 / flora v0.8.0 pins
+untouched — content pins land in Phase 4). No DMG rebuild (1.3.0 stays).
+
+- **FrameBatch default ON** (`SKY_BATCH=off` A/B): the AO pre-pass + AO compute,
+  scene frame, SSR and post chain are encoded into one command buffer and closed
+  with a single commit+wait after `Post` and before `present_to_window`. A/B
+  proof: batched vs unbatched renders are byte-identical on `res_day` with
+  radiance on and off. `shadow` depth and env-face captures stay outside the
+  batch (readbacks are refused inside a batch, gpu3d KI-66). The bench ledger
+  reads `PassTimings`: `wait_ms`, `pass_total_ms`, per-pass spans
+  (`pass_shadow/prepass/ao/scene/ssr/post_ms`), `sum_passes_gpu_ms =
+  PassTimings.sum_gpu_ms()`, `bubble_ms = wait_ms − total_ms` on the batched
+  path; the unbatched path keeps the Phase A `wall − ΣGPU − CPU` formula.
+- **Physical sky radiance dome, default ON** (`SKY_SKY_RAD=off` escape): a
+  three.js `Sky.js` Preetham port (`sb_sky_radiance` MSL + f64 CPU mirror in
+  `sky_gpu.blood`) replaces the keyed day palette while the rendered Sun is
+  above −0.005°; the 56-float dome block carries `U[10] = (rad_on, turbidity
+  2.0, radiance_scale 0.32, sun_disc_gain 1.0)` (`sky_rad_uniforms` also takes
+  eclipse `coverage` and suppresses the dome sun disc when coverage > 0 so the
+  glow-sprite crescent stays readable — the eclipse capture regression caught
+  and fixed). The sky body is capped at 1.6, the disc at 6.0. **Off-path = the
+  committed keyed captures byte-identical** (verified on `res_day` and the
+  full 47-row non-lit set).
+- **Exposure key + derived bloom threshold** (`sky_hdr` post): exposure is
+  multiplied by the luminance-keyed factor (60 % partial compensation against
+  the 60° sky, clamped 0.90–1.12; measured day 1.0070 → `light_exposure 0.7955`
+  vs 0.79 before; golden hour clamps at 1.12); bloom threshold is replaced by
+  `1.05 × max non-disc sky luminance` (day 0.8461 + 0.08 loc lift; golden hour
+  1.5384 + 0.08) with the loc `SKY_BLOOM_THRESH` add preserved. 0S target
+  bloom was 0.96 day / 1.66 golden incl. the loc lift; the actual derived
+  values are 0.9261 and 1.6184 (day/golden effective), recorded.
+- **Env faces + analytic env from the new dome** (`env_sky_for_rad`,
+  `env_sky_pick`): face captures use the radiance dome with disc gain 0; the
+  analytic `EnvSky` fallback and `ground_lighting_rad` (haze colour + ridge
+  gradients from `sky_horizon_rad`, lighting terms unchanged) follow; terrain
+  fog + `Aerial.new_sky` (gpu3d flag 8192) are on only with the Sun above 0°.
+- **ProbeAtlas wired, default OFF** (`SKY_PROBES=on|1|all`): CPU bake in
+  `sky.gpu.probes` — 16×4×16 probes (25 m XZ cells, levels 2/16/30/44 m),
+  16 Fibonacci rays + sun ray against exact building prisms (AABB reject +
+  ring-edge refine), L1 SH calibrated so an open probe evaluates to the rig
+  fill (`PROBE_SH_C0 0.282095`, `PROBE_SH_C1 0.325736`), 64×64 RGBA16F atlas
+  (32,768 B; texel x = band·16+ix, y = level·16+iz; band-0 alpha validity),
+  `PROBE_STEP_PER_FRAME = 256` → the 1024-probe grid finishes in **4 frames**;
+  `probe_pump` uploads via `texture_f16` and binds with `set_probes`.
+  `MeshOpts.probes` set on terrain, facade walls and facade extras. QA verbs:
+  `probe_bake_ms`, `probe_valid_count`, `probe_atlas_bound`. QA-script bake:
+  `valid 921` (chicago_res, 4 steps), atlas 32,768 B, `bound=true`; loaded
+  bake 66–178 ms. Default stays OFF (no quiet-host ≤ +0.15 ms proof; low-sun
+  vegetation exposure row open — gpu3d KI-67/68).
+- **KI-37 (golden-ridge pale-blue seam) — NOT FIXED, recorded.** Attempts in
+  `draw_terrain` (matte far rings: `specular 0`, `roughness 1.0`, ORM map
+  dropped, `env_reflect 0`; then fog/aerial dropped; stand-ins/vegetation off)
+  left the seam unchanged; a ring-tint debug shows the seam pixels are not
+  ring-4 terrain under the debug tint, yet the capture's seam metric is 178 px
+  committed / ~116 px under the radiance dome at `SKY_CAPTURE_JD
+  2461213.333333` and **0 px at 2461213.30/.31/.32** — the pale-blue elbow
+  follows the sky/exposure while the ridge stays ring 4. Root cause remains
+  unresolved app-side; the Phase A hypothesis (far-ring GGX grazing specular)
+  is not supported by the material-toggle evidence. Guarded by the
+  `w13p3 KI-37 seam probe` test (metric ≤ 186); target 0 not reached.
+- **QA / tests:** `tests/wave13p3_tests.blood` (+9 tests: uniform 192/probe
+  atlas/aerial flag, radiance dome day zenith blue vs golden horizon warm, cap
+  and disc, exposure key and derived bloom, `U[10]` lanes + eclipse guard,
+  radiance env/horizon/ground lighting, probe bake in 4 frames + atlas layout
+  + SH fill + occluded probe, ring/ray primitives, app wiring, KI-37 metric) =
+  **309 tests** (`300 + 9`). `wave13pa` ledger test updated for the batched
+  bubble rule. `qa_light` 29/29 (+`sky_rad_on`, `sky_rad_expo`,
+  `sky_rad_bloom`, `batch_on`, `pass_wait_ms`, default-off probe verbs);
+  `qa_site` unchanged. Script pins updated for recaptured matrix/hud/day
+  captures (p4/p4b/p5/p6c/p6d, phase3b sky-pixel probe thresholds, eclipse
+  probe values unchanged after the eclipse-guard fix).
+- **Global capture pass 1 + repin.** New capture tags `sky-radiance`,
+  `aerial`, `frame-graph` (vocabulary 34 → 37) mark the 61 lit rows (day,
+  golden-hour, plus `tod_strip` and `layers_weather_veg`; `qa_terrain_dusk`
+  added with reason: the dusk QA capture holds the stale day env face set, so
+  its reflections carry the radiance dome — max 29 DN). Change set
+  `{sky-radiance, aerial, frame-graph, exposure, dome-key, env-face, glass}` →
+  `captures.py affected` **92 rows** (61 lit + 31 night/dusk rows matched by
+  legacy tags), **guard PASS 16/16** unaffected; all 47 non-lit rows are
+  byte-identical to HEAD (incl. `loop_night`, night/dusk matrix rows).
+  `captures.py repin` rewrote pins; leftovers fixed manually: shared
+  `hud_day`/`matrix day_1280` + `day_1024` tables (phase4 + matrix NOTES),
+  phase18/phase19 compact tables (repin had concatenated digits), phase5/6
+  notes, p4/p4b/p5/p6c/p6d/hud tests, `wave12p8` vocab (37), `tod_strip`
+  remade from six res frames. Three captures restored to HEAD bytes after
+  re-render showed only pre-existing HUD weather-string nondeterminism
+  (`art_night`, `art_off`, `qa_ground_night_plain`: "clouds: none" vs
+  "unavailable (offline)") — radiance-off reproduces HEAD exactly for the art
+  rows, so they are not part of this change set. Matrix re-pinned once via
+  `SKY_QA_MATRIX=1` (first run 4/6: day rows changed, dusk/night byte-identical;
+  second run **6/6** byte-identical).
+- **Vision (structured 1–5 scores, `vision_analyze`):**
+
+  | Capture | Q6 | Q-SKY | Q7 | Baseline Q6 (phase18 NOTES) |
+  | --- | ---: | ---: | ---: | --- |
+  | `golden_goldenhour.png` | 2 | 2 | 1 | 3 |
+  | `golden_day.png` | 2 | 3 | 1 | 2 |
+  | `loop_day.png` | 2 | 2 | 2 | 2 |
+  | `res_day.png` | 2 | 3 | 1 | 2 |
+  | `ind_day.png` | 2 | 2 | 1 | 2 |
+  | `glass_closeup.png` | 3 | 3 | 2 | Q7 3 (Phase A) |
+  | `loop_night.png` (control) | 3 | 4 | — | byte-identical to HEAD |
+
+  Gates: **Q6 ≥ +0.5 on 3 of 4 golden-hour — NOT MET** (structured scoring
+  keeps every day/golden Q6 at 2/5; `golden_goldenhour` reads 2 vs 3 baseline);
+  **glass ≥ 235 px −80 % — MET** (`glass_closeup` right-tower block px ≥ 235
+  = **0**, max DN 228, px ≥ 250 = 0 across all six radiance captures);
+  **night kept — MET** (byte-identical, `Q-SKY 4`). The sky reads as a real
+  physical gradient (warm horizon, blue zenith) but the scene still fails the
+  high-end CG bar on lighting-material integration — Phase 4 content + Phase 5
+  vision gate own the residual.
+- **Bench (loaded, NOT QUALIFIED):** 5 sites × day/dusk/night × {1x, 2x}, 3
+  runs/block, `SKY_BENCH_FRAMES=20`, `load1` 3.43–6.16 (never < 2.0; no quiet
+  window). Ledger on the batched path: `wait_ms` 3.0–5.8 ms (1x), bubble
+  0.4–0.8 ms (was 0.0–1.2 loaded Phase A); loaded 1x day walls synthetic 3.6 /
+  chicago 4.1 / res 5.6 / ind 4.7 / golden 6.3 ms (Phase A 4.3/5.3/6.4/5.4/7.2);
+  `H_provisional = 1.7 ms` (8.0 − 6.3 golden). Full table + per-group CPU in
+  `BENCH.md §Wave 13 Phase 3`.
+- **KIs:** KI-37 remains open (far-ridge pale-blue seam; app attempts above;
+  target 0 unmet, baseline guarded); probe default-off rationale (gpu3d
+  KI-67/68: +0.125 ms library measure vs quiet-host gate ≤ +0.15 ms, low-sun
+  vegetation exposure row); eclipse dome-disc guard added; pre-existing HUD
+  weather-string nondeterminism in 3 QA captures (restored);
+  `tod_strip` still has `command: null` (mosaic helper not in repo).
 
 ## QA — change-scoped capture verification (Wave 12 Phase 8, 2026-12-28)
 
@@ -2854,6 +2982,9 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 | `SKY_BENCH_SCALE=2x` | bench at the Retina backing scale: the render size is read from `ui.Window.pixel_size` (2560×1760 here), not assumed |
 | `SKY_BENCH_FRAMES=<n>` | steady frames per bench phase (default 30) |
 | `SKY_GLASS_SCALE=<f32>` | Wave 13 D11a glass upper-wall env multiplier (`sky.gpu.GLASS_ENV_SCALE` = 0.78 default; `1.0` restores the Wave 12 glass highlight term for A/B) |
+| `SKY_SKY_RAD=off` | Wave 13 Phase 3 radiance dome escape: `off` restores the keyed dome palette (byte-identical to the Wave 12 captures); default ON. Tuning: `SKY_SKY_RAD_TURB` (2.0), `SKY_SKY_RAD_SCALE` (0.32), `SKY_SKY_RAD_DISC` (sun-disc gain 1.0) |
+| `SKY_BATCH=off` | Wave 13 Phase 3 FrameBatch escape: `off` encodes each pass in its own command buffer (unbatched ledger formula); default ON (one commit+wait per frame) |
+| `SKY_PROBES=on\|1\|all` | Wave 13 Phase 3 probe atlas opt-in: bakes the 16×4×16 probe grid over 4 frames (`PROBE_STEP_PER_FRAME 256`), uploads the 64×64 RGBA16F atlas (32,768 B) and binds it (`set_probes`); default OFF; QA verbs `probe_bake_ms`, `probe_valid_count`, `probe_atlas_bound` |
 | `SKY_SKY=legacy` | Wave 7 A/B switch: restore the Wave 6b micro3d-sky + RGBA8 ground path (no HDR/post); default HDR. `SKY_GROUND=legacy` only applies in legacy mode |
 | `SKY_AO=off` | Wave 7 Phase 4 AO escape hatch: skip `ground_prepass`/`AoPass.compute`/AO binding; byte-identical to Phase 3 (before AO) for day/day_osm renders |
 | `SKY_GROUND=legacy` | A/B switch (legacy sky path only): draw the old micro3d ground/ridge/horizon/OSM triangles instead of the gpu3d ground pass |

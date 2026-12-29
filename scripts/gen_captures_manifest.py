@@ -35,6 +35,7 @@ SCHEMA = "skiesabove-captures/1"
 # this order for deterministic output.
 VOCAB = [
     "env-face", "ssr", "light-rig", "look", "exposure", "dome-key",
+    "sky-radiance", "aerial", "frame-graph",
     "sky-points", "milky", "sky-lines", "planets", "stars", "moon",
     "weather", "clouds", "night-sky", "glass", "facade", "terrain",
     "flora", "trees", "sward", "shrubs", "roads", "kerbs", "markings",
@@ -235,6 +236,37 @@ put(["phase18/tod_strip.png"], [
     "glass", "facade", "terrain", "flora", "trees", "sward", "shrubs", "roads",
     "kerbs", "markings", "dem", "sites", "ssr", "stars", "sky-lines",
 ])
+
+# --- Wave 13 Phase 3: lit-capture tags -------------------------------------
+# The physical radiance dome, luminance-keyed exposure and aerial sky-sample
+# change every capture whose rendered Sun altitude is > 0° (day/golden-hour
+# captures; night and dusk stay byte-identical on the keyed palette path).
+# `frame-graph` marks captures regenerated on the FrameBatch path.
+LIT_EXTRA = ["sky-radiance", "aerial", "frame-graph"]
+# UI dark-panel captures that still show the lit scene background.
+ALWAYS_LIT = {
+    "phase18/layers_weather_veg.png",
+    "phase18/tod_strip.png",
+    # Dusk QA capture rendered immediately after a day frame: the stale day
+    # env face set (radiance dome) is still bound for reflections, so this
+    # dusk capture genuinely moves with the radiance change (max 29 DN).
+    "phase15/qa_terrain_dusk.png",
+}
+# Space-view cards rendered at night (Sun below the horizon): dome untouched.
+NEVER_LIT = {
+    "phase18/planets_zoom.png",
+    "phase18/saturn_zoom.png",
+}
+
+for _p in list(TAGS.keys()):
+    _ts = TAGS[_p]
+    if _p in NEVER_LIT:
+        continue
+    _lit = _p in ALWAYS_LIT or ("exposure" in _ts and "night-sky" not in _ts)
+    if _lit:
+        for _t in LIT_EXTRA:
+            if _t not in _ts:
+                _ts.append(_t)
 
 # ---------------------------------------------------------------------------
 # Curated capture commands (run from repo root; $APP = release binary built

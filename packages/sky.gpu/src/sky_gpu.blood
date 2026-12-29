@@ -612,6 +612,57 @@ inline float4 sb_cloud_deck(float3 d, float3 sunDir, float sunAlt, float3 hor,
     cl = mix(nightCol, cl, nightF);
     return float4(cl, aa);
 }
+// Wave 13 Phase 3 (0S): physically-based sky radiance — a port of the three.js
+// `Sky.js` Preetham ("A Practical Analytic Model for Daylight") shader.
+// p = U[10] = (rad_on, turbidity, radiance_scale, sun_disc_gain).
+// Returns scene-radiance RGB (gamma-remapped like the reference, capped below
+// the CPU-derived bloom threshold) plus the sun disc (cap 6.0, only sun glints
+// bloom). Night/dusk never reach this path (guarded by sunAlt).
+inline float3 sb_sky_radiance(float3 d, float3 sunDir, float4 p) {
+    float turb = max(p.y, 1.0f);
+    float scale = p.z;
+    float up = clamp(d.y, 0.0f, 1.0f);
+    float zenithAngle = acos(up);
+    float inv = 1.0f / (cos(zenithAngle) + 0.15f * pow(max(93.885f - zenithAngle * 57.29577951f, 0.001f), -1.253f));
+    float sR = 8400.0f * inv;
+    float sM = 1250.0f * inv;
+    float sunfade = 1.0f - clamp(1.0f - exp(sunDir.y), 0.0f, 1.0f);
+    float rc = 1.0f - (1.0f - sunfade);
+    float3 betaR = float3(5.804542996261093e-6f, 1.3562911419845635e-5f, 3.0265902468824876e-5f) * rc;
+    float cm = (0.2f * turb) * 1e-17f;
+    float3 betaM = 0.434f * cm * float3(1.8399918514433978e14f, 2.7798023919660528e14f, 4.0790479543861094e14f) * 0.005f;
+    float3 Fex = exp(-(betaR * sR + betaM * sM));
+    float ct = dot(d, sunDir);
+    float rPh = 0.05968310365946075f * (1.0f + ct * ct);
+    float g = 0.8f;
+    float g2 = g * g;
+    float mPh = 0.07957747154594767f * ((1.0f - g2) / pow(max(1.0f - 2.0f * g * ct + g2, 1e-4f), 1.5f));
+    float sunE = 1000.0f * max(0.0f, 1.0f - exp(-((1.6110731556870734f - acos(clamp(sunDir.y, -1.0f, 1.0f))) / 1.5f)));
+    float w = clamp(pow(max(1.0f - sunDir.y, 0.0f), 5.0f), 0.0f, 1.0f);
+    float3 Lin = float3(0.0f, 0.0f, 0.0f);
+    for (int i = 0; i < 3; i++) {
+        float ratio = (betaR[i] * rPh + betaM[i] * mPh) / max(betaR[i] + betaM[i], 1e-12f);
+        float l = pow(max(sunE * ratio * (1.0f - Fex[i]), 0.0f), 1.5f);
+        float f2 = pow(max(sunE * ratio * Fex[i], 0.0f), 0.5f);
+        Lin[i] = l * (1.0f + (f2 - 1.0f) * w);
+    }
+    float3 L0 = float3(0.1f) * Fex;
+    float3 rad = (Lin + L0) * 0.04f;
+    float3 colg = pow(max(rad, float3(0.0f)), float3(0.41666666f));
+    // Single-scattering Preetham under-warms the low-sun horizon (no multiple
+    // scattering / aerosol bloom); add a documented horizon chroma warm-up at
+    // low sun so the anti-solar horizon reads golden instead of neutral grey.
+    // Luminance is only mildly affected (R +22 %, B -17 % at full weight).
+    float lowSun = 1.0f - smoothstep(0.06f, 0.50f, sunDir.y);
+    float hzBand = 1.0f - smoothstep(0.02f, 0.80f, d.y);
+    float gw = lowSun * hzBand * 1.15f;
+    colg = colg * (float3(1.0f) + gw * float3(0.55f, 0.06f, -0.38f)) + gw * float3(0.09f, 0.03f, 0.0f);
+    float sundisk = smoothstep(0.9999566769464484f, 0.9999766769464484f, ct);
+    float3 disc = sunE * 19000.0f * Fex * sundisk * 0.04f;
+    disc = pow(max(disc, float3(0.0f)), float3(0.41666666f));
+    disc = min(disc, float3(6.0f)) * p.w;
+    return min(colg * scale, float3(1.6f)) + disc;
+}
 fragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(0)]],
                               texture2d<float> u_tex0 [[texture(0)]], sampler u_samp0 [[sampler(0)]]) {
     float2 res = float2(U[1].x, U[1].y);
@@ -654,6 +705,16 @@ fragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(
     float f = dAz / 0.85f;
     float facing = exp(-(f * f));
     col += float3(0.62f, 0.26f, 0.07f) * dusk * facing * exp(-h * 7.0f) * 1.9f;
+
+    // --- Wave 13 Phase 3 (0S): physically-based sky radiance (Preetham,
+    // three.js Sky.js reference port; `SKY_SKY_RAD=on`, default on). Replaces
+    // the keyed palette while the Sun is above the horizon; night/dusk keep
+    // the palette path byte-identical. U[10] = (rad_on, turbidity,
+    // radiance_scale, sun_disc_gain); sky pixels are capped below the bloom
+    // threshold derived on the CPU so only sun glints bloom.
+    if (U[10].x > 0.5f && sunAlt > -0.005f) {
+        col = sb_sky_radiance(d, sunDir, U[10]);
+    }
 
     // --- Wave 10 Phase 5 (spike 0c): analytic hash-FBM cloud canopy (2 layers).
     // Day gate: zero at night/dusk (render Sun below ~3 deg), full by ~17 deg.
@@ -1890,4 +1951,227 @@ pub fn build_line_ribbons(
 /// Number of line-ribbon segments in `m` (2 triangles per segment).
 pub fn line_ribbon_segments(m: MeshBuf) -> u64 {
     (m.indices.len() / 3u64) / 2u64
+}
+
+// ------------------------------------------------ Wave 13 Phase 3 (0S): sky radiance
+//
+// Physically-based analytic sky radiance (Preetham et al., "A Practical
+// Analytic Model for Daylight"), ported from the three.js `Sky.js` reference
+// shader that the web app's own stack ships. The dome shader implements the
+// identical arithmetic in MSL (`sb_sky_radiance`); these f64 functions are the
+// CPU mirror used for the exposure key, the bloom threshold and the analytic
+// `EnvSky` fallback, so all three agree.
+//
+// Model inputs: sun altitude/azimuth + turbidity (2.0 = clear, 4–8 hazy).
+// Output: zenith→horizon radiance with the reference's 1/2.4 gamma remap
+// (the reference uses it because the raw Lin dynamic range is ~10^4), scaled
+// into this scene's radiance convention (`SKY_RAD_SCALE_DEFAULT` reproduces
+// the keyed day dome palette), capped at `SKY_RAD_CAP` so sky pixels stay below
+// the derived bloom threshold except the sun disc (`SKY_RAD_DISC_CAP`).
+pub const SKY_RAD_TURBIDITY_DEFAULT: f64 = 2.0
+pub const SKY_RAD_RAYLEIGH: f64 = 1.0
+pub const SKY_RAD_MIE_C: f64 = 0.005
+pub const SKY_RAD_MIE_G: f64 = 0.8
+pub const SKY_RAD_SCALE_DEFAULT: f64 = 0.32
+pub const SKY_RAD_CAP: f64 = 1.6
+pub const SKY_RAD_DISC_CAP: f64 = 6.0
+pub const SKY_RAD_GAMMA: f64 = 0.4166666666666667
+pub const SKY_RAD_DISC_GAIN_DEFAULT: f64 = 1.0
+/// Reference sun altitude for the exposure key (the Wave 12 rig's 57.7° day).
+pub const SKY_RAD_EXPO_REF_ALT_DEG: f64 = 60.0
+
+/// Unit direction for an altitude/azimuth in degrees (same convention as
+/// `dome_uniforms`: +Z is azimuth 0, +X is azimuth 90°).
+pub fn sky_rad_dir(alt_deg: f64, az_deg: f64) -> [f64; 3] {
+    let a = alt_deg * sky.scene.DEG
+    let z = az_deg * sky.scene.DEG
+    [std.f64.cos(a) * std.f64.sin(z), std.f64.sin(a), -std.f64.cos(a) * std.f64.cos(z)]
+}
+
+/// Preetham total Rayleigh scattering coefficients (R, G, B wavelengths).
+pub fn sky_rad_ray() -> [f64; 3] {
+    [5.804542996261093e-6, 1.3562911419845635e-5, 3.0265902468824876e-5]
+}
+/// Preetham Mie constant per primary.
+pub fn sky_rad_mie_const() -> [f64; 3] {
+    [1.8399918514433978e14, 2.7798023919660528e14, 4.0790479543861094e14]
+}
+
+/// Raw Preetham single-scattering radiance `(Lin + L0) * 0.04` before the
+/// gamma remap and scene scale (f64 mirror of `sb_sky_radiance`).
+pub fn sky_rad_raw(d: [f64; 3], sun: [f64; 3], turbidity: f64) -> [f64; 3] {
+    let up = geom.clamp(d[1], 0.0, 1.0)
+    let zen = std.f64.acos(geom.clamp(up, 0.0, 1.0))
+    let inv = 1.0 / (std.f64.cos(zen)
+        + 0.15 * std.f64.pow(std.f64.max(93.885 - zen * 57.29577951308232, 0.001), -1.253))
+    let sr = 8400.0 * inv
+    let sm = 1250.0 * inv
+    let sunfade = 1.0 - geom.clamp(1.0 - std.f64.exp(sun[1]), 0.0, 1.0)
+    let rc = SKY_RAD_RAYLEIGH - (1.0 - sunfade)
+    let cm = (0.2 * turbidity) * 1e-17
+    let ct = d[0] * sun[0] + d[1] * sun[1] + d[2] * sun[2]
+    let rph = 0.05968310365946075 * (1.0 + ct * ct)
+    let g = SKY_RAD_MIE_G
+    let g2 = g * g
+    let mph = 0.07957747154594767 * ((1.0 - g2)
+        / std.f64.pow(std.f64.max(1.0 - 2.0 * g * ct + g2, 1e-4), 1.5))
+    let sun_e = 1000.0 * std.f64.max(0.0, 1.0
+        - std.f64.exp(-((1.6110731556870734 - std.f64.acos(geom.clamp(sun[1], -1.0, 1.0))) / 1.5)))
+    let w = geom.clamp(std.f64.pow(std.f64.max(1.0 - sun[1], 0.0), 5.0), 0.0, 1.0)
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    let i = 0u64
+    while i < 3u64 {
+        let br = sky_rad_ray()[i] * rc
+        let bm = 0.434 * cm * sky_rad_mie_const()[i] * SKY_RAD_MIE_C
+        let fex = std.f64.exp(-(br * sr + bm * sm))
+        let ratio = (br * rph + bm * mph) / std.f64.max(br + bm, 1e-12)
+        let l0 = std.f64.pow(std.f64.max(sun_e * ratio * (1.0 - fex), 0.0), 1.5)
+        let f2 = std.f64.pow(std.f64.max(sun_e * ratio * fex, 0.0), 0.5)
+        let lin = l0 * (1.0 + (f2 - 1.0) * w)
+        let amb = 0.1 * fex
+        out[i] = (lin + amb) * 0.04
+        i += 1u64
+    }
+    out
+}
+
+/// Scene-radiance sky colour for a view direction (gamma remap + scale + cap;
+/// sun disc excluded — use `sky_radiance_disc` for the disc).
+pub fn sky_radiance(
+    sun_alt_deg: f64,
+    sun_az_deg: f64,
+    turbidity: f64,
+    scale: f64,
+    alt_deg: f64,
+    az_deg: f64
+) -> [f64; 3] {
+    let raw = sky_rad_raw(sky_rad_dir(alt_deg, az_deg), sky_rad_dir(sun_alt_deg, sun_az_deg), turbidity)
+    let sun_sin = std.f64.sin(sun_alt_deg * sky.scene.DEG)
+    let d_sin = std.f64.sin(alt_deg * sky.scene.DEG)
+    let low_sun = 1.0 - std.f64.smoothstep(0.06, 0.50, sun_sin)
+    let hz_band = 1.0 - std.f64.smoothstep(0.02, 0.80, d_sin)
+    let gw = low_sun * hz_band * 1.15
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    let i = 0u64
+    while i < 3u64 {
+        let c = std.f64.pow(std.f64.max(raw[i], 0.0), SKY_RAD_GAMMA) * scale
+        let warm = if i == 0u64 { 0.55 } else if i == 1u64 { 0.06 } else { -0.38 }
+        let add = if i == 0u64 { 0.09 } else if i == 1u64 { 0.03 } else { 0.0 }
+        out[i] = std.f64.min(c * (1.0 + gw * warm) + gw * add, SKY_RAD_CAP)
+        i += 1u64
+    }
+    out
+}
+
+/// Sun-disc radiance contribution (scalar, already capped at
+/// `SKY_RAD_DISC_CAP`); zero outside the ~0.53° disc.
+pub fn sky_radiance_disc(
+    sun_alt_deg: f64,
+    sun_az_deg: f64,
+    turbidity: f64,
+    alt_deg: f64,
+    az_deg: f64
+) -> f64 {
+    let d = sky_rad_dir(alt_deg, az_deg)
+    let sun = sky_rad_dir(sun_alt_deg, sun_az_deg)
+    let ct = d[0] * sun[0] + d[1] * sun[1] + d[2] * sun[2]
+    if ct < 0.99995 { return 0.0 }
+    let zen = std.f64.acos(geom.clamp(geom.clamp(d[1], 0.0, 1.0), 0.0, 1.0))
+    let inv = 1.0 / (std.f64.cos(zen)
+        + 0.15 * std.f64.pow(std.f64.max(93.885 - zen * 57.29577951308232, 0.001), -1.253))
+    let sun_e = 1000.0 * std.f64.max(0.0, 1.0
+        - std.f64.exp(-((1.6110731556870734 - std.f64.acos(geom.clamp(sun[1], -1.0, 1.0))) / 1.5)))
+    let cm = (0.2 * turbidity) * 1e-17
+    let lum: f64 = 0.0
+    let i = 0u64
+    while i < 3u64 {
+        let br = sky_rad_ray()[i] * SKY_RAD_RAYLEIGH
+        let bm = 0.434 * cm * sky_rad_mie_const()[i] * SKY_RAD_MIE_C
+        let fex = std.f64.exp(-(br * 8400.0 * inv + bm * 1250.0 * inv))
+        let l = std.f64.pow(std.f64.max(sun_e * 19000.0 * fex * 0.04, 0.0), SKY_RAD_GAMMA)
+        lum += 0.2126 * l + 0.7152 * l + 0.0722 * l
+        i += 1u64
+    }
+    std.f64.min(lum / 3.0, SKY_RAD_DISC_CAP)
+}
+
+/// Mean sky luminance over a fixed 7-direction sample set (zenith, four
+/// horizon azimuths at 2°, mid sky at 30° toward/away the sun) in scene
+/// radiance units — the quantity the exposure key follows.
+pub fn sky_rad_avg_luma(sun_alt_deg: f64, sun_az_deg: f64, turbidity: f64, scale: f64) -> f64 {
+    let acc: f64 = 0.0
+    let n: f64 = 0.0
+    let alts: [f64; 7] = [90.0, 2.0, 2.0, 2.0, 2.0, 30.0, 30.0]
+    let azs: [f64; 7] = [0.0, 0.0, 90.0, 180.0, 270.0, 0.0, 180.0]
+    let i = 0u64
+    while i < 7u64 {
+        let c = sky_radiance(sun_alt_deg, sun_az_deg, turbidity, scale, alts[i], azs[i])
+        acc += 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+        n += 1.0
+        i += 1u64
+    }
+    acc / n
+}
+
+/// Maximum non-disc sky luminance over a coarse dome sweep (5° altitude × 10°
+/// azimuth) — the bloom threshold is derived from it.
+pub fn sky_rad_max_luma(sun_alt_deg: f64, sun_az_deg: f64, turbidity: f64, scale: f64) -> f64 {
+    let best: f64 = 0.0
+    let alt: f64 = 2.0
+    while alt <= 88.0 {
+        let az: f64 = 0.0
+        while az < 360.0 {
+            let c = sky_radiance(sun_alt_deg, sun_az_deg, turbidity, scale, alt, az)
+            let l = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+            if l > best { best = l }
+            az += 10.0
+        }
+        alt += 5.0
+    }
+    best
+}
+
+/// Exposure multiplier keyed to sky luminance: a partial auto-exposure against
+/// the 60° reference sky (60 % of the way to full luminance compensation,
+/// clamped to +12 % / −10 % so the ground rig's calibration is not re-rated).
+/// 1.0 for sun altitudes below 0° (night/dusk keep the Wave 12 table bytes).
+pub fn sky_rad_exposure_scale(sun_alt_deg: f64, sun_az_deg: f64, turbidity: f64, scale: f64) -> f64 {
+    if sun_alt_deg <= 0.0 { return 1.0 }
+    let lref = sky_rad_avg_luma(SKY_RAD_EXPO_REF_ALT_DEG, sun_az_deg, turbidity, scale)
+    let lnow = sky_rad_avg_luma(sun_alt_deg, sun_az_deg, turbidity, scale)
+    let r = lref / std.f64.max(lnow, 1e-4)
+    let k = 1.0 + (r - 1.0) * 0.60
+    geom.clamp(k, 0.90, 1.12)
+}
+
+/// Bright-pass threshold for the radiance dome: 5 % above the brightest
+/// non-disc sky luminance, so the sky and reflected sky stay below the bloom
+/// bright-pass and only the sun sprites / sun disc bloom.
+pub fn sky_rad_bloom_threshold(sun_alt_deg: f64, sun_az_deg: f64, turbidity: f64, scale: f64) -> f64 {
+    let mx = sky_rad_max_luma(sun_alt_deg, sun_az_deg, turbidity, scale)
+    geom.clamp(mx * 1.05, 0.60, 2.40)
+}
+
+/// Writes the radiance lanes into the 56-float dome uniform block (U[10] =
+/// `(rad_on, turbidity, radiance_scale, sun_disc_gain)`); off leaves the lanes
+/// zero. Callers pass the 56-float `dome_uniforms_cloud_data` block (U[10..13]
+/// were reserved zeros), so indices 40..44 are always in range.
+pub fn sky_rad_uniforms(
+    move u: Vec<f32>,
+    on: bool,
+    turbidity: f64,
+    scale: f64,
+    disc_gain: f64,
+    coverage: f64
+) -> Vec<f32> {
+    u[40u64] = if on { 1.0f32 } else { 0.0f32 }
+    u[41u64] = geom.clamp(turbidity, 1.0, 20.0).to_f32()
+    u[42u64] = geom.clamp(scale, 0.0, 8.0).to_f32()
+    // Wave 13 Phase 3 eclipse guard: during a solar eclipse the visible sun is
+    // the glow-sprite crescent over the Moon disc; the dome's own capped sun
+    // disc would shine through the semi-transparent Moon and wash the disc out,
+    // so it is suppressed whenever eclipse coverage > 0.
+    let ecl = if coverage > 0.0001 { 0.0f64 } else { 1.0f64 }
+    u[43u64] = geom.clamp(disc_gain * ecl, 0.0, 4.0).to_f32()
+    u
 }

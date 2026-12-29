@@ -119,11 +119,22 @@ test "w13pa live HDR frame reports the ledger fields consistently" {
         let ground_cpu = mut_app.ground_gpu.cpu_terrain_ms + mut_app.ground_gpu.cpu_flora_ms
             + mut_app.ground_gpu.cpu_facade_ms + mut_app.ground_gpu.cpu_roads_ms
         assert ground_cpu <= s.cpu_total_ms + 1.0e-6
-        // The bubble is exactly wall − Σpasses − CPU for the same frame.
-        let expect = sky.gpu.budget_bubble_ms(s.frame_wall_ms, s.sum_passes_gpu_ms, s.cpu_total_ms)
-        let d = if expect > s.bubble_ms { expect - s.bubble_ms } else { s.bubble_ms - expect }
-        assert d < 1.0e-9
-        // Wall covers at least the measured GPU time on a synchronous frame.
+        // The bubble is wall − Σpasses − CPU on the unbatched path; on the
+        // batched path (Wave 13 Phase 3, default ON) it comes from PassTimings:
+        // bubble = wait_ms − total_ms, and Σ spans comes from PassTimings.
+        assert s.frame_wall_ms > 0.0
+        if s.batch_spans > 0u64 {
+            assert s.batch_counters_ok
+            assert s.sum_passes_gpu_ms >= 0.0
+            assert s.pass_wait_ms >= 0.0 && s.pass_total_ms >= 0.0
+            let expect_b = s.pass_wait_ms - s.pass_total_ms
+            let db = if expect_b > s.bubble_ms { expect_b - s.bubble_ms } else { s.bubble_ms - expect_b }
+            assert db < 1.0e-6
+        } else {
+            let expect = sky.gpu.budget_bubble_ms(s.frame_wall_ms, s.sum_passes_gpu_ms, s.cpu_total_ms)
+            let d = if expect > s.bubble_ms { expect - s.bubble_ms } else { s.bubble_ms - expect }
+            assert d < 1.0e-9
+        }
         assert s.frame_wall_ms > 0.0
         let _ = sky.gpu.sky_hdr_release(mut mut_app.sky_gpu, mut mut_app.ground_gpu, mut mut_sh)
     }

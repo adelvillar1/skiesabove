@@ -131,6 +131,30 @@ pub struct SkyGpu {
     pub exposure_scale: f32
     /// `SKY_EXPOSURE_TABLE=off` → keep exposure 1.0 (A/B).
     pub exposure_table_on: bool
+    /// Wave 13 Phase 3 (0S, `SKY_SKY_RAD=off` A/B): physically-based Preetham
+    /// sky radiance dome, exposure keyed to sky luminance and a bloom threshold
+    /// derived from the brightest non-disc sky radiance. Default ON; off =
+    /// byte-identical keyed-palette path.
+    pub sky_rad_on: bool
+    pub sky_rad_turbidity: f64
+    pub sky_rad_scale: f64
+    pub sky_rad_disc_gain: f64
+    /// Last frame's derived bloom threshold and exposure multiplier (QA).
+    pub sky_rad_bloom: f64
+    pub sky_rad_expo: f64
+    /// Wave 13 Phase 3: FrameBatch default ON (`SKY_BATCH=off` = unbatched
+    /// v0.15 pass path for A/B). Per-pass timings of the last batched frame.
+    pub batch_on: bool
+    pub batch_spans: u64
+    pub batch_counters_ok: bool
+    pub pass_shadow_ms: f64
+    pub pass_prepass_ms: f64
+    pub pass_ao_ms: f64
+    pub pass_scene_ms: f64
+    pub pass_ssr_ms: f64
+    pub pass_post_ms: f64
+    pub pass_wait_ms: f64
+    pub pass_total_ms: f64
     /// True when the last rendered frame ran the AO depth pre-pass + compute.
     pub ao_ran: bool
     pub ao_gpu_ms: f64
@@ -288,6 +312,25 @@ pub fn budget_bubble_ms(wall_ms: f64, sum_gpu_ms: f64, cpu_ms: f64) -> f64 {
     wall_ms - sum_gpu_ms - cpu_ms
 }
 
+/// Wave 13 Phase 3: tags the encoders opened from now on with `kind` for
+/// `PassTimings` (no-op without an open batch).
+priv fn batch_tag_quiet(b_opt: Option<gpu3d.FrameBatch>, kind: gpu3d.PassKind) needs { gpu3d.GpuMetal } {
+    match b_opt {
+        .Some(b) => {
+            let _ = try { b.tag(kind)?; true } catch { _ => false }
+        }
+        .None => ()
+    }
+}
+
+/// Cancels an open frame batch after a failed pass (no-op when closed).
+priv fn batch_abort_quiet(ctx: gpu3d.GpuContext, b_opt: Option<gpu3d.FrameBatch>) needs { gpu3d.GpuMetal } {
+    match b_opt {
+        .Some(_) => ctx.batch_abort(),
+        .None => ()
+    }
+}
+
 /// Empty HDR runtime: no context, no targets, no GPU work.
 pub fn sky_gpu_new() -> SkyGpu {
     SkyGpu {
@@ -361,6 +404,23 @@ pub fn sky_gpu_new() -> SkyGpu {
         look_vignette: 0.0f32,
         exposure_scale: 1.0f32,
         exposure_table_on: true,
+        sky_rad_on: true,
+        sky_rad_turbidity: sky.gpu.SKY_RAD_TURBIDITY_DEFAULT,
+        sky_rad_scale: sky.gpu.SKY_RAD_SCALE_DEFAULT,
+        sky_rad_disc_gain: sky.gpu.SKY_RAD_DISC_GAIN_DEFAULT,
+        sky_rad_bloom: 0.0,
+        sky_rad_expo: 1.0,
+        batch_on: true,
+        batch_spans: 0u64,
+        batch_counters_ok: false,
+        pass_shadow_ms: 0.0,
+        pass_prepass_ms: 0.0,
+        pass_ao_ms: 0.0,
+        pass_scene_ms: 0.0,
+        pass_ssr_ms: 0.0,
+        pass_post_ms: 0.0,
+        pass_wait_ms: 0.0,
+        pass_total_ms: 0.0,
         tex_loaded: false,
         tex_ms: 0.0,
         last_points: 0u64,
@@ -1045,6 +1105,11 @@ pub fn sky_hdr_pump(
         g.cloud_data_on, g.cloud_alpha_gain, g.cloud_erosion_amount,
         g.cloud_erosion_scale, g.cloud_shade_gain, g.cloud_silver_gain
     )
+    // Wave 13 Phase 3 (0S): radiance lanes (U[10]); off leaves all-zero lanes.
+    let dome_u = sky_rad_uniforms(
+        move dome_u, g.sky_rad_on, g.sky_rad_turbidity, g.sky_rad_scale, g.sky_rad_disc_gain,
+        coverage
+    )
     let line_col = line_colour_hdr_linear(line_alpha)
     let line_dim = line_hdr_dim(render_sun_alt_deg)
     let line_opts_col: [f32; 3] = [
@@ -1070,6 +1135,25 @@ pub fn sky_hdr_pump(
         return false
     }
 
+    // ---- Wave 13 Phase 3: FrameBatch (gpu3d v0.16.0, default ON; `SKY_BATCH=off`
+    // A/B). One MTLCommandBuffer carries the AO depth pre-pass, AO compute,
+    // main scene frame, SSR and post chain; a single commit + wait happens at
+    // `batch_end` below, before `present_to_window`. ground_prepare (shadow
+    // pass, env-face capture readback) stays outside the batch because
+    // readbacks are refused while a batch is open (gpu3d KI-66).
+    let mut_batch_inst = false
+    let mut_batch: Option<gpu3d.FrameBatch> = .None
+    if g.batch_on {
+        let made_batch: Option<gpu3d.FrameBatch> = try { .Some(ctx.batch_begin()?) } catch { _ => .None }
+        match made_batch {
+            .Some(b) => {
+                mut_batch = .Some(b)
+                mut_batch_inst = true
+            }
+            .None => ()
+        }
+    }
+
     // ---- Wave 7 Phase 4: SSAO depth pre-pass + compute (v0.8.0)
     // Depth-only frame of every depth-writing ground-pass mesh (colour writes
     // masked) → `AoPass.compute` half-res hemisphere AO + bilateral blur →
@@ -1093,17 +1177,20 @@ pub fn sky_hdr_pump(
                 }
             }
         }
+        batch_tag_quiet(mut_batch, gpu3d.PassKind.Prepass)
         if !ground_prepass(mut ground, hdr, view, terrain, osm_on, horizon_on) {
+            batch_abort_quiet(ctx, mut_batch)
             g.failed = true
             g.image_ready = false
             return false
         }
-        mut_prepass_gpu_ms = hdr.gpu_ms_last()
+        mut_prepass_gpu_ms = if mut_batch_inst { 0.0 } else { hdr.gpu_ms_last() }
         let pass = match g.ao_pass {
             .Some(p) => p,
             .None => return false
         }
         let ao_ok = try {
+            batch_tag_quiet(mut_batch, gpu3d.PassKind.Ao)
             // Wave 9 Phase 4b.1: wider/stronger contact AO (was radius 2.0 /
             // strength 0.6) so building bases, aprons and tree/rock contacts
             // read; still ambient+hemisphere only.
@@ -1123,11 +1210,12 @@ pub fn sky_hdr_pump(
             true
         } catch { _ => false }
         if !ao_ok {
+            batch_abort_quiet(ctx, mut_batch)
             g.failed = true
             g.image_ready = false
             return false
         }
-        mut_ao_gpu_ms = pass.gpu_ms_last(ctx)
+        mut_ao_gpu_ms = if mut_batch_inst { 0.0 } else { pass.gpu_ms_last(ctx) }
         mut_ao_ran = true
     } else {
         if g.ao_pass is .Some(_) {
@@ -1143,7 +1231,7 @@ pub fn sky_hdr_pump(
     // ---- uploads (cached handles — built above only when the cache key changed)
     // Wave 12 Phase 5b (D21b): cloud occlusion → rig light coupling.
     ground.sky_occ = g.cloud_occ
-    let light = rig_light(ground, render_sun_alt_deg, coverage)
+    let light = rig_light(ground, render_sun_alt_deg, sun_az_deg, coverage)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     let moon_tex_opt = g.moon_tex
     let moon_mesh_opt = g.moon_mesh
@@ -1160,6 +1248,7 @@ pub fn sky_hdr_pump(
     let mut_disc_n = 0u64
 
     let frame_ok = try {
+        batch_tag_quiet(mut_batch, gpu3d.PassKind.Scene)
         hdr.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
         // Wave 13 Phase A: sky-draw encode window (the ground groups time
         // themselves inside `ground_draw_prepared`).
@@ -1432,11 +1521,12 @@ pub fn sky_hdr_pump(
     let w1 = std.perf.now_ns()
 
     if !frame_ok {
+        batch_abort_quiet(ctx, mut_batch)
         g.failed = true
         g.image_ready = false
         return false
     }
-    let scene_gpu = hdr.gpu_ms_last()
+    let scene_gpu = if mut_batch_inst { 0.0 } else { hdr.gpu_ms_last() }
 
     // ---- Wave 11 Phase 5: SSR scene-post pass (gpu3d v0.14 `SsrPass`)
     // Runs after the scene frame is committed, reads the resolved depth of the
@@ -1457,6 +1547,7 @@ pub fn sky_hdr_pump(
         match g.ssr_pass {
             .Some(sp) => {
                 let ok_ssr = try {
+                    batch_tag_quiet(mut_batch, gpu3d.PassKind.Ssr)
                     let ssr_mode = if ground.ssr_mode == 1u8 { gpu3d.SsrMode.ReplaceEnv } else { gpu3d.SsrMode.Add }
                     sp.compute(hdr, cam, gpu3d.Ssr.new_mode(
                         ground.ssr_steps, SSR_MAX_DISTANCE_M, SSR_THICKNESS_M, ground.ssr_strength, ssr_mode
@@ -1465,7 +1556,7 @@ pub fn sky_hdr_pump(
                 } catch { _ => false }
                 if ok_ssr {
                     mut_ssr_ran = true
-                    mut_ssr_ms = sp.gpu_ms_last(ctx)
+                    mut_ssr_ms = if mut_batch_inst { 0.0 } else { sp.gpu_ms_last(ctx) }
                     mut_ssr_used = .Some(sp)
                 }
             }
@@ -1493,11 +1584,31 @@ pub fn sky_hdr_pump(
                 ps.bloom_threshold = ps.bloom_threshold - 0.04f32
             }
         }
+        g.sky_rad_bloom = 0.0
+        g.sky_rad_expo = 1.0
+        if g.sky_rad_on && render_sun_alt_deg > 0.0 {
+            // Wave 13 Phase 3 (0S): exposure keyed to the sky-radiance luminance
+            // and a bright-pass threshold above the brightest non-disc sky
+            // radiance (sky and reflected sky stay under it; only sun glints bloom).
+            let ex = sky_rad_exposure_scale(
+                render_sun_alt_deg, sun_az_deg, g.sky_rad_turbidity, g.sky_rad_scale
+            )
+            let th = sky_rad_bloom_threshold(
+                render_sun_alt_deg, sun_az_deg, g.sky_rad_turbidity, g.sky_rad_scale
+            )
+            g.sky_rad_expo = ex
+            g.sky_rad_bloom = th
+            ps.exposure = ps.exposure * ex.to_f32()
+            // Keep the loc street-level threshold lift (`SKY_BLOOM_THRESH`,
+            // +0.08) on top of the derived sky threshold.
+            ps.bloom_threshold = th.to_f32() + g.bloom_threshold_add
+        }
         if g.look_on {
             // Wave 12 post-ACES Look grade (`SKY_GRADE=off` → `.None` parity).
             ps.look = .Some(gpu3d.Look.wave12())
         }
         let pc0 = std.perf.now_ns()
+        batch_tag_quiet(mut_batch, gpu3d.PassKind.Post)
         if mut_ssr_ran {
             match mut_ssr_used {
                 .Some(sp) => {
@@ -1514,11 +1625,68 @@ pub fn sky_hdr_pump(
     g.ssr_ran = mut_ssr_ran
     g.ssr_gpu_ms = mut_ssr_ms
     if !post_ok {
+        batch_abort_quiet(ctx, mut_batch)
         g.failed = true
         g.image_ready = false
         return false
     }
-    let post_gpu = out_rt.gpu_ms_last()
+    let post_gpu = if mut_batch_inst { 0.0 } else { out_rt.gpu_ms_last() }
+
+    // ---- Wave 13 Phase 3: close the frame batch (single commit + wait) before
+    // any readback / present (present fails .FrameState inside an open batch).
+    let mut_pt = gpu3d.PassTimings.none()
+    if mut_batch_inst {
+        let mut_batch_ok = true
+        match mut_batch {
+            .Some(b) => {
+                let closed: bool = try { b.end()?; true } catch { _ => false }
+                if !closed {
+                    ctx.batch_abort()
+                    mut_batch_ok = false
+                }
+            }
+            .None => ()
+        }
+        if !mut_batch_ok {
+            g.failed = true
+            g.image_ready = false
+            return false
+        }
+        mut_pt = ctx.pass_timings()
+    }
+    let mut_scene_gpu = scene_gpu
+    let mut_post_gpu = post_gpu
+    let mut_prepass = mut_prepass_gpu_ms
+    let mut_ao = mut_ao_gpu_ms
+    let mut_ssr_final = mut_ssr_ms
+    if mut_batch_inst {
+        mut_scene_gpu = mut_pt.scene_ms
+        mut_post_gpu = mut_pt.post_ms
+        mut_prepass = mut_pt.prepass_ms
+        mut_ao = mut_pt.ao_ms
+        mut_ssr_final = mut_pt.ssr_ms
+        g.batch_spans = mut_pt.spans
+        g.batch_counters_ok = mut_pt.counters_ok
+        g.pass_shadow_ms = mut_pt.shadow_ms
+        g.pass_prepass_ms = mut_pt.prepass_ms
+        g.pass_ao_ms = mut_pt.ao_ms
+        g.pass_scene_ms = mut_pt.scene_ms
+        g.pass_ssr_ms = mut_pt.ssr_ms
+        g.pass_post_ms = mut_pt.post_ms
+        g.pass_wait_ms = mut_pt.wait_ms
+        g.pass_total_ms = mut_pt.total_ms
+    } else {
+        g.batch_spans = 0u64
+        g.batch_counters_ok = false
+        g.pass_shadow_ms = if ground.shadow_ran_last { ground.shadow_gpu_ms } else { 0.0 }
+        g.pass_prepass_ms = mut_prepass_gpu_ms
+        g.pass_ao_ms = mut_ao_gpu_ms
+        g.pass_scene_ms = scene_gpu
+        g.pass_ssr_ms = mut_ssr_ms
+        g.pass_post_ms = post_gpu
+        g.pass_wait_ms = 0.0
+        g.pass_total_ms = 0.0
+    }
 
     if !g.bound {
         let bound_ok = try {
@@ -1539,20 +1707,27 @@ pub fn sky_hdr_pump(
     g.bloom = true
     g.moon_visible = moon_visible
     g.frame_wall_ms = (w2 - frame_t0).to_f64() / 1_000_000.0
-    g.sky_gpu_ms = scene_gpu
-    g.post_gpu_ms = post_gpu
+    g.sky_gpu_ms = mut_scene_gpu
+    g.post_gpu_ms = mut_post_gpu
+    g.ssr_gpu_ms = mut_ssr_final
     // Wave 13 Phase A ledger: Σ per-pass GPU + measured CPU + unattributed
-    // bubble (shadow counted only on the frame it re-rendered; the env face
-    // capture rides `ground_prepare` and is reported separately as `env_ms`).
+    // bubble. Wave 13 Phase 3: on the batched path the per-pass values and
+    // ΣGPU come from `PassTimings` (single commit + wait) and the bubble is
+    // `PassTimings.bubble_ms = wait_ms − total_ms`.
     let shadow_ms_now = if ground.shadow_ran_last { ground.shadow_gpu_ms } else { 0.0 }
-    g.sum_passes_gpu_ms = shadow_ms_now + mut_prepass_gpu_ms + mut_ao_gpu_ms + scene_gpu + mut_ssr_ms + post_gpu
     g.cpu_total_ms = g.build_cpu_ms + g.scene_cpu_ms + g.sky_encode_cpu_ms
         + ground.cpu_terrain_ms + ground.cpu_flora_ms + ground.cpu_facade_ms + ground.cpu_roads_ms
         + g.post_cpu_ms
-    g.bubble_ms = budget_bubble_ms(g.frame_wall_ms, g.sum_passes_gpu_ms, g.cpu_total_ms)
+    if mut_batch_inst {
+        g.sum_passes_gpu_ms = mut_pt.sum_gpu_ms()
+        g.bubble_ms = mut_pt.bubble_ms()
+    } else {
+        g.sum_passes_gpu_ms = shadow_ms_now + mut_prepass_gpu_ms + mut_ao_gpu_ms + scene_gpu + mut_ssr_ms + post_gpu
+        g.bubble_ms = budget_bubble_ms(g.frame_wall_ms, g.sum_passes_gpu_ms, g.cpu_total_ms)
+    }
     g.ao_ran = mut_ao_ran
-    g.ao_gpu_ms = mut_ao_gpu_ms
-    g.ao_prepass_gpu_ms = mut_prepass_gpu_ms
+    g.ao_gpu_ms = mut_ao
+    g.ao_prepass_gpu_ms = mut_prepass
     g.ground_wall_ms = ground.wall_ms
     g.r_valid = true
     g.r_lat = lat_deg
