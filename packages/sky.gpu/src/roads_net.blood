@@ -490,6 +490,99 @@ pub fn pick_zebra(junctions: Vec<terrain.Junction>) -> ZebraPick {
     ZebraPick { approaches: approaches, zones: zones, junction_node: junctions[bi].node_id }
 }
 
+/// Wave 13 Phase 4b: carriageway-relative UVs for the draped asphalt strips
+/// so the baked road tile's wear masks (wheel tracks at 25 % / 75 % of the
+/// strip width, kerb grime / gutter streaks at the u edges) land on the lanes
+/// instead of the world grid. `u = 0.5 + lateral / width` (0 = left kerb,
+/// 1 = right kerb), `v = along / 32 m` (the tile v span; the asphalt repeats
+/// 4× inside it → 8 m per repeat, 1024 px / 8 m = 1.28 px/cm). Nearest
+/// carriageway half-way segment (path classes skipped) gives the projection.
+pub fn road_strip_uvs(net: terrain.RoadNetwork, pos: [f32]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(pos.len() / 3u64 * 2u64)
+    let nv = pos.len() / 3u64
+    // Flattened segment table: ax, az, bx, bz, inv_len2, width, cum_start, seg_len
+    let segs = Vec.with_capacity<f64>(64u64)
+    let nh = net.half_ways.len()
+    let h = 0u64
+    while h < nh {
+        let hw = net.half_ways[h]
+        if !terrain.road_is_path_class(hw.class) && hw.width_m > 0.5 {
+            let pts = hw.points_xz.view_of()
+            let np = pts.len() / 2u64
+            let mut_cum = 0.0
+            let k = 0u64
+            while k + 1u64 < np {
+                let ax = pts[k * 2u64]
+                let az = pts[k * 2u64 + 1u64]
+                let bx = pts[k * 2u64 + 2u64]
+                let bz = pts[k * 2u64 + 3u64]
+                let dx = bx - ax
+                let dz = bz - az
+                let l2 = dx * dx + dz * dz
+                if l2 > 1.0e-6 {
+                    let sl = std.f64.sqrt(l2)
+                    segs.push(ax)
+                    segs.push(az)
+                    segs.push(bx)
+                    segs.push(bz)
+                    segs.push(1.0 / l2)
+                    segs.push(hw.width_m)
+                    segs.push(mut_cum)
+                    segs.push(sl)
+                    mut_cum += sl
+                }
+                k += 1u64
+            }
+        }
+        h += 1u64
+    }
+    let ns = segs.len() / 8u64
+    let i = 0u64
+    while i < nv {
+        let x = pos[i * 3u64].to_f64()
+        let z = pos[i * 3u64 + 2u64].to_f64()
+        let mut_best = 1.0e18
+        let mut_u = 0.5
+        let mut_v = 0.0
+        let s = 0u64
+        while s < ns {
+            let b = s * 8u64
+            let ax = segs[b]
+            let az = segs[b + 1u64]
+            let bx = segs[b + 2u64]
+            let bz = segs[b + 3u64]
+            let dx = bx - ax
+            let dz = bz - az
+            let px = x - ax
+            let pz = z - az
+            let mut_t = (px * dx + pz * dz) * segs[b + 4u64]
+            if mut_t < 0.0 { mut_t = 0.0 }
+            if mut_t > 1.0 { mut_t = 1.0 }
+            let qx = px - dx * mut_t
+            let qz = pz - dz * mut_t
+            let d2 = qx * qx + qz * qz
+            if d2 < mut_best {
+                mut_best = d2
+                let sl = segs[b + 7u64]
+                let lat = (dx * pz - dz * px) / sl
+                let width = segs[b + 5u64]
+                let mut_uu = 0.5 + lat / width
+                if mut_uu < 0.0 { mut_uu = 0.0 }
+                if mut_uu > 1.0 { mut_uu = 1.0 }
+                mut_u = mut_uu
+                mut_v = (segs[b + 6u64] + mut_t * sl) / 32.0
+            }
+            s += 1u64
+        }
+        out.push(mut_u.to_f32())
+        // keep the wear tile's 32 m v span but repeat the asphalt 8 m per
+        // unit: tile v = along/32 (wear) — asphalt repeats inside the tile.
+        out.push(mut_v.to_f32())
+        i += 1u64
+    }
+    out
+}
+
 /// Appends one terrain mesh buffer (`positions` xyz + `normals` + `uvs` +
 /// `indices`) into a ground-pass `MeshBuf`, translating y by `GROUND_Y`,
 /// scaling UVs by `(u_scale, v_scale)` and rebasing indices. Returns the
@@ -769,9 +862,10 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
     strip_opts.uv_tile_m = ROAD_UV_TILE_M
     strip_opts.smooth = true
     let strips = terrain.trimmed_road_strips(hf, net, junctions, strip_opts)
+    let strip_uvs = road_strip_uvs(net, strips.positions.view_of())
     let strip_tris = append_road_mesh(
         mut surface, strips.positions.view_of(), strips.normals.view_of(),
-        strips.uvs.view_of(), strips.indices.view_of(), 1.0f32, 1.0f32
+        strip_uvs.view_of(), strips.indices.view_of(), 1.0f32, 1.0f32
     )
     mut_stats.strips = strips.strips
     mut_stats.strip_tris = strip_tris

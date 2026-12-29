@@ -56,6 +56,32 @@ pub const TERRAIN_ROAD_MIN_NARROW_M: f64 = 7.0
 pub const ROAD_V2_ROUGHNESS: f32 = 0.92
 pub const ROAD_V2_SPECULAR: f32 = 0.06
 pub const ROAD_V2_ENV_REFLECT: f32 = 0.02
+/// Wave 13 Phase 4b: app-side road wear albedo gains applied on top of the
+/// terrain v0.7.0 mask contract (`road_wear_at` → wheel / kerb / gutter).
+/// The library's ±6 %/−22 %/−12 % gains were invisible at the asphalt's 48 DN
+/// base (≈ ±3 DN): the baked `road_albedo.png` now uses a stronger, still
+/// plausible, contrast — wheel tracks +28 % (polished lighter bands), kerb
+/// splash grime −30 %, gutter streak −30 %, plus a 0.6 m dark kerb-edge ramp
+/// (`ROAD_WEAR_EDGE_BAND_M` / `ROAD_WEAR_EDGE_DARK`) so a gutter line reads
+/// against the pale kerb — while `road_orm.png` keeps the library roughness
+/// deltas (−0.128 wheel / +0.10 kerb / +0.04 gutter).
+pub const ROAD_WEAR_WHEEL_GAIN: f64 = 0.28
+pub const ROAD_WEAR_KERB_DARK: f64 = 0.30
+pub const ROAD_WEAR_GUTTER_DARK: f64 = 0.30
+pub const ROAD_WEAR_EDGE_BAND_M: f64 = 0.60
+pub const ROAD_WEAR_EDGE_DARK: f64 = 0.34
+/// Roughness-delta gain over the terrain v0.7.0 wear mask (wheel −0.128 →
+/// −0.147 peak) so the band-vs-centre ORM roughness delta clears −0.08.
+pub const ROAD_WEAR_ROUGH_GAIN: f64 = 1.15
+
+/// Combined albedo multiplier for one road wear sample (bake-time), including
+/// the 0.6 m kerb-edge grime ramp (u across the carriageway 0..1, 8 m tile).
+pub fn road_wear_albedo_mult(s: terrain.RoadWearSample, u: f64) -> f64 {
+    let edge_u = if u < 1.0 - u { u } else { 1.0 - u }
+    let edge = clamp(1.0 - edge_u * 8.0 / ROAD_WEAR_EDGE_BAND_M, 0.0, 1.0)
+    let base = 1.0 + ROAD_WEAR_WHEEL_GAIN * s.wheel - ROAD_WEAR_KERB_DARK * s.kerb - ROAD_WEAR_GUTTER_DARK * s.gutter
+    base * (1.0 - ROAD_WEAR_EDGE_DARK * edge * edge)
+}
 /// Terrain haze: terrain blends toward a blue-grey ridge colour (not the pale
 /// sky horizon) with the gradient starting later and capped ~0.5 at the far
 /// ring edge (Wave 9 Phase 4b.1; was sky-horizon white 260..950 m).

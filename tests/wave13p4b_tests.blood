@@ -1,0 +1,315 @@
+// Wave 13 Phase 4b tests — content fixes:
+// A) night window lights + wall opening mask moved to ORM alpha (wall alpha
+//    stays opaque so the straight-alpha HDR present composites emissive),
+// B) window glazing probes (no #000 voids), C) golden dry biome R−G,
+// D) road aggregate high-pass + carryway-relative wear probes.
+
+test "w13p4b wall_alpha_split moves the opening mask to ORM alpha" {
+    // 4x4 wall with the top-left 2x2 quadrant alpha 0 (opening), 2x2 ORM.
+    let mut_w = Vec.with_capacity<u8>(64u64)
+    let y = 0u64
+    while y < 4u64 {
+        let x = 0u64
+        while x < 4u64 {
+            let open = x < 2u64 && y < 2u64
+            mut_w.push(10u8)
+            mut_w.push(20u8)
+            mut_w.push(30u8)
+            mut_w.push(if open { 0u8 } else { 255u8 })
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let mut_o = Vec.with_capacity<u8>(16u64)
+    let i = 0u64
+    while i < 4u64 {
+        mut_o.push(100u8)
+        mut_o.push(200u8)
+        mut_o.push(50u8)
+        mut_o.push(255u8)
+        i += 1u64
+    }
+    let (nw, no) = sky.gpu.wall_alpha_split(mut_w.view_of(), mut_o.view_of(), 2u64, 2u64)
+    assert nw.len() == 64u64 && no.len() == 16u64
+    let k = 0u64
+    while k < 16u64 {
+        assert nw[k * 4u64 + 3u64] == 255u8
+        k += 1u64
+    }
+    // RGB is preserved (premultiply untouched): opening texel keeps 10/20/30.
+    assert nw[0u64] == 10u8 && nw[1u64] == 20u8 && nw[2u64] == 30u8
+    // ORM alpha = opening mask sampled at the ORM grid (2:1 nearest):
+    // ORM (0,0) ← wall (0,0) = 0; the other three ← wall texels = 255.
+    assert no[(0u64 * 2u64 + 0u64) * 4u64 + 3u64] == 0u8
+    assert no[(0u64 * 2u64 + 1u64) * 4u64 + 3u64] == 255u8
+    assert no[(1u64 * 2u64 + 0u64) * 4u64 + 3u64] == 255u8
+    assert no[(1u64 * 2u64 + 1u64) * 4u64 + 3u64] == 255u8
+    // ORM RGB preserved.
+    assert no[0u64] == 100u8 && no[1u64] == 200u8 && no[2u64] == 50u8
+}
+
+test "w13p4b baked brick wall carries the opening mask, ORM alpha receives it" {
+    provide { std.sys.Host } {
+        let wimg = png.decode(std.sys.Fs.read("../data/assets/facade_tiles/brick_v0_wall.png")?)? 
+        let oimg = png.decode(std.sys.Fs.read("../data/assets/facade_tiles/brick_v0_orm.png")?)? 
+        assert wimg.w == 1024u64 && oimg.w == 512u64
+        let (nw, no) = sky.gpu.wall_alpha_split(wimg.rgba.view_of(), oimg.rgba.view_of(), 512u64, 512u64)
+        // Baked wall: a visible opening share (~9 %) is alpha 0; after the
+        // split the wall is opaque everywhere and ORM alpha holds the mask.
+        let n = 1024u64 * 1024u64
+        let mut_open = 0u64
+        let mut_ok = 0u64
+        let i = 0u64
+        while i < n {
+            if wimg.rgba[i * 4u64 + 3u64] == 0u8 { mut_open += 1u64 }
+            if nw[i * 4u64 + 3u64] == 255u8 { mut_ok += 1u64 }
+            i += 1u64
+        }
+        assert mut_ok == n
+        let open_frac = mut_open.to_f64() / n.to_f64()
+        assert open_frac > 0.03 && open_frac < 0.60
+        let m = 512u64 * 512u64
+        let mut_omask = 0u64
+        let j = 0u64
+        while j < m {
+            if no[j * 4u64 + 3u64] == 0u8 { mut_omask += 1u64 }
+            j += 1u64
+        }
+        let omask_frac = mut_omask.to_f64() / m.to_f64()
+        // ORM mask (nearest 2:1 subsample) ≈ the wall opening share ± 20 % rel.
+        assert omask_frac > open_frac * 0.8 && omask_frac < open_frac * 1.2
+    }
+}
+
+priv fn w13p4b_lum(r: f64, g: f64, b: f64) -> f64 {
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+test "w13p4b night: near window lights restored, sidewalk balanced, road dark" {
+    provide { std.sys.Host } {
+        let img = png.decode(std.sys.Fs.read("../tests/fixtures/phase18/res_night.png")?)? 
+        assert img.w == 1280u64 && img.h == 880u64
+        // A) near-left building crop (10,380)-(240,660): warm-bright window
+        // pixels (r > g+25, r > 110) — ab2a255 had ~960, Phase 4 dropped to 3.
+        let mut_wb = 0u64
+        let y0 = 380u64
+        while y0 < 660u64 {
+            let x0 = 10u64
+            while x0 < 240u64 {
+                let o = (y0 * img.w + x0) * 4u64
+                let r = img.rgba[o].to_f64()
+                let g = img.rgba[o + 1u64].to_f64()
+                if r > g + 25.0 && r > 110.0 { mut_wb += 1u64 }
+                x0 += 1u64
+            }
+            y0 += 1u64
+        }
+        assert mut_wb >= 500u64
+        // Sidewalk band rows 560..880 (bright px >= 100): mean luma within
+        // ±15 % of the ab2a255 value (205.1 → band 174..236).
+        let mut_sl: f64 = 0.0
+        let mut_sn: f64 = 0.0
+        let y1 = 560u64
+        while y1 < 880u64 {
+            let x1 = 0u64
+            while x1 < 1280u64 {
+                let o = (y1 * img.w + x1) * 4u64
+                let l = w13p4b_lum(img.rgba[o].to_f64(), img.rgba[o + 1u64].to_f64(), img.rgba[o + 2u64].to_f64())
+                if l >= 100.0 { mut_sl += l; mut_sn += 1.0 }
+                x1 += 1u64
+            }
+            y1 += 1u64
+        }
+        let sw_mean = mut_sl / mut_sn
+        assert sw_mean >= 174.0 && sw_mean <= 236.0
+        // Road slab (500,760)-(760,860): median <= 20 DN, mean <= 40 DN.
+        let mut_hist = Vec.with_capacity<u64>(256u64)
+        let hi = 0u64
+        while hi < 256u64 { mut_hist.push(0u64); hi += 1u64 }
+        let mut_rsum: f64 = 0.0
+        let mut_rn: f64 = 0.0
+        let yr = 760u64
+        while yr < 860u64 {
+            let xr = 500u64
+            while xr < 760u64 {
+                let o = (yr * img.w + xr) * 4u64
+                let l = w13p4b_lum(img.rgba[o].to_f64(), img.rgba[o + 1u64].to_f64(), img.rgba[o + 2u64].to_f64())
+                let v = l.to_u64()
+                let b = if v > 254u64 { 254u64 } else { v }
+                mut_hist[b] = mut_hist[b] + 1u64
+                mut_rsum += l
+                mut_rn += 1.0
+                xr += 1u64
+            }
+            yr += 1u64
+        }
+        let mut_acc = 0u64
+        let mut_med = 0u64
+        let hb = 0u64
+        while hb < 256u64 {
+            mut_acc += mut_hist[hb]
+            if mut_med == 0u64 && mut_acc.to_f64() >= mut_rn * 0.5 { mut_med = hb }
+            hb += 1u64
+        }
+        assert mut_med <= 20u64
+        assert mut_rsum / mut_rn <= 40.0
+    }
+}
+
+test "w13p4b day window glazing: closeup glass luma 18..45, no #000 voids" {
+    provide { std.sys.Host } {
+        // B) res_street_closeup near window crop (240,400)-(300,470).
+        let img = png.decode(std.sys.Fs.read("../tests/fixtures/phase19/res_street_closeup.png")?)? 
+        let mut_s: f64 = 0.0
+        let mut_s2: f64 = 0.0
+        let mut_n: f64 = 0.0
+        let mut_hot = 0u64
+        let y = 400u64
+        while y < 470u64 {
+            let x = 240u64
+            while x < 300u64 {
+                let o = (y * img.w + x) * 4u64
+                let r = img.rgba[o].to_f64()
+                let g = img.rgba[o + 1u64].to_f64()
+                let b = img.rgba[o + 2u64].to_f64()
+                let l = w13p4b_lum(r, g, b)
+                mut_s += l
+                mut_s2 += l * l
+                mut_n += 1.0
+                if r >= 250.0 || g >= 250.0 || b >= 250.0 { mut_hot += 1u64 }
+                x += 1u64
+            }
+            y += 1u64
+        }
+        let mean = mut_s / mut_n
+        let var = mut_s2 / mut_n - mean * mean
+        assert mean >= 18.0 && mean <= 45.0
+        assert var > 9.0
+        assert mut_hot == 0u64
+        // res_day / loop_day: pure-black share (max channel <= 3) <= 0.5 %.
+        let rd = png.decode(std.sys.Fs.read("../tests/fixtures/phase18/res_day.png")?)? 
+        let ld = png.decode(std.sys.Fs.read("../tests/fixtures/phase17/loop_day.png")?)? 
+        let pairs: [png.Image; 2] = [rd, ld]
+        let pi = 0u64
+        while pi < 2u64 {
+            let im = pairs[pi]
+            let n = im.w * im.h
+            let mut_black = 0u64
+            let i = 0u64
+            while i < n {
+                let o = i * 4u64
+                let r = im.rgba[o]
+                let g = im.rgba[o + 1u64]
+                let b = im.rgba[o + 2u64]
+                if r <= 3u8 && g <= 3u8 && b <= 3u8 { mut_black += 1u64 }
+                i += 1u64
+            }
+            assert mut_black.to_f64() / n.to_f64() <= 0.005
+            pi += 1u64
+        }
+    }
+}
+
+test "w13p4b golden dry biome: ground band R-G >= +8 DN on day and scrub" {
+    provide { std.sys.Host } {
+        let names: [str; 2] = ["../tests/fixtures/phase18/golden_day.png", "../tests/fixtures/phase18/golden_scrub.png"]
+        let i = 0u64
+        while i < 2u64 {
+            let img = png.decode(std.sys.Fs.read(names[i])?)? 
+            let mut_sr: f64 = 0.0
+            let mut_sg: f64 = 0.0
+            let mut_n: f64 = 0.0
+            let y = 440u64
+            while y < 880u64 {
+                let x = 0u64
+                while x < 1280u64 {
+                    let o = (y * img.w + x) * 4u64
+                    mut_sr += img.rgba[o].to_f64()
+                    mut_sg += img.rgba[o + 1u64].to_f64()
+                    mut_n += 1.0
+                    x += 2u64
+                }
+                y += 1u64
+            }
+            assert (mut_sr - mut_sg) / mut_n >= 8.0
+            i += 1u64
+        }
+    }
+}
+
+test "w13p4b roads: asphalt high-pass at 10 m, wheel-band ORM/albedo + kerb edge" {
+    assert sky.gpu.ROAD_WEAR_WHEEL_GAIN == 0.28
+    assert sky.gpu.ROAD_WEAR_EDGE_DARK == 0.34
+    assert sky.gpu.ROAD_WEAR_ROUGH_GAIN == 1.15
+    provide { std.sys.Host } {
+        // Capture: roads_closeup asphalt 10 m band (400,640)-(560,700).
+        let img = png.decode(std.sys.Fs.read("../tests/fixtures/phase19/roads_closeup.png")?)? 
+        let mut_hp: f64 = 0.0
+        let mut_hpn: f64 = 0.0
+        let y = 640u64
+        while y < 700u64 {
+            let x = 400u64
+            while x < 560u64 {
+                let mut_s: f64 = 0.0
+                let dy = 0u64
+                while dy < 5u64 {
+                    let dx = 0u64
+                    while dx < 5u64 {
+                        let o = ((y + dy - 2u64) * img.w + (x + dx - 2u64)) * 4u64
+                        mut_s += w13p4b_lum(img.rgba[o].to_f64(), img.rgba[o + 1u64].to_f64(), img.rgba[o + 2u64].to_f64())
+                        dx += 1u64
+                    }
+                    dy += 1u64
+                }
+                let oc = (y * img.w + x) * 4u64
+                let c = w13p4b_lum(img.rgba[oc].to_f64(), img.rgba[oc + 1u64].to_f64(), img.rgba[oc + 2u64].to_f64())
+                let d = c - mut_s / 25.0
+                mut_hp += d * d
+                mut_hpn += 1.0
+                x += 1u64
+            }
+            y += 1u64
+        }
+        assert std.f64.sqrt(mut_hp / mut_hpn) >= 8.0
+        // Tile: 1024² road_orm / road_albedo wear bands across u.
+        let orm = png.decode(std.sys.Fs.read("../data/assets/terrain_tiles/road_orm.png")?)? 
+        let alb = png.decode(std.sys.Fs.read("../data/assets/terrain_tiles/road_albedo.png")?)? 
+        assert orm.w == 1024u64 && alb.w == 1024u64
+        let mut_rw: f64 = 0.0
+        let mut_rc: f64 = 0.0
+        let mut_rnw: f64 = 0.0
+        let mut_rnc: f64 = 0.0
+        let mut_aw: f64 = 0.0
+        let mut_ac: f64 = 0.0
+        let mut_ae: f64 = 0.0
+        let mut_aen: f64 = 0.0
+        let yy = 0u64
+        while yy < 1024u64 {
+            let xx = 0u64
+            while xx < 1024u64 {
+                let u = xx.to_f64() / 1024.0
+                let o = (yy * 1024u64 + xx) * 4u64
+                let g = orm.rgba[o + 1u64].to_f64() / 255.0
+                let l = w13p4b_lum(alb.rgba[o].to_f64(), alb.rgba[o + 1u64].to_f64(), alb.rgba[o + 2u64].to_f64())
+                if u >= 0.18 && u <= 0.32 {
+                    mut_rw += g; mut_rnw += 1.0
+                    mut_aw += l
+                }
+                if u >= 0.42 && u <= 0.58 {
+                    mut_rc += g; mut_rnc += 1.0
+                    mut_ac += l
+                }
+                if u <= 0.02 {
+                    mut_ae += l; mut_aen += 1.0
+                }
+                xx += 1u64
+            }
+            yy += 1u64
+        }
+        // wheel band roughness below lane centre by >= 0.08; albedo lighter
+        // by >= 4 DN; kerb-edge grime band darker than centre by >= 10 DN.
+        assert (mut_rw / mut_rnw) - (mut_rc / mut_rnc) <= -0.08
+        assert (mut_aw / mut_rnw) - (mut_ac / mut_rnc) >= 4.0
+        assert (mut_ae / mut_aen) - (mut_ac / mut_rnc) <= -10.0
+    }
+}

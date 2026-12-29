@@ -1,4 +1,146 @@
-# Skies Above — Blood app (Wave 13 Phase 4 content integration B — facade v0.8.0 relief/masks, terrain v0.7.0 scanned sets/road wear, flora v0.9.0 hero trees; on Phase 3b golden-hour calibration + Phase 3 gpu3d v0.16.0 radiance dome/FrameBatch; pins: gpu3d v0.16.0 `a349bbd`, facade v0.8.0 `4ce22cc`, terrain v0.7.0 `e837403`, flora v0.9.0 `1a9e95d`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; version 1.3.0, DMG `dist/SkiesAbove-1.3.0.dmg` 133,364,311 B sha256 `2cb2697c…` UNTOUCHED — no DMG rebuild; 319 tests, selftest 97)
+# Skies Above — Blood app (Wave 13 Phase 4b content fixes — night window lights / opaque wall+glazing, golden dry-biome tiles, lane-relative road wear; on Phase 4 content integration B facade v0.8.0 relief/masks, terrain v0.7.0 scanned sets, flora v0.9.0 hero trees; pins: gpu3d v0.16.0 `a349bbd`, facade v0.8.0 `4ce22cc`, terrain v0.7.0 `e837403`, flora v0.9.0 `1a9e95d`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; version 1.3.0, DMG `dist/SkiesAbove-1.3.0.dmg` 133,364,311 B sha256 `2cb2697c…` UNTOUCHED — no DMG rebuild; 325 tests, selftest 97)
+
+## Wave 13 Phase 4b — content fixes: night windows, wall alpha/glazing, golden dry biome, road wear (2026-12-29)
+
+Fixes the four regressions called out on the committed Phase 4 captures.
+Change set: `{facade, terrain, flora, trees, sward, shrubs, roads, kerbs,
+materials, tone, glass, env-face}`. Pins unchanged (gpu3d v0.16.0, facade
+v0.8.0, terrain v0.7.0, flora v0.9.0); **no Plasma edits**; no DMG rebuild.
+
+### A) Night window lights — root cause and fix
+
+Bisect (ab2a255 source tree + the Phase 4 tile set reproduces the loss;
+forcing the wall PNG alpha to 255 restores it px-exact): the facade v0.8.0
+baked **wall albedo alpha is the window-assembly opening mask** (0 at
+windows). The HDR scene is presented straight-alpha (`present_to_window(...,
+false)` → the UI multiplies RGB by the scene alpha), so every wall/unit
+fragment sampling the wall tile inside an opening had scene alpha 0 and
+composited **transparent**: black panes by day and **no emissive at night**
+(the `wall_lights` tiles are byte-identical to v0.7.0 / `ab2a255`).
+
+App-side fix (no library change):
+
+- `sky.gpu.wall_alpha_split(wall, orm, orm_w, orm_h)` in
+  `upload_facade_style`: wall albedo alpha forced 255 (RGB kept); the opening
+  mask is written into the **wall ORM alpha** (1024² wall → 512² ORM, nearest).
+- `OSM_GROUP_UPPER_NEAR` draws `alpha_test` 0.5 with **`alpha_from_orm`**
+  (cut reads the ORM alpha); the shadow-pass caster binds the ORM tile as its
+  albedo so sun still passes through windows. Units and mid/far walls
+  composite opaque again → emissive shows.
+
+| probe (`phase18/res_night.png`) | ab2a255 | Phase 4 | Phase 4b |
+| --- | ---: | ---: | ---: |
+| near-left crop (10,380)-(240,660) warm-bright px (r>g+25, r>110) | 960 | 3 | **978** |
+| whole-frame warm-bright px | 18,473 | 12,937 | **17,796** |
+| sidewalk band rows 560–880 bright (≥100) mean luma | 205.1 | 206.8 | **205.4** (+0.1 %, target ±15 %) |
+| road slab (500,760)-(760,860) p50 / mean luma | 1.9 / 21.9 | 5.4 / 23.7 | **5.4 / 23.7** |
+
+Near window lit fraction: ~25–35 % warm-lit on the near facades in vision;
+brick_v0 `wall_lights` tile opening lit share 17.6 %. `loop_night` top-band
+luma 15.1 → 16.6, frame 17.9 → 23.1. Sidewalk night luma stays within ±15 %
+of the baseline (it was also bright cream at ab2a255 — not a Phase 4 delta).
+
+### B) Window glazing (no #000 voids)
+
+Same root cause: once the wall composites, the recessed painted unit shows
+the facade v0.8.0 painted window assembly — dark blue-grey/navy glass with
+painted frames, sills, lintels and mullion bars, plus the relief reveal
+geometry. Closeup glass crop (240,400)-(300,470): mean luma **25.3 DN**
+(22–45 target), sd 20.8 (mullions/frames in crop), 0 px ≥ 250. `res_day` /
+`loop_day` pure-black (max ≤ 3) share **0.0 %** (was black voids). Vision
+full-frame Q6 **2.5/5** (gate ≥ 3 **not met**): panes stay matte — no
+Fresnel/sky sheen; a unit roughness/spec/env sheen experiment changed
+nothing and was reverted. Ground floor still has no doors (typology allows
+simple door panels — noted, not done).
+
+### C) Golden dry biome
+
+Root cause: `ensure_terrain` always loaded the lush root tile set for every
+site (`data/assets/terrain_tiles/ring*.png`, cool); the dry palette was
+applied to the capture tone only, while the golden fixture passed
+`biome_ground_for(CLASS_SCRUB)` for its palette but the tile loader ignored
+the `golden/` subdir. Fix: `ensure_terrain` selects `<tiles>/golden/` when
+`loc_site == "golden"` and `golden/ring0_albedo.png` exists (all site
+captures on golden use the dry ring/detail/road tiles; chicago unchanged).
+
+| probe (rows 440–880 mean R−G) | Phase 4 | Phase 4b | target |
+| --- | ---: | ---: | ---: |
+| `phase18/golden_day.png` | −5.0 | **+11.8** | ≥ +8 |
+| `phase18/golden_scrub.png` | −15.8 | **+20.2** | ≥ +8 |
+| `phase17/golden_day.png` / `golden_scrub.png` | — | **+11.8 / +20.2** | ≥ +8 |
+
+Vision Q5 **2.2/5** (was 1/5): dry ochre/straw read achieved; ground still
+patchy/low-detail with weak contact shadows. KI-37 ridge seam stays open
+(134 px, guard ≤ 186).
+
+### D) Roads — aggregate + wear
+
+- **Strip UVs:** `terrain.trimmed_road_strips` UVs are world-anchored (x/8,
+  z/8), so the road tile's wear masks landed on a world grid, not the lanes.
+  New `sky.gpu.road_strip_uvs` re-UVs the draped carriageway strips:
+  `u = 0.5 + lateral/width` (0 left kerb → 1 right kerb), `v = arc / 32 m`
+  (tile v span; asphalt repeats 4× → 8 m per repeat = 1024 px / 8 m =
+  **1.28 px/cm**). Junction aprons keep world UVs (noted).
+- **Road bake gains** (`sky.gpu.road_wear_albedo_mult`, tools/terrain_bake):
+  wheel +28 % lighter band, kerb grime −30 %, gutter −30 %, 0.6 m kerb-edge
+  grime ramp −34 %, roughness delta ×1.15 (`ROAD_WEAR_ROUGH_GAIN`). Road ORM
+  a/b channels unchanged.
+- Probes: `roads_closeup` asphalt 5×5 high-pass (400,640)-(560,700) **13.1
+  DN** (≥ 8 ✓); `road_orm` wheel band (u 0.18–0.32) mean G 0.799 vs lane
+  centre (0.42–0.58) 0.885 → **−0.086** (≥ 0.08 ✓); `road_albedo` wheel
+  56.4 vs centre 48.7 DN (+7.7), kerb edge (u ≤ 0.02) 25.2 (−23.5 DN).
+  Vision `roads_closeup` Q5 **2.2/5**, Q1 **2.5/5**: aggregate reads in the
+  near band, but the vision pass still sees **no** convincing wheel tracks and
+  no dark gutter line at the frame's exposure — the wheel-band contrast
+  (+7.7 DN) is below a legible threshold in this capture; junction arm
+  topology and the flush kerb (no raised profile/gutter) remain.
+
+### Captures / repin / guard / matrix
+
+- `affected --change-tags …`: **90 / 111 rows**; **87 changed** (82 re-rendered
+  + 6 matrix − 3 already-identical: `phase6/constellation_card`,
+  `phase6/located`, `phase9/art_orion`). Recapture: 68 direct manifest
+  commands + 8 QA-script runs + 6-frame `tod_strip` mosaic.
+- `captures.py repin --change-tags …` updated the 87 rows + test pins/NOTES;
+  `gen_captures_manifest.py` refreshed; `captures.py check` **OK (111 rows)**;
+  `captures.py guard --change-tags …` **PASS** (21/21 unaffected hash match,
+  sky-only rows byte-identical). `phase10/qa_ground_night_plain.png` (unaffected
+  night-sky row) flickered in its footer status text across the QA run — the
+  known footer nondeterminism; restored to HEAD bytes (`git checkout`).
+- Matrix re-pinned once (6 rows); second run **6/6 byte-identical**
+  (`bytes_identical=true`, `report.json` sha256 `fa9081d8…`).
+- New tests `tests/wave13p4b_tests.blood` (6): wall_alpha_split unit, baked
+  brick opening mask → ORM alpha, night window lights + sidewalk band + road
+  dark, closeup glass luma/sd/no-clip + res_day/loop_day black share, golden
+  R−G day+scrub, roads high-pass + wheel/kerb wear probes. Existing pins
+  refreshed; `wave13p3b` loop_day frame-luma ceiling 92 → 97 (glazing now
+  composites).
+- Docs: `docs/known-issues.md` (Phase 4b status, KI-37 open, limits: no
+  doors, hero 5 m skeleton, sward horizon band, wear subtle, matte glass),
+  `tests/fixtures/phase19/NOTES.md §Phase 4b`.
+
+### Bench (host load1 1.95 → 2.04 start/end, 15-min 3.57 — borderline, no budget claim)
+
+`bench_quiet.sh` 2 runs `chicago_res` 1280×880, osm: steady day/dusk/night
+wall **5.0 / 3.7 / 5.2 ms**, GPU **2.6 / 2.3 / 3.7 ms**, scene 2.4/2.0/3.5,
+tris 836,055; first frame 716 / 693 / 689 ms (gate 1100 PASS); 16 ms PASS.
+load1 started **1.95** (< 2.0 gate) and drifted to **2.04** at end while the
+15-min average stayed 3.57 → annotated **borderline**; no quiet/budget claim.
+
+### Vision (honest, final committed captures)
+
+| capture | criterion | Q | verdict |
+| --- | --- | --- | --- |
+| `phase18/res_night.png` | Q-NIGHT | **2/5** (was 1) | near windows 25–35 % warm-lit, plausible; sidewalks still over-bright cream like ab2a255; shadows crushed; flat window panes |
+| `phase19/res_street_closeup.png` | Q1 / Q6 | **3/5** / **2.5/5** (Q6 was 2) | windows read dark blue-grey glass with frames/mullions (no longer black cutouts); Q6 ≥ 3 **not met** — no sheen/reflection, shallow reveal |
+| `phase18/golden_day.png` | Q5 | **2.2/5** (was 1) | warm dry ochre ground (R−G +11.8); patchy/low-detail, weak contact shadows; pale-blue ridge seam streaks (KI-37) |
+| `phase19/roads_closeup.png` | Q5 / Q1 | **2.2/5** / **2.5/5** | aggregate reads + broad tonal bands; vision sees **no** convincing wheel tracks or dark gutter edge, malformed junction arms, no raised kerb |
+| `phase18/res_day.png` | Q6 | **2.8/5** | near windows framed glazing (not voids); distant/shaded glass still near-black matte; warped paving, weak AO |
+| `phase18/loop_day.png` | Q6 | **2.4/5** | no pure-black window holes; glass tower bands composite but misregistered; sterile materials |
+| `phase18/golden_scrub.png` | Q5 | **2.5/5** | warm dry scrub ground; pure-black tuft/sapling alpha sprites; blobby bushes; ridge white seam lines |
+| `phase19/res_tree_closeup.png` | Q4 | **2.3/5** | planar card foliage, sparse crown; flat sward with card tufts |
+
+No photoreal claim. Remaining gaps are recorded in `docs/known-issues.md`.
 
 ## Wave 13 Phase 4 — app integration B (content): facade v0.8.0, terrain v0.7.0, flora v0.9.0 (2026-12-28)
 

@@ -1344,11 +1344,18 @@ priv fn ensure_base(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> bool needs { gpu
 priv fn ensure_terrain(
     mut g: GroundGpu,
     ctx: gpu3d.GpuContext,
-    tiles_dir: str
+    tiles_dir_in: str
 ) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
     if g.terrain_built {
         return true
     }
+    // Wave 13 Phase 4b: the golden fixture site is the dry WorldCover biome —
+    // its tiles live in the `<tiles>/golden/` subdir (baked with
+    // `GroundPalette.dry_biome()`); every other site uses the lush root set.
+    let site_sub = std.path.join(tiles_dir_in.clone(), "golden".clone())
+    let use_sub = g.loc_site == "golden"
+        && (std.sys.Fs.exists(std.path.join(site_sub.clone(), "ring0_albedo.png".clone())) ?? false)
+    let tiles_dir = if use_sub { site_sub } else { tiles_dir_in.clone() }
     let t0 = std.perf.now_ns()
     let hf = match g.terrain_hf {
         .Some(existing) => clone_heightfield(existing),
@@ -3022,6 +3029,69 @@ pub fn window_lights_clamp(mut rgba: Vec<u8>, w: u64, h: u64, cap: u64) -> () {
     }
 }
 
+/// Wave 13 Phase 4b: the baked wall albedo alpha is the window-assembly
+/// opening mask (0 at windows, 255 on the wall). The HDR scene is presented
+/// with straight-alpha compositing (`present_to_window(..., false)`), so a
+/// wall fragment whose albedo alpha is 0 reads as transparent — blacking out
+/// the painted glass and any emissive carried on the same fragment (the night
+/// window-light regression of Phase 4). Move the opening mask into the wall
+/// ORM alpha (read by `MeshOpts.alpha_from_orm` on the near band) and keep the
+/// wall albedo alpha opaque so every wall/unit fragment composites as 1.
+/// `n` = texel count (1024² wall, 512² ORM → the mask is resampled 2:1).
+pub fn wall_alpha_split(wall: [u8], orm: [u8], orm_w: u64, orm_h: u64) -> (Vec<u8>, Vec<u8>) {
+    let n = wall.len() / 4u64
+    let new_wall = Vec.with_capacity<u8>(wall.len())
+    let i = 0u64
+    while i < n {
+        let o = i * 4u64
+        new_wall.push(wall[o])
+        new_wall.push(wall[o + 1u64])
+        new_wall.push(wall[o + 2u64])
+        new_wall.push(255u8)
+        i += 1u64
+    }
+    let new_orm = Vec.with_capacity<u8>(orm.len())
+    let m = orm.len() / 4u64
+    let j = 0u64
+    while j < m {
+        let o = j * 4u64
+        new_orm.push(orm[o])
+        new_orm.push(orm[o + 1u64])
+        new_orm.push(orm[o + 2u64])
+        new_orm.push(255u8)
+        j += 1u64
+    }
+    if orm_w == 0u64 || orm_h == 0u64 || m != orm_w * orm_h || n == 0u64 { return (new_wall, new_orm) }
+    // ORM alpha = opening mask from the wall albedo alpha (nearest sample).
+    let side = sqrt_u64(n)
+    if side == 0u64 { return (new_wall, new_orm) }
+    let y = 0u64
+    while y < orm_h {
+        let wy = y * side / orm_h
+        let x = 0u64
+        while x < orm_w {
+            let wx = x * side / orm_w
+            let w = wy * side + wx
+            if w < n {
+                let oo = (y * orm_w + x) * 4u64
+                new_orm[oo + 3u64] = wall[w * 4u64 + 3u64]
+            }
+            x += 1u64
+        }
+        y += 1u64
+    }
+    (new_wall, new_orm)
+}
+
+priv fn sqrt_u64(v: u64) -> u64 {
+    if v == 0u64 { return 0u64 }
+    let mut_r = 1u64
+    while (mut_r + 1u64) * (mut_r + 1u64) <= v && mut_r < 65535u64 {
+        mut_r += 1u64
+    }
+    mut_r
+}
+
 /// Uploads one (style, variant) set's eight facade tiles and returns the GPU
 /// handle bundle, or `.None` if any upload fails. Wall albedo, lights,
 /// storefront strips, roofs and gable upload sRGB wrapped; the 512² wall
@@ -3054,7 +3124,11 @@ priv fn upload_facade_style(
         let .Some(orm_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}orm.png".clone()), 512u64, 512u64) else { return .None }
         let .Some(sorm_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}storefront_orm.png".clone()), 256u64, 128u64) else { return .None }
         let .Some(rom_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof_orm.png".clone()), 256u64, 256u64) else { return .None }
-        let .Some(wall) = upload_rgba_mip(ctx, wall_rgba.view_of(), 1024u64, 1024u64, true, true) else { return .None }
+        // Wave 13 Phase 4b: move the wall opening mask from albedo alpha
+        // (which the straight-alpha HDR present would render transparent)
+        // into the ORM alpha for the near-band `alpha_from_orm` cut.
+        let (wall_split, orm_split) = wall_alpha_split(wall_rgba.view_of(), orm_rgba.view_of(), 512u64, 512u64)
+        let .Some(wall) = upload_rgba_mip(ctx, wall_split.view_of(), 1024u64, 1024u64, true, true) else { return .None }
         let .Some(wall_lights) = upload_rgba_mip(ctx, wl_rgba.view_of(), 512u64, 512u64, true, true) else { return .None }
         let .Some(storefront) = upload_rgba_mip(ctx, sf_rgba.view_of(), 256u64, 128u64, true, true) else { return .None }
         let .Some(storefront_lights) = upload_rgba_mip(ctx, sl_rgba.view_of(), 256u64, 128u64, true, true) else { return .None }
@@ -3062,7 +3136,7 @@ priv fn upload_facade_style(
         let .Some(roof_pitched) = upload_rgba_mip(ctx, rp_rgba.view_of(), 256u64, 256u64, true, true) else { return .None }
         let .Some(gable) = upload_rgba_mip(ctx, gb_rgba.view_of(), 512u64, 256u64, true, true) else { return .None }
         let .Some(wall_normal) = upload_rgba_mip(ctx, wn_rgba.view_of(), 512u64, 512u64, false, true) else { return .None }
-        let .Some(orm) = upload_rgba_mip(ctx, orm_rgba.view_of(), 512u64, 512u64, false, true) else { return .None }
+        let .Some(orm) = upload_rgba_mip(ctx, orm_split.view_of(), 512u64, 512u64, false, true) else { return .None }
         let .Some(storefront_orm) = upload_rgba_mip(ctx, sorm_rgba.view_of(), 256u64, 128u64, false, true) else { return .None }
         let .Some(roof_orm) = upload_rgba_mip(ctx, rom_rgba.view_of(), 256u64, 256u64, false, true) else { return .None }
         png_tiles += 11u64
@@ -3546,7 +3620,11 @@ priv fn ensure_shadow(
                     let fi = 0u64
                     while fi < g.facade_styles.len() {
                         if g.facade_styles[fi].style == grp.style && g.facade_styles[fi].variant == grp.variant {
-                            match g.facade_styles[fi].wall {
+                            // Wave 13 Phase 4b: the depth pass samples albedo
+                            // alpha; the opening mask now lives in the ORM
+                            // alpha, so bind the ORM tile as the caster's
+                            // albedo to keep sunlight passing through windows.
+                            match g.facade_styles[fi].orm {
                                 .Some(t) => {
                                     o.albedo = .Some(t)
                                     o.alpha_test = true
@@ -4270,6 +4348,11 @@ priv fn draw_facade_groups(
                     if grp.kind == OSM_GROUP_UPPER_NEAR {
                         o.alpha_test = true
                         o.alpha_cutoff = 0.5f32
+                        // Wave 13 Phase 4b: the opening mask lives in the wall
+                        // ORM alpha (the albedo alpha stays opaque so the
+                        // straight-alpha HDR present composites the wall and
+                        // its emissive).
+                        o.alpha_from_orm = true
                     }
                     rt.draw_mesh(grp.mesh, cam, o)?
                     tris += grp.tris

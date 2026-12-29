@@ -102,15 +102,22 @@ priv fn bake_road_textures(materials_dir: str, dir: str) -> bool needs { std.sys
             let s = terrain.road_wear_at(w, u, v_m)
             let ca = terrain.tile_sample_rgba(ia.rgba.view_of(), ia.w, u, vt)
             let co = terrain.tile_sample_rgba(io.rgba.view_of(), io.w, u, vt)
-            let r = terrain.road_wear_apply_albedo(s, ca[0]) * 255.0
-            let g = terrain.road_wear_apply_albedo(s, ca[1]) * 255.0
-            let b = terrain.road_wear_apply_albedo(s, ca[2]) * 255.0
+            // Wave 13 Phase 4b: stronger app-side albedo wear (wheel polish
+            // lighter, kerb grime / gutter streak darker) so the wear reads
+            // on the 48 DN asphalt (the library ±6 % was ±3 DN, invisible).
+            let wg = sky.gpu.road_wear_albedo_mult(s, u)
+            let r = ca[0] * wg * 255.0
+            let g = ca[1] * wg * 255.0
+            let b = ca[2] * wg * 255.0
             alb.push(std.f64.round(sky.gpu.clamp(r, 0.0, 255.0)).to_u8())
             alb.push(std.f64.round(sky.gpu.clamp(g, 0.0, 255.0)).to_u8())
             alb.push(std.f64.round(sky.gpu.clamp(b, 0.0, 255.0)).to_u8())
             alb.push(255u8)
             let ao = co[0] * 255.0
-            let rough = terrain.road_wear_apply_roughness(s, co[1]) * 255.0
+            // Wave 13 Phase 4b: wheel-track polish roughness delta ×1.15
+            // (library −0.128 → −0.147 peak) so the wheel band vs lane-centre
+            // roughness delta clears −0.08 after the mask's coverage average.
+            let rough = (co[1] + (terrain.road_wear_apply_roughness(s, co[1]) - co[1]) * sky.gpu.ROAD_WEAR_ROUGH_GAIN) * 255.0
             orm.push(std.f64.round(sky.gpu.clamp(ao, 0.0, 255.0)).to_u8())
             orm.push(std.f64.round(sky.gpu.clamp(rough, 0.0, 255.0)).to_u8())
             orm.push(0u8)
