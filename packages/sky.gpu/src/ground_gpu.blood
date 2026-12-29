@@ -4470,6 +4470,9 @@ priv fn draw_flora_opaque(
             o.receive_shadow = true
             o.ao = ao
             o.depth_test = true
+            // Wave 14 Phase A.1: foliage opts out of the probe ratio
+            // (`FLORA_PROBES = false`; 0B low-sun vegetation darkening −11 DN).
+            o.probes = FLORA_PROBES
             rt.draw_mesh(grp.mesh, cam, o)?
             tris += grp.tris
         }
@@ -4523,6 +4526,7 @@ priv fn draw_flora_cards(
                     o.receive_shadow = true
                     o.ao = false
                     o.depth_test = true
+                    o.probes = FLORA_PROBES
                     rt.draw_mesh(grp.mesh, cam, o)?
                     tris += grp.tris
                 }
@@ -4592,6 +4596,7 @@ priv fn draw_flora_bark_inst(
             // tri budget); ground AO still darkens the ground under/beside them.
             o.ao = false
             o.depth_test = true
+            o.probes = FLORA_PROBES
             rt.draw_mesh_instanced(grp.mesh, cam, batches[grp.batch], o)?
             tris += grp.tris * counts[grp.batch]
         }
@@ -4691,6 +4696,7 @@ priv fn draw_flora_cards_inst(
                     // Wave 9 Phase 4b.1 perf: no SSAO sampling on leaf cards.
                     o.ao = false
                     o.depth_test = true
+                    o.probes = FLORA_PROBES
                     rt.draw_mesh_instanced(grp.mesh, cam, batches[grp.batch], o)?
                     tris += grp.tris * counts[grp.batch]
                 }
@@ -4707,6 +4713,15 @@ priv fn draw_flora_cards_inst(
 /// shadows), boulders are opaque rock-textured boulders.
 pub const GRASS_TRANSLUCENCY: f32 = 0.10f32
 pub const GRASS_HEMI_LIFT: f32 = 1.20f32
+/// Wave 14 Phase A.1: 0B measured the low-sun probe ratio darkening the
+/// vegetation bottom band (−11 DN on `res_goldenhour`). Every foliage/ground-
+/// cover draw sets `MeshOpts.probes = FLORA_PROBES` (false): irradiance
+/// probes light terrain + buildings only (`TERRAIN_PROBES` true, facade
+/// groups opt in per draw). Add a foliage gain instead if vision needs one.
+pub const FLORA_PROBES: bool = false
+/// Wave 14 Phase A.1 pair: the ground disc / terrain rings opt into the probe
+/// atlas (Wave 13 Phase 3); foliage does not (`FLORA_PROBES`).
+pub const TERRAIN_PROBES: bool = true
 pub const GRASS_ROUGHNESS: f32 = 0.90f32
 pub const GRASS_SPECULAR: f32 = 0.04f32
 pub const GRASS_ENV_REFLECT: f32 = 0.01f32
@@ -4755,6 +4770,7 @@ priv fn draw_dry_tufts(
                 o.receive_shadow = false
                 o.ao = ao
                 o.depth_test = true
+                o.probes = FLORA_PROBES
                 rt.draw_mesh(m, cam, o)?
                 count * 6u64
             }
@@ -4820,6 +4836,7 @@ priv fn draw_ground_cover(
                     o.receive_shadow = true
                     o.ao = ao
                     o.depth_test = true
+                    o.probes = FLORA_PROBES
                     rt.draw_mesh_instanced(gm, cam, gb, o)?
                     tris += 6u64 * grass_n
                 }
@@ -4848,6 +4865,7 @@ priv fn draw_ground_cover(
                     o.receive_shadow = true
                     o.ao = ao
                     o.depth_test = true
+                    o.probes = FLORA_PROBES
                     rt.draw_mesh_instanced(rm, cam, rb, o)?
                     tris += 110u64 * rock_n
                 }
@@ -4918,6 +4936,7 @@ priv fn draw_grass_clumps(
                 o.receive_shadow = true
                 o.ao = ao
                 o.depth_test = true
+                o.probes = FLORA_PROBES
                 rt.draw_mesh_instanced(meshes[i], cam, batches[i], o)?
                 if i < tri_each.len() {
                     tris += tri_each[i] * counts[i]
@@ -4986,6 +5005,7 @@ priv fn draw_grass_blades(
                     o.receive_shadow = true
                     o.ao = ao
                     o.depth_test = true
+                    o.probes = FLORA_PROBES
                     rt.draw_mesh_instanced(gm, cam, gb, o)?
                     tris += 16u64 * n
                 }
@@ -5124,8 +5144,8 @@ priv fn draw_terrain(
         // far rings 3–4 cover tiny screen areas and skip AO sampling.
         o.ao = ao && ch.ring_id <= 2u64
         // Wave 13 Phase 3 (0B): ground opts into the probe atlas (no-op
-        // when unbound).
-        o.probes = true
+        // when unbound). Wave 14 Phase A.1: explicit constant.
+        o.probes = TERRAIN_PROBES
         rt.draw_mesh(ch.mesh, cam, o)?
         tris += ch.tris
     }
@@ -5195,6 +5215,16 @@ pub const ENV_BUCKET_DEG: f64 = 5.0
 /// (`SKY_ENV_PX=128`, byte-identical to v0.14).
 pub const ENV_FACE_PX_DEFAULT: u64 = 256u64
 pub const ENV_FACE_PX_FALLBACK: u64 = 128u64
+/// Wave 14 Phase A.2: 512² env faces (`SKY_ENV_PX=512`) for the 0G glass
+/// sheen / env-resolution A/B. Pair (sharp + rough 3×2 atlases) = 12 MiB vs
+/// 3 MiB at 256²; not a default.
+pub const ENV_FACE_PX_512: u64 = 512u64
+/// Byte size of the sharp + rough `(3*px) × (2*px)` RGBA8 env atlas pair, MiB.
+pub fn env_atlas_pair_mib(face_px: u64) -> f64 {
+    let px = face_px.to_f64()
+    let bytes = 2.0 * (3.0 * px) * (2.0 * px) * 4.0
+    bytes / (1024.0 * 1024.0)
+}
 /// Env face capture starts at this pumped-frame index (frames 0–1 analytic)
 /// so the first frame is never blocked (Wave 11 Phase 5).
 pub const ENV_CAPTURE_MIN_FRAME: u64 = 2u64

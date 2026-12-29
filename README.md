@@ -1,5 +1,78 @@
 # Skies Above — Blood app (Wave 13 Phase 5 closeout — version **1.4.0**, DMG `dist/SkiesAbove-1.4.0.dmg` **155,394,997 B** sha256 `77e3dd43…`; pins: gpu3d v0.16.0 `a349bbd`, terrain v0.7.0 `e837403`, facade v0.8.0 `4ce22cc`, flora v0.9.0 `1a9e95d`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; 325 tests, selftest 97, 21 QA invocations, matrix 6/6, 111 captures; quiet bench NOT QUALIFIED)
 
+## Wave 14 Phase A — bench attempt (NOT QUALIFIED, waived), probes vegetation row, cheap wins (2026-12-29)
+
+App-only, on `bfe3e7e`; no Plasma edits, no pin changes, no DMG. `CHANGE SET:
+{bench, probes, light-rig, tone, hud, panels, weather, env-face}`. Full numbers:
+`tests/fixtures/phase20/NOTES.md`, `BENCH.md` §Wave 14 Phase A.0.
+
+- **A.0 qualified bench — NOT QUALIFIED, waived per plan D2.** Three windows
+  attempted (06:28:45 / 06:33:34 / 06:57:08 CST): w1 aborted at run 5 and w2
+  at run 4 on `load1 = 2.05` (WindowServer 27–38 %, `Storage.appex` 15 %, a
+  live `/Applications/SkiesAbove.app` window launched via Siri 06:30:11 at
+  16.5–38 % CPU, `screencapture` 6.5 %); w3 timed out waiting for `load1 < 2.0`
+  (StorageManagementService 71 %, `ApplicationsStorageExtension` 99 %,
+  WindowServer 43.7 %, Firefox + GPU helper 15–16 %). A full annotated pass
+  ran 06:35:40–06:38:18 at loads **2.81–3.96**:
+  1× day wall 3.4–6.3 ms, dusk 4.3–6.7, night 5.2–6.4 (GPU 1.6–5.0); 2× day
+  10.6–14.1; first frames 456–839 ms; bubble median 0.4–0.6 ms (≤ 0.6
+  boundary, loaded); ABBA batch off→on day wall 7.3→5.5 (−1.80 ms), GPU
+  3.6→2.8; probes off→on GPU +0.20 / +0.10 / +0.00 (day/dusk/night, loaded;
+  sum-passes +0.10 / +0.10 / +0.00); cloud off→SCT GPU +1.10 / +1.90 / +1.20.
+  `H` not qualified: `H_annotated = 8.0 − 6.3 = 1.7 ms`, waived headroom with
+  the 0.5 ms margin **1.2 ms**. **`SKY_PROBES` default stays OFF.**
+- **A.1 probes vegetation row.** `sky.gpu.FLORA_PROBES = false`,
+  `TERRAIN_PROBES = true`; all 9 foliage / ground-cover draws set
+  `o.probes = FLORA_PROBES` (terrain rings opt in, facade groups keep
+  `probes = true`). `SKY_PROBES=off` captures equal HEAD bytes
+  (`res_day` `cc74c499…`, `res_goldenhour` `74344bcf…`). Bottom-band luma
+  delta probes-off→on: `res_day` **−0.83 DN** (bottom third; −0.38 bottom
+  20 %), `res_goldenhour` **−3.25 DN** (bottom third) / **−3.58 DN** (bottom
+  20 %) / −0.06 (bottom 10 %) — target ≤ 4 DN met (0B was −11.01). Q6 typed
+  read (same reviewer; unchanged control `loop_day` scored 2): `res_day`
+  2→3 (+1), `res_goldenhour` 2→2 (no regression; long shadows still absent).
+- **A.2a HUD footer glyph +2 px.** `sky.hud.HUD_FOOTER_FONT_PX` 9.5 → **11.5**
+  (both status-strip text styles), QA expect `hud_footer_font_px`;
+  `phase18/hud_footer.png` 1,627,443 B `9c57139d…`, 3 rows in the pill,
+  legibility crop **4/5**. Re-pinned the **40 `hud`-tagged rows** (34
+  non-matrix captures + 6 matrix baselines; matrix re-seeded from empty dir
+  and confirmed **6/6 byte-identical**, `report.json` unchanged `fa9081d8…`,
+  HUD-band-only change 2.9 %/4.0 %); all 71 non-HUD captures guarded
+  byte-identical.
+- **A.2b live weather fetch (one-shot, scratch only, not committed).**
+  `SKY_ALLOW_NETWORK=1 SKY_WEATHER=live SKY_SITE=chicago_res`: AWC METAR KORD
+  http 200 / 559 B / 1.16 s and Open-Meteo http 200 / 552 B / 0.25 s; cached
+  `KORD.metar.json` + `KORD.openmeteo.json` under `<store>/cache/weather/`;
+  cached read-out `clouds: 100 % mid (Open-Meteo 2026-12-29 12:45Z forecast)`
+  (cover 100 %, 2 layers). **Finding (not fixed):** boot passes
+  `std.sys.Clock.now()/1e9` ("arbitrary fixed point", not epoch) as `now_s`
+  to `weather_resolve`, so a live capture resolves `clouds: none (no weather
+  data)` at boot; after a JD change near now it resolves correctly
+  (`weather_refresh_for_jd` uses the JD-derived epoch). Fix candidate
+  `now_unix_ms()/1000` for app integration A.
+- **A.2c `tod_strip` 20:15 probe (Sun +1.4°, JD 2461213.552083).** Mixed
+  path confirmed: the dome is on the physical Preetham radiance path
+  (`sunAlt > −0.005`) while the ground lighting terms stay **keyed v12**
+  (`rig_light` → `ground_lighting_rad` = `ground_lighting_occ` + radiance
+  haze/ridge palette only): `light_sun_rgb=(0.3602, 0.1382, 0.0972)`,
+  `light_exposure=1.12`, `light_softness=1.40`, `sky_rad_expo=1.12`,
+  `sky_rad_bloom=1.7027`. Pixels (radiance vs `SKY_SKY_RAD=off`): top-30 %
+  luma 113.0 / R−B −27.5 vs 175.2 / +30.6; bottom-30 % 95.0 / dark(<25)
+  26.0 % vs 89.7 / 28.7 %. Not fixed (needs the global low-sun ground rig
+  re-calibration) — recorded as a Wave 14 0S2 follow-up.
+- **A.2d env 512² A/B (`SKY_ENV_PX=512`).** Hook + `ENV_FACE_PX_512`,
+  `env_atlas_pair_mib` (pair 3.0 → **12.0 MiB**; 128² 0.75). Steady
+  (chicago/loop, loaded, median of 3): day wall 4.7 → 4.8, GPU 2.0 → 2.1,
+  capture-frame `env_ms` 12.6 → 15.9, dusk 6.0/4.1 → 6.0/4.2, night 5.7/3.8 →
+  6.1/4.0. Pixel diff 256²→512²: `glass_closeup` mean |Δ| 1.84, 6.77 % px
+  > 8 DN; `loop_day` 0.89, 2.74 %. Q7 read (this reviewer): `glass_closeup`
+  2→2, `loop_day` 2→3. Not adopted; numbers handed to spike 0G.
+- **Tests/docs:** `tests/wave14pa_tests.blood` (4 tests: probes opt-out,
+  footer size, env 512 + pair memory, QA verb); `BENCH.md` §Wave 14;
+  `tests/fixtures/phase20/NOTES.md`; `phase4/matrix/NOTES.md`,
+  `phase4/NOTES.md`, `phase19/NOTES.md` hash tables; pinned hashes in
+  `p5_picker_tests`, `p6c_clock_locate_tests`, `p6d_dome_gradient_tests`.
+
 ## Wave 13 Phase 5 — closeout: version 1.4.0, DMG 1.4.0 verified, About attribution lines, plan COMPLETE, bench NOT QUALIFIED (2026-12-29)
 
 Wave 13 "real light" is **COMPLETE**. Final pins: **gpu3d v0.16.0**
@@ -3612,7 +3685,8 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 | `SKY_GLASS_SCALE=<f32>` | Wave 13 D11a glass upper-wall env multiplier override — sets both keyed `sky.gpu.GLASS_ENV_SCALE` (0.78 default) and radiance-path `GLASS_ENV_SCALE_RAD` (0.74 default, Wave 13 Phase 3b; used while `SKY_SKY_RAD` is active with the sun above the horizon so night/dusk stay byte-identical); `1.0` restores the Wave 12 glass highlight term for A/B |
 | `SKY_SKY_RAD=off` | Wave 13 Phase 3 radiance dome escape: `off` restores the keyed dome palette (byte-identical to the Wave 12 captures); default ON. Phase 3b calibration: scale 0.50, cap 4.0, turbidity 2.0, disc gain 1.0, low-sun chroma grading (`SKY_RAD_LOW_*` constants), exposure key clamp 0.90–1.12, derived bloom threshold. Tuning: `SKY_SKY_RAD_TURB` (2.0), `SKY_SKY_RAD_SCALE` (0.50), `SKY_SKY_RAD_DISC` (sun-disc gain 1.0) |
 | `SKY_BATCH=off` | Wave 13 Phase 3 FrameBatch escape: `off` encodes each pass in its own command buffer (unbatched ledger formula); default ON (one commit+wait per frame) |
-| `SKY_PROBES=on\|1\|all` | Wave 13 Phase 3 probe atlas opt-in: bakes the 16×4×16 probe grid over 4 frames (`PROBE_STEP_PER_FRAME 256`), uploads the 64×64 RGBA16F atlas (32,768 B) and binds it (`set_probes`); default OFF; QA verbs `probe_bake_ms`, `probe_valid_count`, `probe_atlas_bound` |
+| `SKY_PROBES=on\|1\|all` | Wave 13 Phase 3 probe atlas opt-in: bakes the 16×4×16 probe grid over 4 frames (`PROBE_STEP_PER_FRAME 256`), uploads the 64×64 RGBA16F atlas (32,768 B) and binds it (`set_probes`); default OFF; QA verbs `probe_bake_ms`, `probe_valid_count`, `probe_atlas_bound`. Wave 14 Phase A.1: only terrain rings + facade groups set `MeshOpts.probes = true`; every foliage / ground-cover draw sets `o.probes = FLORA_PROBES` (false) |
+| `SKY_ENV_PX=128\|256\|512` | Env face-set face size: 128 / 256 (default) / **512** (Wave 14 Phase A.2d A/B hook; pair memory 0.75 / 3.0 / 12.0 MiB, `sky.gpu.env_atlas_pair_mib`); QA expect `env_px` |
 | `SKY_SKY=legacy` | Wave 7 A/B switch: restore the Wave 6b micro3d-sky + RGBA8 ground path (no HDR/post); default HDR. `SKY_GROUND=legacy` only applies in legacy mode |
 | `SKY_AO=off` | Wave 7 Phase 4 AO escape hatch: skip `ground_prepass`/`AoPass.compute`/AO binding; byte-identical to Phase 3 (before AO) for day/day_osm renders |
 | `SKY_GROUND=legacy` | A/B switch (legacy sky path only): draw the old micro3d ground/ridge/horizon/OSM triangles instead of the gpu3d ground pass |

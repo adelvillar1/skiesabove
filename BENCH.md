@@ -365,3 +365,57 @@ qualified** (`H_annotated = 2.0 ms`, golden day median 6.0 ms).
 Raw log/parser: `~/.hermes/cache/scratch/w13-p5/out/bench_quiet.log`,
 `bench_summary.txt`, `bench_quiet.json` (scripts `bench_quiet.py`,
 `parse_bench.py`; not committed).
+
+## Wave 14 Phase A.0 — quiet-window attempt: **NOT QUALIFIED** (2026-12-29, waived per D2)
+
+Protocol (unchanged): 5 sites × day/dusk/night × 3 runs at 1× and 2×
+(`SKY_BENCH_FRAMES=20`, fresh store, `SKY_OFFLINE=1`,
+`SKY_SITE=<site> SKY_LAYERS=osm,horizon`, site views) + ABBA pairs on
+`chicago_res` 1× (cloud off vs SCT fixture, `SKY_BATCH` off vs on,
+`SKY_PROBES` off vs on), `load1` logged before and after every run plus a
+60 s trace. **Three windows attempted, none held `load1 < 2.0`:**
+
+| Window | Time (CST) | Result | Load / contending processes |
+| --- | --- | --- | --- |
+| w1 | 06:28:45 | **aborted** at run 5 (`chicago` r1 `load_after 2.05`) | loads 1.59–2.05; `Storage.appex` 15 %, WindowServer 27 %, Hermes Agent helpers 10 %+7 % |
+| w2 | 06:33:34 | **aborted** at run 4 (`chicago` r0 `load_after 2.05`) | loads 1.88–2.05; WindowServer 37.8 %, **live `SkiesAbove.app` v1.4.0 window (launched via Siri 06:30:11) 16.5–38 % CPU**, `/usr/sbin/screencapture` 6.5 % |
+| w3 | 06:57:08 | timed out waiting for `load1 < 2.0` (15 min, zero runs; `load1=3.95` at 07:12:16) | load 3.3–5.0; **StorageManagementService 71.4 %, StorageManagement `ApplicationsStorageExtension` 99 %, WindowServer 43.7 %, `Storage.appex` 28.4 %, Firefox + GPU helper 15–16 %** |
+| annotated | 06:35:40–06:38:18 | full protocol, **NOT QUALIFIED** | loads **2.81–3.96**; `StorageManagementService/ApplicationsStorageExtension` 99 % (reappeared 06:35), WindowServer 26–43 %, Hermes Agent helpers 15–25 % |
+
+Per plan Decision 2 the owner chose **waiver only**: the full annotated table
+below is recorded as a loaded upper bound / **NOT QUALIFIED**, and the
+allocation uses `H_annotated − 0.5 ms` (`H` is **not qualified**:
+`H_annotated = 8.0 − 6.3 = 1.7 ms`, golden 1× day median 6.3 ms; waived
+headroom **1.2 ms**).
+
+| Site (1×) | tris | day wall min/med | dusk wall min/med | night wall min/med | day GPU min/med | dusk GPU med | night GPU med | first d/d/n med | bubble med |
+| --- | ---: | --- | --- | --- | --- | ---: | ---: | --- | ---: |
+| synthetic | 201,207 | 3.4 / 3.5 | 4.3 / 4.4 | 5.3 / 5.4 | 1.6 / 1.6 | 3.3 | 4.0 | 541 / 532 / 541 | 0.4 |
+| chicago | 451,192 | 4.6 / 4.7 | 5.2 / 5.6 | 5.3 / 5.4 | 2.0 / 2.0 | 3.9 | 3.9 | 677 / 656 / 656 | 0.6 |
+| chicago_res | 1,077,804 | 5.4 / 5.6 | 6.5 / 6.7 | 6.1 / 6.3 | 2.8 / 2.8 | 5.0 | 4.5 | 781 / 725 / 772 | 0.6 |
+| chicago_ind | 359,190 | 4.6 / 4.7 | 5.3 / 5.4 | 5.2 / 5.2 | 2.6 / 2.6 | 4.0 | 3.9 | 485 / 456 / 458 | 0.4 |
+| golden | 1,248,530 | 6.0 / 6.3 | 6.1 / 6.3 | 6.4 / 6.4 | 3.6 / 3.6 | 3.6 | 4.8 | 827 / 805 / 798 | 0.4 |
+
+| Site (2×, 2560×1760) | day wall min/med | dusk wall min/med | night wall min/med | day GPU min/med | dusk GPU med | night GPU med | first d/d/n med |
+| --- | --- | --- | --- | --- | ---: | ---: | --- |
+| synthetic | 10.6 / 11.2 | 7.1 / 7.7 | 8.1 / 8.2 | 5.4 / 5.6 | 5.2 | 6.3 | 581 / 566 / 574 |
+| chicago | 11.7 / 11.8 | 8.9 / 10.3 | 9.7 / 10.5 | 5.9 / 5.9 | 7.4 | 7.7 | 720 / 685 / 689 |
+| chicago_res | 12.1 / 12.8 | 10.0 / 10.5 | 10.2 / 10.4 | 6.2 / 6.3 | 7.4 | 7.4 | 805 / 762 / 776 |
+| chicago_ind | 12.8 / 12.8 | 8.8 / 9.0 | 8.9 / 9.0 | 7.7 / 7.7 | 6.6 | 6.8 | 494 / 459 / 476 |
+| golden | 13.6 / 14.1 | 12.7 / 13.8 | 10.1 / 10.3 | 7.9 / 8.2 | 8.0 | 7.8 | 839 / 823 / 810 |
+
+- Hard 16 ms gate passes every 1×/2× block (max 14.1 ms); bubble median
+  **0.4–0.6 ms** (at the ≤ 0.6 boundary, loaded).
+- ABBA `SKY_BATCH=off` vs on (`chicago_res` 1×, loads 3.03–3.18): day wall
+  min 7.3 → 5.5 (**−1.80 ms**), GPU 3.6 → 2.8 (−0.80), bubble 1.1 → 0.4;
+  dusk wall −0.70, night wall +0.10 (noise).
+- ABBA `SKY_PROBES` off vs on (loads 3.00–3.96): GPU min **+0.20 day /
+  +0.10 dusk / +0.00 night**, sum-passes min **+0.10 / +0.10 / +0.00**, wall
+  min +0.20 / −0.30 / +0.20 — the day GPU leg reads +0.20 ms loaded (Wave 13
+  loaded: +0.00/+0.00/+0.10); **quiet gate still open**, default stays OFF.
+- ABBA cloud off vs SCT fixture (loads 3.65–3.88): GPU min **+1.10 day /
+  +1.90 dusk / +1.20 night**, sum-passes +1.80 / +1.90 / +0.70, wall
+  +1.70 / +1.80 / +0.80 (loaded; Wave 13 loaded +0.60/+1.10/+1.50).
+- Raw: `~/.hermes/cache/scratch/w14-phase-a/out/bench_quiet_w3annot.{log,json}`,
+  `bench_summary_w3annot.json`, `load_trace_w1..w3.log` (scripts
+  `bench_quiet14.py`, `parse_bench14.py`; not committed).

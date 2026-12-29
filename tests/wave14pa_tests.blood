@@ -1,0 +1,67 @@
+// Wave 14 Phase A tests — irradiance-probe vegetation opt-out (A.1), HUD
+// footer glyph size (A.2a), 512² env-face hook + pair memory (A.2d), QA verb.
+//
+// Covers:
+//  * `sky.gpu.FLORA_PROBES == false` / `TERRAIN_PROBES == true` and every
+//    foliage / ground-cover draw sets `o.probes = FLORA_PROBES` (9 sites:
+//    opaque, cards, bark inst, cards inst, dry tufts, ground cover grass +
+//    rock, grass clumps, grass blades) while terrain uses `TERRAIN_PROBES`
+//    and facade groups + extras keep `o.probes = true`.
+//  * `sky.hud.HUD_FOOTER_FONT_PX == 11.5` (Wave 13's 9.5 + 2 px) wired into
+//    both status-strip text styles.
+//  * `sky.gpu.ENV_FACE_PX_512 == 512`, `env_atlas_pair_mib` 0.75 / 3.0 / 12.0
+//    MiB and the `SKY_ENV_PX` hook accepting `512` (default stays 256).
+//  * QA verb `hud_footer_font_px` wired in `qa.blood`.
+
+namespace sky.tests
+
+test "w14pa probes: foliage opts out per draw, terrain and facade opt in" {
+    assert sky.gpu.FLORA_PROBES == false
+    assert sky.gpu.TERRAIN_PROBES == true
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
+        // 9 foliage / ground-cover draw sites carry the explicit opt-out.
+        assert std.text.count(src, "o.probes = FLORA_PROBES".clone()) == 9u64
+        // terrain rings use the opt-in constant; facade groups keep `= true`.
+        assert std.text.contains(src, "o.probes = TERRAIN_PROBES".clone())
+        assert std.text.count(src, "o.probes = true".clone()) == 2u64
+        // the opt-out constant is documented as the Wave 14 Phase A.1 row.
+        assert std.text.contains(src, "pub const FLORA_PROBES: bool = false".clone())
+        assert std.text.contains(src, "pub const TERRAIN_PROBES: bool = true".clone())
+    }
+}
+
+test "w14pa HUD footer glyph size is Wave 13 + 2 px and wired in both styles" {
+    assert sky.hud.HUD_FOOTER_FONT_PX == 11.5f32
+    provide { std.sys.Host } {
+        let hud_src = std.sys.Fs.read_text("../packages/sky.hud/src/draw.blood")?
+        assert std.text.contains(hud_src, "pub const HUD_FOOTER_FONT_PX: f32 = 11.5f32".clone())
+        assert std.text.count(hud_src, "style_text(mut v, HUD_FOOTER_FONT_PX, ui.FACE_MONO".clone()) == 2u64
+        assert std.text.contains(hud_src, "let credit_st = style_text(mut v, HUD_FOOTER_FONT_PX".clone())
+        assert std.text.contains(hud_src, "let status_st = style_text(mut v, HUD_FOOTER_FONT_PX".clone())
+    }
+}
+
+test "w14pa env 512 face size and pair memory" {
+    assert sky.gpu.ENV_FACE_PX_DEFAULT == 256u64
+    assert sky.gpu.ENV_FACE_PX_FALLBACK == 128u64
+    assert sky.gpu.ENV_FACE_PX_512 == 512u64
+    assert sky.gpu.env_atlas_pair_mib(128u64) == 0.75
+    assert sky.gpu.env_atlas_pair_mib(256u64) == 3.0
+    assert sky.gpu.env_atlas_pair_mib(512u64) == 12.0
+    provide { std.sys.Host } {
+        let app_src = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(app_src, "v == \"512\"".clone())
+        assert std.text.contains(app_src, "sky.gpu.ENV_FACE_PX_512".clone())
+        // default env size unchanged
+        assert std.text.contains(app_src, ".None => sky.gpu.ENV_FACE_PX_DEFAULT".clone())
+    }
+}
+
+test "w14pa QA verb hud_footer_font_px is wired" {
+    provide { std.sys.Host } {
+        let qa = std.sys.Fs.read_text("../packages/sky.app/src/qa.blood")?
+        assert std.text.contains(qa, "\"hud_footer_font_px\"".clone())
+        assert std.text.contains(qa, ".HudFooterFont(v, t) => num_result(line, \"hud_footer_font_px\"".clone())
+    }
+}
