@@ -32,6 +32,68 @@ pub const AO_STRENGTH: f32 = 1.0f32
 /// ~1.6 ms of the dusk frame (steady 15.4 → ~13.8 ms).
 pub const AO_MIN_SUN_ALT_DEG: f64 = 0.0
 
+/// Wave 14 hotfix — quantized rebuild key for the cached HDR sky cloud
+/// (stars + Milky Way + dust + bodies point clouds and constellation line
+/// meshes). Owner report: "when moving around in night mode there are some
+/// weird flashes of light in the app". While the clock plays, the Julian day
+/// (and with it the Sun alt/az) changes every tick; the cloud cache used to be
+/// keyed on the **exact** JD + Sun alt/az, so every playback tick released the
+/// three point clouds and every line mesh, rebuilt and re-uploaded them — a
+/// per-frame release/reallocate/upload cycle whose released or half-written
+/// buffers could be drawn as a giant soft sprite (garbage per-point size; the
+/// point shader has no upper clamp).
+///
+/// The cache key is now quantized: JD on a 1-minute bucket (the sky turns
+/// 0.25°/min ≈ 3.3 px at the default FOV-60 / 880-px view), Sun alt/az on a
+/// 0.25° bucket (they only feed the smooth twilight extinction / Milky Way
+/// gate) and eclipse coverage on 0.01. The **build** still uses the exact
+/// runtime values — only the cache key is quantized — so static captures
+/// (one build at a fixed JD) are byte-identical. During playback the cloud
+/// rebuilds at most once per simulated minute (at 1×) instead of 30×/s; the
+/// per-frame `r_*` dirty key stays exact, so the dome / sun / ground still
+/// update every frame.
+pub const CLOUD_JD_STEP_DAYS: f64 = 1.0 / 1440.0
+pub const CLOUD_SUN_BUCKET_DEG: f64 = 0.25
+pub const CLOUD_COVERAGE_BUCKET: f64 = 0.01
+
+/// Quantized cloud cache key (JD / Sun alt-az / coverage buckets).
+@derive(Copy)
+pub struct CloudKey {
+    pub jd_q: f64
+    pub sun_alt_q: f64
+    pub sun_az_q: f64
+    pub render_sun_q: f64
+    pub cov_q: f64
+}
+
+/// Bucket index of a Julian day for the cloud cache (1-minute buckets):
+/// `floor(jd / CLOUD_JD_STEP_DAYS)`.
+pub fn sky_cloud_jd_key(jd: f64) -> f64 {
+    std.f64.floor(jd / CLOUD_JD_STEP_DAYS)
+}
+
+/// Bucket index of an angle (deg) for the cloud cache.
+pub fn sky_cloud_angle_key(deg: f64) -> f64 {
+    std.f64.floor(deg / CLOUD_SUN_BUCKET_DEG)
+}
+
+/// Quantized cloud cache key for a frame's inputs.
+pub fn cloud_key(jd: f64, sun_alt_deg: f64, sun_az_deg: f64, render_sun_alt_deg: f64, coverage: f64) -> CloudKey {
+    CloudKey {
+        jd_q: sky_cloud_jd_key(jd),
+        sun_alt_q: sky_cloud_angle_key(sun_alt_deg),
+        sun_az_q: sky_cloud_angle_key(sun_az_deg),
+        render_sun_q: sky_cloud_angle_key(render_sun_alt_deg),
+        cov_q: std.f64.floor(coverage / CLOUD_COVERAGE_BUCKET)
+    }
+}
+
+/// True when two cloud keys name the same cache entry.
+pub fn CloudKey.same(a: CloudKey, b: CloudKey) -> bool {
+    a.jd_q == b.jd_q && a.sun_alt_q == b.sun_alt_q && a.sun_az_q == b.sun_az_q
+        && a.render_sun_q == b.render_sun_q && a.cov_q == b.cov_q
+}
+
 /// Whole-scene HDR runtime state: context, targets, post chain, dome shader,
 /// Moon resources, per-frame counts/timings and the dirty key of the last
 /// rendered frame.
@@ -81,11 +143,10 @@ pub struct SkyGpu {
     pub c_ctx_gen: u64,
     pub c_lat: f64,
     pub c_lon: f64,
-    pub c_jd: f64,
-    pub c_sun_alt: f64,
-    pub c_sun_az: f64,
-    pub c_render_sun: f64,
-    pub c_cov: f64,
+    /// Quantized cache key of the cached sky cloud (Wave 14 hotfix — replaces
+    /// the exact `c_jd` / `c_sun_alt` / `c_sun_az` / `c_render_sun` / `c_cov`
+    /// fields that rebuilt the cloud every playback tick).
+    pub c_key: CloudKey,
     pub c_total: bool,
     pub c_daylight: bool,
     pub c_layers_bits: u64,
@@ -108,6 +169,19 @@ pub struct SkyGpu {
     pub c_moon_visible: bool,
     pub c_moon: MoonInfo,
     pub c_sun_info: SunInfo,
+    /// Wave 14 hotfix — deferred release: replaced cloud / line-mesh handles
+    /// stay alive here until the frame that last drew them has been presented
+    /// (drained at the end of the next successful `sky_hdr_pump`, after
+    /// `batch_end` + `present_to_window`). `sky_hdr_release` drains them too.
+    pub retire_clouds: Vec<gpu3d.PointCloud>,
+    pub retire_meshes: Vec<gpu3d.Mesh>,
+    /// Wave 14 hotfix diagnostics: cloud rebuild count since context creation,
+    /// retired-and-freed handle count, largest pushed point size of the last
+    /// built cloud (px) and how many pushes were sanitised by the size clamp.
+    pub cloud_rebuilds: u64,
+    pub cloud_retired: u64,
+    pub last_size_max: f64,
+    pub last_size_clamped: u64,
     /// Wave 8 Phase 3a.1 probe switch (`SKY_BLOOM=off` → `bloom_enabled =
     /// false`): disables the UnrealBloom pass in `PostSettings` so captures
     /// with/without bloom can be differenced to measure halo energy.
@@ -366,11 +440,7 @@ pub fn sky_gpu_new() -> SkyGpu {
         c_ctx_gen: 0u64,
         c_lat: 0.0,
         c_lon: 0.0,
-        c_jd: 0.0,
-        c_sun_alt: 0.0,
-        c_sun_az: 0.0,
-        c_render_sun: 0.0,
-        c_cov: 0.0,
+        c_key: CloudKey { jd_q: 0.0, sun_alt_q: 0.0, sun_az_q: 0.0, render_sun_q: 0.0, cov_q: 0.0 },
         c_total: false,
         c_daylight: true,
         c_layers_bits: 0u64,
@@ -393,6 +463,12 @@ pub fn sky_gpu_new() -> SkyGpu {
         c_moon_visible: false,
         c_moon: MoonInfo { visible: false, alt_deg: 0.0, az_deg: 0.0, radius_px: 0.0 },
         c_sun_info: SunInfo { visible: false, alt_deg: 0.0, az_deg: 0.0, radius_px: 0.0 },
+        retire_clouds: Vec.new<gpu3d.PointCloud>(),
+        retire_meshes: Vec.new<gpu3d.Mesh>(),
+        cloud_rebuilds: 0u64,
+        cloud_retired: 0u64,
+        last_size_max: 0.0,
+        last_size_clamped: 0u64,
         bloom_enabled: true,
         bloom_strength_scale: 1.0f32,
         bloom_threshold_add: 0.0f32,
@@ -592,6 +668,18 @@ pub fn sky_hdr_release(
                 .None => ()
             }
             g.hdr = .None
+            // Wave 14 hotfix: drain the deferred-release lists before the
+            // context (and every handle in it) is dropped.
+            let ri = 0u64
+            while ri < g.retire_clouds.len() {
+                release_opt_cloud(.Some(g.retire_clouds[ri]), c)
+                ri += 1u64
+            }
+            let rj = 0u64
+            while rj < g.retire_meshes.len() {
+                release_opt_mesh(.Some(g.retire_meshes[rj]), c)
+                rj += 1u64
+            }
             let c0 = c
             c0.drop()
             g.ctx = .None
@@ -627,9 +715,16 @@ pub fn sky_hdr_release(
     g.build_cpu_ms = 0.0
     g.scene_cpu_ms = 0.0
     g.c_valid = false
+    g.c_key = CloudKey { jd_q: 0.0, sun_alt_q: 0.0, sun_az_q: 0.0, render_sun_q: 0.0, cov_q: 0.0 }
     g.c_sky_cloud = .None
     g.c_dust_cloud = .None
     g.c_sun_cloud = .None
+    g.retire_clouds = Vec.new<gpu3d.PointCloud>()
+    g.retire_meshes = Vec.new<gpu3d.Mesh>()
+    g.cloud_rebuilds = 0u64
+    g.cloud_retired = 0u64
+    g.last_size_max = 0.0
+    g.last_size_clamped = 0u64
     g.c_line_meshes = Vec.new<Option<gpu3d.Mesh>>()
     g.c_line_band = Vec.new<u64>()
     g.c_line_bucket = Vec.new<u64>()
@@ -936,32 +1031,25 @@ pub fn sky_hdr_pump(
     }
 
     // ---- Wave 10 Phase 5 dusk trim: cache the packed sky cloud + line
-    // meshes + uploads across camera-only changes. Build key = everything
-    // except the look direction (yaw/pitch) and viewport width: rerun on
-    // observer/JD/sun/coverage/layers/cloud changes or fov/height changes.
+    // meshes + uploads across camera-only changes. Key = everything except the
+    // look direction (yaw/pitch) and viewport width, with the time inputs
+    // QUANTIZED (Wave 14 hotfix — see `CLOUD_JD_STEP_DAYS`): exact JD + Sun
+    // alt/az would rebuild the cloud on every playback tick.
     let sc0 = std.perf.now_ns()
+    let key_now = cloud_key(jd, sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage)
     let build_same = g.c_valid && g.c_ctx_gen == g.ctx_gen
-        && g.c_lat == lat_deg && g.c_lon == lon_deg && g.c_jd == jd
-        && g.c_sun_alt == sun_alt_deg && g.c_sun_az == sun_az_deg
-        && g.c_render_sun == render_sun_alt_deg && g.c_cov == coverage && g.c_total == eclipse_total
+        && g.c_lat == lat_deg && g.c_lon == lon_deg && g.c_key.same(key_now)
+        && g.c_total == eclipse_total
         && g.c_daylight == daylight && g.c_layers_bits == layers_bits
         && g.c_fov == view.fov_y_deg && g.c_h == view.height
         && g.c_cloud_deck_key == g.cloud_deck_key
     if !build_same {
-        release_opt_cloud(g.c_sky_cloud, ctx)
-        release_opt_cloud(g.c_dust_cloud, ctx)
-        release_opt_cloud(g.c_sun_cloud, ctx)
-        g.c_sky_cloud = .None
-        g.c_dust_cloud = .None
-        g.c_sun_cloud = .None
-        for lm in g.c_line_meshes.view_of() {
-            release_opt_mesh(lm, ctx)
-        }
-        g.c_line_meshes = Vec.new<Option<gpu3d.Mesh>>()
-        g.c_line_band = Vec.new<u64>()
-        g.c_line_bucket = Vec.new<u64>()
-        g.c_line_trans = Vec.new<f64>()
-
+        // Wave 14 hotfix — deferred release: the previous handle set stays
+        // live (and drawable) while the new one is built and uploaded. The
+        // replaced handles go to the retire lists below and are freed only
+        // after the new frame has been presented (end of this pump), never
+        // before — a frame that draws a released / recycled buffer reads
+        // garbage point data (giant soft sprites).
         let obs = geodesy.LatLon.new(lat_deg, lon_deg)
         let sky_c = sky_cloud_new()
         push_star_points_twilight(mut sky_c, stars, render_sun_alt_deg, sun_az_deg, coverage)
@@ -1028,48 +1116,107 @@ pub fn sky_hdr_pump(
         let _ = line_col
         let _ = line_dim
 
-        // ---- uploads into cached handles
+        // Largest pushed point diameter + sanitised-push count of this build
+        // (Wave 14 hotfix clamp diagnostics; `sky_sizes_max` / `sky_sizes_clamped`).
+        let mut_size_max = sky_cloud_max_size(sky_c)
+        let dmax = sky_cloud_max_size(dust_c)
+        if dmax > mut_size_max { mut_size_max = dmax }
+        let smax = sky_cloud_max_size(sun_cloud)
+        if smax > mut_size_max { mut_size_max = smax }
+        let size_clamped = sky_c.clamped + dust_c.clamped + sun_cloud.clamped
+
+        // ---- uploads into NEW handles (Wave 14 hotfix: the previous set is
+        // only retired after every new upload succeeded, and freed after this
+        // frame presents — never mid-build / mid-draw).
+        let new_sky: Option<gpu3d.PointCloud> = .None
+        let new_dust: Option<gpu3d.PointCloud> = .None
+        let new_sun: Option<gpu3d.PointCloud> = .None
+        let new_lines = Vec.new<Option<gpu3d.Mesh>>()
+        let new_band = Vec.new<u64>()
+        let new_bucket = Vec.new<u64>()
+        let new_trans = Vec.new<f64>()
         let up_ok = try {
             if sky_c.count > 0u64 {
-                g.c_sky_cloud = .Some(ctx.point_cloud(
+                new_sky = .Some(ctx.point_cloud(
                     sky_c.positions.view_of(), sky_c.colors.view_of(), sky_c.sizes.view_of(), sky_c.alphas.view_of()
                 )?)
             }
             if dust_n > 0u64 {
-                g.c_dust_cloud = .Some(ctx.point_cloud(
+                new_dust = .Some(ctx.point_cloud(
                     dust_c.positions.view_of(), dust_c.colors.view_of(), dust_c.sizes.view_of(), dust_c.alphas.view_of()
                 )?)
             }
             if sun_cloud.count > 0u64 {
-                g.c_sun_cloud = .Some(ctx.point_cloud(
+                new_sun = .Some(ctx.point_cloud(
                     sun_cloud.positions.view_of(), sun_cloud.colors.view_of(), sun_cloud.sizes.view_of(), sun_cloud.alphas.view_of()
                 )?)
             }
             for lg in line_groups.view_of() {
                 let lm = lg.mesh
                 if lm.indices.len() > 0u64 {
-                    g.c_line_meshes.push(.Some(ctx.mesh(
+                    new_lines.push(.Some(ctx.mesh(
                         lm.positions.view_of(), lm.normals.view_of(), lm.uvs.view_of(), lm.indices.view_of()
                     )?))
                 } else {
-                    g.c_line_meshes.push(.None)
+                    new_lines.push(.None)
                 }
-                g.c_line_band.push(lg.band)
-                g.c_line_bucket.push(lg.bucket)
+                new_band.push(lg.band)
+                new_bucket.push(lg.bucket)
                 let lt = if g.cloud_data_on {
                     deck_transmission_mesh(lm.positions.view_of(), g.cloud_deck.view_of(), g.cloud_deck_w, g.cloud_deck_h, g.cloud_alpha_gain.to_f64())
                 } else {
                     1.0
                 }
-                g.c_line_trans.push(lt)
+                new_trans.push(lt)
             }
             true
         } catch { _ => false }
         if !up_ok {
+            // Upload failure: free the partial NEW handles (never encoded into
+            // a frame) and keep the previous handle set untouched — the old
+            // cloud stays drawable instead of dropping to .None mid-frame.
+            release_opt_cloud(new_sky, ctx)
+            release_opt_cloud(new_dust, ctx)
+            release_opt_cloud(new_sun, ctx)
+            for lm in new_lines.view_of() {
+                release_opt_mesh(lm, ctx)
+            }
             g.failed = true
             g.image_ready = false
             return false
         }
+        // Success: retire the replaced handles (freed after this frame has
+        // been presented — see the retire drain at the end of the pump).
+        match g.c_sky_cloud {
+            .Some(c) => g.retire_clouds.push(c),
+            .None => ()
+        }
+        match g.c_dust_cloud {
+            .Some(c) => g.retire_clouds.push(c),
+            .None => ()
+        }
+        match g.c_sun_cloud {
+            .Some(c) => g.retire_clouds.push(c),
+            .None => ()
+        }
+        let rli = 0u64
+        while rli < g.c_line_meshes.len() {
+            match g.c_line_meshes[rli] {
+                .Some(m) => g.retire_meshes.push(m),
+                .None => ()
+            }
+            rli += 1u64
+        }
+        g.c_sky_cloud = new_sky
+        g.c_dust_cloud = new_dust
+        g.c_sun_cloud = new_sun
+        g.c_line_meshes = new_lines
+        g.c_line_band = new_band
+        g.c_line_bucket = new_bucket
+        g.c_line_trans = new_trans
+        g.cloud_rebuilds += 1u64
+        g.last_size_max = mut_size_max
+        g.last_size_clamped = size_clamped
         g.c_points_n = points_n
         g.c_stars = star_n
         g.c_milky = milky_n
@@ -1085,11 +1232,7 @@ pub fn sky_hdr_pump(
         g.c_sun_info = sun_info
         g.c_lat = lat_deg
         g.c_lon = lon_deg
-        g.c_jd = jd
-        g.c_sun_alt = sun_alt_deg
-        g.c_sun_az = sun_az_deg
-        g.c_render_sun = render_sun_alt_deg
-        g.c_cov = coverage
+        g.c_key = key_now
         g.c_total = eclipse_total
         g.c_daylight = daylight
         g.c_layers_bits = layers_bits
@@ -1508,15 +1651,18 @@ pub fn sky_hdr_pump(
         }
         // 6. Ground pass (shared target, depth-tested after the sky)
         g.sky_encode_cpu_ms = (std.perf.now_ns() - sky_enc0).to_f64() / 1_000_000.0
-        if !ground_draw_prepared(
+        // Wave 14 hotfix: never `return false` out of an open frame/batch
+        // (it left the Metal encoder + batch open); record the failure and
+        // fall through to the `!frame_ok` abort path instead.
+        let mut_ground_ok = ground_draw_prepared(
             mut ground, ctx, hdr, view,
             sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage, daylight,
             terrain, osm_on, horizon_on, ao_live
-        ) {
-            return false
+        )
+        if mut_ground_ok {
+            hdr.end_frame()?
         }
-        hdr.end_frame()?
-        true
+        mut_ground_ok
     } catch { _ => false }
     let w1 = std.perf.now_ns()
 
@@ -1695,6 +1841,28 @@ pub fn sky_hdr_pump(
         g.bound = bound_ok
     }
     let w2 = std.perf.now_ns()
+
+    // ---- Wave 14 hotfix: deferred release drain. Reaching here means the
+    // frame that replaced the retired handles has been encoded, its command
+    // buffer completed (`batch_end` waits / per-pass waits) and it is
+    // presented — no GPU work can still reference the retired clouds/meshes.
+    let retire_n = g.retire_clouds.len()
+    let rci = 0u64
+    while rci < retire_n {
+        let c = g.retire_clouds[rci]
+        release_opt_cloud(.Some(c), ctx)
+        rci += 1u64
+    }
+    let retire_m = g.retire_meshes.len()
+    let rmi = 0u64
+    while rmi < retire_m {
+        let m = g.retire_meshes[rmi]
+        release_opt_mesh(.Some(m), ctx)
+        rmi += 1u64
+    }
+    g.retire_clouds = Vec.new<gpu3d.PointCloud>()
+    g.retire_meshes = Vec.new<gpu3d.Mesh>()
+    g.cloud_retired += retire_n + retire_m
 
     g.last_points = g.c_points_n
     g.last_stars = g.c_stars

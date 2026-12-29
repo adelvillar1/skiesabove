@@ -73,6 +73,46 @@ App-only, on `bfe3e7e`; no Plasma edits, no pin changes, no DMG. `CHANGE SET:
   `phase4/NOTES.md`, `phase19/NOTES.md` hash tables; pinned hashes in
   `p5_picker_tests`, `p6c_clock_locate_tests`, `p6d_dome_gradient_tests`.
 
+## Wave 14 hotfix — night playback "flashes of light" (2026-12-29)
+
+App-only, on `a6e8f4f`; no Plasma edits, no pin changes, no DMG. Owner:
+*"when moving around in night mode there are some weird flashes of light in the
+app"*. Root cause (code-confirmed): the HDR sky-cloud cache key in
+`packages/sky.gpu/src/sky_hdr.blood` compared the **exact** JD + Sun alt/az, so
+while the clock played every tick released the star / Milky Way / dust / body
+point clouds and line meshes, rebuilt and re-uploaded them (~30×/s); the gpu3d
+point vertex shader has no size clamp, so a frame that read a released /
+recycled / half-written point buffer painted a giant soft sprite (the flat
+luma-245 plateau + round rim in the screenshot). Fix: **quantized cloud key**
+(`CLOUD_JD_STEP_DAYS = 1/1440`, `CLOUD_SUN_BUCKET_DEG = 0.25`,
+`CLOUD_COVERAGE_BUCKET = 0.01` — build values stay exact, captures unchanged),
+**deferred release** (replaced handles go to `retire_clouds`/`retire_meshes`
+and are freed only after `batch_end` + present; upload failure keeps the old
+handles; `sky_hdr_release` drains; ground-pass failure no longer returns with
+the frame batch open) and a **size clamp + NaN guard** in `sky_cloud_push`
+(`SKY_POINT_SIZE_MAX_PX = 1024`, NaN/±Inf/≤0 → 0).
+
+- **Regression test:** `tests/fixtures/phase20/qa_night_play.script` — Thicket
+  Court (29.68 N, 95.90 W), JD 2461404.0230, DAYLIGHT off, 20 × `advance 0.5`
+  (10 s simulated at 1×) with 4 look changes: **15/15**; `sky_cloud_rebuilds`
+  4 (setup) → **5** (one quantization rebuild ≈ 6.5 s in), pre-fix 24; new QA
+  expects `sky_cloud_rebuilds`, `sky_sizes_max`, `sky_sizes_clamped`,
+  `sky_retire_pending`, `sky_point_size_cap`. `sky_sizes_max` 950.1 px (Milky
+  Way outer-glow halo — legit, under the cap), `sky_sizes_clamped` 0,
+  `sky_retire_pending` 0.
+- **Evidence:** 5 sweep frames + the 10-frame w14-flash repro re-run
+  (`~/.hermes/cache/scratch/w14-flashfix/out/`): center-sky largest luma ≥ 150
+  blob = **18 px** (a star), no blob in any frame. Captures: `captures.py
+  check` OK (111 rows), `guard --change-tags sky-points,night-sky` PASS; the 38
+  `SKY_CAPTURE_PNG` sky-risk rows re-rendered with the hotfix binary →
+  **38/38 byte-identical**.
+- **Tests / verify:** `tests/wave14flash_tests.blood` (6 tests); fresh
+  `verify_fresh.sh`: check ok, **335/335** tests, selftest 97 ×2, 21 QA
+  invocations unchanged, matrix 6/6 (`report.json` unchanged),
+  `captures.py selftest` 26/26. KI-71 (gpu3d `g3d_points_vs` size clamp +
+  deferred-release contract) recorded in `docs/known-issues.md` for the next
+  library bump. Details: `tests/fixtures/phase20/NOTES.md` §Hotfix.
+
 ## Wave 13 Phase 5 — closeout: version 1.4.0, DMG 1.4.0 verified, About attribution lines, plan COMPLETE, bench NOT QUALIFIED (2026-12-29)
 
 Wave 13 "real light" is **COMPLETE**. Final pins: **gpu3d v0.16.0**
@@ -3676,7 +3716,7 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 | Env | Purpose |
 | --- | --- |
 | `SKY_QA=selftest` | headless HUD render + 95 named state checks (incl. `about card toggles`, Wave 10 Phase 7), prints `ok N name` / `FAIL N name: detail` + `selftest: P/P passed`, exit 0/1 (sub-stores isolated per run) |
-| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, Wave 10 Phase 7 `about_toggle`/`about_close` + expects `about_open`/`about_image_w`/`about_image_h`, Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*`, Stage B `view_play`/`view_time`/`view_diff`/`view_speed`/`view_now` and expects `view_playing`/`view_diff`/`solar_speed`/`spin_myr`/`solar_jd`/`diff_mix`, Wave 7 `sky_hdr_ready`/`sky_points`/`sky_lines`/`sky_glare`/`post_bloom`/`post_ao`/`sky_engine`, and Wave 8/10 ground verbs `ground_pitched_tris`/`ground_extra_tris`/`ground_styles`/`ground_facade_bytes`/`ground_grass_clumps`/`ground_clump_tris`/`ground_kerb_tris`/`ground_sidewalk_tris`/`ground_wind_on`/`ground_orms`/`ground_env_mode`/`ground_clouds`; the driver pumps the ground/HDR pass after each action); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
+| `SKY_QA_SCRIPT=<file>` | line-oriented message driver (`msg`/`expect`/`capture`, incl. `picker_*`, `card_*`, Wave 10 Phase 7 `about_toggle`/`about_close` + expects `about_open`/`about_image_w`/`about_image_h`, Wave-5a/5b `galaxy_*`/`milky_*`/`solar_*`/`view_*`, Stage B `view_play`/`view_time`/`view_diff`/`view_speed`/`view_now` and expects `view_playing`/`view_diff`/`solar_speed`/`spin_myr`/`solar_jd`/`diff_mix`, Wave 7 `sky_hdr_ready`/`sky_points`/`sky_lines`/`sky_glare`/`post_bloom`/`post_ao`/`sky_engine`, Wave 14 hotfix `sky_cloud_rebuilds`/`sky_sizes_max`/`sky_sizes_clamped`/`sky_retire_pending`/`sky_point_size_cap`, and Wave 8/10 ground verbs `ground_pitched_tris`/`ground_extra_tris`/`ground_styles`/`ground_facade_bytes`/`ground_grass_clumps`/`ground_clump_tris`/`ground_kerb_tris`/`ground_sidewalk_tris`/`ground_wind_on`/`ground_orms`/`ground_env_mode`/`ground_clouds`; the driver pumps the ground/HDR pass after each action); requires `SKY_STORE_DIR` or `SKY_DATA_FIXTURES` (guard exits 2 otherwise) |
 | `SKY_QA_MATRIX=1` | capture/compare the 6-frame golden matrix (`golden` thresholds + `report.json`); optional `SKY_MATRIX_OUT=<dir>`, `SKY_MATRIX_DIR=<dir>` |
 | `SKY_GROUND_BENCH=1` | Wave 6b ground-pass bench: first-frame build (incl. shadow depth pass `shadow_pass_ms`) + 30 steady day/night frames (wall/GPU ms, upper-sky CPU, combined fps, `shadow=on/off`) at 1280×880 (`BENCH-VIEWS.md`) |
 | `SKY_HDR_BENCH=1` | Wave 7 whole-scene HDR bench: first-frame build + 30 steady day/dusk/night frames at 1280×880; Wave 13 adds a `ledger:` line per phase — `sum_passes_gpu_ms` (shadow/AO-prepass/AO/scene/SSR/post), `cpu_total_ms`, `bubble_ms` (wall − ΣGPU − CPU) and the per-group CPU encodes sky/terrain/flora/facade/roads/post (`BENCH.md` §Wave 13) |

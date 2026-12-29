@@ -1,0 +1,151 @@
+// Wave 14 hotfix tests — night playback "flashes of light"
+// (owner report: "when moving around in night mode there are some weird
+// flashes of light in the app").
+//
+// Covers:
+//  * quantized HDR sky-cloud cache key: JD on a 1-minute bucket, Sun alt/az on
+//    0.25 deg, eclipse coverage on 0.01 (`cloud_key` / `CloudKey.same`) so a
+//    playback tick inside a bucket does not rebuild the cloud;
+//  * point-size clamp + NaN/Inf guard (`SKY_POINT_SIZE_MAX_PX = 1024`,
+//    `sky_point_size_sanitize`, `SkyCloud.clamped`, `sky_cloud_max_size`,
+//    `push_star_points` pushing oversized / NaN / negative radii);
+//  * source pins: the rebuild key uses `g.c_key.same(key_now)` and no exact
+//    `g.c_jd == jd`; replaced handles go to the retire lists and are freed
+//    only after the frame that replaced them presented (`cloud_retired`);
+//    the upload-failure path frees only the partial NEW handles and keeps the
+//    old set; the QA expects and the phase20 playback script are wired.
+
+namespace sky.tests
+
+test "w14flash cloud key quantizes JD to 1-minute buckets" {
+    assert std.f64.abs(sky.gpu.CLOUD_JD_STEP_DAYS - 1.0 / 1440.0) < 1.0e-12
+    let jd = 2461404.0230
+    let k0 = sky.gpu.cloud_key(jd, -10.0, 111.0, -10.0, 0.0)
+    // 20 x 0.5 s playback ticks (10 s) stay inside the same 1-minute bucket
+    let k10 = sky.gpu.cloud_key(jd + 10.0 / 86400.0, -10.0, 111.0, -10.0, 0.0)
+    assert k0.same(k10)
+    // 40 s still the same bucket, 60 s crosses exactly one bucket
+    let k40 = sky.gpu.cloud_key(jd + 40.0 / 86400.0, -10.0, 111.0, -10.0, 0.0)
+    assert k0.same(k40)
+    let k60 = sky.gpu.cloud_key(jd + 60.0 / 86400.0, -10.0, 111.0, -10.0, 0.0)
+    assert !k0.same(k60)
+    assert k60.jd_q == k0.jd_q + 1.0
+    assert sky.gpu.sky_cloud_jd_key(jd) == k0.jd_q
+}
+
+test "w14flash cloud key buckets Sun alt/az and coverage" {
+    let jd = 2461404.0230
+    assert sky.gpu.CLOUD_SUN_BUCKET_DEG == 0.25
+    assert sky.gpu.CLOUD_COVERAGE_BUCKET == 0.01
+    let a = sky.gpu.cloud_key(jd, 10.0, 111.0, 10.0, 0.0)
+    // 0.1 deg Sun drift and 0.005 coverage stay in the same buckets
+    let b = sky.gpu.cloud_key(jd, 10.1, 111.1, 10.1, 0.005)
+    assert a.same(b)
+    // 0.3 deg Sun drift crosses one altitude bucket
+    let c = sky.gpu.cloud_key(jd, 10.3, 111.0, 10.3, 0.0)
+    assert !a.same(c)
+    assert c.sun_alt_q == a.sun_alt_q + 1.0
+    assert c.render_sun_q == a.render_sun_q + 1.0
+    // 0.02 coverage crosses two coverage buckets
+    let d = sky.gpu.cloud_key(jd, 10.0, 111.0, 10.0, 0.02)
+    assert !a.same(d)
+    assert d.cov_q == a.cov_q + 2.0
+    // azimuth is its own bucket
+    let e = sky.gpu.cloud_key(jd, 10.0, 111.3, 10.0, 0.0)
+    assert !a.same(e)
+}
+
+test "w14flash point size sanitize clamps over-cap and rejects non-finite sizes" {
+    assert sky.gpu.SKY_POINT_SIZE_MAX_PX == 1024.0
+    assert sky.gpu.sky_point_size_sanitize(5.4) == 5.4
+    assert sky.gpu.sky_point_size_sanitize(1024.0) == 1024.0
+    assert sky.gpu.sky_point_size_sanitize(1024.5) == 1024.0
+    assert sky.gpu.sky_point_size_sanitize(1.0e9) == 1024.0
+    assert sky.gpu.sky_point_size_sanitize(std.f64.NAN) == 0.0
+    assert sky.gpu.sky_point_size_sanitize(std.f64.INFINITY) == 0.0
+    assert sky.gpu.sky_point_size_sanitize(std.f64.NEG_INFINITY) == 0.0
+    assert sky.gpu.sky_point_size_sanitize(-2.0) == 0.0
+    assert sky.gpu.sky_point_size_sanitize(0.0) == 0.0
+}
+
+test "w14flash push_star_points clamps oversized and NaN radii" {
+    let stars = Vec.with_capacity<sky.scene.StarSpec>(4u64)
+    let white = sky.scene.Rgb.new(1.0, 1.0, 1.0)
+    // radius 1e6 px -> diameter 2e6 -> clamped to the 1024 px cap
+    stars.push(sky.scene.StarSpec {
+        index: 0u64, x: 0.0, y: 0.0, depth: 1.0, radius_px: 1.0e6f32, bright: 1.0f32,
+        rgb: white, mag: 1.0, bv: 0.0, alt_deg: 30.0, az_deg: 100.0
+    })
+    // NaN radius -> diameter NaN -> 0
+    stars.push(sky.scene.StarSpec {
+        index: 1u64, x: 0.0, y: 0.0, depth: 1.0, radius_px: std.f64.NAN.to_f32(), bright: 1.0f32,
+        rgb: white, mag: 4.0, bv: 0.0, alt_deg: 30.0, az_deg: 100.0
+    })
+    // negative radius -> diameter -6 -> 0
+    stars.push(sky.scene.StarSpec {
+        index: 2u64, x: 0.0, y: 0.0, depth: 1.0, radius_px: -3.0f32, bright: 1.0f32,
+        rgb: white, mag: 4.0, bv: 0.0, alt_deg: 30.0, az_deg: 100.0
+    })
+    // legitimate star: radius 2 px -> diameter 4 px unchanged
+    stars.push(sky.scene.StarSpec {
+        index: 3u64, x: 0.0, y: 0.0, depth: 1.0, radius_px: 2.0f32, bright: 1.0f32,
+        rgb: white, mag: 4.0, bv: 0.0, alt_deg: 30.0, az_deg: 100.0
+    })
+    let c = sky.gpu.sky_cloud_new()
+    sky.gpu.push_star_points(mut c, stars.view_of())
+    assert c.count == 4u64
+    assert c.sizes.len() == 4u64
+    assert c.sizes[0].to_f64() == 1024.0
+    assert c.sizes[1].to_f64() == 0.0
+    assert c.sizes[2].to_f64() == 0.0
+    assert c.sizes[3].to_f64() == 4.0
+    assert c.clamped == 3u64
+    assert sky.gpu.sky_cloud_max_size(c) == 1024.0
+    assert sky.gpu.sky_cloud_max_size(c) <= sky.gpu.SKY_POINT_SIZE_MAX_PX
+}
+
+test "w14flash pump rebuild key, retire list and upload-failure path pinned in source" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("../packages/sky.gpu/src/sky_hdr.blood")?
+        // quantized key in the rebuild test
+        assert std.text.contains(src, "let key_now = cloud_key(jd, sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage)".clone())
+        assert std.text.contains(src, "&& g.c_key.same(key_now)".clone())
+        // the exact-JD / exact-Sun cache comparisons are gone
+        assert !std.text.contains(src, "g.c_jd == jd".clone())
+        assert !std.text.contains(src, "g.c_sun_alt == sun_alt_deg".clone())
+        assert !std.text.contains(src, "g.c_render_sun == render_sun_alt_deg".clone())
+        // the live handles are never released at the top of a rebuild
+        assert !std.text.contains(src, "release_opt_cloud(g.c_sky_cloud, ctx)".clone())
+        // replaced handles are retired and freed only after present
+        assert std.text.contains(src, ".Some(c) => g.retire_clouds.push(c)".clone())
+        assert std.text.contains(src, ".Some(m) => g.retire_meshes.push(m)".clone())
+        assert std.text.contains(src, "g.cloud_retired += retire_n + retire_m".clone())
+        // upload failure frees only the partial NEW handles, keeps the old set
+        assert std.text.contains(src, "release_opt_cloud(new_sky, ctx)".clone())
+        assert std.text.contains(src, "g.c_sky_cloud = new_sky".clone())
+        assert std.text.contains(src, "g.cloud_rebuilds += 1u64".clone())
+        // no `return false` out of an open frame/batch: the ground failure is
+        // recorded and falls through to the `!frame_ok` abort path
+        assert std.text.contains(src, "let mut_ground_ok = ground_draw_prepared(".clone())
+    }
+}
+
+test "w14flash QA expects and phase20 night playback script are wired" {
+    provide { std.sys.Host } {
+        let qa = std.sys.Fs.read_text("../packages/sky.app/src/qa.blood")?
+        assert std.text.contains(qa, "\"sky_cloud_rebuilds\"".clone())
+        assert std.text.contains(qa, "\"sky_sizes_max\"".clone())
+        assert std.text.contains(qa, "\"sky_sizes_clamped\"".clone())
+        assert std.text.contains(qa, "\"sky_retire_pending\"".clone())
+        assert std.text.contains(qa, "\"sky_point_size_cap\"".clone())
+        assert std.text.contains(qa, ".SkyCloudRebuilds(v) => count_result(line, \"sky_cloud_rebuilds\", r.app.sky_gpu.cloud_rebuilds, v)".clone())
+        let script = std.sys.Fs.read_text("../tests/fixtures/phase20/qa_night_play.script")?
+        assert std.text.count(script, "msg advance 0.5".clone()) >= 20u64
+        assert std.text.contains(script, "expect sky_point_size_cap 1024 0.001".clone())
+        assert std.text.contains(script, "expect sky_sizes_max 950.105 0.01".clone())
+        assert std.text.contains(script, "expect sky_sizes_clamped 0".clone())
+        assert std.text.contains(script, "expect sky_retire_pending 0".clone())
+        assert std.text.contains(script, "expect sky_cloud_rebuilds 4".clone())
+        assert std.text.contains(script, "expect sky_cloud_rebuilds 5".clone())
+    }
+}

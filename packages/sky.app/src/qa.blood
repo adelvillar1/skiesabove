@@ -360,6 +360,12 @@ pub enum QaExpect {
     SkyPoints(u64),
     SkyLines(u64),
     SkyGlare(f64, f64),
+    // Wave 14 hotfix: night playback cloud-cache rebuild + size-clamp expects
+    SkyCloudRebuilds(u64),
+    SkySizesMax(f64, f64),
+    SkySizesClamped(u64),
+    SkyRetirePending(u64),
+    SkyPointSizeCap(f64, f64),
     PostBloom(bool),
     PostAo(bool),
     SkyEngine(str),
@@ -1432,6 +1438,24 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     if f == "sky_glare" {
         match expect_num(ws, 0.001) { .Some((v, t)) => return .Some(QaExpect.SkyGlare(v, t)), .None => return .None }
     }
+    if f == "sky_cloud_rebuilds" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SkyCloudRebuilds(v))
+    }
+    if f == "sky_sizes_max" {
+        match expect_num(ws, 0.001) { .Some((v, t)) => return .Some(QaExpect.SkySizesMax(v, t)), .None => return .None }
+    }
+    if f == "sky_sizes_clamped" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SkySizesClamped(v))
+    }
+    if f == "sky_retire_pending" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SkyRetirePending(v))
+    }
+    if f == "sky_point_size_cap" {
+        match expect_num(ws, 0.001) { .Some((v, t)) => return .Some(QaExpect.SkyPointSizeCap(v, t)), .None => return .None }
+    }
     if f == "post_bloom" {
         let b = parse_bool(ws[2u64]) ?? return .None
         return .Some(QaExpect.PostBloom(b))
@@ -2128,6 +2152,11 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .SkyPoints(v) => count_result(line, "sky_points", r.app.sky_gpu.last_points, v),
         .SkyLines(v) => count_result(line, "sky_lines", r.app.sky_gpu.last_lines, v),
         .SkyGlare(v, t) => num_result(line, "sky_glare", r.app.sky_gpu.last_glare, v, t),
+        .SkyCloudRebuilds(v) => count_result(line, "sky_cloud_rebuilds", r.app.sky_gpu.cloud_rebuilds, v),
+        .SkySizesMax(v, t) => num_result(line, "sky_sizes_max", r.app.sky_gpu.last_size_max, v, t),
+        .SkySizesClamped(v) => count_result(line, "sky_sizes_clamped", r.app.sky_gpu.last_size_clamped, v),
+        .SkyRetirePending(v) => count_result(line, "sky_retire_pending", r.app.sky_gpu.retire_clouds.len() + r.app.sky_gpu.retire_meshes.len(), v),
+        .SkyPointSizeCap(v, t) => num_result(line, "sky_point_size_cap", sky.gpu.SKY_POINT_SIZE_MAX_PX, v, t),
         .PostBloom(b) => bool_result(line, "post_bloom", r.app.sky_gpu.bloom, b),
         .PostAo(b) => bool_result(line, "post_ao", r.app.sky_gpu.ao_ran, b),
         .LocLoaded(b) => bool_result(line, "loc_loaded", r.app.loc_on && r.app.ground_gpu.loc_stats.buildings > 0u64, b),
