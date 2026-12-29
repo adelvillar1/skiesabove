@@ -1,8 +1,10 @@
-# Skies Above — app known issues (Wave 13 Phase 4b)
+# Skies Above — app known issues (Wave 13 closeout, v1.4.0)
 
-The authoritative per-wave record is `README.md` (Wave 13 Phase 4b / 4
-sections) and `tests/fixtures/phase19/NOTES.md`; library KIs live in
-`plasma/<lib>/docs/known-issues.md`.
+The authoritative per-wave record is `README.md` (Wave 13 Phase 5 / 4b / 4
+sections), `tests/fixtures/phase19/NOTES.md` and the plan's
+§Residual limits handed to Wave 14; library KIs live in
+`plasma/<lib>/docs/known-issues.md`. Wave 13 is COMPLETE (plan rev 4); the
+open items below are Wave 14 seeds.
 
 ## Resolved in Phase 4b (were open after Phase 4)
 

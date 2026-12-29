@@ -206,5 +206,97 @@
   `data/sites`) keeps `SKY_SITE` default `synthetic`, so the committed
   captures and the golden matrix are unaffected apart from the HUD re-captures
   (see README §Wave 12 Phase 6).
-- **Not included:** README (not bundled); phase3 capture PNG/NOTES (excluded);
-  no credentials, no GBA data, no live weather fetch in tests.
+- **Not included:** README (not bundled); phase3 capture PNG/NOTES (excluding
+  the phase3 runtime fixture); no credentials, no GBA data, no live weather
+  fetch in tests.
+
+## Release artifact — 1.4.0 (Wave 13 closeout, 2026-12-29)
+
+- **Build command:** `scripts/package_dmg.sh 1.4.0` (default VERSION is now
+  1.4.0; `sky.hud.APP_VERSION = "1.4.0"` mirrors it and feeds the About card).
+  Final pins: gpu3d v0.16.0 `a349bbd`, terrain v0.7.0 `e837403`, facade v0.8.0
+  `4ce22cc`, flora v0.9.0 `1a9e95d`, weather v0.1.1 `077ac14`, typology v0.1.0
+  `974d9d3`, plasma root `274bbea`.
+- **Artifact:** `dist/SkiesAbove-1.4.0.dmg` — **155,394,997 bytes** (148.2 MiB;
+  ceiling **≤ 175 MB**), sha256
+  `77e3dd438c4a0573b6f8ca4086de3d276dcd8bc9be3c65d65fb0df08848bd6a4`
+  (1.3.0 was 133,364,311 B; +22,030,686 B for the Wave 13 scanned substrate /
+  terrain tiles / hero leaf atlas). `dist/` is gitignored; rebuild from the
+  closeout commit. **First build was 188,079,109 B (over the 175 MB ceiling)**
+  because `data/assets/terrain_materials/` (25 MiB build-time scanned sources)
+  and the new `data/assets/facade_substrate/` (6.6 MiB) were copied into the
+  bundle; both are build-time only (never uploaded at runtime — repo bake
+  tools/tests read them), so `package_dmg.sh` now removes them after copying
+  `data/assets` (1.3.0 carried `terrain_materials`; 1.4.0 does not).
+- **Bundle:** `SkiesAbove.app` **156,960 KiB** (data **149,284 KiB**; binary
+  `Contents/MacOS/SkiesAbove-bin` **6,177,376 bytes**, sha256
+  `210d8ed55ab1148194fe7d8ad86eded5c3093d62b73e49a9dfb970f1900dce94`,
+  arm64 Mach-O release, Blood 0.0.19). Data carries `data/sites` 20 files,
+  `data/dem` 56, `data/weather` 21, `data/fixtures/phase3` 10, plus runtime
+  `data/assets/{facade_tiles,flora_tiles,terrain_tiles}` (and gpu/art).
+  `Contents/Resources/NOTICE.md` is bundled with the Wave 13 scanned CC0
+  sets (Poly Haven terrain/facade, ambientCG Plaster001 + LeafSet004/005;
+  no Qwen line — licence gate NO-GO). README not bundled.
+- **DMG verify:** `hdiutil verify` → checksum **VALID** (CRC32 `$9258CA07`);
+  `hdiutil attach -nobrowse -readonly` mounted at a scratch mountpoint
+  (volume `Skies Above 1.4.0`, `Applications` symlink + `SkiesAbove.app`);
+  `hdiutil detach` clean (`disk4 ejected`, 0 leftover 1.4.0 volumes).
+- **Mounted bundle verification** (from the mounted image, then copied out to
+  a scratch dir):
+  - `plutil -lint Contents/Info.plist` → OK; `CFBundleIdentifier =
+    com.alejandrodelvillar.skiesabove`, `CFBundleShortVersionString = 1.4.0`,
+    `CFBundleVersion = 1.4.0`, `CFBundleName = Skies Above`,
+    `CFBundleExecutable = SkiesAbove`, `CFBundleIconFile = AppIcon`,
+    `CFBundlePackageType = APPL`.
+  - `Contents/Resources/AppIcon.icns` sha256
+    `75a6610013619d85b6b3871fd0fb0eadb8c1469ed824bea68f6a0b727e6df683` —
+    byte-identical to `packaging/AppIcon.icns`.
+  - `codesign -dv --verbose=2` → `Identifier=com.alejandrodelvillar.skiesabove`,
+    `Format=app bundle with generic`, `Signature=adhoc`, `TeamIdentifier=not
+    set`; `codesign --verify --deep --strict` passed at build (`valid on disk /
+    satisfies its Designated Requirement`).
+  - Copied-out binary byte-identical to the build tree (6,177,376 B, same
+    sha256 `210d8ed5…`).
+- **Copied-out bundle runs** (cwd `…/Copied/SkiesAbove.app/Contents/Resources`,
+  `SKY_OFFLINE=1`, scratch store):
+  - **`qa_bundle_site.script` 41/41** (boot `auto` → bundled `chicago`, status
+    `site: chicago (bundled)`, 192 buildings, base 181.2906, `status_terrain`
+    empty; chips `chicago_res` 493 / `golden` 233 / `synthetic` / New York
+    fallback `site: 40.7128,-74.0060 (no bundled site; offline)`).
+  - **`qa_bundle_weather.script` 9/9** with `SKY_SITE=chicago_res
+    SKY_WEATHER=fixture:sct_kmdw_281153Z`: `weather_state_kind=obs`,
+    `weather_status_line=clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW
+    281153Z)`, `clouds_draw=on`.
+  - **Boot auto day capture** (`SKY_HUD=1 SKY_CAPTURE_JD=2461213.25`, default
+    view): 1280×880 **994,128 B**, sha256
+    `90f840bf0345928f12423045274d5f11d585553324c402f1e94e8d138628e523`;
+    vision: HUD present/unclipped, Chicago, `loc: 192 buildings, 400 cells
+    (chicago, fixture)`, no rendering failure (default illustrative view).
+  - **Bundle day content capture** (same, `SKY_LAYERS=osm`, chicago view
+    X 40 / Z −9 / yaw 118 / pitch 12 / FOV 70 / eye 8): 1280×880
+    **1,841,947 B**, sha256
+    `bcb4abe9eba0272d3f500d1be543617aea90e953100497b3c6ed086c7293b041`;
+    vision: textured facade relief/windows on the centre building, mid-rise
+    window grid, towers, textured road/sidewalk/verge, no black voids or
+    missing facade textures; status `(chicago, fixture)` 192 buildings.
+  - **Bundle golden day content capture** (`SKY_SITE=golden SKY_LAYERS=osm`,
+    golden view X −120 / Z 180 / yaw 190 / pitch −4 / FOV 70 / eye 24):
+    1280×880 **1,504,364 B**, sha256
+    `06e09253d4cc1711778c97295c363313e14a5561d578b058975a63af60664800`;
+    vision: dry ochre/straw ground (not lush green), dry tufts, textured
+    buildings/roofs/roads, Golden status 233 buildings — dry biome present.
+  - **GOLDEN chip capture** (scratch script `msg set_jd 2461213.25`, `msg
+    set_site golden`, `SKY_HUD_PANELS=sky SKY_QA_HUD=on`): 1280×880
+    **1,098,630 B**, sha256
+    `c8cf61ed0c87b7731df86fe2b8ffd1b5b22cf93952cc6847e6c000d7e7b1304f`
+    (1/1 steps).
+  - **About-on capture** (`SKY_HUD=1 SKY_HUD_ABOUT=1 SKY_ABOUT=1
+    SKY_CAPTURE_JD=2461213.25`): 1280×880 **934,684 B**, sha256
+    `fae8fae21bb4684f474085f2b8ee6bae6b187e249ec7f8329537a848fdb06296`;
+    vision read: **`Version 1.4.0`** + all 9 attribution lines (incl. the two
+    `Scanned materials` lines: Poly Haven CC0 asphalt_05…bitumen and
+    ambientCG CC0 Plaster001/LeafSet004/LeafSet005) legible, unclipped, panel
+    fits the frame.
+- **Not included:** README; build-time scan sources (`terrain_materials/`,
+  `facade_substrate/`); phase capture PNG/NOTES; no credentials, no Qwen
+  assets, no GBA data, no live weather fetch in tests.

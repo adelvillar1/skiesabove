@@ -1,4 +1,248 @@
-# Skies Above — Blood app (Wave 13 Phase 4b content fixes — night window lights / opaque wall+glazing, golden dry-biome tiles, lane-relative road wear; on Phase 4 content integration B facade v0.8.0 relief/masks, terrain v0.7.0 scanned sets, flora v0.9.0 hero trees; pins: gpu3d v0.16.0 `a349bbd`, facade v0.8.0 `4ce22cc`, terrain v0.7.0 `e837403`, flora v0.9.0 `1a9e95d`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; version 1.3.0, DMG `dist/SkiesAbove-1.3.0.dmg` 133,364,311 B sha256 `2cb2697c…` UNTOUCHED — no DMG rebuild; 325 tests, selftest 97)
+# Skies Above — Blood app (Wave 13 Phase 5 closeout — version **1.4.0**, DMG `dist/SkiesAbove-1.4.0.dmg` **155,394,997 B** sha256 `77e3dd43…`; pins: gpu3d v0.16.0 `a349bbd`, terrain v0.7.0 `e837403`, facade v0.8.0 `4ce22cc`, flora v0.9.0 `1a9e95d`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; 325 tests, selftest 97, 21 QA invocations, matrix 6/6, 111 captures; quiet bench NOT QUALIFIED)
+
+## Wave 13 Phase 5 — closeout: version 1.4.0, DMG 1.4.0 verified, About attribution lines, plan COMPLETE, bench NOT QUALIFIED (2026-12-29)
+
+Wave 13 "real light" is **COMPLETE**. Final pins: **gpu3d v0.16.0**
+`a349bbd`, **terrain v0.7.0** `e837403`, **facade v0.8.0** `4ce22cc`,
+**flora v0.9.0** `1a9e95d`, **weather v0.1.1** `077ac14`, **typology v0.1.0**
+`974d9d3`; plasma root `274bbea`; app version **1.4.0**.
+
+### Wave 13 delivered (what the wave shipped)
+
+- **Engine (gpu3d v0.16.0):** `FrameBatch` + `PassTimings` — a frame is one
+  command buffer (AO pre-pass/AO, scene, SSR, post) with one commit+wait;
+  default ON (`SKY_BATCH=off` byte-identical A/B); ledger reads `wait_ms`,
+  per-pass spans and `bubble_ms = wait − total` (batched) / wall − ΣGPU − CPU
+  (unbatched). `ProbeAtlas` (16×4×16 L1 SH, 32,768 B, slot 10, uniform block
+  168→192) wired behind **`SKY_PROBES` default OFF**; `Aerial.sky_sample`
+  (flag 8192); `RtScene` (multi-geometry BLAS, refit, stats, separate MSL
+  library, compile ~456 ms, identity-only) and `MeshOpts.alpha_from_orm`
+  (bit 4096, main pass only) shipped in the library; RT reflections/AO were
+  NO-GO in spike 0R and are not wired.
+- **Physically-based sky radiance (default ON, `SKY_SKY_RAD=off` escape):**
+  Preetham-style dome in the DOME `CustomShader` (`U[10]` lanes, turbidity
+  2.0, scale 0.50, cap 4.0, sun disc 6.0) + **low-sun chroma grade** (zero at
+  sun ≥ 30°, so day/night bytes untouched): warm horizon band, warm scatter,
+  cool high sky, saturation 1.13; identical f64 CPU mirror for env faces,
+  analytic sky, horizon/haze, exposure key and derived bloom
+  (`clamp(1.05·maxLuma, 0.60, 2.40) + 0.08 loc`; QA `sky_rad_bloom` 1.3221
+  day / 2.4000 golden; exposure key 0.90–1.12; day `light_exposure` 0.7955).
+  Glass radiance path `GLASS_ENV_SCALE_RAD` 0.74 (keyed/night 0.78, night
+  byte-identical); `SKY_GLASS_SCALE` A/B. Phase A highlight fix first brought
+  `glass_closeup` right-tower px ≥ 235 from 12,215 → 0 (max 229).
+- **Materials / terrain (terrain v0.7.0):** scanned **CC0** sets sha-pinned in
+  `plasma/terrain/scripts/material_sources.json`: Poly Haven `asphalt_05`
+  (1024², 1.28 px/cm), `concrete_pavers_02`, `rocky_trail_02` +
+  `brown_mud_dry` (dry mix), refreshed `rock_face_03`; ambientCG `Grass004`
+  **lawn tone v7** (capture G−R **+14.34**, sat 0.1585); `biome_ground_for` /
+  `GroundPalette.dry_biome` (golden dry tile R−G +20.41; selected via
+  `<tiles>/golden/` in Phase 4b): `golden_day` ground R−G −5.0 → **+11.8**,
+  `golden_scrub` −15.8 → **+20.2** (≥ +8 ✓); `road_wear_for` masks (wheel
+  polish roughness −0.128, kerb grime, gutter streak) + app `road_strip_uvs`
+  (u across the carriageway, v = arc/32 m) + Phase 4b bake gains (wheel +28 %,
+  kerb/gutter −30 %, edge ramp −34 %, rough ×1.15): `roads_closeup` asphalt
+  high-pass 5×5 **13.1 DN** (≥ 8 ✓), road_orm wheel band −0.086. Measured:
+  `mem_texture_base_mib` **201.19** (res) / 203.19 (chicago) / 160.06 (ind) /
+  206.19 (golden) ≤ 500.
+- **Facade (facade v0.8.0):** scanned **CC0** substrate + roof tiles (Poly
+  Haven `red_brick_03`, `white_sandstone_blocks_02`, `roof_slates_03`,
+  `bitumen`; ambientCG `Plaster001`, 15 PNGs in
+  `data/assets/facade_substrate/`, baked 171 facade PNGs); `WindowRelief` +
+  recessed painted units on buildings ≤ **80 m** only (res 8,900 relief tris,
+  loop 75,200, golden 31,500, ind 0; AC extras res 29 / loop 241 / golden
+  123), `cast_shadow=false`; wall opening mask moved by app
+  `wall_alpha_split` from albedo alpha to **ORM alpha** (`alpha_test` 0.5 +
+  `alpha_from_orm` on near walls, shadow caster binds the ORM tile) — fixes
+  the straight-alpha HDR night/glass regression (Phase 4b); textured roofs;
+  roofline checker 995/995; wear masks (`wear_for`: sill/cornice/plinth) in
+  the tiles. No rooms (spike 0F: parallax 5.7–7.2 % vs 30 % gate).
+- **Vegetation (flora v0.9.0):** hero trees on the **≤ 25 m** band (two-scale
+  skeleton + ambientCG **LeafSet004/005** CC0 1024² hero leaf atlas + ORM,
+  slots 14/15, 22,688 tris for the res tree); crown C mid LOD tri-neutral;
+  sward blend ring 12–22 m @ 3.0/m² + 22–26 m feather @ 0.9/m² (res 21,248
+  tris, ind 22,528, golden 5,632, loop 5,136); golden dry tufts 301 + rocks 4;
+  seasonal tint summer identity only (autumn NO-GO).
+- **Presentation quick wins (Phase A):** glass highlight clamp; HUD status
+  footer as one dark pill ≤ 3 rows (glyph-core contrast **12.80:1**, capture
+  `phase18/hud_footer.png`); hero/planet-zoom reframes (`hero_loop_dusk`,
+  `hero_res_goldenhour`, `saturn_zoom` fov 0.016, `planets_zoom` fov 0.012).
+- **Version / About / packaging:** `APP_VERSION` **1.4.0**; About card gains
+  two Wave 13 **scanned CC0 material** lines (9 lines total): Poly Haven
+  asphalt_05, concrete_pavers_02, rocky_trail_02, brown_mud_dry, rock_face_03,
+  red_brick_03, white_sandstone_blocks_02, roof_slates_03, bitumen and
+  ambientCG Plaster001, LeafSet004, LeafSet005; capture
+  `phase16/about_hud.png` re-captured (800,080 B `4d4d0a59…`, vision:
+  `Version 1.4.0` + all 9 lines legible/unclipped); `NOTICE.md` documents the
+  new CC0 sets (no Qwen line — licence gate **NO-GO**: DashScope Token Plan
+  interactive-only, Model Studio trial eval/non-commercial); `qa_about.script`
+  asserts `Version 1.4.0`.
+- **NO-GO decisions recorded:** TAA and SSAA (spike 0AA: TAA instability
+  −6.3 % vs −50 % gate, ref diff 2.18/9.82 DN vs 1.5; SSAA +6.6/+11.1 ms →
+  `SKY_AA=off`, MSAA 4× stays); RT glass reflections (0R: 309k rays ≈ 2.3 ms,
+  Sobel 0.97×, vision 2 vs SSR 3); RT AO (3.8–4.1 ms, 17.0 DN denoised noise
+  vs 1.5); interior room boxes (no parallax); seasonal autumn atlases; Qwen
+  assets (licence). `aa_edges_closeup.png` not shipped (AA out).
+- **Probes / tone / wear / relief / dry-biome landed with numeric evidence:**
+  probe atlas valid 921–949, bake 4 frames; Q6 probe improvement 3→4 in spike
+  0B; relief tris budgets met; dry R−G ≥ +8; road hp 13.1 DN; lawn v7
+  G−R +14.34; glass ≥ 235 px 0; `mem_texture_base_mib` ≤ 206.19.
+
+### Pins (final, Phase 5)
+
+| Library | Version | Canonical commit | Notes |
+| --- | --- | --- | --- |
+| gpu3d | v0.16.0 | `a349bbd` | FrameBatch/PassTimings, Probes, Aerial.sky_sample, RtScene (identity-only, separate MSL), alpha_from_orm; 140 tests |
+| terrain | v0.7.0 | `e837403` | scanned CC0 sets, lawn_tone_v7, dry biome, road wear; 78 tests |
+| facade | v0.8.0 | `4ce22cc` | scanned substrate/roofs, WindowRelief/unit, alpha masks, wear, AC extras; 109 tests |
+| flora | v0.9.0 | `1a9e95d` | hero tree/atlas, crown C mid, sward blend, dry tufts, seasonal_tint; 73 tests |
+| weather | v0.1.1 | `077ac14` | unchanged (METAR/Open-Meteo) |
+| typology | v0.1.0 | `974d9d3` | unchanged |
+| plasma root | — | `274bbea` | CATALOG / _smoke registered |
+
+### Tests / QA / captures (final, Phase 5)
+
+- **325/325 tests** (`tests/` dir, `--release`, `BLOOD_NO_VERDICT_CACHE=1`,
+  fresh rsync copy; + `wave13p4b_tests` 6 on top of `wave13p3` 9,
+  `wave13p3b` 5, `wave13p4` 4, `wave13pa` 2); selftest **97/97 ×2**
+  (repeat-safe); `captures.py check` **OK (111 rows)**; golden matrix **6/6**
+  (`report.json` `fa9081d8…` unchanged); QA **21 invocations** (counts in
+  `verify_fresh.sh` header; `qa_loc` 61, `qa_light` 29, `qa_site` 84,
+  `qa_p4` 24, bundle `qa_bundle_site` 41, `qa_bundle_weather` 9).
+- Phase 5 visual change set: `{about}` only — `phase16/about_hud.png`
+  re-captured and re-pinned (`captures.py repin --change-tags about`: 1 row,
+  800,080 B `4d4d0a59…`); every other capture byte-identical (hash gate).
+- DMG 1.4.0: `dist/SkiesAbove-1.4.0.dmg` **155,394,997 B** (148.2 MiB,
+  ceiling ≤ 175 MB), sha256
+  `77e3dd438c4a0573b6f8ca4086de3d276dcd8bc9be3c65d65fb0df08848bd6a4`;
+  `hdiutil verify` **VALID** (CRC32 `$9258CA07`); mounted volume
+  `Skies Above 1.4.0`; `plutil -lint` OK (`com.alejandrodelvillar.skiesabove`,
+  1.4.0 both keys); `AppIcon.icns` == `packaging/AppIcon.icns`
+  (`75a66100…`); adhoc codesign valid; binary **6,177,376 B** `210d8ed5…`
+  (identical mounted/build); detach clean. Copied-out bundle runs:
+  `qa_bundle_site` **41/41** (auto→chicago, `site: chicago (bundled)`, base
+  181.2906), `qa_bundle_weather` **9/9** (`clouds: 50 % SCT 25000 ft, FEW
+  1800 ft (METAR KMDW 281153Z)`), boot auto day capture (994,128 B
+  `90f840bf…`), bundle day content capture with `SKY_LAYERS=osm` (1,841,947 B
+  `bcb4abe9…`, vision: textured facade relief, windows, road/sidewalk, no
+  voids), bundle golden day content capture (1,504,364 B `06e09253…`, vision:
+  dry ochre ground + dry tufts + textured buildings), GOLDEN chip capture
+  (1,098,630 B `c8cf61ed…`), About capture (934,684 B `fae8fae2…`, vision:
+  `Version 1.4.0` + all 9 attribution lines). Note the bundle **excludes**
+  build-time-only `data/assets/terrain_materials/` (25 MiB) and
+  `data/assets/facade_substrate/` (6.6 MiB); the first 1.4.0 build with them
+  was 188,079,109 B > ceiling — `package_dmg.sh` now removes them after
+  copying `data/assets`. Full details: `packaging/NOTES.md` §1.4.0.
+
+### Bench (quiet-window retry — **NOT QUALIFIED**, host load1 1.80→2.63)
+
+Protocol: 5 sites × day/dusk/night × 3 runs at 1× and 2× (`SKY_BENCH_FRAMES=20`,
+fresh store, `SKY_OFFLINE=1`, `SKY_SITE=<site> SKY_LAYERS=osm,horizon`, site
+views), plus ABBA pairs on `chicago_res` 1×: cloud off vs SCT fixture, batch
+off vs on, probes off vs on. `load1` started at **1.80** (first synthetic
+runs) but macOS background maintenance (StorageManagementService,
+corespotlightd, mediaanalysisd) pushed it to **2.14–2.63** for the remaining
+blocks — the 2.0 gate is **not met in every block**, so the table is an
+**annotated loaded upper bound / NOT QUALIFIED** and `H` is **not qualified**.
+`H_annotated = 8.0 − 6.0 = 2.0 ms` (golden day wall median; min 5.7 → 2.3),
+for reference only.
+
+| Site | tris | day wall min/med | dusk wall min/med | night wall min/med | day GPU med | dusk GPU med | night GPU med | first day/dusk/night med |
+| --- | ---: | --- | --- | --- | ---: | ---: | ---: | --- |
+| synthetic | 201,207 | 3.5 / 3.5 | 4.4 / 4.5 | 5.0 / 5.2 | 1.6 | 3.3 | 4.0 | 537 / 516 / 523 |
+| chicago | 451,192 | 4.4 / 4.5 | 5.3 / 5.3 | 5.1 / 5.2 | 2.0 | 3.9 | 3.8 | 660 / 626 / 633 |
+| chicago_res | 1,077,804 | 5.2 / 5.4 | 5.9 / 6.1 | 6.0 / 6.1 | 2.8 | 4.5 | 4.5 | 745 / 714 / 715 |
+| chicago_ind | 359,190 | 4.4 / 4.5 | 5.3 / 5.4 | 5.2 / 5.3 | 2.6 | 4.0 | 4.0 | 461 / 437 / 434 |
+| golden | 1,248,530 | 5.7 / 6.0 | 6.0 / 6.1 | 6.3 / 6.3 | 3.6 | 3.6 | 4.8 | 798 / 761 / 770 |
+
+- **2× (2560×1760 live backing):** day wall 9.8 (synthetic) / 10.8 (chicago) /
+  11.3 (res) / 11.3 (ind) / 12.0 (golden) medians; dusk 6.7–12.1; night
+  7.7–9.6; first frame medians 452–830 ms. Informational, not a gate.
+- **Bubble gate:** batched `bubble_ms` median **0.50–0.60 ms** across the 1×
+  main table (synthetic day 0.50, rest 0.60; 2× 0.40–0.60) — at the ≤ 0.6 ms
+  boundary, annotated loaded; ABBA batch confirms unbatched bubble 1.15 ms
+  (day) → 0.60 ms.
+- **ABBA — `SKY_BATCH=off` (A) vs on (B), chicago_res 1×:** day wall 7.05 →
+  5.35 ms (**−1.70 ms**), GPU 3.50 → 2.75 (−0.75; sum-passes 4.60 → 3.90);
+  dusk wall 7.15 → 6.15 (−1.00); night wall 6.90 → 6.15 (−0.75). FrameBatch
+  recovers the synchronous-commit bubble; same-mode spread ≤ 0.3 ms.
+- **ABBA — cloud off (A) vs SCT fixture (B), chicago_res 1×:** day GPU 2.80 →
+  3.40 (**+0.60 ms**), dusk 4.60 → 5.70 (**+1.10**), night 4.50 → 6.00
+  (**+1.50**); wall +0.65 / +1.10 / +1.50; repeats identical within 0.1 ms
+  (loaded but consistent).
+- **ABBA — `SKY_PROBES` off vs on, chicago_res 1×:** day wall 5.40 → 5.45
+  (+0.05), GPU 2.80 → 2.80 (+0.00), sum-passes 3.90 → 4.00 (+0.10); dusk
+  +0.15 wall / +0.00 GPU / +0.10 sum; night +0.05 / +0.10 / +0.10 → **within
+  the ≤ +0.15 ms gate on this loaded host**; **default stays OFF** pending a
+  qualified quiet-host sign-off and the low-sun vegetation exposure row
+  (gpu3d KI-67/68) — no board flip in Phase 5.
+- Hard 16 ms gate passes on every 1× and 2× block (max 2× golden day 12.0 /
+  dusk 12.1 ms); first-frame gate (≤ 900 ms fixtures / ≤ 1100 ms loc) passes
+  on every 1× median. Full raw log + parser:
+  `~/.hermes/cache/scratch/w13-p5/out/bench_quiet.log`, `bench_summary.txt`
+  (scripts `bench_quiet.py`, `parse_bench.py`; not committed).
+
+### Env hooks (Wave 13 additions)
+
+`SKY_BATCH=off` (unbatched A/B; default batch on) · `SKY_SKY_RAD=off` (keyed
+dome escape, byte-identical to pre-radiance) · `SKY_SKY_RAD_TURB=2.0`,
+`SKY_SKY_RAD_SCALE=0.50`, `SKY_SKY_RAD_DISC=1.0` · `SKY_PROBES=on|1|all`
+(default OFF) · `SKY_GLASS_SCALE=<0..>` (0 = auto 0.74 radiance / 0.78 keyed;
+1.0 restores Wave 12) · `SKY_BENCH_SCALE=2x` (2× live backing) ·
+`SKY_BENCH_FRAMES=<n>` (default 30) · existing `SKY_HDR_BENCH=1`,
+`SKY_FIRST_FRAME_GATE_MS`, `SKY_BENCH_GATE_LOAD`. No `SKY_AA`/`SKY_RT` hook
+shipped (both NO-GO).
+
+### QA verbs (Wave 13 additions)
+
+`sky_rad_on`, `sky_rad_expo`, `sky_rad_bloom`, `batch_on`, `pass_wait_ms`,
+`probe_bake_ms`, `probe_valid_count`, `probe_atlas_bound`,
+`ground_relief_tris`, `ground_unit_tris`, `ground_ac_units`,
+`ground_hero_trees`, `ground_hero_tris`, `ground_sward_blend`,
+`ground_sward_blend_tris`, `ground_dry_tufts`, `ground_dry_rocks`,
+`mem_texture_base_mib`.
+
+### Owner-bar vision (honest — Phase 5 gate)
+
+| Capture | Q | verdict |
+| --- | ---: | --- |
+| `phase18/res_day.png` | Q6 **4 / 5** | sky radiance + dry-tone day reads real outdoors (was 2) |
+| `phase18/golden_goldenhour.png` | Q6 **3.5 / 5** | clean periwinkle→lilac→peach→gold (was 2–3); long shadows still weak |
+| `phase18/loop_day.png` | Q6 **4 / 5** | canyon light + glass env recovery (was 2) |
+| `phase19/res_street_closeup.png` | Q1/Q6 **3 / 5** | windows read glazed with frames/mullions (was 2); no sheen, shallow reveal |
+| `phase18/golden_day.png` | Q5 **3 / 5** | warm dry ochre ground (was 1–2); patchy/low detail |
+| `phase19/roads_closeup.png` | Q5 **4 / 5** | aggregate + wear tiles landed (was 2); wheel tracks subtle |
+| `phase18/res_night.png` | Q-NIGHT **3 / 5** conditional | near windows 25–35 % warm-lit (was 1); sidewalks still over-bright |
+| `phase19/res_tree_closeup.png` | Q4 **2.3–2.5 / 5** REVIEW | hero tree sparse 5 m skeleton, planar cards; sward residual |
+| `phase18/glass_closeup.png` | Q7 **3–4 / 5** | highlight clip gone; reflections limited by 256² env faces |
+
+Gate (AC12: Q1/Q6 ≥ 3.5 on `res_day`, `res_goldenhour`, `loop_day`; Q7 ≥ 4):
+**partially met** — `res_day` Q6 4, `loop_day` Q6 4, `golden_goldenhour` 3.5,
+`res_goldenhour` 3 / `glass_closeup` Q7 3–4 → closes **REVIEW** with the
+residual list below (no photoreal claim).
+
+### Honest limits (handed to Wave 14)
+
+- **KI-37** far-ridge pale-blue seam (golden site): 134 px on
+  `phase17/golden_day.png` (guard ≤ 186; target 0 unmet); tracks sun/sky (not
+  ridge material; library ray 0/144 drops); candidate fix ring skirt / far-ring
+  overlap.
+- **RT reflections / AO / GI / soft shadows:** NO-GO in spike 0R (reflections
+  309k rays ≈ 2.3 ms, Sobel 0.97×; AO 3.8–4.1 ms, 17 DN noise) — need a
+  depth-prepass front-most gate + per-geometry hit data/intersection
+  functions for reflections, and 250–400 spp or a denoiser/DDGI for AO.
+- **TAA / MetalFX:** depth-only reprojection cannot pass the 0.5 px
+  instability gate; needs motion vectors / G-buffer or MetalFX denoising.
+- **Qualified quiet-host bench + bubble gate + `SKY_PROBES` default-on perf
+  gate** (host loaded this session; probes default stays OFF).
+- Window glass sheen/reflection (painted matte charcoal; env faces 256²
+  limit); doors/entrances + ground-floor differentiation; hero tree 5 m
+  skeleton + two-scale bimodality; sward horizon band cards; road wear
+  legibility + junction apron world-UV + gutter/dropped-kerb geometry;
+  golden-hour long-shadow strength + sun aureole; dry-biome ground detail;
+  seasonal autumn atlases; cloud deck 1024×512 morphology; simple planet
+  renders; live weather fetch untested; HUD footer tiny text; `tod_strip`
+  20:15 dusk stylized; thin-edge aliasing.
+
 
 ## Wave 13 Phase 4b — content fixes: night windows, wall alpha/glazing, golden dry biome, road wear (2026-12-29)
 

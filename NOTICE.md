@@ -137,10 +137,13 @@ and terrain from local data and committed fixtures:
 - **Terrain materials — Poly Haven, CC0 1.0.** The terrain material tiles
   (`data/assets/terrain_materials/`, build-time only — the 512² scanned
   albedo/normal/ORM tiles are never uploaded at runtime; baked chunk tiles in
-  `data/assets/terrain_tiles/` are derived from them) are derived from seven
+  `data/assets/terrain_tiles/` are derived from them) are derived from
   **Poly Haven** scanned PBR textures, **CC0 1.0 Universal** (public domain;
   credit given for provenance): `leafy_grass`, `grass_ground`, `farm_soil`,
-  `rocks_ground_03`, `rock_face_03`, `rock_ground`, `snow_02`
+  `rocks_ground_03`, `rock_face_03` (refreshed in Wave 13), `rock_ground`,
+  `snow_02`, and — added by terrain v0.7.0 (Wave 13) — `asphalt_05`
+  (1024² road aggregate), `concrete_pavers_02` (sidewalk/kerb pavers),
+  `rocky_trail_02` + `brown_mud_dry` (dry-biome ground mix)
   (`plasma/terrain/scripts/material_sources.json` pins URL + sha256 per map;
   `data/assets/terrain_materials/SOURCES.md` records the derivation). No
   attribution is required by CC0. Ground material ambientCG Grass004 (CC0):
@@ -150,6 +153,25 @@ and terrain from local data and committed fixtures:
   (<https://ambientcg.com/view?id=Grass004>), licensed **CC0 1.0 Universal**
   (public domain; credit given for provenance). The 1K source zip sha256 and
   derived tile hash are recorded in `plasma/terrain/scripts/material_sources.json`.
+- **Facade substrate + roof tiles — Poly Haven and ambientCG, CC0 1.0
+  (Wave 13 facade v0.8.0).** The scanned wall/roof substrate tiles
+  (`data/assets/facade_substrate/`, build-time only; the facade tile set in
+  `data/assets/facade_tiles/` composites windows, relief and wear on top) use
+  **Poly Haven** `red_brick_03`, `white_sandstone_blocks_02`,
+  `roof_slates_03`, `bitumen` and **ambientCG** `Plaster001` — all **CC0 1.0
+  Universal** (public domain; credit given for provenance).
+  `plasma/facade/scripts/material_sources.json` pins URL + sha256 per map and
+  `data/assets/facade_substrate/SOURCES.md` records the derivation.
+- **Hero leaf atlas — ambientCG LeafSet004 + LeafSet005, CC0 1.0 (Wave 13
+  flora v0.9.0).** The 1024² hero leaf atlas + ORM
+  (`data/assets/flora_tiles/atlas_leaf_hero*.png`, baked at build time) are
+  derived from ambientCG **LeafSet004** and **LeafSet005**
+  (<https://ambientcg.com/view?id=LeafSet004>, `LeafSet005`), licensed
+  **CC0 1.0 Universal** (public domain; credit given for provenance). The 1K
+  source zips are build-time only; `plasma/flora/scripts/material_sources.json`
+  pins the zip sha256 digests. No Qwen-generated assets ship (Wave 13 Qwen
+  licence gate NO-GO: DashScope Token Plan is interactive-only and Model
+  Studio trials are evaluation/non-commercial).
 - **Weather — NOAA/NWS AWC METAR (public domain), Open-Meteo (CC BY 4.0).**
   The data-driven cloud layer (Wave 12 Phase 5b/6) draws real observed
   conditions when available: METAR reports from the **NOAA/NWS Aviation Weather Center** data API

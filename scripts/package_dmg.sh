@@ -2,7 +2,7 @@
 # Package Skies Above (Blood native macOS app) as SkiesAbove.app + SkiesAbove-<ver>.dmg
 #
 # Usage: scripts/package_dmg.sh [version]
-#   version defaults to 1.3.0
+#   version defaults to 1.4.0
 #
 # Wave 12 Phase 6 (D15): bundles the real data under Contents/Resources/data:
 #   data/sites/{chicago,chicago_res,chicago_ind,golden}/ (site.json,
@@ -17,7 +17,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-1.3.0}"
+VERSION="${1:-1.4.0}"
 BUILD="$ROOT/build/package"
 APP="$BUILD/SkiesAbove.app"
 DIST="$ROOT/dist"
@@ -52,6 +52,11 @@ cp "$ROOT/packaging/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 # runtime data (data/assets, data/gpu, data/art)
 mkdir -p "$APP/Contents/Resources/data"
 cp -R "$ROOT/data/assets" "$APP/Contents/Resources/data/assets"
+# Wave 13 Phase 5: scanned material sources are build-time only (never
+# uploaded at runtime; repo bake tools and tests read them from data/assets).
+# Excluding them keeps the DMG inside the <= 175 MB ceiling.
+rm -rf "$APP/Contents/Resources/data/assets/terrain_materials" \
+       "$APP/Contents/Resources/data/assets/facade_substrate"
 cp -R "$ROOT/data/gpu" "$APP/Contents/Resources/data/gpu"
 cp -R "$ROOT/data/art" "$APP/Contents/Resources/data/art"
 

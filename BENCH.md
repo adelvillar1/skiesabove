@@ -324,3 +324,44 @@ bench, load 7–18); the default stays OFF until a quiet-host run confirms
 
 Bench log: `~/.hermes/cache/scratch/w13-p3/out/bench/bench_raw.log`
 (script `scripts/bench_run.py`; not committed).
+
+## Wave 13 Phase 5 — quiet-window retry: **NOT QUALIFIED** (2026-12-29, v1.4.0)
+
+Protocol: 5 sites × day/dusk/night × 3 runs at 1× and 2× (`SKY_BENCH_FRAMES=20`,
+fresh store, `SKY_OFFLINE=1`, `SKY_SITE=<site> SKY_LAYERS=osm,horizon`, site
+views) + ABBA pairs on `chicago_res` 1× (cloud off vs SCT fixture, batch off vs
+on, probes off vs on). `load1` **1.80 → 2.63**: the first synthetic runs were
+below 2.0 but macOS background maintenance (StorageManagementService,
+corespotlightd, mediaanalysisd) pushed every later block above the gate — the
+protocol requires `load1 < 2.0` in every block, so the table is an **annotated
+loaded upper bound / NOT QUALIFIED** and `H = 8.0 − day_wall_quiet` is **not
+qualified** (`H_annotated = 2.0 ms`, golden day median 6.0 ms).
+
+| Site | tris | day wall min/med | dusk wall min/med | night wall min/med | day GPU med | dusk GPU med | night GPU med | first d/d/n med |
+| --- | ---: | --- | --- | --- | ---: | ---: | ---: | --- |
+| synthetic | 201,207 | 3.5 / 3.5 | 4.4 / 4.5 | 5.0 / 5.2 | 1.6 | 3.3 | 4.0 | 537 / 516 / 523 |
+| chicago | 451,192 | 4.4 / 4.5 | 5.3 / 5.3 | 5.1 / 5.2 | 2.0 | 3.9 | 3.8 | 660 / 626 / 633 |
+| chicago_res | 1,077,804 | 5.2 / 5.4 | 5.9 / 6.1 | 6.0 / 6.1 | 2.8 | 4.5 | 4.5 | 745 / 714 / 715 |
+| chicago_ind | 359,190 | 4.4 / 4.5 | 5.3 / 5.4 | 5.2 / 5.3 | 2.6 | 4.0 | 4.0 | 461 / 437 / 434 |
+| golden | 1,248,530 | 5.7 / 6.0 | 6.0 / 6.1 | 6.3 / 6.3 | 3.6 | 3.6 | 4.8 | 798 / 761 / 770 |
+
+- 2× (2560×1760): day wall medians 9.8 / 10.8 / 11.3 / 11.3 / 12.0 ms; dusk
+  6.7–12.1; night 7.7–9.6; first 452–830 ms (informational).
+- Bubble gate: batched `bubble_ms` median **0.50–0.60 ms** (1×), 0.40–0.60
+  (2×) — at the ≤ 0.6 ms boundary, annotated loaded; ABBA batch bubble day
+  1.15 → 0.60 ms.
+- ABBA `SKY_BATCH=off` vs on (`chicago_res`): day wall 7.05 → 5.35 (−1.70 ms),
+  GPU 3.50 → 2.75 (−0.75); dusk wall 7.15 → 6.15 (−1.00); night 6.90 → 6.15
+  (−0.75).
+- ABBA cloud off vs SCT fixture: GPU day 2.80 → 3.40 (+0.60), dusk 4.60 → 5.70
+  (+1.10), night 4.50 → 6.00 (+1.50); wall +0.65/+1.10/+1.50.
+- ABBA `SKY_PROBES` off vs on: GPU +0.00 day, +0.00 dusk, +0.10 night;
+  sum-passes +0.10 all phases; wall +0.05/+0.15/+0.05 — within ≤ +0.15 ms on
+  this loaded host; **default stays OFF** (no board flip; quiet gate + gpu3d
+  KI-67/68 low-sun vegetation row still open).
+- Hard 16 ms gate passes every 1×/2× block (max 12.1 ms); first-frame gates
+  pass on every 1× median (≤ 900 ms fixtures / ≤ 1100 ms loc).
+
+Raw log/parser: `~/.hermes/cache/scratch/w13-p5/out/bench_quiet.log`,
+`bench_summary.txt`, `bench_quiet.json` (scripts `bench_quiet.py`,
+`parse_bench.py`; not committed).
