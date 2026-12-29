@@ -40,7 +40,7 @@ VOCAB = [
     "weather", "clouds", "night-sky", "glass", "facade", "terrain",
     "flora", "trees", "sward", "shrubs", "roads", "kerbs", "materials", "tone", "markings",
     "dem", "sites", "hud", "panels", "chips", "about", "toggles",
-    "envelope", "matrix",
+    "envelope", "matrix", "golden", "sunface",
 ]
 
 # Data PNGs under tests/fixtures/ that are runtime fixture tiles, not captures.
@@ -237,6 +237,13 @@ put(["phase18/tod_strip.png"], [
     "kerbs", "markings", "dem", "sites", "ssr", "stars", "sky-lines",
 ])
 
+# --- Wave 14B Phase R.2: golden-hour sun-facing captures (phase20) ---------
+# The only captures where the aureole / sun-disc caps are evaluable: the phase18
+# golden-hour commands with the look turned toward the Sun (yaw 292, pitch 10;
+# Sun az 292.6 deg, alt 10.07 deg at both JDs).
+put(["phase20/res_golden_sunface.png", "phase20/golden_golden_sunface.png"],
+    ["dome-key", "light-rig", "look", "golden", "sunface"])
+
 # --- Wave 13 Phase 4: content closeups (phase19) ---------------------------
 PHASE19 = SITE_DAY + ["materials", "tone"]
 put(["phase19/res_street_closeup.png", "phase19/res_tree_closeup.png",
@@ -324,11 +331,17 @@ def p18(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
 
 
 P19_BASE = P18_BASE.replace("phase18/", "phase19/")
+P20_BASE = P18_BASE.replace("phase18/", "phase20/")
 
 
 def p19(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
     status = "SKY_STATUS=off " if status_off else ""
     return P19_BASE % (site, status, vx, vz, yaw, pitch, fov, eye, jd, extra, png)
+
+
+def p20(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
+    status = "SKY_STATUS=off " if status_off else ""
+    return P20_BASE % (site, status, vx, vz, yaw, pitch, fov, eye, jd, extra, png)
 
 
 P3_OSM = "SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase3 SKY_LAYERS=osm,horizon "
@@ -538,6 +551,14 @@ COMMANDS = {
     # Composite of six chicago_res frames at fixed JDs (mosaic helper is not
     # in the repo — command intentionally null, see captures_NOTES.md).
     "phase18/tod_strip.png": None,
+    # --- Wave 14B Phase R.2: phase18 golden-hour commands, look toward the Sun
+    # res: eye 30 m (phase18 street eye 2.4 m buries the 10 deg Sun behind the
+    # res street wall — a scratch probe at 2.4 m put the disc behind a building,
+    # at 30 m the aureole is dead centre; recorded in phase20/NOTES.md §R.2).
+    "phase20/res_golden_sunface.png": p20(
+        "res_golden_sunface.png", "chicago_res", "127.9", "111.0", "292", "10", "62", "30.0", "2461213.516227"),
+    "phase20/golden_golden_sunface.png": p20(
+        "golden_golden_sunface.png", "golden", "-120", "180", "292", "10", "70", "24.0", "2461213.561883"),
     # --- Wave 13 Phase 4: content closeups (phase19) -----------------------
     # Street eye on chicago_res: near-band relief + wall opening mask,
     # scanned substrate, lawns/tone, road wear.

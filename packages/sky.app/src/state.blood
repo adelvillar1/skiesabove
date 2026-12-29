@@ -1030,6 +1030,22 @@ pub fn now_unix_ms() -> f64 needs { std.sys.Clock } {
     (t.ns / per_ms).to_f64()
 }
 
+/// Boot weather stamp in Unix epoch seconds (Wave 14B R.4a). The old boot
+/// path divided `std.sys.Clock.now()` (monotonic nanoseconds from an
+/// arbitrary point) by 1e9, so every fresh observation/forecast was rejected
+/// at boot and a live capture fell back to `clouds: none (no weather data)`.
+pub fn boot_weather_now_s(epoch_ms: f64) -> u64 {
+    if epoch_ms <= 0.0 { return 0u64 }
+    (epoch_ms / 1000.0).to_u64()
+}
+
+/// True when a stamp is a plausible wall-clock epoch second (≥ 1e9 ≈ 2001-09).
+/// A monotonic `Clock.now()/1e9` value is seconds since an arbitrary boot
+/// point (≈ 1e4–1e5) and fails here — the R.4a regression guard.
+pub fn weather_stamp_epoch_ok(now_s: u64) -> bool {
+    now_s >= 1_000_000_000u64
+}
+
 priv fn reduce_state(mut app: AppState, move action: sky.model.Action) {
     let st = app.state.clone()
     app.state = sky.model.reduce(move st, move action)

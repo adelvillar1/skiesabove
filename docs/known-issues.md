@@ -65,6 +65,51 @@ open items below are Wave 14 seeds.
 - **Guard:** `tests/wave13p3_tests.blood` seam probe stays ≤ 186; do not
   “fix” it by cropping the capture.
 
+## KI-38 — junction-surface near-black trapezoid on `junction_res` (open; layer named in Wave 14B R.4)
+
+- **Status:** isolated, **not fixed** (Wave 14B R.4b). App KI; fix owner is the
+  terrain road-network UV path (`plasma/terrain/src/roads_network.blood`,
+  v0.8.0 WIP apron UV modes) consumed by the app road-surface assembly.
+- **Symptom:** near-black trapezoid on the `junction_res` right/foreground
+  approach (96×96 px probe region x 544..640, y 640..736: mean 40.6 DN, p10
+  19.8, 25 % of px < 35 DN while the 10 m top-down asphalt reads 47–79 DN).
+- **Root cause (toggle table in `tests/fixtures/phase20/NOTES.md` §R.4b):**
+  junction polygons sample the road albedo in a **different UV space** than the
+  carriageway strips. Strips: `sky.gpu.road_strip_uvs` (`u` across 0..1,
+  `v = along/32`). Junction polygons: `terrain.drape_polygon_mesh` →
+  `rn_emit_vert` **world UVs `(x/8, z/8)`** (also noted under KI-37's "junction
+  aprons keep world-anchored UVs"). Both are appended into one asphalt mesh in
+  `packages/sky.gpu/src/roads_net.blood` `build_road_net`, so the junction
+  polygon's world-UV phase lands on the albedo's dark range and ends in a hard
+  polygon edge. `SKY_JUNCTION=off` removes it (mean 156.7), `SKY_ROADFLAT`
+  untextured removes it (223.8), strips-off / wear-off / shadows+AO off /
+  normal off / SSR+env off leave it unchanged (≤ 1 DN), and the depth readback
+  at the smear is monotonic (no z-fight, no hole).
+- **Fix path:** align the junction-surface albedo UV with the strip
+  parameterisation (or an apron UV mode) in terrain v0.8.0, then re-bake in
+  A2.4; `junction_smear_px` ≤ 10 % of HEAD is the A2.4 gate.
+
+## KI-39 — boot weather stamp (fixed in Wave 14B R.4a)
+
+- **Status:** fixed. `packages/sky.app/src/main.blood` boot passed
+  `std.sys.Clock.now() / 1e9` (monotonic nanoseconds from an arbitrary point)
+  to `weather_resolve`, so a live boot rejected the fresh obs/forecast and
+  resolved `clouds: none (no weather data)`. Now
+  `boot_weather_now_s(now_unix_ms())` (epoch seconds), the live-cache rule lives
+  in `sky.data.obs_cache_fresh`, the selftest gains `weather_now_epoch_ok`
+  (98 checks) and `tests/wave14b_r_tests.blood` pins epoch-vs-monotonic + TTL.
+  The live network one-shot was not run (Wave 14B no-network rule).
+
+## KI-40 — `tod_strip` 20:15 mixed radiance/keyed path (open, accepted limit)
+
+- **Status:** open; documented in Wave 14B R.4c. At JD 2461213.552083 (Sun
+  +1.4°) the dome runs the Preetham radiance model while the ground terms stay
+  keyed v12 (`light_rig_kind=v12`, sun ≈ 0 at +1.4°), so the frame reads
+  crushed foreground / flat dusty-pink sky. No one-line fix: it needs the
+  global low-sun ground rig (Phase S spike 0S3 evaluates its rig at the same
+  JD); if the rig lands the strip is re-made, else it stays an accepted limit.
+  Mosaic recipe recorded in `phase20/NOTES.md` (manifest command is `null`).
+
 ## Facade relief / tone notes (Phase 4 / 4b)
 
 - Relief is intentionally limited to buildings whose centre is **≤ 80 m**;

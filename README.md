@@ -113,6 +113,71 @@ the frame batch open) and a **size clamp + NaN guard** in `sky_cloud_push`
   deferred-release contract) recorded in `docs/known-issues.md` for the next
   library bump. Details: `tests/fixtures/phase20/NOTES.md` §Hotfix.
 
+## Wave 14B Phase R — gate feasibility, sun-facing golden captures, boot stamp fix, junction smear isolated (2026-12-29)
+
+App-only, on `f21df0c`; **no Plasma edits, no pin bumps** (gpu3d stays
+v0.16.0), no DMG. `CHANGE SET: {hud, weather, light-rig, look, qa, sunface}`;
+only two captures were added — all 111 existing captures are a byte-identical
+guard (`captures.py guard --change-tags sunface` → 111/111). Full record:
+`tests/fixtures/phase20/NOTES.md` §Wave 14B Phase R.
+
+- **R.1 gate-feasibility rule (skill).** A gate may fail a candidate only after
+  a known-good control passes it in the same run (baseline-with-oracle,
+  injected improvement, analytic bound); otherwise the run is
+  `GATE-UNVALIDATED` (exit 3), never a candidate FAIL. Full rule + the five
+  Wave 13/14 false negatives, metric definitions and the two-scorer vision
+  protocol live in the maintenance skill (`references/gate-feasibility.md`,
+  `metric-definitions.md`, `vision-judge-protocol.md`,
+  `scripts/qa_metrics.py`, `scripts/vision_sheet.py`); `SKILL.md` carries the
+  pointer. Selftests: `qa_metrics` **18/18**, `vision_sheet` **9/9**.
+- **R.2 sun-facing golden captures (new, 111 → 113 rows).**
+  `phase20/res_golden_sunface.png` (1,026,416 B `254dd6d1…`) and
+  `phase20/golden_golden_sunface.png` (1,263,773 B `9acc12b2…`): phase18
+  golden-hour views with `SKY_CAPTURE_YAW=292 SKY_CAPTURE_PITCH=10` (Sun az
+  292.6°, alt 10.07°). res uses **eye 30 m** — the phase18 street eye (2.4 m)
+  buries the 10° Sun behind the street wall (scratch probe: frame centre is a
+  building, luma 25×25 min 9.9); at 30 m the centre block is 244.5–245.0
+  (max 245.0 at row 432 / col 646). Golden centre block 244.4–245.0 (max at
+  434/641). Saturated ≥ 240 DN: res 47,379 px, golden 14,385 px — the aureole
+  cap is measurable on both. Both re-rendered byte-identically; new vocabulary
+  tags `golden`, `sunface` (41 tags).
+- **R.4a boot weather stamp fixed.** `main.blood` passed
+  `std.sys.Clock.now()/1e9` (monotonic) to `weather_resolve`, rejecting every
+  fresh obs at boot (`clouds: none (no weather data)`). Now
+  `boot_weather_now_s(now_unix_ms())`; the cache freshness rule is one home
+  (`sky.data.obs_cache_fresh`), selftest gains `weather_now_epoch_ok`
+  (**98** checks), `tests/wave14b_r_tests.blood` covers epoch vs monotonic and
+  the 60-min TTL. The live network one-shot was **not** run (wave no-network
+  rule); the stamp path is covered by the unit + selftest checks.
+- **R.4b junction smear isolated (named layer, no fix).** Scratch-only hooks
+  (`SKY_JUNCTION=off`, `SKY_ROADSTRIPS=off`, `SKY_WEAR=off`, `SKY_ROADFLAT=1`,
+  `SKY_DEPTH_PROBE`) on a copy; the base render is byte-identical to
+  `phase17/junction_res.png` (`bd316d54…`). Smear region 96×96 px (x 544..640,
+  y 640..736): base mean 40.6 / p10 19.8 / 25 % px < 35 DN; `SKY_JUNCTION=off`
+  → 156.7 and zero dark px; `SKY_ROADFLAT` → 223.8 and zero; strips-off,
+  wear-off, shadows/AO off, normal off, SSR/env off → unchanged (≤ 1 DN).
+  Depth readback at the smear: 0.94478 → 0.94476 monotonic, no alternation
+  (no z-fight/hole). **Named layer: junction-polygon UV parameterisation** —
+  strips get `road_strip_uvs` (u across 0..1, v = along/32) while junction
+  polygons come from `terrain.drape_polygon_mesh` → `rn_emit_vert` **world
+  UVs `(x/8, z/8)`**, appended into one asphalt mesh in
+  `sky.gpu/roads_net.blood`; the world-UV phase lands on the albedo's dark
+  range with a hard polygon edge. Owning layer: terrain `roads_network` UVs
+  (v0.8.0 WIP) consumed by the app; fix lands in A2.1/A2.4. App KI-38.
+- **R.4c `tod_strip` 20:15 documented.** Mixed radiance path (Preetham dome,
+  keyed v12 ground, sun ≈ 0 at +1.4°) — accepted limit until 0S3 (KI-40); the
+  six-frame mosaic recipe (640×440 panels, 3×2 grid, label boxes) recovered
+  from `~/.hermes/cache/scratch/p4/make_tod_strip.py` and recorded because the
+  manifest command is `null`.
+- **Docs/tests:** `tests/wave14b_r_tests.blood` (5 tests), `wave12p8_tests`
+  (41-tag vocabulary, 113 rows), `p4b_qa_tests` (98 selftest checks),
+  `docs/known-issues.md` (KI-38/39/40), `phase20/NOTES.md`, this README.
+- **Fresh verify:** `verify_fresh.sh` PASS — check ok, **340/340** tests
+  (`--release`, no verdict cache), selftest **98/98** ×2, 21 QA invocations
+  unchanged, matrix **6/6**, `captures.py check` **OK (113 rows)**,
+  `captures.py selftest` 26/26, `qa_metrics.py selftest` **18/18**,
+  `vision_sheet.py selftest` **9/9**.
+
 ## Wave 13 Phase 5 — closeout: version 1.4.0, DMG 1.4.0 verified, About attribution lines, plan COMPLETE, bench NOT QUALIFIED (2026-12-29)
 
 Wave 13 "real light" is **COMPLETE**. Final pins: **gpu3d v0.16.0**

@@ -2601,6 +2601,7 @@ pub fn run_selftest(
     st_view_animation(mut out, assets.clone(), cfg.clone())
 
     st_site_choice(mut out)
+    st_weather_stamp(mut out)
 
     // Fixture-seeding summary as a check: proves the fixture cache was
     // populated (OSM body + 9 tiles) when run with fixtures.
@@ -2615,6 +2616,26 @@ pub fn run_selftest(
         "osm_seeded=${bool_s(seeded)} tiles=${tiles}/9${mut_fix_note}")
 
     SelftestReport { checks: out }
+}
+
+/// Wave 14B R.4a: the boot weather stamp is Unix epoch seconds. A monotonic
+/// `Clock.now()/1e9` value (~1e4–1e5 s since boot) is rejected by the epoch
+/// check and by the live-cache freshness rule, while the wall-clock stamp
+/// accepts a fresh observation (and the 60-minute TTL still rejects an old
+/// one). Guards the `clouds: none (no weather data)` boot regression.
+priv fn st_weather_stamp(mut out: Vec<CheckResult>) {
+    let epoch_s = sky.app.boot_weather_now_s(1_798_545_060_000.0)
+    // 36 000 000 000 ms of uptime = the old `Clock.now()/1e9` stamp (36 000 s).
+    let mono_s = sky.app.boot_weather_now_s(36_000_000_000.0)
+    let obs_s = 1_798_545_060u64
+    let ok = epoch_s == obs_s
+        && sky.app.weather_stamp_epoch_ok(epoch_s)
+        && !sky.app.weather_stamp_epoch_ok(mono_s)
+        && sky.data.obs_cache_fresh(obs_s, epoch_s)
+        && !sky.data.obs_cache_fresh(obs_s, mono_s)
+        && !sky.data.obs_cache_fresh(obs_s, obs_s + 3_601u64)
+    add_check(mut out, "weather_now_epoch_ok", ok,
+        "epoch_s=${epoch_s} mono_s=${mono_s} ttl_s=${sky.data.WEATHER_CACHE_TTL_S}")
 }
 
 /// Wave 12 Phase 6 SITE selector checks: SiteChoice parse/name roundtrip,

@@ -31,6 +31,15 @@ priv fn write_cache_text(path: str, text: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.write_atomic(path, bytes.view_of())?; true } catch { _ => false }
 }
 
+/// Cached-observation freshness rule (`fetch_weather_live`): the wall-clock
+/// stamp must be at least the observation epoch and within the 60-minute TTL.
+/// A monotonic `Clock.now()/1e9` stamp (≈ 1e4–1e5 s since boot) fails the
+/// first comparison for every real observation — the Wave 14B R.4a boot bug
+/// (one home for the rule so the boot-stamp test exercises the real gate).
+pub fn obs_cache_fresh(obs_epoch_s: u64, now_s: u64) -> bool {
+    now_s >= obs_epoch_s && now_s - obs_epoch_s <= WEATHER_CACHE_TTL_S
+}
+
 /// Live weather fetch (`SKY_WEATHER=live`, D13e): cache-first under
 /// `<cache_dir>/weather/` (a cached observation ≤ 60 min old answers with no
 /// request), otherwise one AWC METAR GET + one Open-Meteo GET per station in
@@ -58,7 +67,7 @@ pub fn fetch_weather_live(
         let obs0 = cache_obs_for(cache_dir.clone(), station.clone(), si.clone(), use_now)
         let fc0 = cache_forecast_for(cache_dir.clone(), station.clone(), use_now)
         let fresh_cached = match obs0 {
-            .Some(o) => use_now >= o.obs_epoch_s && use_now - o.obs_epoch_s <= WEATHER_CACHE_TTL_S,
+            .Some(o) => obs_cache_fresh(o.obs_epoch_s, use_now),
             .None => false
         }
         if fresh_cached && fc0.is_some() {

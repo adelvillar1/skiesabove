@@ -1,0 +1,139 @@
+// Wave 14B Phase R tests — gate feasibility + pre-existing defect fixes.
+//
+// Covers:
+//  * R.4a boot weather stamp: `sky.app.boot_weather_now_s` converts Unix epoch
+//    milliseconds to epoch seconds, `weather_stamp_epoch_ok` rejects a
+//    monotonic `Clock.now()/1e9` value, and `sky.data.obs_cache_fresh` (the
+//    single home of the live-cache rule) accepts a fresh epoch stamp, rejects
+//    the monotonic stamp and still enforces the 60-minute TTL;
+//  * source pins: boot uses `boot_weather_now_s(now_unix_ms())` and no longer
+//    divides `std.sys.Clock.now()` by 1e9;
+//  * R.1/R.2/R.3 metric contract + evidence pins: the gate-feasibility rule is
+//    recorded (`GATE-UNVALIDATED`), the `qa_metrics.py` / `vision_sheet.py`
+//    selftest results are recorded in `phase20/NOTES.md`, and the metric scripts
+//    stay skill-side (never copied into the repo);
+//  * R.2 captures manifest: 113 rows incl. the two phase20 golden sun-facing
+//    rows with documented commands and the `golden`/`sunface` tags.
+
+namespace sky.tests
+
+test "w14b boot weather stamp is Unix epoch seconds, not monotonic" {
+    // 2026-12-29T12:49:52Z in epoch milliseconds.
+    let epoch_s = sky.app.boot_weather_now_s(1_798_545_060_000.0)
+    assert epoch_s == 1_798_545_060u64
+    // The old bug: 36 000 s of monotonic uptime (Clock.now() / 1e9) —
+    // i.e. 36 000 000 monotonic milliseconds fed to the same converter.
+    let mono_s = sky.app.boot_weather_now_s(36_000_000.0)
+    assert mono_s == 36_000u64
+    // Epoch check: a wall-clock second passes, a monotonic second does not.
+    assert sky.app.weather_stamp_epoch_ok(epoch_s)
+    assert !sky.app.weather_stamp_epoch_ok(mono_s)
+    // Non-positive stamps clamp to 0 rather than underflowing the cast.
+    assert sky.app.boot_weather_now_s(0.0) == 0u64
+    assert sky.app.boot_weather_now_s(-5.0) == 0u64
+}
+
+test "w14b live-cache freshness accepts epoch, rejects monotonic, keeps the TTL" {
+    let obs_s = 1_798_545_060u64
+    assert sky.data.WEATHER_CACHE_TTL_S == 3600u64
+    // Fresh epoch stamp (same second, +60 min, +59 min) accepts.
+    assert sky.data.obs_cache_fresh(obs_s, obs_s)
+    assert sky.data.obs_cache_fresh(obs_s, obs_s + 60u64)
+    assert sky.data.obs_cache_fresh(obs_s, obs_s + 3_599u64)
+    // Older than the TTL rejects.
+    assert !sky.data.obs_cache_fresh(obs_s, obs_s + 3_601u64)
+    // A stamp before the observation rejects (no unsigned underflow trap).
+    assert !sky.data.obs_cache_fresh(obs_s, obs_s - 1u64)
+    // The monotonic `Clock.now()/1e9` stamp (~1e4 s) rejects a 2026 observation.
+    assert !sky.data.obs_cache_fresh(obs_s, 36_000u64)
+}
+
+test "w14b boot path uses the wall clock (source pins)" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(src, "boot_weather_now_s(now_unix_ms())".clone())
+        assert !std.text.contains(src, "std.sys.Clock.now() / 1_000_000_000u64".clone())
+        let state = std.sys.Fs.read_text("../packages/sky.app/src/state.blood")?
+        assert std.text.contains(state, "pub fn boot_weather_now_s(epoch_ms: f64) -> u64".clone())
+        assert std.text.contains(state, "pub fn weather_stamp_epoch_ok(now_s: u64) -> bool".clone())
+        let live = std.sys.Fs.read_text("../packages/sky.data/src/weather_live.blood")?
+        assert std.text.contains(live, "pub fn obs_cache_fresh(obs_epoch_s: u64, now_s: u64) -> bool".clone())
+        // one home: the live loop calls the helper, not an inline comparison
+        assert std.text.contains(live, "obs_cache_fresh(o.obs_epoch_s, use_now)".clone())
+    }
+}
+
+test "w14b gate-feasibility rule and metric evidence are recorded" {
+    provide { std.sys.Host } {
+        let notes = std.sys.Fs.read_text("../tests/fixtures/phase20/NOTES.md")?
+        // R.1 rule: unvalidated gates are never candidate FAILs.
+        assert std.text.contains(notes, "GATE-UNVALIDATED".clone())
+        // R.1/R.2/R.3 tool evidence recorded in the phase notes.
+        assert std.text.contains(notes, "qa_metrics.py selftest".clone())
+        assert std.text.contains(notes, "selftest: 18/18 passed".clone())
+        assert std.text.contains(notes, "vision_sheet.py selftest".clone())
+        assert std.text.contains(notes, "9/9 passed".clone())
+        // R.2 framing deviation is explicit, not silent.
+        assert std.text.contains(notes, "eye 30.0".clone())
+        // R.4b names the layer and records the no-z-fight depth readback.
+        assert std.text.contains(notes, "junction-polygon UV parameterisation".clone())
+        assert std.text.contains(notes, "no z-fighting".clone())
+        // R.4c helper recipe recorded although the manifest command is null.
+        assert std.text.contains(notes, "make_tod_strip.py".clone())
+        // The metric/vision scripts stay skill-side (no repo copies).
+        assert !(std.sys.Fs.exists("../scripts/qa_metrics.py") ?? false)
+        assert !(std.sys.Fs.exists("../scripts/vision_sheet.py") ?? false)
+    }
+}
+
+test "w14b captures manifest carries the two phase20 sun-facing rows" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("../tests/fixtures/captures.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        let rows = root.field("rows")?
+        let n = 0u64
+        let res_ok = false
+        let gold_ok = false
+        while true {
+            let nxt = rows.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(entry) {
+                n += 1u64
+                let path = entry.field("path")?.as_str()?
+                if path == "tests/fixtures/phase20/res_golden_sunface.png".clone() {
+                    let cmd = entry.field("command")?.as_str()?
+                    let tags = entry.field("tags")?
+                    let has_golden = false
+                    let has_sunface = false
+                    let has_light = false
+                    while true {
+                        let nt = tags.next_elem()?
+                        if nt is .None { break }
+                        if nt is .Some(tc) {
+                            let t = tc.as_str()?
+                            if t == "golden" { has_golden = true }
+                            if t == "sunface" { has_sunface = true }
+                            if t == "light-rig" { has_light = true }
+                        }
+                    }
+                    res_ok = has_golden && has_sunface && has_light
+                        && entry.field("sha256")?.as_str()?.len() == 64u64
+                        && cmd.contains("SKY_CAPTURE_YAW=292".clone())
+                        && cmd.contains("SKY_CAPTURE_PITCH=10".clone())
+                        && cmd.contains("SKY_CAPTURE_EYE_Y=30.0".clone())
+                        && cmd.contains("SKY_CAPTURE_JD=2461213.516227".clone())
+                }
+                if path == "tests/fixtures/phase20/golden_golden_sunface.png".clone() {
+                    let cmd = entry.field("command")?.as_str()?
+                    gold_ok = cmd.contains("SKY_SITE=golden".clone())
+                        && cmd.contains("SKY_CAPTURE_YAW=292".clone())
+                        && cmd.contains("SKY_CAPTURE_EYE_Y=24.0".clone())
+                        && cmd.contains("SKY_CAPTURE_JD=2461213.561883".clone())
+                }
+            }
+        }
+        assert n == 113u64
+        assert res_ok
+        assert gold_ok
+    }
+}
