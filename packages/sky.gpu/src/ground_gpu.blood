@@ -582,6 +582,44 @@ pub struct GroundGpu {
     /// last OSM build (8 per uploaded set: `<style>_v<variant>_<component>.png`;
     /// 96 when all 12 sets load pre-baked tiles).
     pub facade_tiles_png: u64
+    /// Wave 14B A2.4 (facade v0.9.0 kit units): single kit atlas textures
+    /// (albedo 1024² sRGB, normal 1024² linear, ORM 512² linear, emissive
+    /// 512² sign lightbox mask), the `<assets>/facade_kits` directory, byte
+    /// accounting and the kit switch (`SKY_KIT=off` → false, procedural
+    /// fallback). Counters mirror `LocCityStats` (near-band kit tris + units).
+    pub kit_dir: str,
+    pub kit_albedo: Option<gpu3d.Texture>,
+    pub kit_normal: Option<gpu3d.Texture>,
+    pub kit_orm: Option<gpu3d.Texture>,
+    pub kit_emissive: Option<gpu3d.Texture>,
+    pub kit_tex_bytes: u64,
+    pub kit_on: bool,
+    pub kit_tris: u64,
+    pub kit_doors: u64,
+    pub kit_signs: u64,
+    pub kit_cornices: u64,
+    pub kit_shutters: u64,
+    pub kit_awnings: u64,
+    /// Road-network stats added in Wave 14B A2.4 (kerb profile + ribbon clips
+    /// + planar apron UV counters).
+    pub kerb_profile_h_m: f64,
+    pub kerb_profile_gutter_m: f64,
+    pub kerb_orient_flips: u64,
+    pub ribbon_clip_tris: u64,
+    pub ribbon_clip_m2: f64,
+    pub apron_uv_planar: u64,
+    /// Wave 14B A2.4 (flora v1.0.0): sward horizon feather band (22–40 m,
+    /// `sward_feather_band_mesh`) drawn with `sward_band_colour` tint.
+    pub sward_horizon_mesh: Option<gpu3d.Mesh>,
+    pub sward_horizon_count: u64,
+    pub sward_horizon_tris: u64,
+    pub sward_band_tint: [f32; 3],
+    /// Terrain lawn albedo tile fed to `flora.sward_band_colour` (default
+    /// `<assets>/terrain_materials/mat_grass_albedo.png`); empty = untinted.
+    pub grass_tile_path: str,
+    /// Hero v10 two-level split (Full ≤ 12 m / Light 12–25 m) instance counts.
+    pub hero_full_trees: u64,
+    pub hero_light_trees: u64,
     pub osm_build_ms: f64
     pub horizon_built: bool
     pub horizon_built_rev: u64
@@ -920,6 +958,32 @@ pub fn ground_gpu_new() -> GroundGpu {
         facade_tex_bytes: 0u64,
         facade_tiles_dir: "".clone(),
         facade_tiles_png: 0u64,
+        kit_dir: "".clone(),
+        kit_albedo: .None,
+        kit_normal: .None,
+        kit_orm: .None,
+        kit_emissive: .None,
+        kit_tex_bytes: 0u64,
+        kit_on: true,
+        kit_tris: 0u64,
+        kit_doors: 0u64,
+        kit_signs: 0u64,
+        kit_cornices: 0u64,
+        kit_shutters: 0u64,
+        kit_awnings: 0u64,
+        kerb_profile_h_m: 0.0,
+        kerb_profile_gutter_m: 0.0,
+        kerb_orient_flips: 0u64,
+        ribbon_clip_tris: 0u64,
+        ribbon_clip_m2: 0.0,
+        apron_uv_planar: 0u64,
+        sward_horizon_mesh: .None,
+        sward_horizon_count: 0u64,
+        sward_horizon_tris: 0u64,
+        sward_band_tint: [1.0f32, 1.0f32, 1.0f32],
+        grass_tile_path: "".clone(),
+        hero_full_trees: 0u64,
+        hero_light_trees: 0u64,
         osm_build_ms: 0.0,
         horizon_built: false,
         horizon_built_rev: 0u64,
@@ -1038,6 +1102,7 @@ priv fn upload_tex_mip(ctx: gpu3d.GpuContext, t: TexRgba, srgb: bool, wrap: bool
 pub fn mem_texture_base_bytes(g: GroundGpu) -> u64 {
     g.terrain_tex_bytes + g.facade_tex_bytes + g.flora_tex_bytes + g.flora_orm_bytes
         + g.flora_hero_orm_bytes + g.road_tex_bytes + g.road_orm_bytes + g.pavement_tex_bytes
+        + g.kit_tex_bytes
 }
 
 pub fn mem_texture_base_mib(g: GroundGpu) -> f64 {
@@ -1065,6 +1130,15 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
             release_tex(g.flora_hero_orm, c)
             g.flora_hero_orm = .None
             g.flora_hero_orm_bytes = 0u64
+            release_tex(g.kit_albedo, c)
+            release_tex(g.kit_normal, c)
+            release_tex(g.kit_orm, c)
+            release_tex(g.kit_emissive, c)
+            g.kit_albedo = .None
+            g.kit_normal = .None
+            g.kit_orm = .None
+            g.kit_emissive = .None
+            g.kit_tex_bytes = 0u64
             g.road_orm = .None
             g.road_orm_bytes = 0u64
             g.road_tex = .None
@@ -1289,6 +1363,20 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     g.facade_sets = 0u64
     g.facade_tex_bytes = 0u64
     g.facade_tiles_png = 0u64
+    g.kit_albedo = .None
+    g.kit_normal = .None
+    g.kit_orm = .None
+    g.kit_emissive = .None
+    g.kit_tex_bytes = 0u64
+    g.kit_tris = 0u64
+    g.kit_doors = 0u64
+    g.kit_signs = 0u64
+    g.kit_cornices = 0u64
+    g.kit_shutters = 0u64
+    g.kit_awnings = 0u64
+    g.sward_horizon_mesh = .None
+    g.sward_horizon_count = 0u64
+    g.sward_horizon_tris = 0u64
     g.osm_build_ms = 0.0
     g.horizon_tris = 0u64
     g.ground_tris = 0u64
@@ -1853,6 +1941,40 @@ priv fn flora_mesh_raw(fm: flora.MeshBuf) -> MeshBuf {
     out
 }
 
+/// Wave 14B A2.4 (flora v1.0.0): the sward horizon feather band as a ground
+/// mesh — `sward_feather_band_mesh` clumps (world x/z, y = 0) terrain-seated at
+/// `GROUND_Y + cover_y(hf, x, z)` (the same seating as the blade/clump scatter).
+pub fn sward_horizon_ground_mesh(hm: flora.ClumpMesh, hf_opt: Option<terrain.Heightfield>) -> MeshBuf {
+    let out = MeshBuf.new()
+    let src = hm.mesh
+    let nv = src.positions.len() / 3u64
+    let i = 0u64
+    while i < nv {
+        let x = src.positions[i * 3u64]
+        let z = src.positions[i * 3u64 + 2u64]
+        out.positions.push(x)
+        out.positions.push(src.positions[i * 3u64 + 1u64] + GROUND_Y.to_f32() + cover_y(hf_opt, x.to_f64(), z.to_f64()).to_f32())
+        out.positions.push(z)
+        i += 1u64
+    }
+    let ni = 0u64
+    while ni < src.normals.len() {
+        out.normals.push(src.normals[ni])
+        ni += 1u64
+    }
+    let ui = 0u64
+    while ui < src.uvs.len() {
+        out.uvs.push(src.uvs[ui])
+        ui += 1u64
+    }
+    let ii = 0u64
+    while ii < src.indices.len() {
+        out.indices.push(src.indices[ii])
+        ii += 1u64
+    }
+    out
+}
+
 /// Loads/uploads one bark normal map (flora v0.5.1 `bark_normal(kind)`,
 /// 512×1024 LINEAR `0.5n+0.5`, repeat-wrapped, mip Aniso8) from
 /// `flora_tiles_dir` (`bark_<name>_normal.png`) or the runtime generator.
@@ -1969,6 +2091,64 @@ priv fn ensure_flora_hero_orm(
             g.flora_hero_orm = .Some(t)
             g.flora_hero_orm_bytes = 1024u64 * 1024u64 * 4u64
             true
+        }
+        .None => false
+    }
+}
+
+/// Wave 14B A2.4 (facade v0.9.0 kit units): uploads the single shared kit
+/// atlas — albedo 1024² sRGB + normal 1024² linear + ORM 512² linear +
+/// emissive 512² sRGB (sign lightbox mask) — from `kit_dir` (the committed
+/// `data/assets/facade_kits/` PNGs, byte-identical to the library fixtures).
+/// Called once when any kit group is drawn; `kit_tex_bytes` is
+/// `KIT_TEX_BYTES` (10 MiB decoded).
+priv fn ensure_kit_textures(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
+    if g.kit_albedo is .Some(_) && g.kit_normal is .Some(_) && g.kit_orm is .Some(_) && g.kit_emissive is .Some(_) {
+        return true
+    }
+    let dir = g.kit_dir.clone()
+    if dir.len() == 0u64 {
+        return false
+    }
+    let alb_o = load_rgba_png(std.path.join(dir.clone(), "kit_albedo.png".clone()), 1024u64, 1024u64)
+    let nrm_o = load_rgba_png(std.path.join(dir.clone(), "kit_normal.png".clone()), 1024u64, 1024u64)
+    let orm_o = load_rgba_png(std.path.join(dir.clone(), "kit_orm.png".clone()), 512u64, 512u64)
+    let emi_o = load_rgba_png(std.path.join(dir.clone(), "kit_emissive.png".clone()), 512u64, 512u64)
+    match alb_o {
+        .Some(alb) => {
+            match nrm_o {
+                .Some(nrm) => {
+                    match orm_o {
+                        .Some(orm) => {
+                            match emi_o {
+                                .Some(emi) => {
+                                    match upload_rgba_mip(ctx, alb.view_of(), 1024u64, 1024u64, true, false) {
+                                        .Some(t) => { g.kit_albedo = .Some(t) }
+                                        .None => return false
+                                    }
+                                    match upload_rgba_mip(ctx, nrm.view_of(), 1024u64, 1024u64, false, false) {
+                                        .Some(t) => { g.kit_normal = .Some(t) }
+                                        .None => return false
+                                    }
+                                    match upload_rgba_mip(ctx, orm.view_of(), 512u64, 512u64, false, false) {
+                                        .Some(t) => { g.kit_orm = .Some(t) }
+                                        .None => return false
+                                    }
+                                    match upload_rgba_mip(ctx, emi.view_of(), 512u64, 512u64, true, false) {
+                                        .Some(t) => { g.kit_emissive = .Some(t) }
+                                        .None => return false
+                                    }
+                                    g.kit_tex_bytes = KIT_TEX_BYTES
+                                    true
+                                }
+                                .None => false
+                            }
+                        }
+                        .None => false
+                    }
+                }
+                .None => false
+            }
         }
         .None => false
     }
@@ -2206,6 +2386,8 @@ priv fn release_flora(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu
     g.flora_hero_orm_bytes = 0u64
     g.hero_trees = 0u64
     g.hero_bark_tris = 0u64
+    g.hero_full_trees = 0u64
+    g.hero_light_trees = 0u64
     g.hero_card_tris = 0u64
 }
 
@@ -2257,6 +2439,10 @@ priv fn release_cover(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu
     g.sward_blend_batch = .None
     g.sward_blend_count = 0u64
     g.sward_blend_tris = 0u64
+    release_mesh(g.sward_horizon_mesh, ctx)
+    g.sward_horizon_mesh = .None
+    g.sward_horizon_count = 0u64
+    g.sward_horizon_tris = 0u64
     release_mesh(g.dry_tuft_mesh, ctx)
     g.dry_tuft_mesh = .None
     g.dry_tuft_count = 0u64
@@ -2463,6 +2649,40 @@ priv fn ensure_cover(
             if !ensure_flora_atlas(mut g, ctx, flora.ATLAS_BLADE_GEO) { return false }
         }
     }
+    // Wave 14B A2.4 (flora v1.0.0): sward horizon feather band — 22–40 m
+    // annulus at 0.3 clumps/m², 1/r height squash (`sward_feather_band_mesh`),
+    // one static 16-tri mesh (1,051 clumps / 16,816 tris) terrain-seated and
+    // tinted by `sward_band_colour` (mean lawn tile albedo ÷ blade atlas
+    // opaque texels × 1.12). `cast_shadow = false`; the dry tufts keep their
+    // own scatter (untouched).
+    g.sward_horizon_count = 0u64
+    g.sward_horizon_tris = 0u64
+    if g.cover_blades_on {
+        let hm = flora.sward_feather_band_mesh(BLADE_COVER_SEED ^ 0x40F1u64)
+        let nt_h = hm.mesh.indices.len() / 3u64
+        if nt_h > 0u64 {
+            let mb_h = sward_horizon_ground_mesh(hm, hf_opt)
+            match upload_mesh(ctx, mb_h) {
+                .Some(m) => {
+                    g.sward_horizon_mesh = .Some(m)
+                    g.sward_horizon_count = hm.cards
+                    g.sward_horizon_tris = nt_h
+                }
+                .None => return false
+            }
+            if !ensure_flora_atlas(mut g, ctx, flora.ATLAS_BLADE_GEO) { return false }
+        }
+        // Band tint from the terrain lawn tile (one PNG decode at boot).
+        let gt = g.grass_tile_path.clone()
+        if gt.len() > 0u64 {
+            match load_rgba_png(gt, 512u64, 512u64) {
+                .Some(grgba) => {
+                    g.sward_band_tint = flora.sward_band_colour(grgba.view_of(), 512u64, 512u64)
+                }
+                .None => ()
+            }
+        }
+    }
     g.dry_tuft_count = 0u64
     g.dry_tuft_tris = 0u64
     g.dry_rock_count = 0u64
@@ -2518,10 +2738,75 @@ priv fn ensure_cover(
             if !ensure_flora_atlas(mut g, ctx, flora.ATLAS_ROCK) { return false }
         }
     }
-    g.cover_tris = cover.tuft_count * 6u64 + cover.rock_count * 110u64 + g.cover_clump_tris + g.blade_tris + g.sward_blend_tris + g.dry_tuft_tris + g.dry_rock_tris
+    g.cover_tris = cover.tuft_count * 6u64 + cover.rock_count * 110u64 + g.cover_clump_tris + g.blade_tris + g.sward_blend_tris + g.sward_horizon_tris + g.dry_tuft_tris + g.dry_rock_tris
     g.cover_build_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
     g.cover_built = true
     g.cover_key = tree_key
+    true
+}
+
+/// Wave 14B A2.4 (flora v1.0.0 hero v10): builds + uploads one hero level
+/// (`.Full` ≤ 12 m / `.Light` 12–25 m, shared bark skeleton) for one species
+/// — canonical-seed `build_tree_v10_hero`, the bark mesh + up-to-4 card shade
+/// bands from the hero leaf atlas (slot 14) with the linear hero ORM (slot
+/// 15), one instance batch for the level's sites; updates `hero_*` counters.
+priv fn build_hero_level(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    hsp: u64,
+    hti: flora.TreeInstances,
+    layout: FloraLayout,
+    hlevel: flora.HeroLevel,
+    is_full: bool
+) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
+    let hcnt = flora.instance_group_count(hti, hsp, flora.LOD_NEAR)
+    if hcnt == 0u64 {
+        return true
+    }
+    let spec_h = flora.textures_for(hsp)
+    let hseed = flora.canonical_seed(hsp)
+    let hct = flora.build_tree_v10_hero(hsp, hseed, hlevel)
+    let hrecs = flora_instance_records_hero_level(layout, hti, hsp, is_full)
+    let made_h: Option<gpu3d.InstanceBatch> = try { .Some(ctx.instance_batch(hrecs.view_of())?) } catch { _ => .None }
+    let .Some(hbatch) = made_h else { return false }
+    g.flora_batches.push(hbatch)
+    g.flora_batch_counts.push(hcnt)
+    let hbix = g.flora_batches.len() - 1u64
+    let hnb = hct.bark.indices.len() / 3u64
+    if hnb > 0u64 {
+        if !ensure_flora_bark(mut g, ctx, spec_h.bark) { return false }
+        if !ensure_flora_bark_normal(mut g, ctx, spec_h.bark) { return false }
+        let mbh = flora_mesh_raw(hct.bark)
+        match upload_mesh(ctx, mbh) {
+            .Some(m) => {
+                g.flora_inst.push(FloraInstGpu { kind: FLORA_KIND_BARK, species: hsp, lod: flora.LOD_NEAR, band: 0u64, tex: spec_h.bark, batch: hbix, shadow_batch: -1i64, tris: hnb, mesh: m })
+                g.hero_bark_tris += hnb * hcnt
+            }
+            .None => return false
+        }
+    }
+    if spec_h.card_shades > 0u64 {
+        if !ensure_flora_atlas(mut g, ctx, flora.ATLAS_LEAF_HERO) { return false }
+        if !ensure_flora_hero_orm(mut g, ctx) { return false }
+        let band = 0u64
+        while band < flora.CARD_SHADE_COUNT {
+            let cb = flora.card_mesh_band(hct.cards, band)
+            let ntc = cb.indices.len() / 3u64
+            if ntc > 0u64 {
+                let mb2 = flora_mesh_raw(cb)
+                match upload_mesh(ctx, mb2) {
+                    .Some(m) => {
+                        g.flora_inst.push(FloraInstGpu { kind: FLORA_KIND_CARD, species: hsp, lod: flora.LOD_NEAR, band: band, tex: flora.ATLAS_LEAF_HERO, batch: hbix, shadow_batch: -1i64, tris: ntc, mesh: m })
+                        g.hero_card_tris += ntc * hcnt
+                    }
+                    .None => return false
+                }
+            }
+            band += 1u64
+        }
+    }
+    if is_full { g.hero_full_trees += hcnt } else { g.hero_light_trees += hcnt }
+    g.hero_trees += hcnt
     true
 }
 
@@ -2730,10 +3015,15 @@ priv fn ensure_trees(
         // with translation y patched to GROUND_Y + terrain height.
         let ti = flora.tree_instances_new()
         let hero_ti = flora.tree_instances_new()
+        let hero_light_ti = flora.tree_instances_new()
         for st in layout.sites.view_of() {
             let sp0 = if st.species < flora.SPECIES_COUNT { st.species } else { flora.SPECIES_BROADLEAF }
             if tree_site_is_hero(st) {
-                flora.tree_instances_add(mut hero_ti, sp0, st.seed, st.lod, st.x, st.z, st.scale)
+                if hero_level_boot(std.f64.hypot(st.x, st.z)) is .Full {
+                    flora.tree_instances_add(mut hero_ti, sp0, st.seed, st.lod, st.x, st.z, st.scale)
+                } else {
+                    flora.tree_instances_add(mut hero_light_ti, sp0, st.seed, st.lod, st.x, st.z, st.scale)
+                }
             } else {
                 flora.tree_instances_add(mut ti, sp0, st.seed, st.lod, st.x, st.z, st.scale)
             }
@@ -2835,60 +3125,17 @@ priv fn ensure_trees(
             }
             sp += 1u64
         }
-        // Wave 13 Phase 4 (flora v0.9.0): hero near trees (≤ 25 m band) —
-        // canonical two-scale hero mesh per species built with the canonical
-        // seed (so instance width ratios match), drawn from the hero leaf
-        // atlas (slot 14) with the linear hero ORM (slot 15) transmission.
+        // Wave 14B A2.4 (flora v1.0.0 hero v10): hero near trees (≤ 25 m band)
+        // split into the two hero v10 levels — Full (≤ 12 m) and Light
+        // (12–25 m) — with the app hysteresis rule (`hero_level_boot`: the
+        // 12 m library split at boot, 14 m out / 11 m in on re-evaluation).
+        // Both levels share the bark skeleton (`tree_skeleton_hash`); the
+        // canonical-seed mesh per species keeps instance width ratios intact,
+        // drawn from the hero leaf atlas (slot 14) + linear hero ORM (slot 15).
         let hsp = 0u64
         while hsp < FLORA_TREE_SPECIES {
-            let hcnt = flora.instance_group_count(hero_ti, hsp, flora.LOD_NEAR)
-            if hcnt > 0u64 {
-                let spec_h = flora.textures_for(hsp)
-                let hseed = flora.canonical_seed(hsp)
-                let hct = flora.build_tree_v9_hero_two_scale(hsp, hseed,
-                    flora.HERO_CARD_TARGET_K, flora.HERO_SIZE_K, flora.HERO_TWIG_CAP,
-                    flora.HERO_BIG_K, flora.HERO_BIG_EVERY)
-                let hrecs = flora_instance_records_hero(layout, hero_ti, hsp)
-                let made_h: Option<gpu3d.InstanceBatch> = try { .Some(ctx.instance_batch(hrecs.view_of())?) } catch { _ => .None }
-                let .Some(hbatch) = made_h else { return false }
-                g.flora_batches.push(hbatch)
-                g.flora_batch_counts.push(hcnt)
-                let hbix = g.flora_batches.len() - 1u64
-                let hnb = hct.bark.indices.len() / 3u64
-                if hnb > 0u64 {
-                    if !ensure_flora_bark(mut g, ctx, spec_h.bark) { return false }
-                    if !ensure_flora_bark_normal(mut g, ctx, spec_h.bark) { return false }
-                    let mbh = flora_mesh_raw(hct.bark)
-                    match upload_mesh(ctx, mbh) {
-                        .Some(m) => {
-                            g.flora_inst.push(FloraInstGpu { kind: FLORA_KIND_BARK, species: hsp, lod: flora.LOD_NEAR, band: 0u64, tex: spec_h.bark, batch: hbix, shadow_batch: -1i64, tris: hnb, mesh: m })
-                            g.hero_bark_tris += hnb * hcnt
-                        }
-                        .None => return false
-                    }
-                }
-                if spec_h.card_shades > 0u64 {
-                    if !ensure_flora_atlas(mut g, ctx, flora.ATLAS_LEAF_HERO) { return false }
-                    if !ensure_flora_hero_orm(mut g, ctx) { return false }
-                    let band = 0u64
-                    while band < flora.CARD_SHADE_COUNT {
-                        let cb = flora.card_mesh_band(hct.cards, band)
-                        let ntc = cb.indices.len() / 3u64
-                        if ntc > 0u64 {
-                            let mb2 = flora_mesh_raw(cb)
-                            match upload_mesh(ctx, mb2) {
-                                .Some(m) => {
-                                    g.flora_inst.push(FloraInstGpu { kind: FLORA_KIND_CARD, species: hsp, lod: flora.LOD_NEAR, band: band, tex: flora.ATLAS_LEAF_HERO, batch: hbix, shadow_batch: -1i64, tris: ntc, mesh: m })
-                                    g.hero_card_tris += ntc * hcnt
-                                }
-                                .None => return false
-                            }
-                        }
-                        band += 1u64
-                    }
-                }
-                g.hero_trees += hcnt
-            }
+            if !build_hero_level(mut g, ctx, hsp, hero_ti, layout, .Full, true) { return false }
+            if !build_hero_level(mut g, ctx, hsp, hero_light_ti, layout, .Light, false) { return false }
             hsp += 1u64
         }
         g.flora_draw_groups = g.flora_inst.len()
@@ -3276,11 +3523,17 @@ priv fn ensure_osm(
     let use_loc = g.loc_on && g.loc_bldgs.len() > 0u64
     if use_loc {
         let t0 = std.perf.now_ns()
-        let (og, lst) = build_loc_ground(
+        let (og, lst) = build_loc_ground_kit(
             g.loc_bldgs.view_of(), loc_region(g.loc_site.clone()),
-            0.0, 0.0, g.loc_near_m, g.loc_mid_m, road_paths, hf_opt
+            0.0, 0.0, g.loc_near_m, g.loc_mid_m, road_paths, hf_opt, g.kit_on
         )
         g.loc_stats = lst
+        g.kit_tris = lst.kit_tris
+        g.kit_doors = lst.kit_doors
+        g.kit_signs = lst.kit_signs
+        g.kit_cornices = lst.kit_cornices
+        g.kit_shutters = lst.kit_shutters
+        g.kit_awnings = lst.kit_awnings
         if !apply_osm_ground(mut g, ctx, move og, road_paths, hf_opt) {
             return false
         }
@@ -3360,6 +3613,12 @@ priv fn apply_osm_ground(
     g.road_junction_overlap = rst.junction_overlap_m2
     g.road_overlap_sj_pairs = rst.overlap_sj_pairs
     g.road_overlap_jj_pairs = rst.overlap_jj_pairs
+    g.kerb_profile_h_m = rst.kerb_profile_h_m
+    g.kerb_profile_gutter_m = rst.kerb_profile_gutter_m
+    g.kerb_orient_flips = rst.kerb_orient_flips
+    g.ribbon_clip_tris = rst.ribbon_clip_tris
+    g.ribbon_clip_m2 = rst.ribbon_clip_m2
+    g.apron_uv_planar = rst.apron_uv_planar
     if road_mb.tris() > 0u64 {
         match upload_mesh(ctx, road_mb) {
             .Some(m) => g.roads_mesh = .Some(m),
@@ -3390,6 +3649,17 @@ priv fn apply_osm_ground(
         }
     }
     g.osm_styles = style_list
+    // Wave 14B A2.4 (facade v0.9.0 kit units): upload the single kit atlas
+    // when any kit group was built (near-band frontage units).
+    let mut_has_kit = false
+    for fg in g.facade_groups.view_of() {
+        if osm_group_is_kit(fg.kind) { mut_has_kit = true }
+    }
+    if mut_has_kit && g.kit_on {
+        if !ensure_kit_textures(mut g, ctx) {
+            return false
+        }
+    }
     let tiles_dir = g.facade_tiles_dir.clone()
     if !ensure_facade_styles(mut g, ctx, tiles_dir) {
         return false
@@ -3654,7 +3924,7 @@ priv fn ensure_shadow(
                 // Wave 13 Phase 4: relief/unit meshes never cast shadows;
                 // near-band walls cast through the wall albedo alpha mask
                 // (alpha_test 0.5) so window openings let sun through.
-                if grp.kind == OSM_GROUP_RELIEF || grp.kind == OSM_GROUP_UNIT {
+                if grp.kind == OSM_GROUP_RELIEF || grp.kind == OSM_GROUP_UNIT || osm_group_is_kit(grp.kind) {
                     continue
                 }
                 let o = gpu3d.MeshOpts.default()
@@ -3847,6 +4117,20 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.facade_sets = 0u64
     g.facade_tex_bytes = 0u64
     g.facade_tiles_png = 0u64
+    g.kit_albedo = .None
+    g.kit_normal = .None
+    g.kit_orm = .None
+    g.kit_emissive = .None
+    g.kit_tex_bytes = 0u64
+    g.kit_tris = 0u64
+    g.kit_doors = 0u64
+    g.kit_signs = 0u64
+    g.kit_cornices = 0u64
+    g.kit_shutters = 0u64
+    g.kit_awnings = 0u64
+    g.sward_horizon_mesh = .None
+    g.sward_horizon_count = 0u64
+    g.sward_horizon_tris = 0u64
     g.osm_build_ms = 0.0
     g.horizon_tris = 0u64
     g.ground_tris = 0u64
@@ -4011,6 +4295,31 @@ pub const EXTRA_ROUGHNESS: f32 = 0.75f32
 pub const EXTRA_SPECULAR: f32 = 0.05f32
 pub const EXTRA_ENV: f32 = 0.03f32
 
+/// Wave 14B A2.4 (facade v0.9.0 kit units): matte frontage-unit material
+/// scalars (doors / shutters / cornices / awnings), the sign-board gloss pair
+/// and the night lightbox emissive gain (× the upper-wall emissive scale):
+/// the board reads clearly lit at night with zero pixels ≥ 235 DN (probed on
+/// `phase20/kit_sign_closeup_night.png`).
+pub const KIT_UNIT_ROUGHNESS: f32 = 0.72f32
+pub const KIT_UNIT_SPECULAR: f32 = 0.10f32
+pub const KIT_UNIT_ENV: f32 = 0.06f32
+pub const KIT_SIGN_ROUGHNESS: f32 = 0.58f32
+pub const KIT_SIGN_SPECULAR: f32 = 0.22f32
+pub const KIT_SIGN_ENV: f32 = 0.10f32
+pub const KIT_SIGN_EMISSIVE_GAIN: f32 = 0.40f32
+/// Decoded kit atlas bytes (albedo 1024² RGBA + normal 1024² RGBA + ORM 512²
+/// RGBA + emissive 512² RGBA = `facade.KIT_ATLAS_DECODED_BYTES` = 10 MiB).
+pub const KIT_TEX_BYTES: u64 = 10_485_760u64
+
+/// The four kit-atlas textures (one shared set, unlike the per-style facade
+/// tile sets) passed to `draw_facade_groups`.
+pub struct KitTextures {
+    pub albedo: Option<gpu3d.Texture>,
+    pub normal: Option<gpu3d.Texture>,
+    pub orm: Option<gpu3d.Texture>,
+    pub emissive: Option<gpu3d.Texture>
+}
+
 /// Resolved material v2 parameters for one facade group kind
 /// (`OSM_GROUP_*`) from `facade.style_material(style)` (facade v0.4.1).
 /// - `OSM_GROUP_UPPER`: masonry styles → `masonry_*` + wall normal map
@@ -4074,7 +4383,22 @@ pub struct FacadeMatParams {
 
 pub fn facade_group_material(style: u64, kind: u64) -> FacadeMatParams {
     let sm = facade.style_material(style)
-    if kind == OSM_GROUP_EXTRA {
+    if osm_group_is_kit(kind) {
+        // Wave 14B A2.4 (facade v0.9.0 kit units): matte recessed frontage
+        // units on the single kit atlas (door / cornice / shutter / awning);
+        // the sign board is glossier and reads the emissive lightbox map.
+        if kind == OSM_GROUP_KIT_SIGN {
+            FacadeMatParams {
+                roughness: KIT_SIGN_ROUGHNESS, specular: KIT_SIGN_SPECULAR, env_reflect: KIT_SIGN_ENV,
+                metallic: 0.0f32, normal: true, normal_strength: FACADE_NORMAL_STRENGTH, orm: true, detail_normal: false
+            }
+        } else {
+            FacadeMatParams {
+                roughness: KIT_UNIT_ROUGHNESS, specular: KIT_UNIT_SPECULAR, env_reflect: KIT_UNIT_ENV,
+                metallic: 0.0f32, normal: true, normal_strength: FACADE_NORMAL_STRENGTH, orm: true, detail_normal: false
+            }
+        }
+    } else if kind == OSM_GROUP_EXTRA {
         FacadeMatParams {
             roughness: EXTRA_ROUGHNESS, specular: EXTRA_SPECULAR, env_reflect: EXTRA_ENV,
             metallic: 0.0f32, normal: false, normal_strength: 0.0f32, orm: false, detail_normal: false
@@ -4177,7 +4501,8 @@ priv fn draw_facade_groups(
     ssr_on: bool,
     mask: u8,
     glass_scale: f32,
-    sheen_on: bool
+    sheen_on: bool,
+    kit: KitTextures
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     let tris = 0u64
     let fill = facade_fill_for(light.day_amt)
@@ -4207,6 +4532,63 @@ priv fn draw_facade_groups(
             o.ao = ao
             rt.draw_mesh(grp.mesh, cam, o)?
             tris += grp.tris
+            }
+        } else if osm_group_is_kit(grp.kind) {
+            // Wave 14B A2.4 (facade v0.9.0 kit units): recessed near-band
+            // frontage units on the single kit atlas — albedo + normal + ORM
+            // on every role, the emissive lightbox map bound on `kit_sign`
+            // only, scallop `alpha_test` on `kit_awning` only; every kit draw
+            // is `cast_shadow = false` (and skipped by the shadow pass).
+            if mask == 0u8 {
+                match kit.albedo {
+                    .Some(alb) => {
+                        let o = gpu3d.MeshOpts.default()
+                        o.albedo = .Some(alb)
+                        let mp = facade_group_material(0u64, grp.kind)
+                        o.roughness = mp.roughness
+                        o.specular = mp.specular
+                        o.env_reflect = mp.env_reflect
+                        o.metallic = mp.metallic
+                        if mp.normal && normal_on {
+                            match kit.normal {
+                                .Some(t) => {
+                                    o.normal_texture = .Some(t)
+                                    o.normal_strength = mp.normal_strength
+                                }
+                                .None => ()
+                            }
+                        }
+                        if mp.orm {
+                            match kit.orm { .Some(t) => o.orm_texture = .Some(t), .None => () }
+                        }
+                        o.tint = [1.0f32, 1.0f32, 1.0f32]
+                        o.cast_shadow = false
+                        if grp.kind == OSM_GROUP_KIT_SIGN {
+                            match kit.emissive {
+                                .Some(e) => {
+                                    o.emissive_map = .Some(e)
+                                    o.emissive_strength = light.emissive_strength * emissive_upper * KIT_SIGN_EMISSIVE_GAIN
+                                }
+                                .None => ()
+                            }
+                        }
+                        if grp.kind == OSM_GROUP_KIT_AWNING {
+                            o.alpha_test = true
+                            o.alpha_cutoff = 0.5f32
+                        }
+                        o.sun_dir = sun_dir
+                        o.sun_color = light.sun_color
+                        o.ambient = add_rgb(light.ambient, fill)
+                        o.hemi = .Some(hemi)
+                        o.fog = .Some(fog)
+                        o.cull_back = false
+                        o.ao = ao
+                        o.probes = true
+                        rt.draw_mesh(grp.mesh, cam, o)?
+                        tris += grp.tris
+                    }
+                    .None => ()
+                }
             }
         } else {
             let found = -1i64
@@ -5084,6 +5466,63 @@ priv fn draw_grass_blades(
     tris
 }
 
+/// Draws the Wave 14B A2.4 sward horizon feather band (one static 16-tri
+/// clump mesh on the blade atlas): cutout, double-sided, `cast_shadow =
+/// false`, tinted by `sward_band_tint` (`flora.sward_band_colour` of the
+/// terrain lawn tile); same grass rig floor as `draw_grass_blades`.
+priv fn draw_sward_horizon(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    mesh_opt: Option<gpu3d.Mesh>,
+    tris_n: u64,
+    atlases: [Option<gpu3d.Texture>],
+    tint: [f32; 3],
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    ao: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    if tris_n == 0u64 || atlases.len() <= flora.ATLAS_BLADE_GEO {
+        return 0u64
+    }
+    match mesh_opt {
+        .Some(hm) => match atlases[flora.ATLAS_BLADE_GEO] {
+            .Some(tex) => {
+                let o = gpu3d.MeshOpts.default()
+                o.albedo = .Some(tex)
+                o.alpha_test = true
+                o.alpha_cutoff = 0.5f32
+                o.cull_back = false
+                o.double_sided = true
+                o.tint = tint
+                o.translucency = GRASS_TRANSLUCENCY
+                o.backlight_floor = 0.35f32
+                o.roughness = GRASS_ROUGHNESS
+                o.specular = GRASS_SPECULAR
+                o.env_reflect = GRASS_ENV_REFLECT
+                o.sun_dir = sun_dir
+                o.sun_color = light.sun_color
+                o.ambient = add_rgb(tree_ambient(light), scale_rgb(light.floor, 0.40))
+                o.hemi = .Some(gpu3d.Hemi.new(
+                    scale_rgb(hemi.sky, GRASS_HEMI_LIFT),
+                    scale_rgb(hemi.ground, GRASS_HEMI_LIFT)
+                ))
+                o.fog = .Some(fog)
+                o.cast_shadow = false
+                o.receive_shadow = true
+                o.ao = ao
+                o.depth_test = true
+                o.probes = FLORA_PROBES
+                rt.draw_mesh(hm, cam, o)?
+                tris_n
+            }
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+}
+
 /// Wave 9 Phase 4b building apron pavement draw: concrete-paver texture
 /// (mip Aniso8 sRGB repeat), scalar roughness 0.90 / specular 0.04 /
 /// env_reflect 0.02, shared three-light rig + floor, pre-light OSM fog,
@@ -5605,12 +6044,12 @@ priv fn env_scene_capture_step(
                 let _ = draw_flora_bark_inst(rt0, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_barks.view_of(), g.flora_bark_normals.view_of(), light, hemi, flora_fog, sun_dir, false, g.normal_on)?
                 let _ = draw_flora_cards_inst(rt0, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_atlases.view_of(), g.flora_orms.view_of(), g.flora_hero_orm, light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.translucency_on, false, g.leaf_orm_on && g.leaf_transmission_on)?
             }
-            let _ = draw_facade_groups(rt0, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_env_effective(g, render_sun_alt_deg), g.sheen_on)?
+            let _ = draw_facade_groups(rt0, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
         }
         if osm_on {
             let _ = draw_roads(rt0, cam, g.roads_mesh, g.road_tex, g.road_orm, light, hemi, fog, sun_dir, false, false)?
             let _ = draw_kerb_sidewalk(rt0, cam, g.kerb_mesh, g.kerb_tex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, false, false)?
-            let _ = draw_facade_groups(rt0, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_env_effective(g, render_sun_alt_deg), g.sheen_on)?
+            let _ = draw_facade_groups(rt0, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
         }
         rt0.end_frame()?
         .Some(rt0.readback_rgba8()?)
@@ -6204,11 +6643,12 @@ pub fn ground_pump(
                 mut_acc += draw_grass_clumps(rt, cam, g.clump_meshes.view_of(), g.clump_batches.view_of(), g.clump_counts.view_of(), g.clump_tri_each.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.wind_on)?
                 mut_acc += draw_grass_blades(rt, cam, g.blade_mesh, g.blade_batch, g.blade_count, g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.wind_on)?
                 mut_acc += draw_grass_blades(rt, cam, g.blade_mesh, g.sward_blend_batch, g.sward_blend_count, g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.wind_on)?
+                mut_acc += draw_sward_horizon(rt, cam, g.sward_horizon_mesh, g.sward_horizon_tris, g.flora_atlases.view_of(), g.sward_band_tint, light, hemi, flora_fog, sun_dir, false)?
                 mut_acc += draw_dry_tufts(rt, cam, g.dry_tuft_mesh, g.dry_tuft_count, g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, false, g.a2c_on)?
                 mut_acc
             }
             tris += mut_ft_fl
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on)?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
             tris += ft_st
         }
         // 2. OSM roads (draped) + building aprons + buildings (facade albedo,
@@ -6223,13 +6663,13 @@ pub fn ground_pump(
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on)?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
                     tris += ft
                 }
             }
@@ -6786,12 +7226,13 @@ pub fn ground_draw_prepared(
                 mut_acc += draw_grass_clumps(rt, cam, g.clump_meshes.view_of(), g.clump_batches.view_of(), g.clump_counts.view_of(), g.clump_tri_each.view_of(), g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on, g.wind_on)?
                 mut_acc += draw_grass_blades(rt, cam, g.blade_mesh, g.blade_batch, g.blade_count, g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on, g.wind_on)?
                 mut_acc += draw_grass_blades(rt, cam, g.blade_mesh, g.sward_blend_batch, g.sward_blend_count, g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on, g.wind_on)?
+                mut_acc += draw_sward_horizon(rt, cam, g.sward_horizon_mesh, g.sward_horizon_tris, g.flora_atlases.view_of(), g.sward_band_tint, light, hemi, flora_fog, sun_dir, ao)?
                 mut_acc += draw_dry_tufts(rt, cam, g.dry_tuft_mesh, g.dry_tuft_count, g.flora_atlases.view_of(), light, hemi, flora_fog, sun_dir, ao, g.a2c_on)?
                 mut_acc
             }
             tris += mut_ft_fl
             let fl0 = std.perf.now_ns()
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on)?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
             tris += ft_st
             g.cpu_flora_ms = (fl0 - tt0).to_f64() / 1_000_000.0 - g.cpu_terrain_ms
             g.cpu_facade_ms = (std.perf.now_ns() - fl0).to_f64() / 1_000_000.0
@@ -6814,13 +7255,13 @@ pub fn ground_draw_prepared(
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on)?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on)?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
                     tris += ft
                 }
             }

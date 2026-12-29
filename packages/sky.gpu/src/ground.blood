@@ -1823,6 +1823,65 @@ pub fn flora_instance_records_hero(
     out
 }
 
+/// Wave 14B A2.4 (flora v1.0.0 hero v10): hero-band distance hysteresis band
+/// (m). `veg_grid` builds one canonical `Full` and one `Light` hero mesh per
+/// species (identical bark skeleton); the 12 m library switch is a density
+/// step, so a moving/re-evaluated observer swaps Light at 14 m out and back to
+/// Full at 11 m in (`HERO_TREE_BAND_M` 25 m stays the outer band).
+pub const HERO_HYST_OUT_M: f64 = 14.0;
+pub const HERO_HYST_IN_M: f64 = 11.0;
+
+/// Hero level with hysteresis: `prev_full` = the tree's current level is
+/// Full. Swaps to Light only beyond 14 m and back to Full only inside 11 m.
+pub fn hero_level_step(dist_m: f64, prev_full: bool) -> flora.HeroLevel {
+    if prev_full {
+        if dist_m > HERO_HYST_OUT_M { .Light } else { .Full }
+    } else {
+        if dist_m < HERO_HYST_IN_M { .Full } else { .Light }
+    }
+}
+
+/// Boot-time hero level for a site distance: seeded with the library rule
+/// (`hero_detail_for`: Full ≤ 12 m) as the previous state, so the first
+/// placement equals `flora.hero_detail_for(dist_m)` exactly and later
+/// re-evaluations (an observer rebuild) follow the 14 m out / 11 m in
+/// hysteresis. NaN distances stay Light (library rule).
+pub fn hero_level_boot(dist_m: f64) -> flora.HeroLevel {
+    let d = if dist_m == dist_m { dist_m } else { 1.0e9 }
+    let prev_full = flora.hero_detail_for(d) is .Full
+    hero_level_step(d, prev_full)
+}
+
+/// Wave 14B A2.4: hero instance records for one hero level (Full or Light)
+/// — sites in the ≤ 25 m hero band whose boot level matches `want_full`, y
+/// patched to GROUND_Y + site.y; order matches a `ti` filled by the same rule.
+pub fn flora_instance_records_hero_level(
+    layout: FloraLayout,
+    ti: flora.TreeInstances,
+    species: u64,
+    want_full: bool
+) -> Vec<f32> {
+    let src = flora.export_instance_records(ti, species, flora.LOD_NEAR)
+    let out = Vec.with_capacity<f32>(src.len())
+    let rec = 0u64
+    for st in layout.sites.view_of() {
+        if tree_site_is_hero(st) && st.species == species {
+            let is_full = hero_level_boot(std.f64.hypot(st.x, st.z)) is .Full
+            if is_full == want_full && (rec * 20u64 + 20u64) <= src.len() {
+                let base = rec * 20u64
+                let i = 0u64
+                while i < 20u64 {
+                    let v = src[base + i]
+                    if i == 13u64 { out.push(v + (GROUND_Y + st.y).to_f32()) } else { out.push(v) }
+                    i += 1u64
+                }
+                rec += 1u64
+            }
+        }
+    }
+    out
+}
+
 /// Non-hero instance records: all layout sites matching `(species, lod)`
 /// except the ≤ 25 m hero band (which draws the hero mesh instead). Order
 /// matches a `ti` built by adding only non-hero sites.
@@ -2114,6 +2173,21 @@ pub const OSM_GROUP_GABLE: u64 = 5
 pub const OSM_GROUP_UPPER_NEAR: u64 = 6
 pub const OSM_GROUP_RELIEF: u64 = 7
 pub const OSM_GROUP_UNIT: u64 = 8
+/// Wave 14B A2.4 (facade v0.9.0 kit units): near-band recessed frontage units
+/// on the single kit atlas — doors, signs (emissive lightbox map bound on the
+/// sign group only), cornice bands, shutter leaves and awnings (scallop
+/// alpha cutout). Every kit draw is `cast_shadow = false`.
+pub const OSM_GROUP_KIT_DOOR: u64 = 9
+pub const OSM_GROUP_KIT_SIGN: u64 = 10
+pub const OSM_GROUP_KIT_CORNICE: u64 = 11
+pub const OSM_GROUP_KIT_SHUTTER: u64 = 12
+pub const OSM_GROUP_KIT_AWNING: u64 = 13
+pub const OSM_GROUP_KIT_COUNT: u64 = 5
+
+/// True for the five facade kit-unit draw-group kinds (near-band only).
+pub fn osm_group_is_kit(kind: u64) -> bool {
+    kind >= OSM_GROUP_KIT_DOOR && kind <= OSM_GROUP_KIT_AWNING
+}
 
 /// One batched facade mesh group: `upper`/`front`/`roofs`/`pitched`/`gables`
 /// per (style, variant) (`slot` 0) or a tint-only `extras` slot (`style` 0,
@@ -3292,6 +3366,39 @@ fn city_mesh_groups_shifted_opts(mut cm: facade.CityMesh, variant: u64, y_off: f
             groups.push(OsmFacadeGroup { kind: OSM_GROUP_UNIT, style: su2, variant: variant, slot: 0u64, tris: nt, mesh: mb })
         }
         su2 += 1u64
+    }
+    // Wave 14B A2.4 (facade v0.9.0 kit units): five separate kit buffers on
+    // the single kit atlas (door / sign / cornice / shutter / awning), one
+    // group each when non-empty.
+    let kd = std.mem.replace(mut cm.kit_door, facade.mesh_new())
+    if kd.indices.len() > 0u64 {
+        let mb = MeshBuf.new()
+        append_facade_mesh(mut mb, kd, y_off)
+        groups.push(OsmFacadeGroup { kind: OSM_GROUP_KIT_DOOR, style: 0u64, variant: variant, slot: 0u64, tris: mb.tris(), mesh: mb })
+    }
+    let ks = std.mem.replace(mut cm.kit_sign, facade.mesh_new())
+    if ks.indices.len() > 0u64 {
+        let mb = MeshBuf.new()
+        append_facade_mesh(mut mb, ks, y_off)
+        groups.push(OsmFacadeGroup { kind: OSM_GROUP_KIT_SIGN, style: 0u64, variant: variant, slot: 0u64, tris: mb.tris(), mesh: mb })
+    }
+    let kc = std.mem.replace(mut cm.kit_cornice, facade.mesh_new())
+    if kc.indices.len() > 0u64 {
+        let mb = MeshBuf.new()
+        append_facade_mesh(mut mb, kc, y_off)
+        groups.push(OsmFacadeGroup { kind: OSM_GROUP_KIT_CORNICE, style: 0u64, variant: variant, slot: 0u64, tris: mb.tris(), mesh: mb })
+    }
+    let ku = std.mem.replace(mut cm.kit_shutter, facade.mesh_new())
+    if ku.indices.len() > 0u64 {
+        let mb = MeshBuf.new()
+        append_facade_mesh(mut mb, ku, y_off)
+        groups.push(OsmFacadeGroup { kind: OSM_GROUP_KIT_SHUTTER, style: 0u64, variant: variant, slot: 0u64, tris: mb.tris(), mesh: mb })
+    }
+    let ka = std.mem.replace(mut cm.kit_awning, facade.mesh_new())
+    if ka.indices.len() > 0u64 {
+        let mb = MeshBuf.new()
+        append_facade_mesh(mut mb, ka, y_off)
+        groups.push(OsmFacadeGroup { kind: OSM_GROUP_KIT_AWNING, style: 0u64, variant: variant, slot: 0u64, tris: mb.tris(), mesh: mb })
     }
     groups
 }

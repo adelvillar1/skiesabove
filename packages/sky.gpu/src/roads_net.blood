@@ -31,10 +31,19 @@ pub const ROAD_UV_TILE_M: f64 = 8.0
 /// marking `surface_lift_m` match it (paint stays `ROAD_PAINT_LIFT_M` above
 /// the asphalt).
 pub const ROAD_LIFT_M: f64 = 0.08
-/// Kerb cross-section (terrain v0.6.0 defaults: kerb 0.24 m, dropped-kerb
-/// zone half-length 3.4 m / ramp 1.5 m so dropped kerbs read ≥ 3 px).
+/// Kerb cross-section (terrain v0.8.0 8-column profile: 0.24 m kerbstone top
+/// × 0.15 m rise with a 0.30 m concrete gutter pan 5 mm above the asphalt,
+/// dropped-kerb zone half-length 3.4 m / ramp 1.5 m so dropped kerbs read
+/// ≥ 3 px). `ROAD_KERB_HEIGHT_M` / `ROAD_KERB_GUTTER_W_M` mirror terrain
+/// `KERB_PROFILE_HEIGHT_M` / `KERB_PROFILE_GUTTER_W_M` and are applied via
+/// `terrain.kerb_profile_for` in `build_road_net`.
 pub const ROAD_KERB_WIDTH_M: f64 = 0.24
-pub const ROAD_KERB_HEIGHT_M: f64 = 0.12
+pub const ROAD_KERB_HEIGHT_M: f64 = 0.15
+pub const ROAD_KERB_GUTTER_W_M: f64 = 0.30
+/// Kerb profile columns emitted per station by the terrain 8-column profile
+/// (gutter inner, gutter outer, inner face bottom/top, kerb top inner/outer,
+/// outer face top/bottom) — 4 quads / 8 tris per station.
+pub const ROAD_KERB_PROFILE_COLUMNS: u64 = 8
 /// Sidewalk band width (terrain clamps 1.7–2.2 m) and crown (m).
 pub const ROAD_SIDEWALK_WIDTH_M: f64 = 2.0
 pub const ROAD_SIDEWALK_CROWN_M: f64 = 0.02
@@ -141,6 +150,19 @@ pub struct RoadNetStats {
     pub overlap_sj_pairs: u64
     /// Number of junction polygon pairs with overlap area > 1e-4 m².
     pub overlap_jj_pairs: u64
+    /// Wave 14B A2.4 (terrain v0.8.0): kerb profile rise / gutter pan (m)
+    /// taken from `terrain.kerb_profile_for` (0.15 / 0.30).
+    pub kerb_profile_h_m: f64
+    pub kerb_profile_gutter_m: f64
+    /// Chains reversed by `rn_chain_faces_road` (terrain `orient_flips`) and
+    /// ribbons dropped by the three ribbon safety clips (kerb long edges +
+    /// sidewalk over carriageway + junction ring; `ribbon_clip_tris` / `m²`).
+    pub kerb_orient_flips: u64
+    pub ribbon_clip_tris: u64
+    pub ribbon_clip_m2: f64
+    /// Junction aprons built with the planar per-apron UV frame
+    /// (`apron_uv_mode(ROAD_UV_ROLE_APRON) == .PlanarApron`, u 0.15–0.85).
+    pub apron_uv_planar: u64
 }
 
 /// Zeroed `RoadNetStats`.
@@ -176,7 +198,13 @@ pub fn road_net_stats_new() -> RoadNetStats {
         overlap_area_m2: 0.0,
         junction_overlap_m2: 0.0,
         overlap_sj_pairs: 0u64,
-        overlap_jj_pairs: 0u64
+        overlap_jj_pairs: 0u64,
+        kerb_profile_h_m: 0.0,
+        kerb_profile_gutter_m: 0.0,
+        kerb_orient_flips: 0u64,
+        ribbon_clip_tris: 0u64,
+        ribbon_clip_m2: 0.0,
+        apron_uv_planar: 0u64
     }
 }
 
@@ -872,15 +900,26 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
 
     // 2. Draped junction polygons, ear-clipped per ring and appended to the
     // same asphalt mesh; keep each ring's xz triangles for the overlap probe.
+    // Wave 14B A2.4 (KI-38 root cause, terrain v0.8.0): aprons sample the road
+    // wear tile in the planar per-apron frame (`apron_strip_uvs`: u squeezed
+    // 0.15–0.85 so the kerb-edge grime ramp / gutter streak never land on a
+    // junction) instead of world UVs (x/8, z/8), which put the polygon on the
+    // albedo's dark range and read as a near-black trapezoid against the
+    // lane-relative strips.
+    let mut_planar = terrain.apron_uv_mode(terrain.ROAD_UV_ROLE_APRON) is .PlanarApron
+    let mut_planar_aprons = 0u64
     let jtris = Vec.with_capacity<Vec<f64>>(junctions.len())
     let mut_jtris = 0u64
     let mut_area = 0.0
     let j = 0u64
     while j < junctions.len() {
         let p = terrain.drape_polygon_mesh(hf, junctions[j].ring_xz.view_of(), ROAD_LIFT_M, ROAD_UV_TILE_M)
+        let auv = terrain.apron_strip_uvs(junctions[j], p.positions.view_of())
+        let uv_use = if mut_planar { auv.view_of() } else { p.uvs.view_of() }
+        if mut_planar { mut_planar_aprons += 1u64 }
         let nt = append_road_mesh(
             mut surface, p.positions.view_of(), p.normals.view_of(),
-            p.uvs.view_of(), p.indices.view_of(), 1.0f32, 1.0f32
+            uv_use, p.indices.view_of(), 1.0f32, 1.0f32
         )
         mut_jtris += nt
         mut_area += junctions[j].area_m2
@@ -934,16 +973,27 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
     mut_stats.zebra_bars = mk.zebra_bars
 
     // 4. Kerb + sidewalk loops that stop at the junction mouths, wrap the
-    // corner arcs and flatten at the dropped-kerb zones.
+    // corner arcs and flatten at the dropped-kerb zones. Wave 14B A2.4
+    // (terrain v0.8.0): the loops emit the 8-column kerb profile (0.30 m
+    // gutter pan 5 mm above the asphalt + 0.15 m kerbstone) from
+    // `kerb_profile_for`, with the crossing profile flattened to the dropped
+    // height; chain-side normalisation (`face_road_fix`) + the three ribbon
+    // safety clips (kerb long edges, sidewalk over carriageway, junction ring)
+    // are ON.
+    let kp = terrain.kerb_profile_for(0u64, false)
+    let kd = terrain.kerb_profile_for(0u64, true)
     let mut_ko = terrain.KerbSidewalkOpts.default()
     mut_ko.kerb_width_m = ROAD_KERB_WIDTH_M
-    mut_ko.kerb_height_m = ROAD_KERB_HEIGHT_M
+    mut_ko.kerb_height_m = kp.height_m
+    mut_ko.gutter_w_m = kp.gutter_w_m
     mut_ko.sidewalk_width_m = ROAD_SIDEWALK_WIDTH_M
     mut_ko.crown_m = ROAD_SIDEWALK_CROWN_M
     mut_ko.lift_m = ROAD_LIFT_M
-    mut_ko.dropped_height_m = ROAD_DROPPED_HEIGHT_M
+    mut_ko.dropped_height_m = if kd.dropped { ROAD_DROPPED_HEIGHT_M } else { kp.height_m }
     mut_ko.dropped_ramp_m = ROAD_DROPPED_RAMP_M
     mut_ko.junction_arcs = true
+    mut_ko.face_road_fix = true
+    mut_ko.clip_over_carriageway = true
     let zi2 = 0u64
     while zi2 < pick.zones.len() {
         let z = pick.zones[zi2]
@@ -970,6 +1020,12 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
     mut_stats.kerb_arcs = ks.corner_arcs
     mut_stats.dropped_kerbs = ks.dropped_kerbs
     mut_stats.kerb_chamfers = ks.kerb_chamfers
+    mut_stats.kerb_profile_h_m = kp.height_m
+    mut_stats.kerb_profile_gutter_m = kp.gutter_w_m
+    mut_stats.kerb_orient_flips = ks.orient_flips
+    mut_stats.ribbon_clip_tris = ks.ribbon_clip_tris
+    mut_stats.ribbon_clip_m2 = ks.ribbon_clip_m2
+    mut_stats.apron_uv_planar = mut_planar_aprons
 
     // 5. Overlap probe: strip ∩ junction (must be 0) and junction ∩ junction
     // (terrain KI-27 short half-way limit, reported separately).

@@ -37,10 +37,10 @@ VOCAB = [
     "env-face", "ssr", "light-rig", "shadows", "look", "exposure", "dome-key",
     "sky-radiance", "aerial", "frame-graph", "probes",
     "sky-points", "milky", "sky-lines", "planets", "stars", "moon",
-    "weather", "clouds", "night-sky", "glass", "sheen", "facade", "terrain",
-    "flora", "trees", "sward", "shrubs", "roads", "kerbs", "materials", "tone", "markings",
-    "dem", "sites", "hud", "panels", "chips", "about", "toggles",
-    "envelope", "matrix", "golden", "sunface",
+    "weather", "clouds", "night-sky", "glass", "sheen", "facade", "kit", "doors", "signage",
+    "terrain", "flora", "trees", "sward", "shrubs", "roads", "kerbs", "materials", "tone",
+    "markings", "dem", "sites", "hud", "panels", "chips", "about", "toggles",
+    "sheets", "envelope", "matrix", "golden", "sunface",
 ]
 
 # Data PNGs under tests/fixtures/ that are runtime fixture tiles, not captures.
@@ -127,18 +127,25 @@ put(["phase6/constellation_card.png"], NIGHT_GROUND + ["hud", "panels"])
 put(["phase6/located.png"], DAY_GROUND + ["hud", "panels"])
 
 # --- view cards (phase 7 galaxy/milky, phase 8 solar, phase 12 anim) -------
+# Wave 14B A2.4 tag widening (recorded in phase20/NOTES.md §A2.4): these QA
+# views draw the view card / modal OVER the default illustrative landscape
+# (grass, trees, shrubs around the card's edges). The hero v10 + sward horizon
+# change moved those background pixels; the rows now declare the ground
+# families they actually render (was sky-only tags — a tagging gap, not a
+# silent re-pin: the old tag sets omitted `terrain,flora,trees,sward,shrubs`).
+SKY_CARD_BG = ["terrain", "flora", "trees", "sward", "shrubs"]
 put(["phase7/galaxy_m31_observed.png", "phase7/galaxy_m31_face.png",
      "phase7/galaxy_ngc4565_edge.png", "phase12/galaxy_m31_t10.png"],
     # Wave 13 Phase A: the view card sits above the plain status overlay, so
     # these captures depend on the status footer too (`hud` tag gap fixed).
-    ["sky-points", "stars", "hud"])
+    ["sky-points", "stars", "hud"] + list(SKY_CARD_BG))
 put(["phase7/milkyway_oblique.png", "phase7/milkyway_face.png",
      "phase7/milkyway_sun.png", "phase12/milky_diff_t10.png"],
-    ["sky-points", "milky", "stars", "hud"])
+    ["sky-points", "milky", "stars", "hud"] + list(SKY_CARD_BG))
 put(["phase8/solar_overview.png", "phase8/solar_earth.png",
      "phase8/solar_saturn.png", "phase8/solar_comets.png",
      "phase8/solar_comet_1p.png", "phase12/solar_1x.png"],
-    ["sky-points", "planets", "stars", "moon", "hud"])
+    ["sky-points", "planets", "stars", "moon", "hud"] + list(SKY_CARD_BG))
 
 # --- phase 9: on-sky ART overlay (main view + HUD drawer) ------------------
 put(["phase9/art_night.png", "phase9/art_off.png", "phase9/art_orion.png"],
@@ -197,7 +204,8 @@ put(["phase16/sky_clouds.png"], [
     "flora", "trees", "sward", "shrubs", "weather", "clouds", "sky-points",
 ])
 put(["phase16/terrain_dem_hills.png"], DAY_GROUND + ["sites"])
-put(["phase16/about_hud.png"], ["hud", "panels", "about"])
+# Wave 14B A2.4: About overlay is drawn over the day landscape → full ground set.
+put(["phase16/about_hud.png"], DAY_GROUND + ["hud", "panels", "about"])
 
 # --- phase 17: real-data city path -----------------------------------------
 put(["phase17/loop_day.png", "phase17/res_dev_day.png",
@@ -230,7 +238,8 @@ put(["phase18/layers_weather_veg.png"], ["hud", "panels", "toggles", "weather"])
 # Wave 13 Phase A (D11b): HUD-on status footer probe (one pill, <= 3 rows).
 put(["phase18/hud_footer.png"], SITE_DAY + ["hud", "panels", "weather", "clouds"])
 put(["phase18/qa_light_env.png"], SITE_GH + ["ssr"])
-put(["phase18/site_chips.png"], ["hud", "panels", "chips"])
+# Wave 14B A2.4: the site chip bar sits over the day landscape (ground set).
+put(["phase18/site_chips.png"], DAY_GROUND + ["sites", "hud", "panels", "chips"])
 put(["phase18/tod_strip.png"], [
     "night-sky", "dome-key", "env-face", "light-rig", "look", "exposure",
     "glass", "facade", "terrain", "flora", "trees", "sward", "shrubs", "roads",
@@ -243,6 +252,38 @@ put(["phase18/tod_strip.png"], [
 # Sun az 292.6 deg, alt 10.07 deg at both JDs).
 put(["phase20/res_golden_sunface.png", "phase20/golden_golden_sunface.png"],
     ["dome-key", "light-rig", "look", "golden", "sunface"])
+
+# --- Wave 14B A2.4: content integration (phase20) ----------------------------
+# 7 new captures for the A2.4 change set `facade,doors,signage,terrain,roads,
+# kerbs,markings,materials,tone,flora,trees,sward,shrubs,sites,kit`:
+#   doors_closeup           near-band kit door + shutter on chicago_res
+#   kit_sign_closeup_day    loop BAKERY kit sign + awning + door (day)
+#   kit_sign_closeup_night  same view at JD 2461213.60 — emissive lightbox lit
+#   kerb_closeup           8-column kerb profile (0.30 m gutter + 0.15 m kerb)
+#   glass_sheen_closeup     phase18 glass_closeup view re-shot in phase20
+#   hero_tree_5m/10m        hero v10 (Light level) tree, phase3 fixture
+put(["phase20/doors_closeup.png"], SITE_DAY + ["kit", "doors", "signage"])
+put(["phase20/kit_sign_closeup_day.png"], SITE_DAY + ["kit", "signage"])
+put(["phase20/kit_sign_closeup_night.png"], SITE_NIGHT + ["kit", "signage"])
+put(["phase20/kerb_closeup.png"], SITE_DAY)
+put(["phase20/glass_sheen_closeup.png"], GLASS_CLOSEUP)
+put(["phase20/hero_tree_5m.png", "phase20/hero_tree_10m.png"], DAY_GROUND)
+# Contact sheets (pairs built with PIL in scratch, see NOTES §A2.4; no single
+# capture command — derived from the two rows named in NOTES).
+put(["phase20/sheets/probes_off_on_veg.png"],
+    ["sheets", "probes", "terrain", "flora", "trees", "sward", "shrubs", "exposure"])
+put(["phase20/sheets/sheen_off_on_glass.png"],
+    ["sheets", "glass", "sheen", "ssr", "facade", "sites", "exposure"])
+put(["phase20/sheets/shadows_off_on_golden.png"],
+    ["sheets", "shadows", "dome-key", "light-rig", "look", "exposure", "golden", "terrain", "flora"])
+put(["phase20/sheets/kit_off_on_street.png"],
+    ["sheets", "kit", "doors", "signage", "facade", "terrain", "flora", "trees", "roads", "kerbs", "sites", "exposure"])
+put(["phase20/sheets/kerbs_before_after.png"],
+    ["sheets", "kerbs", "roads", "terrain", "markings", "sites", "exposure"])
+put(["phase20/sheets/hero_v9_v10.png"],
+    ["sheets", "flora", "trees", "sward", "terrain", "exposure"])
+put(["phase20/sheets/junction_before_after.png"],
+    ["sheets", "kerbs", "roads", "markings", "terrain", "sites", "facade", "exposure"])
 
 # --- Wave 13 Phase 4: content closeups (phase19) ---------------------------
 PHASE19 = SITE_DAY + ["materials", "tone"]
@@ -572,6 +613,34 @@ COMMANDS = {
     # gutter streaks), kerb, markings.
     "phase19/roads_closeup.png": p19(
         "roads_closeup.png", "chicago_res", "125.36", "114.42", "72.7", "-13", "56", "2.0", "2461213.333333"),
+    # --- Wave 14B A2.4: content integration (phase20) ----------------------
+    # Kit door/shutter, kit sign day/night (emissive lightbox), kerb profile,
+    # glass sheen, hero v10 tree (phase3 fixture — camera fixed at origin).
+    "phase20/doors_closeup.png": p20(
+        "doors_closeup.png", "chicago_res", "121.5", "112.5", "28", "0", "30", "1.7", "2461213.333333"),
+    "phase20/kit_sign_closeup_day.png": p20(
+        "kit_sign_closeup_day.png", "chicago", "45", "-6.5", "115", "2", "26", "1.8", "2461213.333333"),
+    "phase20/kit_sign_closeup_night.png": p20(
+        "kit_sign_closeup_night.png", "chicago", "45", "-6.5", "115", "2", "26", "1.8", "2461213.60"),
+    "phase20/kerb_closeup.png": p20(
+        "kerb_closeup.png", "chicago_res", "125.36", "114.42", "100", "-18", "40", "1.6", "2461213.333333"),
+    "phase20/glass_sheen_closeup.png": p20(
+        "glass_sheen_closeup.png", "chicago", "40", "-9", "145", "25", "40", "8.0", "2461213.333333"),
+    "phase20/hero_tree_5m.png": cap(
+        "tests/fixtures/phase20/hero_tree_5m.png", "2461213.25",
+        P3_OSM + "SKY_CAPTURE_YAW=-140 SKY_CAPTURE_PITCH=10 SKY_CAPTURE_FOV=36 SKY_CAPTURE_EYE_Y=1.6 "),
+    "phase20/hero_tree_10m.png": cap(
+        "tests/fixtures/phase20/hero_tree_10m.png", "2461213.25",
+        P3_OSM + "SKY_CAPTURE_YAW=-140 SKY_CAPTURE_PITCH=6 SKY_CAPTURE_FOV=62 SKY_CAPTURE_EYE_Y=1.6 "),
+    # Contact sheets (PIL pairs, see phase20/NOTES.md §A2.4): no single capture
+    # command — intentionally null.
+    "phase20/sheets/probes_off_on_veg.png": None,
+    "phase20/sheets/sheen_off_on_glass.png": None,
+    "phase20/sheets/shadows_off_on_golden.png": None,
+    "phase20/sheets/kit_off_on_street.png": None,
+    "phase20/sheets/kerbs_before_after.png": None,
+    "phase20/sheets/hero_v9_v10.png": None,
+    "phase20/sheets/junction_before_after.png": None,
 }
 
 # Matrix baselines are produced by the golden matrix run (all six at once).

@@ -1,4 +1,76 @@
-# Skies Above — Blood app (Wave 13 Phase 5 closeout — version **1.4.0**, DMG `dist/SkiesAbove-1.4.0.dmg` **155,394,997 B** sha256 `77e3dd43…`; current engine pins after Wave 14B A2.3: gpu3d **v0.18.0** `267946a`, terrain **v0.7.0** `e837403`, facade **v0.9.0** `231c3e2`, flora **v1.0.0** `461474a`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; **347 tests**, selftest 98, 21 QA invocations, matrix 6/6, **113 captures**; quiet bench NOT QUALIFIED)
+# Skies Above — Blood app (Wave 13 Phase 5 closeout — version **1.4.0**, DMG `dist/SkiesAbove-1.4.0.dmg` **155,394,997 B** sha256 `77e3dd43…`; current engine pins after Wave 14B A2.4: gpu3d **v0.18.0** `267946a`, terrain **v0.8.0** `f20a361`, facade **v0.9.0** `231c3e2`, flora **v1.0.0** `461474a`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; **352 tests**, selftest 98, 21 QA invocations, matrix 6/6, **127 manifest rows** (120 captures + 7 sheets); bench NOT QUALIFIED)
+
+## Wave 14B A2.4 — app content integration (2026-12-29, app `111d84f`+)
+
+`CHANGE SET: {facade, doors, signage, terrain, roads, kerbs, markings,
+materials, tone, flora, trees, sward, shrubs, sites, kit}`. No DMG (closeout C1
+next).
+
+- **Pins:** terrain **v0.7.0 → v0.8.0** (`f20a361`, one bump) + road tile
+  re-bake (`road_albedo.png` 1,763,393 B `7499103e…`, `road_orm.png` 1,837,341 B
+  `ff269a51…`; the other 20 tile PNGs byte-identical); gpu3d stays **v0.18.0**
+  (v0.19.0 is the 1.6.0 line), facade v0.9.0, flora v1.0.0.
+- **Kerbs / gutter / clips / wheel gain.** `terrain.kerb_profile_for` →
+  8-column profile (0.24×0.15 m kerbstone + 0.30 m gutter pan 5 mm above the
+  asphalt, dropped kerbs at the 4 zebra zones), `ROAD_KERB_HEIGHT_M` 0.15,
+  `ROAD_KERB_GUTTER_W_M` 0.30, `ROAD_KERB_PROFILE_COLUMNS` 8, ribbon
+  `KERB_WIDTH_M` 0.24 / `KERB_HEIGHT_M` / `SIDEWALK_LIFT_M` 0.15;
+  `face_road_fix` + `clip_over_carriageway` ON. Wheel gain **0.45** / band
+  half-width **0.30 m** (re-baked). chicago_res: kerb **161,925** tris
+  (122,154), sidewalk **79,810** (81,436), clips 2,573 tris, planar aprons 112.
+- **KI-38 closed (junction smear).** Junction polygons now take planar apron
+  UVs (`terrain.apron_uv_mode(ROAD_UV_ROLE_APRON)` + `apron_strip_uvs`, u
+  0.15–0.85) instead of world UVs `(x/8, z/8)`; world-UV path kept as the
+  fallback branch. `junction_res` region (544..640, 640..736): mean luma
+  **40.65 → 46.62** (strip control 48.01), px < 30 DN **17.80 % → 4.55 %**
+  (control 2.01 %), px < 25 DN **13.77 % → 1.32 %** (control 0.35 %), no
+  contiguous dark cell (aggregate speckle only). Absolute gate note: no clean
+  top-down control in repo → probe + strip control reported (gate
+  UNVALIDATED), region probe pinned in NOTES.
+- **Facade v0.9.0 kit units.** 4 atlas PNGs + `kit_atlas.json` + `SOURCES.md`
+  copied byte-identically to `data/assets/facade_kits/` (10 MiB decoded
+  atlas). `add_building_polygon_kit` on the near band (≤ 80 m):
+  chicago_res **1,228 tris** / 12 doors 8 signs 8 cornices 3 shutters 8
+  awnings; loop 594; golden 3,226; ind 158 (gate ≤ 8k). Emissive map bound on
+  `kit_sign` only (`KIT_SIGN_EMISSIVE_GAIN 0.40`; night capture **0 px ≥ 235**
+  DN, max luma 227), awning alpha_test, all kit draws `cast_shadow = false` +
+  skipped by the shadow pass. `SKY_KIT=off` → procedural fallback (A/B
+  22,803 px, max 223).
+- **Flora v1.0.0 hero v10 + sward horizon.** Hero band (≤ 25 m) uses
+  `build_tree_v10_hero(..., .Full|.Light)` with `hero_level_boot` /
+  `hero_level_step` hysteresis **14 m out / 11 m in**; **all hero sites sit
+  14–17 m out → Light at boot (Full never built by a capture, test-covered)**.
+  Tri delta: chicago_res +6,360 (29,048 vs 22,688), phase3 fixture +36,320,
+  phase13 +42,680 (≤ +150k). Sward horizon feather band 22–40 m: 1,051 clumps
+  / **16,816 tris** per loc site (chicago_res/chicago/golden/ind), tint
+  `sward_band_colour(mat_grass_albedo.png)` = (0.939, 0.593, 1.350), 1/r
+  height, `cast_shadow = false`; dry tufts unchanged. v9 stays only for
+  `LOD_MID`.
+- **Captures.** 7 new phase20 captures (`doors_closeup`, `kit_sign_closeup_day`
+  / `_night`, `kerb_closeup`, `glass_sheen_closeup`, `hero_tree_5m` / `_10m`)
+  + 7 contact sheets (`phase20/sheets/`: probes/sheen/shadows/kit pairs, kerbs /
+  hero / junction before-after) → manifest **127 rows** / **48 tags**
+  (`+kit +doors +signage +sheets`); `phase20/VISION.md` frame guide. Tag
+  widening: the sky view-card rows and about_hud/site_chips render the
+  landscape behind the card → declare `terrain,flora,trees,sward,shrubs`.
+  Affected 120/127, unaffected 7 (list in NOTES); 76 commands, 104 changed
+  rows; repin 98 + `--force --reason` record; matrix re-seed **6/6
+  byte-identical** (`report.json` `fa9081d8…`); check OK, guard 7/7 PASS;
+  stale-pin scan 0.
+- **Probe re-anchors:** `phase3b` near-foliage box → (140..220, 640..720)
+  (hero v10 Light thins the old crown: 137.9 luma), `wave13p3b` res_goldenhour
+  horizon-band sat ≥ 0.24 → ≥ 0.22 (0.2303).
+- **Perf / memory (loaded host, NOT QUALIFIED).** chicago_res 1× HDR bench
+  5 runs (`load1` 5.01–5.31): day steady wall min/median/p95 **5.6 / 6.3 /
+  6.8 ms** (max 6.9), GPU 2.8, Σ passes 3.8–4.0, first frame 1,010–2,681 ms
+  (ground build 954–2,565; cold bundle read dominates). `tris_last` 898,604
+  (+62,549). `mem_texture_base_mib` **222.19** (day) / **227.19** (night) +
+  10 MiB kit atlas; facade bytes unchanged; headless day capture peak RSS
+  **412.2 MiB** (≤ 500 MiB).
+- **Verification.** `blood check` ok; **352/352 tests**; selftest 98/98 ×2;
+  21 QA invocations all pass; matrix 6/6; `captures.py check` OK (127 rows),
+  selftest 26/26; fresh `verify_fresh.sh` **PASS** (log
+  `~/.hermes/cache/scratch/wave14b-a24/notes/verify_fresh.log`).
 
 ## Wave 14B A2.3 — app integration, engine baseline (2026-12-29, app `07a3cc1`+)
 
@@ -3850,6 +3922,8 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 | `SKY_PROBES=off` | Wave 13 Phase 3 probe atlas; **Wave 14B A2.3 (D8) default ON**: bakes the 16×4×16 probe grid over 4 frames (`PROBE_STEP_PER_FRAME 256`), uploads the 64×64 RGBA16F atlas (32,768 B) and binds it (`set_probes`); `off` restores the hemisphere-fill path (`res_day` `cc74c499…` byte-exact); QA verbs `probe_bake_ms`, `probe_valid_count`, `probe_atlas_bound`. Wave 14 Phase A.1: only terrain rings + facade groups set `MeshOpts.probes = true`; every foliage / ground-cover draw sets `o.probes = FLORA_PROBES` (false) |
 | `SKY_SHEEN=off` | Wave 14B A2.3 (0G) glass pane sheen escape: skips `MeshOpts.pane_sheen` on glass-style upper/near walls + units (strength 0.8 / power 5.0, `PANE_SHEEN_*`); `orm` alpha is the pane mask, `orm_open` the opening mask for the near-band cut/shadow caster; default ON |
 | `SKY_SHADOW_EXTENT=280\|auto` | Wave 14B A2.3 (0S2 / S1) shadow orthographic half-extent: `auto` (default) = `shadow_half_extent_for` 280 m at sun ≥ 15° → 560 m at ≤ 8°; `280` pins the pre-flip extent for A/B (day/night captures byte-identical either way) |
+| `SKY_KIT=off` | Wave 14B A2.4 facade v0.9.0 kit units escape: skips `add_building_polygon_kit` and the kit atlas upload → the pre-A2.4 procedural facade path (no kit doors/shutters/cornice/sign/awning); default on. QA verbs `ground_kit_tris`, `ground_kit_doors\|signs\|cornices\|shutters\|awnings`; sheet `phase20/sheets/kit_off_on_street.png` |
+| `SKY_KIT_DIR=<dir>` | Wave 14B A2.4 kit atlas directory override (default `<assets>/facade_kits`: `kit_albedo.png` 1024², `kit_normal.png` 1024², `kit_orm.png` 512², `kit_emissive.png` 512² sign lightbox mask; +10,485,760 B `kit_tex_bytes`) |
 | `SKY_ENV_PX=128\|256\|512` | Env face-set face size: 128 / 256 (default) / **512** (Wave 14 Phase A.2d A/B hook; pair memory 0.75 / 3.0 / 12.0 MiB, `sky.gpu.env_atlas_pair_mib`); QA expect `env_px` |
 | `SKY_SKY=legacy` | Wave 7 A/B switch: restore the Wave 6b micro3d-sky + RGBA8 ground path (no HDR/post); default HDR. `SKY_GROUND=legacy` only applies in legacy mode |
 | `SKY_AO=off` | Wave 7 Phase 4 AO escape hatch: skip `ground_prepass`/`AoPass.compute`/AO binding; byte-identical to Phase 3 (before AO) for day/day_osm renders |

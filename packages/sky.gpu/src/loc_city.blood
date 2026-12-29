@@ -160,7 +160,17 @@ pub struct LocCityStats {
     /// Wave 12 Phase 4: flat-roof `facade.roof_check.ok` tally over the built
     /// buildings (v0.7.0 tolerance → `roof_ok == roof_checked`, ratio 1.0).
     pub roof_checked: u64,
-    pub roof_ok: u64
+    pub roof_ok: u64,
+    /// Wave 14B A2.4 (facade v0.9.0 kit units): near-band kit tris and
+    /// per-role unit counts over the 80 m frontage band (doors, signs,
+    /// cornices, shutters, awnings; `kit_buildings` = buildings with >= 1 unit).
+    pub kit_tris: u64,
+    pub kit_doors: u64,
+    pub kit_signs: u64,
+    pub kit_cornices: u64,
+    pub kit_shutters: u64,
+    pub kit_awnings: u64,
+    pub kit_buildings: u64
 }
 
 pub fn loc_city_stats_new() -> LocCityStats {
@@ -183,7 +193,14 @@ pub fn loc_city_stats_new() -> LocCityStats {
         unit_tris: 0u64,
         ac_units: 0u64,
         roof_checked: 0u64,
-        roof_ok: 0u64
+        roof_ok: 0u64,
+        kit_tris: 0u64,
+        kit_doors: 0u64,
+        kit_signs: 0u64,
+        kit_cornices: 0u64,
+        kit_shutters: 0u64,
+        kit_awnings: 0u64,
+        kit_buildings: 0u64
     }
 }
 
@@ -523,6 +540,13 @@ pub fn loc_extras_overhang(cm: facade.CityMesh, s: LocBldgSpec) -> f64 {
 /// `PolyStats` plus the `BuildingSpec` it used (mutates `cm`, which stays
 /// owned by the caller).
 pub fn loc_build_one(mut cm: facade.CityMesh, s: LocBldgSpec) -> (facade.PolyStats, facade.BuildingSpec) {
+    loc_build_one_kit(mut cm, s, true)
+}
+
+/// Wave 14B A2.4: `loc_build_one` with the facade v0.9.0 kit-unit placement
+/// switch (`kit_on = false` is the `SKY_KIT=off` procedural fallback, i.e.
+/// the pre-A2.4 meshes byte-for-byte).
+pub fn loc_build_one_kit(mut cm: facade.CityMesh, s: LocBldgSpec, kit_on: bool) -> (facade.PolyStats, facade.BuildingSpec) {
     let spec0 = facade.building_spec(s.cx, s.cz, s.w, s.d, s.height_m, s.style, s.variant, s.seed)
     let spec = facade.BuildingSpec {
         x: spec0.x,
@@ -559,6 +583,16 @@ pub fn loc_build_one(mut cm: facade.CityMesh, s: LocBldgSpec) -> (facade.PolySta
     if s.lod == facade.LOD_NEAR && s.dist_m <= facade.RELIEF_NEAR_ONLY_M {
         let rspec = facade.WindowRelief.default()
         let _rs = facade.add_building_polygon_relief(mut cm, rings.view_of(), spec.clone(), rspec)
+        // Wave 14B A2.4 (facade v0.9.0 kit units): recessed typology units on
+        // the near-band frontage — residential → door on `door_bay` + one
+        // shutter on the next bay + cornice (h >= 4.5 m); commercial / civic
+        // (grid, warehouse, civic) → door + fascia sign + awning + cornice;
+        // glass curtain walls, `LOD_MID`/`LOD_FAR`, edges < 4 m and low
+        // houses (door + shutter only) follow the library rules
+        // (`kit_rule_units`). `SKY_KIT=off` skips the call (procedural fallback).
+        if kit_on {
+            let _kst = facade.add_building_polygon_kit(mut cm, rings.view_of(), spec.clone(), facade.KitUnits.default())
+        }
     }
     // Wave 12 Phase 4: facade v0.7.0 anchors extras to the footprint ring
     // (0 extras > 2.6 m outside over the 995 real rings) — the Wave 11
@@ -603,6 +637,22 @@ pub fn build_loc_ground(
     road_paths: [OsmRoadPath],
     hf_opt: Option<terrain.Heightfield>
 ) -> (OsmGround, LocCityStats) {
+    build_loc_ground_kit(bldgs, region_name, obs_x, obs_z, lod_near, lod_mid, road_paths, hf_opt, true)
+}
+
+/// Wave 14B A2.4: `build_loc_ground` with the facade kit-unit switch threaded
+/// to `loc_build_one_kit` (`SKY_KIT=off` → false, procedural fallback).
+pub fn build_loc_ground_kit(
+    bldgs: [LocBldg],
+    region_name: str,
+    obs_x: f64,
+    obs_z: f64,
+    lod_near: f64,
+    lod_mid: f64,
+    road_paths: [OsmRoadPath],
+    hf_opt: Option<terrain.Heightfield>,
+    kit_on: bool
+) -> (OsmGround, LocCityStats) {
     let resolved = loc_resolve_all(bldgs, region_name, obs_x, obs_z, lod_near, lod_mid)
     let hf = match hf_opt {
         .Some(h) => h,
@@ -615,7 +665,7 @@ pub fn build_loc_ground(
     let recs = Vec.with_capacity<OsmBuildingRec>(resolved.len())
     for s in resolved.view_of() {
         let cm = facade.city_mesh_new()
-        let (st, _spec) = loc_build_one(mut cm, s.clone())
+        let (st, _spec) = loc_build_one_kit(mut cm, s.clone(), kit_on)
         if st.total_tris == 0u64 {
             continue
         }
@@ -626,6 +676,13 @@ pub fn build_loc_ground(
         mut_stats.relief_tris += cm.relief_tris
         mut_stats.unit_tris += cm.unit_tris
         mut_stats.ac_units += cm.n_ac_units
+        mut_stats.kit_tris += cm.kit_tris
+        mut_stats.kit_doors += cm.kit_door_units
+        mut_stats.kit_signs += cm.kit_sign_units
+        mut_stats.kit_cornices += cm.kit_cornice_units
+        mut_stats.kit_shutters += cm.kit_shutter_units
+        mut_stats.kit_awnings += cm.kit_awning_units
+        if cm.kit_tris > 0u64 { mut_stats.kit_buildings += 1u64 }
         let near_b = s.lod == facade.LOD_NEAR && s.dist_m <= facade.RELIEF_NEAR_ONLY_M
         for bg in city_mesh_groups_shifted_near(mut cm, s.variant, (GROUND_Y + base).to_f32(), near_b) {
             append_osm_group(mut groups, bg)

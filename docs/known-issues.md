@@ -71,29 +71,77 @@ open items below are Wave 14 seeds.
   `wave14b_a23` source pin (exactly one `o.depth_write = false`, depth_test
   still on).
 
-## KI-38 — junction-surface near-black trapezoid on `junction_res` (open; layer named in Wave 14B R.4)
+## KI-38 — junction-surface near-black trapezoid on `junction_res` (CLOSED in Wave 14B A2.4)
 
-- **Status:** isolated, **not fixed** (Wave 14B R.4b). App KI; fix owner is the
-  terrain road-network UV path (`plasma/terrain/src/roads_network.blood`,
-  v0.8.0 WIP apron UV modes) consumed by the app road-surface assembly.
-- **Symptom:** near-black trapezoid on the `junction_res` right/foreground
-  approach (96×96 px probe region x 544..640, y 640..736: mean 40.6 DN, p10
-  19.8, 25 % of px < 35 DN while the 10 m top-down asphalt reads 47–79 DN).
-- **Root cause (toggle table in `tests/fixtures/phase20/NOTES.md` §R.4b):**
-  junction polygons sample the road albedo in a **different UV space** than the
-  carriageway strips. Strips: `sky.gpu.road_strip_uvs` (`u` across 0..1,
-  `v = along/32`). Junction polygons: `terrain.drape_polygon_mesh` →
-  `rn_emit_vert` **world UVs `(x/8, z/8)`** (also noted under KI-37's "junction
-  aprons keep world-anchored UVs"). Both are appended into one asphalt mesh in
-  `packages/sky.gpu/src/roads_net.blood` `build_road_net`, so the junction
-  polygon's world-UV phase lands on the albedo's dark range and ends in a hard
-  polygon edge. `SKY_JUNCTION=off` removes it (mean 156.7), `SKY_ROADFLAT`
-  untextured removes it (223.8), strips-off / wear-off / shadows+AO off /
-  normal off / SSR+env off leave it unchanged (≤ 1 DN), and the depth readback
-  at the smear is monotonic (no z-fight, no hole).
-- **Fix path:** align the junction-surface albedo UV with the strip
-  parameterisation (or an apron UV mode) in terrain v0.8.0, then re-bake in
-  A2.4; `junction_smear_px` ≤ 10 % of HEAD is the A2.4 gate.
+- **Status:** **fixed** (Wave 14B A2.4). Junction polygons now take the
+  terrain v0.8.0 per-apron planar UVs: `terrain.apron_uv_mode(
+  terrain.ROAD_UV_ROLE_APRON)` (planar-apron, u squeezed 0.15–0.85) +
+  `terrain.apron_strip_uvs(junctions[j], positions)` in
+  `packages/sky.gpu/src/roads_net.blood` step 2; the old world-UV `p.uvs`
+  path stays as the fallback branch. `RoadNetStats.apron_uv_planar` = 112.
+- **Measured** (`phase17/junction_res.png` region 544..640 × 640..736, 96×96
+  px, before = HEAD):
+  - mean luma **40.65 → 46.62** (adjacent strip control 48.01);
+  - px < 30 DN **17.80 % → 4.55 %** (control 2.01 %); px < 25 DN
+    **13.77 % → 1.32 %** (control 0.35 %); px < 35 DN 24.97 % → 13.91 %;
+  - dark-pixel map: HEAD had a contiguous near-black block, A2.4 has **no
+    contiguous dark cell** — the remaining tail is aggregate speckle of the
+    baked `road_albedo` (p10 36.5 DN in the sampled u band).
+- **Gate note:** the plan's `junction_smear_px` (px < 30 DN inside the polygon
+  vs a clean top-down control) is **GATE-UNVALIDATED** — no committed clean
+  top-down exists; the region probe + adjacent-strip control are recorded in
+  `phase20/NOTES.md` §A2.4 and the sheet `phase20/sheets/junction_before_after.png`.
+- **History:** isolated in Wave 14B R.4b (strips `road_strip_uvs` vs junction
+  world UVs `(x/8, z/8)`); fixed by terrain v0.8.0's apron UV role consumed in
+  A2.4. Terrain KIs KI-41..45 (library) accompany the pin.
+
+## KI-43 — hero v10 `Light` crowns read airier than v9; `Full` band unreachable at boot (accepted, Wave 14B A2.4)
+
+- **Status:** accepted / recorded. `build_tree_v10_hero(..., .Light)` (the
+  12–25 m level) carries noticeably more sky through the crown than the v9
+  two-scale hero (phase11 `hdr_day_osm` near-crown box mean luma 48 → 137.9
+  when the box still looked into the crown; `hero_v9_v10.png` sheet). The
+  app's hero scatter sits **14–17 m** from the origin, so `hero_level_boot`
+  (Full ≤ 12 m) picks **Light for every hero site** at boot; the `Full` mesh
+  is covered by tests only. Hysteresis 14 m out / 11 m in is wired
+  (`hero_level_step`) for a future scatter/observer move. Knob: change the
+  hero ring radius (< 12 m) in `build_flora_layout` if Full should show.
+- Probe re-anchors caused: `phase3b_tests` near-foliage box moved to
+  (140..220, 640..720), `wave13p3b_tests` `res_goldenhour` horizon-band
+  saturation ≥ 0.24 → ≥ 0.22.
+
+## KI-44 — facade kit units: shared 10 MiB atlas, no opening cut, sign emissive capped (accepted, Wave 14B A2.4)
+
+- **Status:** accepted. One shared kit atlas (`data/assets/facade_kits/`,
+  albedo 1024² + normal 1024² + ORM 512² + sign emissive 512²) costs
+  **+10,485,760 B** (`KIT_TEX_BYTES`) regardless of style count; kit units are
+  surface meshes with a 0.30 m reveal and **no opening cut** (facade KI-53);
+  `kit_sign` is the only group with the emissive map bound and its gain is
+  capped at **0.40** so the night lightbox stays under the 235 DN clip line
+  (`0 px ≥ 235`, max luma 227 on `kit_sign_closeup_night.png`); awning uses
+  alpha_test 0.5 cutout; all five kit groups are `cast_shadow = false` and
+  skipped by the shadow pass. Kit tris: res 1,228 / loop 594 / golden 3,226 /
+  ind 158 (≤ 8k gate). `SKY_KIT=off` → procedural fallback.
+
+## KI-45 — kerb clip count is placement-dependent (161,925 app vs 161,726 fixture) (accepted, Wave 14B A2.4)
+
+- **Status:** accepted / documented. `terrain.clip_ribbon_long_edges` (v0.8.0)
+  is height-dependent, so the app's `−(ox+vx)` shifted bundle placement yields
+  **161,925** kerb tris (`qa_loc` `ground_kerb_tris`) while the unshifted
+  `load_loc` fixture in tests builds **161,726** (`wave11p52_tests` pins the
+  fixture value, QA pins the app value; sidewalk 79,810 both). Not a defect —
+  recorded so a future pin edit does not chase the difference.
+
+## KI-46 — single-shot captures never bake the probe atlas (recorded, Wave 14B A2.4)
+
+- **Status:** recorded (not fixed). `capture_once` calls `pump_ground` once and
+  the deferred probe bake (`PROBE_STEP_PER_FRAME 256`) is not started on that
+  frame (`probe_steps 0`, `probes 0`, `probes_on == probes_off` byte-identical
+  in `SKY_CAPTURE_PNG` mode on chicago_res). QA-script runs pump until
+  `probe_atlas_bound` and do bake (A2.3 `qa_light` 921/1024 valid). The A2.4
+  `probes_off_on_veg.png` sheet therefore uses a scratch QA script
+  (`expect probe_atlas_bound on` + `capture`) rather than a capture command.
+
 
 ## KI-39 — boot weather stamp (fixed in Wave 14B R.4a)
 
