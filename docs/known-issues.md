@@ -49,21 +49,27 @@ open items below are Wave 14 seeds.
   close inspection. Junction and side-street aprons keep world-anchored UVs
   (wear there is periodic, not lane aligned). Kerb has no raised profile /
   gutter geometry (library side).
-- **Glass sheen:** painted window panes are matte; no Fresnel / sky reflection.
+- **Glass sheen:** resolved in Wave 14B A2.3 — `MeshOpts.pane_sheen`
+  (strength 0.8 / power 5.0) adds a Fresnel env-face reflection on the pane
+  mask (`orm` alpha; the opening mask moved to `orm_open` for the cut/caster).
+  Q7 content legibility is unchanged (sheen is a response, not reflected
+  content — RT/planar is 1.6.0 scope).
 
-## KI-37 — golden-ridge pale-blue seam (open)
+## KI-37 — golden-ridge pale-blue seam (CLOSED in Wave 14B A2.3)
 
-- **Status:** open; **not fixed** by terrain v0.7.0 or Phase 4b.
-- **Retry:** guarded seam probe on the Phase 4b recaptured
-  `tests/fixtures/phase17/golden_day.png`: **134 px** (Phase 4: 150 px;
-  ab2a255 baseline 178 px; guard ≤ 186). Target **0** not reached.
-- **Diagnosis:** Phase 3 sun-altitude sweep showed the seam tracks the sun
-  (absent at JD 2461213.30/.31), and terrain v0.7.0 ray probes drop 0/144 rays
-  across ring boundaries → grazing sun specular on the far ridge, not geometry
-  or the library bake. Fix belongs in the terrain/gpu3d shading path (clamp
-  grazing sun specular / roughness floor at distance), not an app-side mask.
-- **Guard:** `tests/wave13p3_tests.blood` seam probe stays ≤ 186; do not
-  “fix” it by cropping the capture.
+- **Status: closed.** Root cause (Wave 14 0K): the daytime **constellation-line
+  ribbon** tested **and wrote** depth at `LINE_SPHERE_RADIUS` (~1297 m), ahead
+  of the 1.6–2.1 km ridge, so the ground pass failed there and the sky dome
+  showed through as a pale-blue seam (depth readback 1293.7 m vs 1673 m
+  terrain). Fixed by `o.depth_write = false` on the line ribbons
+  (`packages/sky.gpu/src/sky_hdr.blood`, gpu3d v0.17.0 `MeshOpts.depth_write`).
+- **Proof:** `wave13p3` seam probe on the recaptured
+  `tests/fixtures/phase17/golden_day.png` = **0 px** (was 134; guard was
+  ≤ 186); the probe now asserts `count == 0`. The 0K spike's
+  `SKY_LINES=off` control gave 0 px in the same band (spike-only env hook).
+- **Regression guard:** `tests/wave13p3_tests.blood` seam probe + the
+  `wave14b_a23` source pin (exactly one `o.depth_write = false`, depth_test
+  still on).
 
 ## KI-38 — junction-surface near-black trapezoid on `junction_res` (open; layer named in Wave 14B R.4)
 
@@ -110,17 +116,44 @@ open items below are Wave 14 seeds.
   JD); if the rig lands the strip is re-made, else it stays an accepted limit.
   Mosaic recipe recorded in `phase20/NOTES.md` (manifest command is `null`).
 
+## KI-41 — glass sheen raises golden-hour hot pixels inside the existing band (accepted, Wave 14B A2.3)
+
+- **Status:** accepted limit (recorded, not fixed). `pane_sheen` (0.8 / 5) adds
+  Fresnel env reflection on pane pixels; at golden hour the glass tower already
+  carries a hot band, so the sheen adds more px inside it: golden
+  `glass_closeup` (JD 2461213.516227) right-band px ≥ 235 **3,750 → 6,767**
+  (+3,017, ≈ +3.0k) with peak channel **245 unchanged**; day `glass_closeup`
+  hot px **10 → 10**, max **226** (≤ 232), 0 new clipped px. The day gate
+  (`hot235 == 0` on the right tower, `max ≤ 232`) is pinned in
+  `wave13p3b`; the golden growth is recorded here and in
+  `phase20/NOTES.md` §A2.3.
+- **Knobs if it ever matters:** `SKY_SHEEN=off`, or lower
+  `PANE_SHEEN_STRENGTH` (0.6 halves the growth at −10 % grazing response).
+
+## KI-42 — ORM pane/opening mask split costs +1 MiB per facade style set (accepted, Wave 14B A2.3)
+
+- **Status:** accepted. `orm` now uploads the baked **pane** mask and a second
+  512² linear `orm_open` tile carries the outer **opening** mask for the
+  near-band `alpha_test` cut and the shadow caster (facade v0.9.0
+  `wall_mask_split`/`orm_pane`/`orm_open` contract; app-side
+  `wall_alpha_split` keeps the HEAD opening-mask bytes). Memory:
+  `facade_tex_bytes` **106,561,536 → 115,998,720** B (9 sets; +1,048,576
+  B/set, up to +12 MiB at 12 sets), inside the ≤ 500 MiB base ceiling.
+  `png_tiles` is unchanged (11 baked PNG loads/set; the open mask is
+  derived, not decoded).
+
 ## Facade relief / tone notes (Phase 4 / 4b)
 
 - Relief is intentionally limited to buildings whose centre is **≤ 80 m**;
   the 130 m near diorama radius is not extended. Measured relief tris: res
   8,900 / loop 75,200 / golden 31,500 / ind 0.
 - Near walls use `alpha_test` 0.5 with **`alpha_from_orm`** (the opening mask
-  lives in the wall ORM alpha, not the albedo alpha — a Phase 4b deviation
-  from the facade v0.8.0 `pane_openings_alpha` contract so the straight-alpha
-  HDR present composites walls/emissive); the shadow-pass caster binds the
-  ORM tile as its albedo to keep sunlight passing through windows. Mid/far
-  walls draw opaque; painted window panes (no parallax/rooms).
+  lives in the `orm_open` tile alpha — Wave 14B A2.3 moved the baked ORM pane
+  mask to `orm` for pane sheen and the outer opening mask to `orm_open` so the
+  straight-alpha HDR present composites walls/emissive); the shadow-pass
+  caster binds `orm_open` as its albedo to keep sunlight passing through
+  windows. Mid/far walls draw opaque; painted window panes (no
+  parallax/rooms).
 - Scanned substrate/roof tiles composite wear masks (`wear_for`) into wall
   RGB/ORM; legacy `facade_texture_set_wear` parity tests are retired and the
   manifest sha256 pins are the source of truth.

@@ -34,10 +34,10 @@ SCHEMA = "skiesabove-captures/1"
 # Fixed input-tag vocabulary (policy reference, ordered). Tags are emitted in
 # this order for deterministic output.
 VOCAB = [
-    "env-face", "ssr", "light-rig", "look", "exposure", "dome-key",
-    "sky-radiance", "aerial", "frame-graph",
+    "env-face", "ssr", "light-rig", "shadows", "look", "exposure", "dome-key",
+    "sky-radiance", "aerial", "frame-graph", "probes",
     "sky-points", "milky", "sky-lines", "planets", "stars", "moon",
-    "weather", "clouds", "night-sky", "glass", "facade", "terrain",
+    "weather", "clouds", "night-sky", "glass", "sheen", "facade", "terrain",
     "flora", "trees", "sward", "shrubs", "roads", "kerbs", "materials", "tone", "markings",
     "dem", "sites", "hud", "panels", "chips", "about", "toggles",
     "envelope", "matrix", "golden", "sunface",
@@ -56,13 +56,13 @@ DATA_PNG_PREFIXES = (
 # ---------------------------------------------------------------------------
 
 DAY_GROUND = [
-    "env-face", "light-rig", "look", "exposure", "glass", "facade", "terrain",
-    "flora", "trees", "sward", "shrubs", "roads", "dem",
+    "env-face", "light-rig", "shadows", "look", "exposure", "glass", "sheen", "facade", "terrain",
+    "flora", "trees", "sward", "shrubs", "roads", "dem", "probes",
 ]
 NIGHT_GROUND = [
     "night-sky", "dome-key", "env-face", "light-rig", "look", "exposure",
-    "glass", "facade", "terrain", "flora", "trees", "sward", "shrubs", "roads",
-    "dem", "sky-points", "milky", "stars", "sky-lines",
+    "glass", "sheen", "facade", "terrain", "flora", "trees", "sward", "shrubs", "roads",
+    "dem", "probes", "sky-points", "milky", "stars", "sky-lines",
 ]
 DUSK_GROUND = list(NIGHT_GROUND)
 GH_GROUND = ["dome-key"] + list(DAY_GROUND)  # golden hour (sun 10 deg)
@@ -72,17 +72,17 @@ SITE_NIGHT = NIGHT_GROUND + ["kerbs", "markings", "sites", "ssr"]
 SITE_GH = GH_GROUND + ["kerbs", "markings", "sites", "ssr"]
 
 JUNCTION = [
-    "env-face", "light-rig", "look", "exposure", "facade", "terrain", "dem",
-    "roads", "kerbs", "markings", "sites",
+    "env-face", "light-rig", "shadows", "look", "exposure", "facade", "terrain", "dem",
+    "roads", "kerbs", "markings", "sites", "probes",
 ]
 SCRUB = [
-    "env-face", "light-rig", "look", "exposure", "glass", "facade", "terrain",
-    "dem", "flora", "trees", "sward", "shrubs", "sites",
+    "env-face", "light-rig", "shadows", "look", "exposure", "glass", "sheen", "facade", "terrain",
+    "dem", "flora", "trees", "sward", "shrubs", "sites", "probes",
 ]
 GLASS_CLOSEUP = [
-    "env-face", "ssr", "glass", "facade", "light-rig", "look", "exposure",
+    "env-face", "ssr", "glass", "sheen", "facade", "light-rig", "shadows", "look", "exposure",
     "terrain", "dem", "flora", "trees", "sward", "shrubs", "roads", "kerbs",
-    "markings", "sites",
+    "markings", "sites", "probes",
 ]
 
 TAGS = {}

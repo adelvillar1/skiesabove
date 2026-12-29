@@ -1,4 +1,61 @@
-# Skies Above — Blood app (Wave 13 Phase 5 closeout — version **1.4.0**, DMG `dist/SkiesAbove-1.4.0.dmg` **155,394,997 B** sha256 `77e3dd43…`; pins: gpu3d v0.16.0 `a349bbd`, terrain v0.7.0 `e837403`, facade v0.8.0 `4ce22cc`, flora v0.9.0 `1a9e95d`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; 325 tests, selftest 97, 21 QA invocations, matrix 6/6, 111 captures; quiet bench NOT QUALIFIED)
+# Skies Above — Blood app (Wave 13 Phase 5 closeout — version **1.4.0**, DMG `dist/SkiesAbove-1.4.0.dmg` **155,394,997 B** sha256 `77e3dd43…`; current engine pins after Wave 14B A2.3: gpu3d **v0.18.0** `267946a`, terrain **v0.7.0** `e837403`, facade **v0.9.0** `231c3e2`, flora **v1.0.0** `461474a`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; **347 tests**, selftest 98, 21 QA invocations, matrix 6/6, **113 captures**; quiet bench NOT QUALIFIED)
+
+## Wave 14B A2.3 — app integration, engine baseline (2026-12-29, app `07a3cc1`+)
+
+`CHANGE SET: {probes, light-rig, tone, sky-lines, sky-points, stars, glass,
+env-face, ssr, sheen, facade, shadows, frame-graph, weather}`. No DMG.
+
+- **Pins (one app repo, three submodules):** gpu3d **v0.16.0 → v0.18.0**
+  (`267946a`; v0.17 `depth_write`/`pane_sheen`/`shadow_half_extent_for` + v0.18
+  P1 plumbing, defaults byte-identical to v0.17), facade **v0.8.0 → v0.9.0**
+  (`231c3e2`; `wall_mask_split`/`orm_pane`/`orm_open` contract), flora
+  **v0.9.0 → v1.0.0** (`461474a`, pin only — hero usage is A2.4); terrain stays
+  **v0.7.0** `e837403`. `TargetOpts { depth_only }` literals fixed in
+  `sky_hdr.blood` + `ph7_sky_tests` at `blood check`.
+- **KI-37 closed (line-ribbon depth write).** `o.depth_write = false` on the
+  constellation-line ribbons (`sky_hdr.blood`): a blended ribbon at
+  `LINE_SPHERE_RADIUS` (~1297 m) tested **and wrote** depth ahead of the
+  1.6–2.1 km ridge, punching a sky-coloured seam. `wave13p3` seam probe
+  **186 → 0 px** on the recaptured `phase17/golden_day.png` (0 across the
+  wave-14 JD sweep; the 0K spike's `SKY_LINES=off` control gave 0 px in the
+  same band); ridge luma/terrain path unchanged.
+- **Pane sheen + ORM mask split.** `orm` now uploads the baked **pane** mask
+  (sheen input); a second 512² `orm_open` tile carries the **opening** mask for
+  the near-band `alpha_test 0.5`/`alpha_from_orm` cut and the shadow caster
+  (facade v0.9.0 contract, mirrored app-side by `wall_alpha_split` so the
+  opening-mask bytes equal HEAD). `MeshOpts.pane_sheen` (strength **0.8** /
+  power **5.0**) on glass-style `UPPER` (mid band) + `UPPER_NEAR`/`UNIT`
+  (near band); `SKY_SHEEN=off` skips every flag. `glass_closeup` day: 117,933
+  px changed, mean **4.66 DN**/max 138 (right glass-tower band mean 5.35,
+  p90 17; 0G's grazing-slab region +16.4 DN), hot ≥235 **10 → 10**, max
+  channel **226** (≤ 232 gate kept); `res_day` sheen-on = sheen-off
+  byte-identical (no glass-style groups in that view). Golden `glass_closeup` (JD
+  2461213.516227): right-band hot **3,750 → 6,767** (+3,017, ~+3.0k) inside
+  the existing band, peak **245 unchanged** — recorded as an accepted
+  golden-hour limit. Memory **+1 MiB per style set** (9–12 sets:
+  `facade_tex_bytes` 106,561,536 → **115,998,720**; 512² ORM-open tile).
+- **Probes default ON (D8).** `SKY_PROBES` now defaults ON; `SKY_PROBES=off`
+  restores the pre-flip path (`res_day` `cc74c499…` byte-exact; `enhanced_day`
+  11 px × 1 DN residual from the gpu3d v0.16→v0.18 bump, recorded).
+  Vegetation opt-out unchanged (`FLORA_PROBES=false`, `TERRAIN_PROBES=true`,
+  9 foliage sites). chicago_res probe bake: 1024 probes, **921 valid**,
+  62–167 ms loaded (script expect band 120 ± 100 ms).
+- **Shadow extent wired (0S2 / S1).** `shadow_half_extent_for` → 280 m at
+  sun ≥ 15°, linear to 560 m at ≤ 8° (`shadow_config_extent_v12`), pinned by
+  `SKY_SHADOW_EXTENT=280`; extent change invalidates the cached map. Day and
+  night captures **byte-identical** under the change (`res_day`
+  `cc74c499…`, `res_night` `c065b8f6…`); golden-hour changes (glass-golden
+  sheen-off `315dd8a2…` vs extent-280 `b5a25712…`).
+- **Change-scoped recapture.** `captures.py affected` **111/113**; 85 unique
+  commands rendered 104 rows (**91 changed**, 13 unaffected-in-set rows
+  byte-identical: 5 galaxy + 5 solar + 2 planet zooms); matrix re-seeded from
+  an empty dir and confirmed **6/6 byte-identical** (`report.json` unchanged
+  `fa9081d8…`); `repin` 91 rows, `guard` **2/2 PASS**, `check` **OK (113
+  rows)**. Vocabulary + `probes`/`sheen`/`shadows` (**44 tags**).
+- **Verification.** `blood check` ok; **347/347 tests** (`--release`,
+  `BLOOD_NO_VERDICT_CACHE=1`, +`wave14b_a23_tests` 7); selftest **98/98 ×2**;
+  **21 QA invocations** all pass (qa_ground 48/48, qa_terrain 32/32, qa_light
+  29/29 re-pinned for probes ON); `captures.py` check/selftest 26/26.
 
 ## Wave 14 Phase A — bench attempt (NOT QUALIFIED, waived), probes vegetation row, cheap wins (2026-12-29)
 
@@ -3790,7 +3847,9 @@ Trees stay as the 26 cones and 6 gray boxes until Phase 3b.
 | `SKY_GLASS_SCALE=<f32>` | Wave 13 D11a glass upper-wall env multiplier override — sets both keyed `sky.gpu.GLASS_ENV_SCALE` (0.78 default) and radiance-path `GLASS_ENV_SCALE_RAD` (0.74 default, Wave 13 Phase 3b; used while `SKY_SKY_RAD` is active with the sun above the horizon so night/dusk stay byte-identical); `1.0` restores the Wave 12 glass highlight term for A/B |
 | `SKY_SKY_RAD=off` | Wave 13 Phase 3 radiance dome escape: `off` restores the keyed dome palette (byte-identical to the Wave 12 captures); default ON. Phase 3b calibration: scale 0.50, cap 4.0, turbidity 2.0, disc gain 1.0, low-sun chroma grading (`SKY_RAD_LOW_*` constants), exposure key clamp 0.90–1.12, derived bloom threshold. Tuning: `SKY_SKY_RAD_TURB` (2.0), `SKY_SKY_RAD_SCALE` (0.50), `SKY_SKY_RAD_DISC` (sun-disc gain 1.0) |
 | `SKY_BATCH=off` | Wave 13 Phase 3 FrameBatch escape: `off` encodes each pass in its own command buffer (unbatched ledger formula); default ON (one commit+wait per frame) |
-| `SKY_PROBES=on\|1\|all` | Wave 13 Phase 3 probe atlas opt-in: bakes the 16×4×16 probe grid over 4 frames (`PROBE_STEP_PER_FRAME 256`), uploads the 64×64 RGBA16F atlas (32,768 B) and binds it (`set_probes`); default OFF; QA verbs `probe_bake_ms`, `probe_valid_count`, `probe_atlas_bound`. Wave 14 Phase A.1: only terrain rings + facade groups set `MeshOpts.probes = true`; every foliage / ground-cover draw sets `o.probes = FLORA_PROBES` (false) |
+| `SKY_PROBES=off` | Wave 13 Phase 3 probe atlas; **Wave 14B A2.3 (D8) default ON**: bakes the 16×4×16 probe grid over 4 frames (`PROBE_STEP_PER_FRAME 256`), uploads the 64×64 RGBA16F atlas (32,768 B) and binds it (`set_probes`); `off` restores the hemisphere-fill path (`res_day` `cc74c499…` byte-exact); QA verbs `probe_bake_ms`, `probe_valid_count`, `probe_atlas_bound`. Wave 14 Phase A.1: only terrain rings + facade groups set `MeshOpts.probes = true`; every foliage / ground-cover draw sets `o.probes = FLORA_PROBES` (false) |
+| `SKY_SHEEN=off` | Wave 14B A2.3 (0G) glass pane sheen escape: skips `MeshOpts.pane_sheen` on glass-style upper/near walls + units (strength 0.8 / power 5.0, `PANE_SHEEN_*`); `orm` alpha is the pane mask, `orm_open` the opening mask for the near-band cut/shadow caster; default ON |
+| `SKY_SHADOW_EXTENT=280\|auto` | Wave 14B A2.3 (0S2 / S1) shadow orthographic half-extent: `auto` (default) = `shadow_half_extent_for` 280 m at sun ≥ 15° → 560 m at ≤ 8°; `280` pins the pre-flip extent for A/B (day/night captures byte-identical either way) |
 | `SKY_ENV_PX=128\|256\|512` | Env face-set face size: 128 / 256 (default) / **512** (Wave 14 Phase A.2d A/B hook; pair memory 0.75 / 3.0 / 12.0 MiB, `sky.gpu.env_atlas_pair_mib`); QA expect `env_px` |
 | `SKY_SKY=legacy` | Wave 7 A/B switch: restore the Wave 6b micro3d-sky + RGBA8 ground path (no HDR/post); default HDR. `SKY_GROUND=legacy` only applies in legacy mode |
 | `SKY_AO=off` | Wave 7 Phase 4 AO escape hatch: skip `ground_prepass`/`AoPass.compute`/AO binding; byte-identical to Phase 3 (before AO) for day/day_osm renders |

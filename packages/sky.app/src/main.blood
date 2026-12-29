@@ -742,12 +742,26 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => v != "off",
         .None => true
     }
-    // Wave 13 Phase 3 (0B): irradiance probe atlas, default OFF
-    // (`SKY_PROBES=on|1|all` enables; default keeps every capture
-    // byte-identical to the hemisphere-fill path).
+    // Wave 13 Phase 3 (0B): irradiance probe atlas. Wave 14B A2.3 (D8):
+    // default ON; `SKY_PROBES=off` restores the hemisphere-fill path
+    // byte-identically (the pre-flip A/B). Older `on|1|all` spellings still
+    // enable explicitly.
     app.ground_gpu.probes_on = match std.sys.Env.var_non_empty("SKY_PROBES") {
-        .Some(v) => v == "on" || v == "1" || v == "all",
-        .None => false
+        .Some(v) => v != "off" && v != "0" && v != "false" && v != "no",
+        .None => true
+    }
+    // Wave 14B A2.3 (0G): glass pane sheen on (0.8 / 5.0). `SKY_SHEEN=off`
+    // skips every sheen flag (pre-sheen draws reproduce the HEAD bytes).
+    app.ground_gpu.sheen_on = match std.sys.Env.var_non_empty("SKY_SHEEN") {
+        .Some(v) => v != "off" && v != "0" && v != "false" && v != "no",
+        .None => true
+    }
+    // Wave 14B A2.3 (0S2 / S1): shadow half-extent. Default `auto` =
+    // elevation-scaled via gpu3d `shadow_half_extent_for` (280 m ≥ 15° →
+    // 560 m ≤ 8°); `SKY_SHADOW_EXTENT=280` pins the pre-flip 280 m extent.
+    app.ground_gpu.shadow_extent_forced_m = match std.sys.Env.var_non_empty("SKY_SHADOW_EXTENT") {
+        .Some(v) => if v == "auto" { 0.0 } else { parse_f64_or(v, 0.0) },
+        .None => 0.0
     }
     app.ground_gpu.leaf_orm_on = match std.sys.Env.var_non_empty("SKY_LEAF_ORM") {
         .Some(v) => v != "off",

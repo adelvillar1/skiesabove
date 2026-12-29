@@ -939,6 +939,36 @@ pub fn shadow_config_v12(sun_dir: geom.Vec3, cutout_lod_max: f32, softness: f32)
     out
 }
 
+/// Wave 14B A2.3 (0S2 / rule S1): effective orthographic shadow half-extent.
+/// `forced_m > 0` pins the extent (`SKY_SHADOW_EXTENT=280` escape / A-B),
+/// otherwise gpu3d v0.17.0 `shadow_half_extent_for` scales it: 280 m at a sun
+/// altitude >= 15°, linear to 560 m at <= 8° (low-sun long casters stay in the
+/// map; texel density falls to ~3.7 px/m at 4096² over ±560 m).
+pub fn shadow_half_extent_effective(sun_alt_deg: f64, forced_m: f64) -> f64 {
+    if forced_m > 0.0 { forced_m } else { gpu3d.shadow_half_extent_for(sun_alt_deg) }
+}
+
+/// `shadow_config_v12` with an elevation-scaled orthographic half-extent
+/// (`gpu3d.shadow_config_extent`, v0.17.0); the app's web-rig metadata
+/// (map size, biases, PCF, cutout LOD clamp, softness) is restated on top of
+/// the library's defaults.
+pub fn shadow_config_extent_v12(
+    sun_dir: geom.Vec3,
+    cutout_lod_max: f32,
+    softness: f32,
+    half_extent_m: f64
+) -> gpu3d.ShadowConfig {
+    let c = gpu3d.shadow_config_extent(sun_dir, half_extent_m, SHADOW_LIGHT_DIST_M, SHADOW_NEAR_M.to_f32(), SHADOW_FAR_M.to_f32())
+    c.map_size = SHADOW_MAP_SIZE
+    c.bias = SHADOW_BIAS
+    c.normal_bias = SHADOW_NORMAL_BIAS
+    c.slope_bias = SHADOW_SLOPE_BIAS
+    c.pcf = gpu3d.Pcf.Wide
+    c.cutout_lod_max = cutout_lod_max
+    c.softness = softness
+    c
+}
+
 // ---------------------------------------------------------------- geometry
 
 /// Ground disc: 96-segment fan at `GROUND_Y`, normal +Y, UVs tiled at web
