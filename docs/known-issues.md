@@ -579,3 +579,139 @@ items are **not implemented yet** (tracked here so nothing is implied done).
   AC7 TAA metric rows / AA sheets, AC9 AO A/B rows, global capture regen +
   `phase22` captures/sheets, matrix re-seed, two-session vision,
   `verify_fresh.sh`. Captures manifest untouched (149 rows).
+
+## Wave 16 Phase A-IIc1 — gpu3d v0.35 pin, planar mirror re-test, mirror cost, escapes, AC7/AC9 (2026-12-30)
+
+- **gpu3d pinned to v0.35.0 `dff07f1`** (submodule; no API/signature change → no
+  app literal edits; `blood check` ok).
+- **KI-W16-10 CLOSED (gpu3d v0.35.0).** Mirror re-test with `SKY_DUMP_MIRROR`:
+  every "on" capture (`loop_street`, `glass_closeup`, `loop_glazing_day`,
+  `loop_tower_street`) now writes a coherent reflected-city target. Dump probe
+  (scratch `out/mirror_*`, 1280×880, clear colour = corner mean):
+  - before (v0.34 `loop_day` planes 0/1): mean luma 199.8 / 157.7, std 28.2 /
+    47.0, non-clear 85.2 % / 99.2 % — two thin-clipped wedges.
+  - after `loop_street_0`: 201.0 vs 201.9 clear (1.00×), std 27.0, non-clear
+    85.2 %; `glass_closeup_0/1`: 193.2 / 183.6 (1.05× / 0.91×), std 35.7 /
+    38.4, non-clear 99.8 % / 99.5 %; `loop_glazing_day_0/1`: 209.9 / 197.2,
+    std 25.4 / 28.6, non-clear 91.5 % / 89.8 %; `loop_tower_street_0/1`:
+    192.3 / 162.2, std 32.6 / 49.2, non-clear 57.4 % / 64.3 %. Vision on the
+    dumps: `glass_closeup_0` = coherent skyline with reflected window grids on
+    the glass tolls; `loop_street_0` = coherent skyline/street, flat sky only
+    in the clear corner, no clipped wedges.
+  - The mirror pass now skips only the **reflecting plane's bucket**
+    (`glass_sel = -5` + `bucket_a` = plane bucket) instead of all glass
+    (`-4` kept as the A/B selector), so reflections contain the opposite glass
+    towers (this is what removed the "floating holes").
+- **Q7/Q8 lead reads (A-IIc, planar ON arms).** Q7 reflection realism / Q8
+  tinted reflective glazing (0–5): `loop_street` **1 / 3.5**; `glass_closeup`
+  **1.5–2 / 3**; `loop_glazing_day` **1 / 3**; `loop_tower_street` **1 / 4**.
+  Q8 is met on the reframed tower view (4) and partial-qualified elsewhere
+  (3–3.5): the glazing reads as dark tinted office glass, not see-through.
+  **Q7 is NOT met (all < 3)** although the mirror target is a coherent
+  reflected city: per-pane the half-res mirror × `fenv × env_reflect 2.8`
+  clips sky-side panes to white and the per-pane sampling of an aliased half-res
+  reflection reads as mottled texture, not a legible skyline. Full-res mirror
+  check (`SKY_PLANAR_SCALE=1`, A/B crop read): no perceptual jump → not a
+  resolution problem; the remaining gap is reflection gain/denoise, not mirror
+  math. Evidence: scratch `out/mirror_*`, `out/cand/gc_crop_half_full.png`.
+- **KI-W16-11 updated — mirror cost (post-fix, 1× capture, 3-run range).**
+  Changes: (a) mirror render + `rt_blend` now encode inside the frame's
+  `FrameBatch` (one command buffer: per-pass commit/wait removed; GPU execution
+  moves into the frame's command buffer, so `mirror_ms` is the serial encode
+  cost); (b) K=1 default: the second plane activates only above 15 % projected
+  coverage (`GLASS_PLANE_SECOND_MIN_COVERAGE`); (c) mirror LOD 1
+  (`SKY_MIRROR_LOD=0|1|2`, default 1 = building masses, skip kit/relief/roof/
+  unit/extra groups; 2 also skips curtain spandrel/mullion strips);
+  (d) `SKY_PLANAR_SCALE=1|2|4` (default 2) and `SKY_GLASS_PLANES=1|2`.
+  `mirror_ms`: `loop_goldenhour` 1.63–1.70 (1 plane), `loop_street` 1.64–1.73
+  (1 plane) — **≤ 2.0 goal met**; `glass_closeup` 3.26–3.31,
+  `loop_glazing_day` 3.36–3.47, `loop_tower_street` 3.25–3.41 (2 planes) —
+  **still > 2.0** (≈1.65 ms/plane; the sub-timers show 89 % is the CPU facade
+  draw encode: ~84–170 groups × ~10–19 µs FFI per draw; GPU execution now sits
+  in the frame command buffer and is measured in A-IId's bench). Before: 7.6–7.8
+  (A-IIa) / 4.1–4.6 (A-IIb). `planar_px/glass_px` shares: goldenhour/street
+  25.1 %, glass_closeup 34.8 % (K=2) or 22.6 % (K=1), glazing 29.0 % (K=2) /
+  15.5 % (K=1), tower 25.6 % (K=2) / 14.7 % (K=1). `SKY_GLASS_PLANES=1` drops
+  every view to ~1.65 ms but leaves glazing/tower below the 20 % share.
+- **KI-W16-12 NEW — CLOSED: G-buffer ambient AO was inert (AO flag).**
+  `ground_draw_prepared(..., ao_live)` was passed `ao_live` (SSAO only) instead
+  of `ao_live || gb_live`, so on the GB arm every draw had `use_ao = false`:
+  `SKY_AO=gb` rendered **byte-identical** to `SKY_AO=off` on 53bc597, 142c282,
+  1825776 and 00fa7d6 (same sha `2297d69d02` on `res_street_closeup`), while
+  `gb_ao_ran=true` / `gb_ao_ms=0.36` (the pass ran and bound the record to the
+  target; the draws never sampled it). Fix: pass `ao_live || gb_live`
+  (`sky_hdr.blood`). Pre-existing from 48fc152 (A.6), not introduced here.
+- **KI-W16-13 NEW — CLOSED: `SKY_AA=ssaa` (stills/GT) dropped all OSM.**
+  With GB on (v2) the SSAA target is gbuffer + velocity OFF; gpu3d v0.33
+  rejects a decal draw on a G-buffer-only target (KI-113 `.BadInput`), which
+  aborted the ground draw right after the terrain disc. Fix: `decal_equal` is
+  off when the scene target is gbuffer-only (`main.blood`: SSAA + GB arm →
+  decals take the lifted 12 mm path). SSAA now renders the full city; the
+  16-spp GT for AC7 exists again.
+- **AC9 — AO A/B rows (`SKY_AO=gb|ssao|off`, post-fix).**
+  `res_street_closeup` (chicago_res): changed>2 px gb **3.03 %** (mean signed
+  −5.35 DN on changed, p95 1.33, max 25.0) vs ssao **7.09 %** (−7.25, p95 3.00,
+  max 54.7). Probes (mean Δ, % px < −2): wall base `[570,645,760,670]` gb
+  −0.74 / 13.1 % vs ssao −2.19 / 30.5 %; left red-brick corner `[360,400,380,735]`
+  gb −0.15 / 1.1 % vs ssao −0.66 / 10.6 %; right gray corner `[560,420,585,655]`
+  gb −0.05 / 0.1 % vs ssao −0.43 / 3.7 %; open ground gb −0.35 vs −0.43; sky
+  0.00 both. `loop_day`: changed gb 3.08 % vs ssao 1.98 %; glass zone −0.32 vs
+  −0.19. **Glazed counter-signal** (glass upper mask 19.6 % of frame, 221,179
+  px): gb −0.297 DN mean (p05 −2.00, 4.6 % < −2), ssao −0.146 — 21 % / 11 % of
+  the −1.375 DN 0X1 counter-signal → no glazed-recess over-darkening.
+  **Temporal noise** (16-frame TAA stacks, `res_street_closeup`): AO-delta
+  temporal std gb **0.356 DN** (arm frame std 1.05) vs ssao 0.280 (0.81).
+  **Pan ghost**: history off by construction (`GbAoOpts.history = false`,
+  gpu3d `AO_GB_TANGENT_BIAS_M 0.02`); TAA ghost measured 0.044 % ≤ 0.5 %.
+  **Strength/guard**: strength 0.6, radius 2.0 m, bias 0.03 m, samples 12,
+  edge_guard true, guard `min(1, 2.0/radius)` → effective 0.6; SSGI off; GI
+  default 0.22 inert (`gi_k = 0`). GB AO is ~0.4× the SSAO contact darkening at
+  wall bases (weaker, tighter) — accepted as the GB arm's character; sheet
+  `out/ao/sheets/ao_gb_vs_ssao.png` + keys (blind).
+- **Escapes (isolation table, all new-feature escapes OFF):**
+  | escape | gates | proven |
+  |---|---|---|
+  | `SKY_PLANAR=off` | planar mirror passes + bindings (`planar_px=0`) | 142c282/1825776 checks |
+  | `SKY_GLASS_TINT=off` | D18 tinted glazing material + curtain fill (`glass_px=0`, `curtain_panes=0`) | byte proof |
+  | `SKY_GLASS_FILL=off` | curtain-wall fill only (NEW A-IIc; material stays) | `ground_gpu` call `glass_tint_on && glass_fill_on` |
+  | `SKY_OSM_TAGS=off` / `SKY_OVERTURE_PARTS=off` / `SKY_SIGN_WORDS=off` | A.16 enrichment (attach height, Overture parts, real sign words) | byte proof |
+  | `SKY_GLASS_RT=off` | A.8 RT glass (default off anyway) | `rt_on=false` |
+  | `SKY_GB_AMBIENT=off` | GB ambient arm → SSAO fallback (KI-W16-8) | byte proof (below) |
+  | `SKY_AA=off` / `SKY_AA=ssaa` | AA arms (not escapes) | determinism |
+  **Byte proof (scratch, git archive 53bc597 baseline):**
+  1. Before the KI-W16-12 fix the all-off escape arm was already byte-identical
+     to 53bc597 except the intentional KI-W16-9 ORM sign pixels: `res_day`
+     887cd178679d equal; `res_street`, `res_night`, `res_day_nochem` equal;
+     `loop_day` 441 px max 11 DN, `loop_goldenhour` 351 px max 6,
+     `kit_sign_day` 7574 px max 96, `roads_closeup` 3 px max 1 (bbox
+     x435–443 y278–319), `kerb_straight` 3 px max 1 (bbox x45–46 y20–22);
+     all deterministic (3 re-runs per build), zoom crops show no content change.
+  2. After the KI-W16-12 fix the AO term is live on the GB arm, so the escape
+     arm carries `SKY_GB_AMBIENT=off`: **byte-identical to `53bc597 + ORM fix`
+     with `SKY_GB_AMBIENT=off` on 5/5 rows** (loop_day `8d04be4a888f`, res_day
+     `b8ea49f6bc62`, roads_closeup `066cdbdc24b7`, kerb_straight
+     `b413c0bd6b58`, glass_closeup `b1966cf8d5e4`). Against 53bc597 as-built
+     (AO inert in its GB arm) the only delta is the GB AO term: res_day
+     1.55 % px >2 (mean signed −3.96 on changed), loop_day 1.23 % (−3.18).
+     The escape neutrality itself is exact on the SSAO arm.
+- **AC7 — TAA metric rows (chicago_res fixture, JD 2461213.333333, yaw 127.9,
+  pitch 6, FOV 62; scales 1× / 2×; GT = SSAA 4× Box 1× and SSAA 2× Box at 2×):**
+  - 1× TAA: ref_diff **3.121** ≤ 3.156 + 0.5 PASS; sharpness **0.947** vs floor
+    0.950 (gt_sharp 0.964) **FAIL by 0.003**; temporal **81.2 %** reduction
+    (baseline 11.72 DN → 2.20) PASS; ghost **0.044 %** ≤ 0.5 % PASS; control
+    SSAA2 ref 2.602, sharpness 1.005, GT stack std 0.000 → **verdict FAIL
+    (sharpness only)**. Sharpen sweep at 1× (`SKY_AA_SHARPEN`): 0 → 0.874,
+    0.1 → 0.909, 0.2 (default) → 0.947, 0.3 → 0.983, 0.4 → 1.017.
+  - 1× SSAA2 control: ref 2.602, sharpness 1.005 → PASS.
+  - 2× TAA (native 2560×1760): ref_diff **3.627** ≤ 3.610 + 0.5 PASS;
+    sharpness **0.968** ≥ 0.950 PASS; temporal **82.9 %** PASS; control sharp
+    0.998, GT stack 0.000 → **PASS**.
+  - Determinism ×2: `off`/`taa` 1×/2× byte-identical repeats.
+  - 2× wall p95 (non-quiet, load1 4.8–5.1, 21 frames × 3 iters): taa **17.1 ms**
+    (off 15.5; 1× taa 9.5 vs off 9.2) — R-2X reference 21.5 ms, gate ≤ 33 ms.
+  - Sheets: `out/aa/sheets/aa_off_taa_ssaa_1x.png`, `..._2x.png` (blind, 3
+    panels off/taa/ssaa, box-tagged crops E1/E2 from 0AA4) + `keys/`.
+- **Not run in A-IIc1:** global capture regen, `phase22` captures, matrix
+  re-seed, two-session vision scoring, quiet bench, memory table, first-frame
+  gate, closeout 1.6.0 + DMG (A-IIc2 / A-IId). Captures manifest untouched
+  (149 rows).

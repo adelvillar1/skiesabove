@@ -465,6 +465,9 @@ pub struct SkyGpu {
     pub planar_planes: u64,
     pub planar_ms: f64,
     pub mirror_pass_ms: f64,
+    /// Wave 16 A-IIc: mirror cost breakdown (render pass vs rt_blend upsample).
+    pub mirror_render_ms: f64,
+    pub mirror_blend_ms: f64,
     /// Wave 16 A.8: RT glass opt-in state (`SKY_GLASS_RT=on`; default OFF).
     pub rt_on: bool,
     pub rt_scene: Option<gpu3d.RtScene>,
@@ -758,6 +761,8 @@ pub fn sky_gpu_new() -> SkyGpu {
         planar_planes: 0u64,
         planar_ms: 0.0,
         mirror_pass_ms: 0.0,
+        mirror_render_ms: 0.0,
+        mirror_blend_ms: 0.0,
         rt_on: false,
         rt_scene: .None,
         rt_scene_site_rev: 0u64,
@@ -1626,13 +1631,6 @@ pub fn sky_hdr_pump(
         return false
     }
 
-    // ---- Wave 16 A-IIa: planar mirror passes + bindings (separate frames,
-    // before the main HDR frame opens; the mirror targets are upsampled with
-    // `rt_blend` so the planar shader samples main-target sized textures).
-    let _ = planar_frame(
-        mut g, mut ground, ctx, cam, dome_sh, dome_u.view_of(),
-        render_sun_alt_deg, sun_az_deg, coverage, osm_on, rw, rh
-    )
     // ---- Wave 16 A.8: RT glass opt-in (SKY_GLASS_RT=on; default OFF).
     g.rt_on = ground.glass_rt_on
     g.rt_bound = false
@@ -1662,6 +1660,14 @@ pub fn sky_hdr_pump(
             .None => ()
         }
     }
+    // ---- Wave 16 A-IIa / A-IIc: planar mirror passes + bindings. Runs inside
+    // the frame batch (one command buffer for mirror render + rt_blend + main
+    // frame: no per-pass commit/wait, the pass encodes in order before the main
+    // draws that bind the mirror textures).
+    let _ = planar_frame(
+        mut g, mut ground, ctx, cam, dome_sh, dome_u.view_of(),
+        render_sun_alt_deg, sun_az_deg, coverage, osm_on, rw, rh
+    )
 
     // ---- Wave 7 Phase 4: SSAO depth pre-pass + compute (v0.8.0)
     // Depth-only frame of every depth-writing ground-pass mesh (colour writes
@@ -2078,7 +2084,7 @@ pub fn sky_hdr_pump(
         let mut_ground_ok = ground_draw_prepared(
             mut ground, ctx, hdr, view,
             sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage, daylight,
-            terrain, osm_on, horizon_on, ao_live
+            terrain, osm_on, horizon_on, ao_live || gb_live
         )
         if mut_ground_ok {
             hdr.end_frame()?
@@ -2550,10 +2556,13 @@ priv fn planar_frame(
     ground.planar_bind_bucket = Vec.new<u64>()
     ground.planar_active = 0u64
     ground.mirror_ms = 0.0
+    ground.mirror_sub_ms = [0.0, 0.0, 0.0, 0.0, 0.0]
     g.planar_ran = false
     g.planar_planes = 0u64
     g.planar_ms = 0.0
     g.mirror_pass_ms = 0.0
+    g.mirror_render_ms = 0.0
+    g.mirror_blend_ms = 0.0
     if !ground.glass_planar_on || rw < 8u64 || rh < 8u64 || ground.glass_planes.len() == 0u64 {
         return
     }
@@ -2565,8 +2574,9 @@ priv fn planar_frame(
     let k = act.len()
     g.planar_planes = k
     if k == 0u64 { return }
-    let mw = std.num.max<u64>(rw / 2u64, 4u64)
-    let mh = std.num.max<u64>(rh / 2u64, 4u64)
+    let sc = std.num.max<u64>(std.num.min<u64>(ground.planar_scale, 4u64), 1u64)
+    let mw = std.num.max<u64>(rw / sc, 4u64)
+    let mh = std.num.max<u64>(rh / sc, 4u64)
     if g.planar_w != mw || g.planar_h != mh || g.planar_half.len() < 2u64 || g.planar_full.len() < 2u64 {
         for t in g.planar_half.view_of() { let _ = try { t.release()?; true } catch { _ => false } }
         for t in g.planar_full.view_of() { let _ = try { t.release()?; true } catch { _ => false } }
@@ -2601,13 +2611,16 @@ priv fn planar_frame(
         let r1 = try { ctx.set_reflect_pass(true)?; true } catch { _ => false }
         let mut_pass_ok = false
         let mut_blend_ok = false
+        let tr0 = std.perf.now_ns()
         if r1 {
-            if ground_draw_mirror(ground, half, mut_mcam, dome_sh, du.view_of(), light, hemi, fog, sun_dir, clear, osm_on, gs) {
+            if ground_draw_mirror(mut ground, half, mut_mcam, dome_sh, du.view_of(), light, hemi, fog, sun_dir, clear, osm_on, gs, pl.bucket.to_i64()) {
                 mut_pass_ok = true
             }
             let _ = try { ctx.set_reflect_pass(false)?; true } catch { _ => false }
         }
+        g.mirror_render_ms += (std.perf.now_ns() - tr0).to_f64() / 1_000_000.0
         if mut_pass_ok {
+            let tb0 = std.perf.now_ns()
             match (try { ctx.rt_blend(full, half, half, 1.0f32, true)?; true } catch { _ => false }) {
                 true => mut_blend_ok = true,
                 false => {
@@ -2615,13 +2628,14 @@ priv fn planar_frame(
                     // into `full` so the planar texture is main-target sized.
                     let r2 = try { ctx.set_reflect_pass(true)?; true } catch { _ => false }
                     if r2 {
-                        if ground_draw_mirror(ground, full, mut_mcam, dome_sh, du.view_of(), light, hemi, fog, sun_dir, clear, osm_on, gs) {
+                        if ground_draw_mirror(mut ground, full, mut_mcam, dome_sh, du.view_of(), light, hemi, fog, sun_dir, clear, osm_on, gs, pl.bucket.to_i64()) {
                             mut_blend_ok = true
                         }
                         let _ = try { ctx.set_reflect_pass(false)?; true } catch { _ => false }
                     }
                 }
             }
+            g.mirror_blend_ms += (std.perf.now_ns() - tb0).to_f64() / 1_000_000.0
         }
         let _ = mut_blend_ok
         if !mut_pass_ok { break }

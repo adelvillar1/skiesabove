@@ -27,6 +27,10 @@ pub struct GlassPlane {
 
 /// Minimum glass share of the frame for a plane to activate (`>= 5 %`).
 pub const GLASS_PLANE_MIN_COVERAGE: f64 = 0.05
+/// Wave 16 A-IIc: the second plane activates only when its projected glass
+/// coverage is `>= 15 %` of the frame (K=1 default otherwise — one mirror pass
+/// per frame; a thin sliver plane is not worth ~1–2 ms).
+pub const GLASS_PLANE_SECOND_MIN_COVERAGE: f64 = 0.15
 /// Max active planes per observer frame (`K <= 2`).
 pub const GLASS_PLANE_MAX_ACTIVE: u64 = 2u64
 /// Normal agreement for merging (`cos 2 deg`).
@@ -594,11 +598,13 @@ pub fn glass_active_planes_tris(
     let pick = Vec.with_capacity<u64>(k)
     let kk = std.num.min<u64>(k, n)
     for _r in 0..kk {
+        // Wave 16 A-IIc: K=1 default unless the second plane clears 15 %.
+        let min_c = if _r > 0u64 && GLASS_PLANE_SECOND_MIN_COVERAGE > min_cov { GLASS_PLANE_SECOND_MIN_COVERAGE } else { min_cov }
         let mut_best = -1i64
-        let mut_best_c = min_cov - 1.0e-12
+        let mut_best_c = min_c - 1.0e-12
         for i in 0..n {
             if used[i] { continue }
-            if covs[i] >= min_cov && covs[i] > mut_best_c {
+            if covs[i] >= min_c && covs[i] > mut_best_c {
                 mut_best_c = covs[i]
                 mut_best = i.to_i64()
             }
@@ -627,8 +633,10 @@ pub fn glass_active_planes(planes: [GlassPlane], cam: gpu3d.Camera, w: f32, h: f
     for i in 0..n { used.push(false) }
     let kk = std.num.min<u64>(k, n)
     for _r in 0..kk {
+        // Wave 16 A-IIc: K=1 default unless the second plane clears 15 %.
+        let gate_c = if _r > 0u64 && GLASS_PLANE_SECOND_MIN_COVERAGE > min_cov { GLASS_PLANE_SECOND_MIN_COVERAGE } else { min_cov }
         let mut_best = -1i64
-        let mut_best_c = min_cov
+        let mut_best_c = gate_c
         for i in 0..n {
             if used[i] { continue }
             if covs[i] >= mut_best_c {
@@ -640,7 +648,7 @@ pub fn glass_active_planes(planes: [GlassPlane], cam: gpu3d.Camera, w: f32, h: f
         }
         if mut_best < 0i64 { break }
         let bi = mut_best.to_u64()
-        if covs[bi] < min_cov { break }
+        if covs[bi] < gate_c { break }
         used[bi] = true
         pick.push(bi)
     }

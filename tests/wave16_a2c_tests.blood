@@ -1,0 +1,85 @@
+// Wave 16 Phase A-IIc tests — planar mirror re-test after gpu3d v0.35.0, mirror
+// cost knobs (K=1 15 % second-plane rule, in-batch mirror passes, mirror LOD,
+// scale), reflecting-bucket-only glass skip, independent curtain fill escape.
+
+/// Second plane activates only above 15 % projected coverage (K=1 default).
+test "w16a2c second plane needs 15 percent coverage" {
+    assert sky.gpu.GLASS_PLANE_SECOND_MIN_COVERAGE == 0.15f64
+    // Quads in front of the camera's z=0 plane: 30 % (bucket 0),
+    // 9 % (bucket 1, >= 5 % but < 15 %), 20 % (bucket 2).
+    let tp = Vec.new<f32>()
+    let tb = Vec.new<u64>()
+    // bucket 0: x -6..6, y 0..10 at z=0 (15 m from the eye, 640x480, fov 60)
+    tp.push(-6.0f32); tp.push(0.0f32); tp.push(0.0f32)
+    tp.push(6.0f32); tp.push(0.0f32); tp.push(0.0f32)
+    tp.push(6.0f32); tp.push(10.0f32); tp.push(0.0f32)
+    tp.push(-6.0f32); tp.push(0.0f32); tp.push(0.0f32)
+    tp.push(6.0f32); tp.push(10.0f32); tp.push(0.0f32)
+    tp.push(-6.0f32); tp.push(10.0f32); tp.push(0.0f32)
+    tb.push(0u64); tb.push(0u64)
+    // bucket 1: x -3..3, y 0..6 (≈ 9 %)
+    tp.push(-3.0f32); tp.push(0.0f32); tp.push(0.0f32)
+    tp.push(3.0f32); tp.push(0.0f32); tp.push(0.0f32)
+    tp.push(3.0f32); tp.push(6.0f32); tp.push(0.0f32)
+    tp.push(-3.0f32); tp.push(0.0f32); tp.push(0.0f32)
+    tp.push(3.0f32); tp.push(6.0f32); tp.push(0.0f32)
+    tp.push(-3.0f32); tp.push(6.0f32); tp.push(0.0f32)
+    tb.push(1u64); tb.push(1u64)
+    // bucket 2: x -4.5..4.5, y 0..9 (≈ 20 %? 9/23.09 * 9/17.32 = 0.202)
+    tp.push(-4.5f32); tp.push(0.0f32); tp.push(0.0f32)
+    tp.push(4.5f32); tp.push(0.0f32); tp.push(0.0f32)
+    tp.push(4.5f32); tp.push(9.0f32); tp.push(0.0f32)
+    tp.push(-4.5f32); tp.push(0.0f32); tp.push(0.0f32)
+    tp.push(4.5f32); tp.push(9.0f32); tp.push(0.0f32)
+    tp.push(-4.5f32); tp.push(9.0f32); tp.push(0.0f32)
+    tb.push(2u64); tb.push(2u64)
+    let planes = Vec.new<sky.gpu.GlassPlane>()
+    sky.gpu.glass_planes_add_face(mut planes, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 12.0f32, 0.0f32, 10.0f32, 120.0f64)
+    sky.gpu.glass_planes_add_face(mut planes, 0.2f32, 1.0f32, 0.2f32, 0.0f32, 6.0f32, 0.0f32, 6.0f32, 36.0f64)
+    sky.gpu.glass_planes_add_face(mut planes, -0.2f32, 1.0f32, -0.2f32, 0.0f32, 9.0f32, 0.0f32, 9.0f32, 81.0f64)
+    let fin = sky.gpu.glass_planes_finalize(planes)
+    assert fin.len() == 3u64
+    let cam = gpu3d.Camera.new(geom.Vec3.new(0.0, 5.0, 15.0), geom.Vec3.new(0.0, 5.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 1.047f32, 0.1f32, 200.0f32)
+    let act = sky.gpu.glass_active_planes_tris(fin.view_of(), tp.view_of(), tb.view_of(), cam, 640.0f32, 480.0f32, 2u64, sky.gpu.GLASS_PLANE_MIN_COVERAGE)
+    // bucket 0 (30 %) + bucket 2 (20 %); bucket 1 (9 %) is excluded by the 15 % rule.
+    assert act.len() == 2u64
+    assert act[0] == 0u64 && act[1] == 2u64
+    // K=1 caps at one plane.
+    let act1 = sky.gpu.glass_active_planes_tris(fin.view_of(), tp.view_of(), tb.view_of(), cam, 640.0f32, 480.0f32, 1u64, sky.gpu.GLASS_PLANE_MIN_COVERAGE)
+    assert act1.len() == 1u64 && act1[0] == 0u64
+}
+
+/// Mirror cost knobs + curtain fill escape defaults; source wiring.
+test "w16a2c mirror cost defaults and fill escape wiring" {
+    provide { std.sys.Host } {
+        let g = sky.gpu.ground_gpu_new()
+        assert g.glass_fill_on
+        assert g.planar_scale == 2u64
+        assert g.mirror_lod == 1u64
+        assert g.planar_max == 2u64
+        let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
+        assert std.text.contains(gg, "g.glass_tint_on && g.glass_fill_on".clone())
+        assert std.text.contains(gg, "if mirror_lod > 0u64 {".clone())
+        let hdr = std.sys.Fs.read_text("../packages/sky.gpu/src/sky_hdr.blood")?
+        assert std.text.contains(hdr, "let sc = std.num.max<u64>(std.num.min<u64>(ground.planar_scale, 4u64), 1u64)".clone())
+        assert std.text.contains(hdr, "pl.bucket.to_i64()".clone())
+        let main = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(main, "SKY_GLASS_FILL".clone())
+        assert std.text.contains(main, "SKY_GLASS_PLANES".clone())
+        assert std.text.contains(main, "SKY_PLANAR_SCALE".clone())
+        assert std.text.contains(main, "SKY_MIRROR_LOD".clone())
+    }
+}
+
+/// KI-W16-12 / KI-W16-13: the GB ambient arm drives the per-draw AO flag
+/// (ao_live || gb_live); SSAA on the GB target (G-buffer-only, no velocity)
+/// lifts its decals instead of the depth-equal pass gpu3d rejects.
+test "w16a2c gb ao flag and ssaa decal lift wiring" {
+    provide { std.sys.Host } {
+        let hdr = std.sys.Fs.read_text("../packages/sky.gpu/src/sky_hdr.blood")?
+        assert std.text.contains(hdr, "terrain, osm_on, horizon_on, ao_live || gb_live".clone())
+        let main = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(main, "let gb_only_target = renderer_v2 && aa_mode == 3u64 && app.sky_gpu.gb_ambient_on && app.sky_gpu.ao_enabled".clone())
+        assert std.text.contains(main, "app.ground_gpu.decal_equal = renderer_v2 && decal_mode_name != \"lift\" && !gb_only_target".clone())
+    }
+}

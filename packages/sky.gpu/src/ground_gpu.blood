@@ -795,6 +795,13 @@ pub struct GroundGpu {
     /// Wave 16 A-IIa / D18: planar glass + tinted glazing state.
     pub glass_planar_on: bool,
     pub glass_tint_on: bool,
+    /// Wave 16 A-IIc: independent curtain-wall fill escape (`SKY_GLASS_FILL=off`)
+    /// and mirror render-size divisor (`SKY_PLANAR_SCALE=1|2|4`; 2 = half res).
+    pub glass_fill_on: bool,
+    pub planar_scale: u64,
+    /// Mirror pass LOD (`SKY_MIRROR_LOD=0|1|2`; 1 = building masses only,
+    /// 2 = also skip curtain spandrel/mullion strips).
+    pub mirror_lod: u64,
     pub planar_max: u64,
     pub planar_strength: f32,
     pub planar_eps_m: f32,
@@ -811,6 +818,8 @@ pub struct GroundGpu {
     /// Per-frame planar stats: active planes, mirror ms, projected px.
     pub planar_active: u64,
     pub mirror_ms: f64,
+    /// Wave 16 A-IIc: mirror sub-pass times [dome, terrain, roads, facade, end_frame].
+    pub mirror_sub_ms: [f64; 5],
     pub glass_px: u64,
     pub planar_px: u64,
     /// Wave 16 A.16 structures enrichment state.
@@ -1269,6 +1278,9 @@ pub fn ground_gpu_new() -> GroundGpu {
         road_junction_members: 0u64,
         glass_planar_on: true,
         glass_tint_on: true,
+        glass_fill_on: true,
+        planar_scale: 2u64,
+        mirror_lod: 1u64,
         planar_max: 2u64,
         planar_strength: 1.0f32,
         planar_eps_m: 0.5f32,
@@ -1282,6 +1294,7 @@ pub fn ground_gpu_new() -> GroundGpu {
         planar_bind_bucket: Vec.new<u64>(),
         planar_active: 0u64,
         mirror_ms: 0.0,
+        mirror_sub_ms: [0.0, 0.0, 0.0, 0.0, 0.0],
         glass_px: 0u64,
         planar_px: 0u64,
         osm_tags_on: false,
@@ -4008,7 +4021,7 @@ priv fn ensure_osm(
         let t0 = std.perf.now_ns()
         let (og0, lst) = build_loc_ground_kit(
             g.loc_bldgs.view_of(), loc_region(g.loc_site.clone()),
-            0.0, 0.0, g.loc_near_m, g.loc_mid_m, road_paths, hf_opt, g.kit_on, g.sign_spill_on, g.glass_tint_on
+            0.0, 0.0, g.loc_near_m, g.loc_mid_m, road_paths, hf_opt, g.kit_on, g.sign_spill_on, g.glass_tint_on && g.glass_fill_on
         )
         g.loc_stats = lst
         g.kit_tris = lst.kit_tris
@@ -5302,7 +5315,8 @@ priv fn draw_facade_groups(
     bucket_b: i64 = -1i64,
     tint_on: bool = false,
     rt_on: bool = false,
-    rt_sample: bool = false
+    rt_sample: bool = false,
+    mirror_lod: u64 = 0u64
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     let tris = 0u64
     let fill = facade_fill_for(light.day_amt)
@@ -5324,6 +5338,25 @@ priv fn draw_facade_groups(
         // Wave 16 A-IIB: -4 skips every glass receiver group (the mirror pass
         // does not need the reflecting panes themselves).
         if glass_sel == -4i64 && is_pg { mut_take = false }
+        // Wave 16 A-IIc: -5 skips only the reflecting plane's bucket (the
+        // mirror pass still draws every other glass tower, as env glass, so
+        // reflections contain the opposite skyline instead of holes).
+        if glass_sel == -5i64 && is_pg && grp.slot.to_i64() == bucket_a { mut_take = false }
+        // Wave 16 A-IIc: mirror LOD — the mirror pass draws building masses
+        // (masonry/glass walls, storefronts, curtain glass) and skips the small
+        // detail groups (kit units, relief, roofs, plinth extras; `>= 2` also
+        // skips curtain spandrel/mullion strips) to keep the pass under budget.
+        if mirror_lod > 0u64 {
+            let kk0 = grp.kind
+            if kk0 == OSM_GROUP_EXTRA || kk0 == OSM_GROUP_RELIEF || kk0 == OSM_GROUP_UNIT
+                || kk0 == OSM_GROUP_ROOF || kk0 == OSM_GROUP_PITCHED || kk0 == OSM_GROUP_GABLE
+                || osm_group_is_kit(kk0) || osm_group_is_kit_extra(kk0) {
+                mut_take = false
+            }
+            if mirror_lod >= 2u64 && (kk0 == OSM_GROUP_CURTAIN_SPANDREL || kk0 == OSM_GROUP_CURTAIN_MULLION) {
+                mut_take = false
+            }
+        }
         let take = mut_take
         if take {
         if grp.kind == OSM_GROUP_EXTRA {
@@ -8818,7 +8851,7 @@ priv fn draw_road_markings(
 /// flora, decals, shadows, AO or glass planar recursion). Draws into `rt`
 /// (the half-res mirror target) with the plane-mirrored camera `mcam`.
 pub fn ground_draw_mirror(
-    g: GroundGpu,
+    mut g: GroundGpu,
     rt: gpu3d.RenderTarget,
     mcam: gpu3d.Camera,
     dome_sh: gpu3d.CustomShader,
@@ -8829,7 +8862,8 @@ pub fn ground_draw_mirror(
     sun_dir: geom.Vec3,
     clear_col: [f32; 4],
     osm_on: bool,
-    glass_scale: f32
+    glass_scale: f32,
+    skip_bucket: i64
 ) -> bool needs { gpu3d.GpuMetal } {
     let aerial = gpu3d.Aerial.new(
         [0.55f32, 0.60f32, 0.68f32], 0.0f32,
@@ -8837,8 +8871,11 @@ pub fn ground_draw_mirror(
     )
     let ok = try {
         rt.begin_frame(clear_col, 1.0)?
+        let t_dome = std.perf.now_ns()
         rt.draw_custom_fullscreen(dome_sh, dome_u)?
+        let t_terr = std.perf.now_ns()
         let _ = draw_terrain(rt, mcam, g.terrain_chunks.view_of(), if g.detail_on { g.terrain_detail } else { .None }, if g.detail_on { g.ground_detail_normal } else { .None }, aerial, light, hemi, fog, sun_dir, false, false)?
+        let t_road0 = std.perf.now_ns()
         if osm_on {
             let _ = draw_roads(rt, mcam, g.roads_mesh, g.road_lane_albedo, g.road_lane_orm, g.road_tris, ROAD_V2_ROUGHNESS, light, hemi, fog, sun_dir, false, false)?
             let j_albedo: Option<gpu3d.Texture> = match g.road_apron_albedo { .Some(t) => .Some(t), .None => g.road_lane_albedo }
@@ -8848,12 +8885,20 @@ pub fn ground_draw_mirror(
             let ktex: Option<gpu3d.Texture> = match g.road_kerb_albedo { .Some(t) => .Some(t), .None => g.kerb_tex }
             let _ = draw_kerb_sidewalk(rt, mcam, g.kerb_mesh, ktex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, false, false)?
             let _ = draw_pavement(rt, mcam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, false, false)?
+        }
+        let t_fac0 = std.perf.now_ns()
             if g.facade_styles.len() > 0u64 {
                 let kt = KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain }
-                let _ = draw_facade_groups(rt, mcam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_scale, false, kt, -4i64, false, -1i64, -1i64, g.glass_tint_on, false, false)?
+                let _ = draw_facade_groups(rt, mcam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_scale, false, kt, -5i64, false, skip_bucket, -1i64, g.glass_tint_on, false, false, g.mirror_lod)?
             }
-        }
+        let t_end = std.perf.now_ns()
         rt.end_frame()?
+        let t_fin = std.perf.now_ns()
+        g.mirror_sub_ms[0] = g.mirror_sub_ms[0] + (t_terr - t_dome).to_f64() / 1_000_000.0
+        g.mirror_sub_ms[1] = g.mirror_sub_ms[1] + (t_road0 - t_terr - 0u64).to_f64() / 1_000_000.0
+        g.mirror_sub_ms[2] = g.mirror_sub_ms[2] + (t_fac0 - t_road0).to_f64() / 1_000_000.0
+        g.mirror_sub_ms[3] = g.mirror_sub_ms[3] + (t_end - t_fac0).to_f64() / 1_000_000.0
+        g.mirror_sub_ms[4] = g.mirror_sub_ms[4] + (t_fin - t_end).to_f64() / 1_000_000.0
         true
     } catch { _ => false }
     ok
