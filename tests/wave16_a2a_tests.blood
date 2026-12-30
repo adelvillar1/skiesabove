@@ -310,3 +310,31 @@ test "w16a2a defaults and RT glass opt-in wiring (default off)" {
         assert std.text.contains(main, "SKY_SIGN_WORDS".clone())
     }
 }
+
+// ---------- Phase A-IIb additions ----------
+
+/// A-IIb: the v0.11 sign atlas ships albedo + normal + emissive only; the kit
+/// sign draw must NOT bind the kit ORM atlas (its cell layout differs from the
+/// sign atlas, so sampling it at sign UVs zeroed AO/rough/metal and blacked
+/// out the right part of every sign board).
+test "w16a2b kit sign material leaves the kit ORM atlas unbound" {
+    provide { std.sys.Host } {
+        let sg = sky.gpu.facade_group_material(facade.STYLE_GRID, sky.gpu.OSM_GROUP_KIT_SIGN)
+        assert !sg.orm
+        assert sg.normal
+        // other kit kinds still read the kit ORM atlas
+        let kd = sky.gpu.facade_group_material(facade.STYLE_GRID, sky.gpu.OSM_GROUP_KIT_DOOR)
+        assert kd.orm
+        let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
+        assert std.text.contains(gg, "there is NO sign ORM map".clone())
+    }
+}
+
+/// A-IIb: the planar mirror pass skips glass receiver groups (glass_sel -4).
+test "w16a2b mirror pass skips glass receiver groups" {
+    provide { std.sys.Host } {
+        let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
+        assert std.text.contains(gg, "if glass_sel == -4i64 && is_pg { mut_take = false }".clone())
+        assert std.text.contains(gg, "false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_scale, false, kt, -4i64".clone())
+    }
+}

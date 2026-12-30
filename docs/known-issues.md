@@ -520,3 +520,62 @@ items are **not implemented yet** (tracked here so nothing is implied done).
   opt-in wiring (A.8), structures enrichment (A.16), global capture regen +
   matrix re-seed + two-session vision (A.13), quiet bench + memory table
   (A.14), 1.6.0 closeout/DMG (A.15). App stays **1.5.0**.
+
+
+## Wave 16 Phase A-IIb — sign fix, planar root cause (2026-12-30)
+
+- **KI-W16-9 — CLOSED: kit sign boards sampled the kit ORM atlas.**
+  `facade_group_material(..., OSM_GROUP_KIT_SIGN)` set `orm: true`, so the
+  sign draw bound `kit.orm` (1024², laid out for the six kit cells) and
+  sampled it at sign-atlas UVs (v0.11 cells are 1024×512 in 2048×4096). The
+  right part of each sign cell read ORM zeros → AO 0 / roughness 0 on the
+  shaded board → the right third of every board rendered near-black
+  (`COFF` instead of `COFFEE`, long words → digit clusters). The v0.11 sign
+  atlas ships albedo + normal + emissive only — there is NO sign ORM map.
+  Fix: `orm: false` for `OSM_GROUP_KIT_SIGN` (`ground_gpu.blood`). Verified
+  with in-scene captures (chicago loop, frontal framings): COFFEE and BAKERY
+  read complete; the 15-word atlas contact sheet reads all 15 cells; the
+  recelled LASALLE sign carries cell-6 UVs (u 0 0.5, v 0.375 0.5). Test:
+  `tests/wave16_a2a_tests.blood` `w16a2b kit sign material...`.
+- **KI-W16-10 (open, library gpu3d v0.34.0) — planar mirror pass is invalid:
+  `Camera.mirror`'s oblique clip keeps the wrong half-space and clips far.**
+  Root cause (verified by replicating `camera.blood` math and dumping the
+  mirror targets with `SKY_DUMP_MIRROR=<prefix>`):
+  1. `plane_in_view` flips the view-space plane so the view-space eye is on
+     the positive side, but `oblique_clip` keeps the positive plane side
+     (wave14b_p2 test) — for a mirrored view the view-space origin is the
+     *mirrored* eye (`M·eye`), so the clip keeps the half-space beyond the
+     glass (interior/junk) and clips the reflected camera-side world.
+  2. `oblique_clip` (Metal) replaces projection row 2 with `c` (not a
+     near-preserving row): `z_ndc = 2·(plane·v)/(dot·w)` exceeds 1 beyond
+     ~2× the eye-to-plane distance, so even the kept band is only a thin
+     slab. The wave14b test only asserts `z_ndc > 0` for points beyond the
+     plane (z=-2 → z_ndc ≈ 10 there, i.e. clipped by the far plane).
+  Evidence: `loop_day` and `glass_closeup` mirror-target dumps
+  (`SKY_DUMP_MIRROR`) are a flat clear gray + one clipped façade wedge
+  (second plane: empty). The 0P spike used the same code path — its
+  "planar" output was equally fragmented ("noisy pseudo-reflections").
+  App-side workaround attempted and rejected: mirror the camera itself
+  (`look_at(M e, M t, M u) = F_x · look_at · M`), render with a normal
+  projection and flip+clip in a custom fullscreen shader (depth-reconstructed
+  plane test). The reflected world renders (sky + buildings visible) but the
+  geometry between the mirrored eye and the glass (single-sided shells,
+  terrain, adjacent blocks) occludes most of it; depth-clipping to the clear
+  color leaves large flat wedges. Q7 stayed 2/5 in both arms (planar on,
+  planar off, loop and glass_closeup). Reverted to keep the code minimal;
+  planar glass needs the gpu3d fix (plane_in_view orientation + a Metal
+  oblique-clip row that preserves the far plane) before Q7 ≥ 3 is reachable.
+- **KI-W16-11 — mirror pass cost cut to ~4.2–4.6 ms (still > 2.0 ms goal).**
+  The mirror pass now skips glass receiver groups (`glass_sel = -4` in
+  `draw_facade_groups`, used by `ground_draw_mirror`): `mirror_ms` 7.6–7.8 →
+  4.1–4.6 ms on loop/glass_closeup (2 planes). Removing junction/tactile/
+  kerb/pavement/road draws saved < 0.3 ms (restored). Keeping both planes at
+  half res costs ≈ 2 ms/plane (one half-res scene render each). Meeting ≤ +2.0
+  ms total needs K=1, a coarser mirror target or skipping terrain/facades —
+  deferred with KI-W16-10 (the pass content is invalid until gpu3d is fixed).
+- **Not run in A-IIb:** escapes byte check vs `53bc597` (the KI-W16-9 ORM fix
+  is expected to change in-scene sign pixels vs 53bc597, e.g. `loop_day` has
+  no visible kit sign so the check should still pass there — unverified),
+  AC7 TAA metric rows / AA sheets, AC9 AO A/B rows, global capture regen +
+  `phase22` captures/sheets, matrix re-seed, two-session vision,
+  `verify_fresh.sh`. Captures manifest untouched (149 rows).

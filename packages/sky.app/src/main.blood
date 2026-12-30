@@ -1202,7 +1202,48 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
     app = mut_app
     print_out("sky.app: captured ${path} (${app.width.to_u32()}x${app.height.to_u32()} px, headless)\n")
     print_out("sky.app: glass planar_on=${app.ground_gpu.glass_planar_on} planar_ran=${app.sky_gpu.planar_ran} planar_planes=${app.sky_gpu.planar_planes} planar_px=${app.ground_gpu.planar_px} glass_px=${app.ground_gpu.glass_px} mirror_ms=${app.sky_gpu.mirror_pass_ms} curtain_panes=${app.ground_gpu.loc_stats.curtain_panes} curtain_tris=${app.ground_gpu.loc_stats.curtain_tris} multipart=${app.ground_gpu.loc_stats.multipart_bldgs} sign_words_real=${app.ground_gpu.loc_stats.sign_words_real} tag_heights_used=${app.ground_gpu.loc_stats.tag_heights_used} rt_on=${app.sky_gpu.rt_on} rt_rays=${app.sky_gpu.rt_rays.to_u64()} rt_hits=${app.sky_gpu.rt_hits.to_u64()} rt_draws=${app.sky_gpu.rt_draws.to_u64()} rt_ms=${app.sky_gpu.rt_ms} rt_slice_bytes=${app.sky_gpu.rt_slice_bytes} rt_build_ms=${app.sky_gpu.rt_build_ms}\n")
+    // Debug hook: SKY_DUMP_MIRROR=<prefix> writes the planar mirror targets
+    // (full-res upsample + half-res) as PNGs for Q7 diagnostics.
+    match std.sys.Env.var_non_empty("SKY_DUMP_MIRROR") {
+        .Some(prefix) => {
+            if app.ground_gpu.planar_bind_count > 0u64 && app.sky_gpu.planar_w > 0u64 && app.sky_gpu.planar_h > 0u64 {
+                let mw = app.width.to_u64()
+                let mh = app.height.to_u64()
+                for bi in 0..app.ground_gpu.planar_bind_count {
+                    let buf_opt: Option<Vec<f32>> = try { .Some(app.sky_gpu.planar_full[bi].readback_rgba16f()?) } catch { _ => .None }
+                    match buf_opt {
+                        .Some(buf) => {
+                            let rgba = Vec.with_capacity<u8>(mw * mh * 4u64)
+                            for i in 0..(mw * mh) {
+                                for ch in 0..4u64 {
+                                    let v = buf[i * 4u64 + ch]
+                                    rgba.push(dump_byte(v, ch < 3u64))
+                                }
+                            }
+                            let img = png.Image { w: mw, h: mh, rgba: rgba }
+                            let outb = png.encode(img)
+                            let pp = "${prefix}_${bi}.png".clone()
+                            let _ = try { std.sys.Fs.write_atomic(pp, outb.view_of())?; true } catch { _ => false }
+                            print_out("sky.app: dumped mirror target ${bi} (${mw}x${mh})\n")
+                        }
+                        .None => ()
+                    }
+                }
+            }
+        }
+        .None => ()
+    }
     0u8
+}
+
+priv fn dump_byte(v: f32, gamma: bool) -> u8 {
+    let mut_c = if v > 0.0f32 { v / (1.0f32 + v) } else { 0.0f32 }
+    if gamma && mut_c > 0.0f32 {
+        mut_c = std.f32.sqrt(mut_c)
+        mut_c = std.f32.sqrt(mut_c)
+    }
+    let c = std.num.max<f32>(0.0f32, std.num.min<f32>(1.0f32, mut_c))
+    (c * 255.0f32 + 0.5f32).to_u32().to_u8()
 }
 
 /// Wave 15 A.2/A.7: decode the just-captured PNG and update the sign probes:

@@ -5175,9 +5175,15 @@ pub fn facade_group_material(style: u64, kind: u64) -> FacadeMatParams {
         // units on the single kit atlas (door / cornice / shutter / awning);
         // the sign board is glossier and reads the emissive lightbox map.
         if kind == OSM_GROUP_KIT_SIGN {
+            // Wave 16 A-IIb: the v0.11 sign atlas ships albedo + normal +
+            // emissive only — there is NO sign ORM map. The kit ORM atlas is
+            // laid out for the six kit cells (doors/cornice/shutter/awning);
+            // sampling it at sign UVs read AO/rough/metal from the wrong
+            // cells and blacked out the right part of every sign board
+            // (garbled "COFF" / digit clusters). Leave `orm` unbound.
             FacadeMatParams {
                 roughness: KIT_SIGN_ROUGHNESS, specular: KIT_SIGN_SPECULAR, env_reflect: KIT_SIGN_ENV,
-                metallic: 0.0f32, normal: true, normal_strength: FACADE_NORMAL_STRENGTH, orm: true, detail_normal: false
+                metallic: 0.0f32, normal: true, normal_strength: FACADE_NORMAL_STRENGTH, orm: false, detail_normal: false
             }
         } else {
             FacadeMatParams {
@@ -5315,6 +5321,9 @@ priv fn draw_facade_groups(
             let sl = grp.slot.to_i64()
             if !is_pg || sl == bucket_a || sl == bucket_b { mut_take = false }
         }
+        // Wave 16 A-IIB: -4 skips every glass receiver group (the mirror pass
+        // does not need the reflecting panes themselves).
+        if glass_sel == -4i64 && is_pg { mut_take = false }
         let take = mut_take
         if take {
         if grp.kind == OSM_GROUP_EXTRA {
@@ -8841,7 +8850,7 @@ pub fn ground_draw_mirror(
             let _ = draw_pavement(rt, mcam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, false, false)?
             if g.facade_styles.len() > 0u64 {
                 let kt = KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain }
-                let _ = draw_facade_groups(rt, mcam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_scale, false, kt, -2i64, false, -1i64, -1i64, g.glass_tint_on, false, false)?
+                let _ = draw_facade_groups(rt, mcam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_scale, false, kt, -4i64, false, -1i64, -1i64, g.glass_tint_on, false, false)?
             }
         }
         rt.end_frame()?
