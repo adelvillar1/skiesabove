@@ -515,6 +515,15 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => v != "off",
         .None => true
     }
+    // Wave 16 A.6 A/B alias: `SKY_AO=gb|ssao` picks the ambient arm explicitly
+    // (overrides SKY_GB_AMBIENT; `SKY_AO=off` still disables AO).
+    match std.sys.Env.var_non_empty("SKY_AO") {
+        .Some(v) => {
+            if v == "ssao" { app.sky_gpu.gb_ambient_on = false }
+            else if v == "gb" { app.sky_gpu.gb_ambient_on = true }
+        }
+        .None => ()
+    }
     app.sky_gpu.gb_ao_strength = parse_f64_or(env_or("SKY_GB_AO_STRENGTH", "0.6"), 0.6).to_f32()
     app.sky_gpu.gb_ao_radius = parse_f64_or(env_or("SKY_GB_RADIUS", "2.0"), 2.0).to_f32()
     app.sky_gpu.gb_ao_bias = parse_f64_or(env_or("SKY_GB_BIAS", "0.03"), 0.03).to_f32()
@@ -1091,6 +1100,12 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
     let _ = pump_view(mut app, mut sh)
     let art_changed = pump_art(mut app, mut sh)
     let ground_changed = pump_ground(mut app, mut sh)
+    // Wave 16 A.11: `first_frame_ms` = wall time from the first line of `main`
+    // to the first completed frame (main entry -> first pump present).
+    if app.t_main_ns > 0u64 {
+        let ff_ms = (std.perf.now_ns() - app.t_main_ns).to_f64() / 1_000_000.0
+        print_out("sky.app: first_frame_ms=${sky.gpu.fixed1(ff_ms)} renderer=${if app.sky_gpu.renderer_v2 { "v2" } else { "legacy" }} aa_mode=${app.sky_gpu.aa_mode}\n")
+    }
     // Wave 11 Phase 6: the 6-face env capture renders one face per frame after
     // the first frame; a capture pumps until the set is ready so glass
     // reflections show the actual scene (deterministic, 6 extra frames).
@@ -2345,6 +2360,7 @@ priv fn run_aa_bench(move assets: sky.data.Assets, cfg: DataConfig) -> u8 needs 
 // ---------------------------------------------------------------- main
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let t_main_ns = std.perf.now_ns()
     let assets_dir = env_or("SKY_ASSETS_DIR", "data/assets")
     let assets = match try_load(assets_dir) {
         .Some(a) => a,
@@ -2452,6 +2468,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
                 .Some(es) => { mut_app.capture_eye_y = .Some(parse_f64_or(es, 0.0)) }
                 .None => ()
             }
+            mut_app.t_main_ns = t_main_ns
             capture_once(path, mut mut_app)
         }
         return rc

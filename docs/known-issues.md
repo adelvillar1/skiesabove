@@ -486,3 +486,37 @@ items are **not implemented yet** (tracked here so nothing is implied done).
   caveat and the word-board legibility check from Phase D stand: the in-scene
   sign vision check was not run in this increment (sign words are not wired to
   buildings yet — A.16 pending).
+
+
+### Wave 16 Phase A — follow-up increment (2026-12-30, same day)
+
+- **KI-W16-3 RESTATED (AC6).** No 1.5.0 byte-identity claim is made: on the
+  bumped content pins (facade v0.11.0 atlas, terrain v0.9.1 kerbs/markings)
+  the legacy path cannot reproduce the 1.5.0 PNGs. AC6 is now: legacy code
+  path stays in-tree, **disabled** from user-facing switches (only
+  `SKY_INTERNAL_TEST=1 SKY_RENDERER=legacy`; without the gate
+  `SKY_RENDERER=legacy` stays v2 — verified by `qa_renderer_c` 14/14), and
+  the 10-row guard validates that legacy mode renders through the old
+  MSAA 4x / SSR / env face-set / pane sheen / 12 mm-lift path on current
+  content (`qa_legacy_c.script` 9/9: renderer_kind legacy, aa_mode 0,
+  ao_kind ssao, decal_mode lift, tone aces_r160, cascades 1). Legacy-mode sha
+  table for the 10 rows in `tests/fixtures/phase22/NOTES.md`: 9 scene rows
+  differ from the committed 1.5.0 bytes by the content delta; `phase4/hud_day`
+  is byte-identical (`39cc6106c8840f63`), proving the legacy HDR/post path is
+  unchanged for content-neutral rows. Tool: `scripts/legacy_guard.py`.
+- **KI-W16-7 — `first_frame_ms` + `scripts/first_frame.sh` (A.11, partial).**
+  `capture_once` prints `sky.app: first_frame_ms=<ms> renderer=<v2|legacy>
+  aa_mode=<n>` measured from the first line of `main` to the first completed
+  frame; `scripts/first_frame.sh [site [n]]` loops n cold launches and prints
+  p50/p95/max + load1. Smoke on `chicago_res` n=3 at load1 4.10-4.11: 1137.6 /
+  1005.6 / 1004.0 ms (p95 1137.6 <= 1200). The 10x5-site quiet gate (load1<3),
+  shader archive, the 2x bench and memory table were NOT run — NOT QUALIFIED.
+- **KI-W16-8 — `SKY_AO=gb|ssao` A/B alias.** `SKY_AO=gb` forces the G-buffer
+  ambient arm, `SKY_AO=ssao` selects the legacy SSAO `AoPass` (same as
+  `SKY_GB_AMBIENT=off`), `SKY_AO=off` disables AO. Default unchanged (gb in v2
+  at TAA arms).
+- **KI-W16-1 update — still NOT done:** planar glass + D18/AC18 tinted
+  reflective glazing + facade v0.11 curtain-wall fill (A.7/D18/AC18), RT
+  opt-in wiring (A.8), structures enrichment (A.16), global capture regen +
+  matrix re-seed + two-session vision (A.13), quiet bench + memory table
+  (A.14), 1.6.0 closeout/DMG (A.15). App stays **1.5.0**.
