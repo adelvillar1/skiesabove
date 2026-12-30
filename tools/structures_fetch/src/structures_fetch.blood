@@ -1,0 +1,634 @@
+/// Wave 16 Phase D.1 — `tools/structures_fetch`: per-site OSM tag enrichment.
+///
+/// One Overpass query per site (`osmgeo.query_buildings` QL, fetched through
+/// Plasma `net`), parsed with `osmgeo.parse_overpass` for validation and the
+/// local-metre footprints, plus a `std.json.Cursor` pass that keeps the 18
+/// structure tags Phase A consumes. Writes:
+///
+///   <out>/<site>/osm_tags.json   building rows (osm_id + filtered tags +
+///                                local-metre centroid + ring vertex count),
+///                                the query/endpoint stamp, and the per-tag
+///                                coverage table
+///   <out>/<site>/osm_tags.sha256  `<hex>  osm_tags.json`
+///
+/// Run from the app repo root (needs this package listed in `workspace.blood`;
+/// the Wave 16 data phase keeps the repo manifest untouched — see README):
+///   blood run --release structures_fetch.main -- --all
+///   blood run --release structures_fetch.main -- --site chicago_loop
+///
+/// Sites and bboxes mirror `tests/fixtures/loc/<site>/site.json` (the
+/// `chicago_loop` entry is the phase18 Loop camera-view centre with an 800 m
+/// radius so the tower cluster's building_part rows share one bbox with the
+/// tags asset). Licence: OSM ODbL 1.0, © OpenStreetMap contributors.
+namespace structures_fetch
+
+/// The 18 structure tags Phase A consumes (order is the asset's `tag_keys`).
+pub fn tag_keys() -> Vec<str> {
+    let v = Vec.with_capacity<str>(18u64)
+    v.push("height".clone())
+    v.push("building:levels".clone())
+    v.push("min_height".clone())
+    v.push("roof:height".clone())
+    v.push("roof:levels".clone())
+    v.push("roof:shape".clone())
+    v.push("roof:material".clone())
+    v.push("building:material".clone())
+    v.push("building:colour".clone())
+    v.push("shop".clone())
+    v.push("name".clone())
+    v.push("brand".clone())
+    v.push("amenity".clone())
+    v.push("tourism".clone())
+    v.push("office".clone())
+    v.push("craft".clone())
+    v.push("leisure".clone())
+    v.push("building".clone())
+    v
+}
+
+/// Overpass endpoint used for the bake (mirror is the caller's fallback).
+pub const ENDPOINT: str = "https://overpass-api.de/api/interpreter"
+/// Identifying User-Agent (Overpass etiquette).
+pub const USER_AGENT: str = "skiesabove-structures-fetch/0.1 (Wave 16 Phase D.1 data bake)"
+/// Response cap: the 800 m Loop query with `out tags geom` stays well under this.
+pub const MAX_BYTES: u64 = 16_777_216
+/// Request timeout, seconds.
+pub const TIMEOUT_S: u64 = 120
+
+/// One site: centre + radius. `chicago_loop` is derived (see the header).
+pub struct SiteDef {
+    pub name: str
+    pub lat: f64
+    pub lon: f64
+    pub radius_m: f64
+}
+
+/// The five Wave 16 sites, in dispatch order (Loop after the fixture sites).
+pub fn site_names() -> [str; 5] {
+    ["chicago".clone(), "chicago_res".clone(), "chicago_ind".clone(), "golden".clone(), "chicago_loop".clone()]
+}
+
+/// Site definition lookup; `.None` for an unknown name.
+pub fn site_def(name: str) -> Option<SiteDef> {
+    if name == "chicago" {
+        .Some(SiteDef { name: "chicago".clone(), lat: 41.8781, lon: -87.6298, radius_m: 350.0 })
+    } else if name == "chicago_res" {
+        .Some(SiteDef { name: "chicago_res".clone(), lat: 41.9680, lon: -87.6750, radius_m: 350.0 })
+    } else if name == "chicago_ind" {
+        .Some(SiteDef { name: "chicago_ind".clone(), lat: 41.83070, lon: -87.71857, radius_m: 350.0 })
+    } else if name == "golden" {
+        .Some(SiteDef { name: "golden".clone(), lat: 39.7555, lon: -105.2211, radius_m: 350.0 })
+    } else if name == "chicago_loop" {
+        // chicago centre + phase18 loop view (x=+40 m east, z=-9 m south).
+        .Some(SiteDef { name: "chicago_loop".clone(), lat: 41.878181, lon: -87.629317, radius_m: 800.0 })
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------- JSON text
+
+/// Minimal JSON string escape (quotes, backslash, control characters).
+pub fn jesc(s: str) -> str {
+    let t = std.text.replace(s, "\\", "\\\\")
+    t = std.text.replace(t, "\"", "\\\"")
+    t = std.text.replace(t, "\n", "\\n")
+    t = std.text.replace(t, "\r", "\\r")
+    t = std.text.replace(t, "\t", "\\t")
+    t
+}
+
+priv fn push_key_value(mut out: str, mut first: bool, k: str, v: str) {
+    if !first { out.push(",") }
+    first = false
+    out.push("\"")
+    out.push(jesc(k))
+    out.push("\":\"")
+    out.push(jesc(v))
+    out.push("\"")
+}
+
+/// One building row: OSM way id, filtered tags, local centroid/area/ring.
+/// Frame is the app/osmgeo world frame: x east, z south (osmgeo `Pt2.y` is
+/// north, so it is negated here to match `tests/fixtures/loc/*/buildings.json`).
+pub struct TagRow {
+    pub id: i64
+    pub tags: Vec<osmgeo.Tag>
+    pub cx: f64
+    pub cz: f64
+    pub ring_n: u64
+    pub area_m2: f64
+    pub ring: Vec<osmgeo.Pt2>
+}
+
+/// Unsigned shoelace area of a local-metre ring, square metres.
+pub fn poly_area(ring: [osmgeo.Pt2]) -> f64 {
+    let a = 0.0
+    let n = ring.len()
+    let i = 0u64
+    while i < n {
+        let p = ring[i]
+        let q = ring[(i + 1u64) % n]
+        a += p.x * q.y - q.x * p.y
+        i += 1u64
+    }
+    std.f64.abs(a) / 2.0
+}
+
+/// Keeps the 18 consumed tags (non-empty values only), in `tag_keys()` order.
+pub fn filter_tags(all: [osmgeo.Tag]) -> Vec<osmgeo.Tag> {
+    let out = Vec.with_capacity<osmgeo.Tag>(8u64)
+    let keys = tag_keys()
+    let ki = 0u64
+    while ki < keys.len() {
+        let k = keys[ki]
+        let vi = 0u64
+        while vi < all.len() {
+            let t = all[vi]
+            if t.k == k && t.v.len() > 0u64 {
+                out.push(osmgeo.Tag.new(t.k.clone(), t.v.clone()))
+                break
+            }
+            vi += 1u64
+        }
+        ki += 1u64
+    }
+    out
+}
+
+/// Value of one tag in a filtered row ("" when absent).
+pub fn tag_of(tags: [osmgeo.Tag], key: str) -> str {
+    let i = 0u64
+    while i < tags.len() {
+        let t = tags[i]
+        if t.k == key { return t.v.clone() }
+        i += 1u64
+    }
+    "".clone()
+}
+
+// ---------------------------------------------------------------- transport
+
+/// Overpass GET URL: `<endpoint>?data=<percent-encoded query>`.
+pub fn request_url(endpoint: str, query: str) -> str {
+    let url = endpoint.clone()
+    url.push("?data=")
+    std.enc.push_percent(mut url, query, std.enc.PercentSet.Component)
+    url
+}
+
+priv fn build_request(url: str) -> net.Request {
+    let headers = Vec.with_capacity<net.Header>(1u64)
+    headers.push(net.Header { name: "Accept".clone(), value: "application/json".clone() })
+    net.Request {
+        url: url.clone(),
+        headers: headers,
+        user_agent: .Some(USER_AGENT.clone()),
+        timeout_s: TIMEOUT_S,
+        max_bytes: MAX_BYTES
+    }
+}
+
+// ---------------------------------------------------------------- parsing
+
+/// Pass 1 via `osmgeo`: validate + local-metre footprints (centroid per way).
+priv fn parse_centroids(
+    text: str, origin: geodesy.LatLon
+) -> Vec<TagRow> fails { osmgeo.Error } {
+    let policy = osmgeo.HeightPolicy.default()
+    let s = osmgeo.parse_overpass(text, origin, policy)?
+    let out = Vec.with_capacity<TagRow>(256u64)
+    let i = 0u64
+    while i < s.buildings.len() {
+        let b = s.buildings[i]
+        let cx = 0.0
+        let cz = 0.0
+        let n = 0u64
+        let area = 0.0
+        let pts = Vec.with_capacity<osmgeo.Pt2>(8u64)
+        if b.rings.len() > 0u64 {
+            let ring = b.rings[0u64]
+            n = ring.points.len()
+            let j = 0u64
+            while j < ring.points.len() {
+                let p = ring.points[j]
+                cx += p.x
+                cz += -p.y
+                pts.push(osmgeo.Pt2.new(p.x, -p.y))
+                j += 1u64
+            }
+            if n > 0u64 {
+                cx = cx / n.to_f64()
+                cz = cz / n.to_f64()
+                area = poly_area(pts)
+            }
+        }
+        out.push(TagRow { id: b.id, tags: Vec.new<osmgeo.Tag>(), cx: cx, cz: cz, ring_n: n, area_m2: area, ring: pts })
+        i += 1u64
+    }
+    out
+}
+
+/// Pass 2: tag map from the raw Overpass document (`way id -> Vec<Tag>`).
+priv fn parse_tags(text: str) -> Vec<TagRow> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let out = Vec.with_capacity<TagRow>(256u64)
+    let els_opt = root.opt_field("elements")?
+    let .Some(els) = els_opt else { return out }
+    let more = true
+    while more {
+        let nxt = els.next_elem()?
+        if nxt is .Some(el) {
+            let kind_opt = el.opt_str("type")?
+            let is_way = match kind_opt { .Some(t) => t == "way", .None => false }
+            if is_way {
+                let id_opt = el.opt_i64("id")?
+                if id_opt is .Some(id) {
+                    let all = Vec.with_capacity<osmgeo.Tag>(8u64)
+                    let tags_opt = el.opt_field("tags")?
+                    if tags_opt is .Some(tags) {
+                        let tmore = true
+                        while tmore {
+                            let f_opt = tags.next_field()?
+                            if f_opt is .Some(f) {
+                                let k = f.key_str()?
+                                let v = f.value.as_str()?
+                                all.push(osmgeo.Tag.new(k.clone(), v.clone()))
+                            } else {
+                                tmore = false
+                            }
+                        }
+                    }
+                    let filtered = filter_tags(all)
+                    if filtered.len() > 0u64 {
+                        out.push(TagRow { id: id, tags: filtered, cx: 0.0, cz: 0.0, ring_n: 0u64, area_m2: 0.0, ring: Vec.new<osmgeo.Pt2>() })
+                    }
+                }
+            }
+        } else {
+            more = false
+        }
+    }
+    out
+}
+
+/// Document provenance: (osm3s.timestamp_osm_base, generator). Empty on error.
+pub fn parse_meta(text: str) -> (str, str) {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let base = "".clone()
+    let gen = "".clone()
+    let res = try {
+        let g = root.opt_str("generator")?
+        gen = g ?? "".clone()
+        let osm3s = root.opt_field("osm3s")?
+        match osm3s {
+            .Some(o) => {
+                let b = o.opt_str("timestamp_osm_base")?
+                base = b ?? "".clone()
+            },
+            .None => ()
+        }
+        true
+    } catch { _ => false }
+    let _ = res
+    (base.clone(), gen.clone())
+}
+
+/// Joins centroids (pass 1) with filtered tags (pass 2) on the way id.
+pub fn join_rows(centroids: [TagRow], tags: [TagRow]) -> Vec<TagRow> {
+    let out = Vec.with_capacity<TagRow>(centroids.len())
+    let i = 0u64
+    while i < centroids.len() {
+        let c = centroids[i]
+        let tag_ix = 0i64
+        let j = 0u64
+        while j < tags.len() {
+            if tags[j].id == c.id {
+                tag_ix = j.to_i64()
+                break
+            }
+            j += 1u64
+        }
+        if tag_ix >= 0i64 {
+            let t = tags[tag_ix.to_u64()]
+            if t.tags.len() > 0u64 {
+                out.push(TagRow { id: c.id, tags: t.tags.clone(), cx: c.cx, cz: c.cz, ring_n: c.ring_n, area_m2: c.area_m2, ring: c.ring.clone() })
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------- coverage
+
+/// Coverage for one tag key: buildings with a non-empty value + share.
+pub struct TagCov {
+    pub key: str
+    pub count: u64
+    pub share: f64
+}
+
+/// Per-tag coverage over the filtered rows, plus a combined `shop|name` row.
+pub fn coverage(rows: [TagRow]) -> Vec<TagCov> {
+    let out = Vec.with_capacity<TagCov>(20u64)
+    let total = if rows.len() > 0u64 { rows.len().to_f64() } else { 1.0 }
+    let keys = tag_keys()
+    let ki = 0u64
+    while ki < keys.len() {
+        let k = keys[ki].clone()
+        let n = 0u64
+        let i = 0u64
+        while i < rows.len() {
+            if tag_of(rows[i].tags, k).len() > 0u64 { n += 1u64 }
+            i += 1u64
+        }
+        out.push(TagCov { key: k, count: n, share: n.to_f64() / total })
+        ki += 1u64
+    }
+    let sn = 0u64
+    let i = 0u64
+    while i < rows.len() {
+        if tag_of(rows[i].tags, "shop").len() > 0u64 || tag_of(rows[i].tags, "name").len() > 0u64 { sn += 1u64 }
+        i += 1u64
+    }
+    out.push(TagCov { key: "shop|name".clone(), count: sn, share: sn.to_f64() / total })
+    out
+}
+
+// ---------------------------------------------------------------- output
+
+priv fn push_f64(mut out: str, x: f64, decimals: u8) {
+    let tmp = "".clone()
+    std.text.push_f64_trimmed(mut tmp, x, decimals)
+    out.push(tmp)
+}
+
+/// Serialises the site asset. `rows` must be sorted by way id.
+pub fn asset_json(site: SiteDef, bbox: geodesy.BBox, query: str, osm_base: str, generator: str, rows: [TagRow], order: [u64]) -> str {
+    let out = "{\n".clone()
+    out.push(" \"site\":\"")
+    out.push(site.name.clone())
+    out.push("\",\n \"lat\":")
+    push_f64(mut out, site.lat, 6)
+    out.push(",\n \"lon\":")
+    push_f64(mut out, site.lon, 6)
+    out.push(",\n \"radius_m\":")
+    push_f64(mut out, site.radius_m, 1)
+    out.push(",\n \"bbox\":[")
+    push_f64(mut out, bbox.min_lat, 6)
+    out.push(",")
+    push_f64(mut out, bbox.min_lon, 6)
+    out.push(",")
+    push_f64(mut out, bbox.max_lat, 6)
+    out.push(",")
+    push_f64(mut out, bbox.max_lon, 6)
+    out.push("],\n \"endpoint\":\"")
+    out.push(ENDPOINT.clone())
+    out.push("\",\n \"source\":\"OpenStreetMap Overpass (ODbL 1.0)\",\n \"osm_base\":\"")
+    out.push(jesc(osm_base))
+    out.push("\",\n \"generator\":\"")
+    out.push(jesc(generator))
+    out.push("\",\n \"query\":\"")
+    out.push(jesc(query))
+    out.push("\",\n \"tag_keys\":[")
+    let keys = tag_keys()
+    let ki = 0u64
+    while ki < keys.len() {
+        if ki > 0u64 { out.push(",") }
+        out.push("\"")
+        out.push(keys[ki].clone())
+        out.push("\"")
+        ki += 1u64
+    }
+    out.push("],\n \"count\":")
+    std.text.push_u64(mut out, rows.len())
+    out.push(",\n \"coverage\":{")
+    let cov = coverage(rows)
+    let ci = 0u64
+    while ci < cov.len() {
+        if ci > 0u64 { out.push(",") }
+        out.push("\"")
+        out.push(cov[ci].key.clone())
+        out.push("\":{\"count\":")
+        std.text.push_u64(mut out, cov[ci].count)
+        out.push(",\"share\":")
+        push_f64(mut out, cov[ci].share, 4)
+        out.push("}")
+        ci += 1u64
+    }
+    out.push("},\n \"buildings\":[\n")
+    let i = 0u64
+    while i < order.len() {
+        let r = rows[order[i]]
+        if i > 0u64 { out.push(",\n") }
+        out.push("  {\"osm_id\":\"way/")
+        std.text.push_i64(mut out, r.id)
+        out.push("\",\"cx\":")
+        push_f64(mut out, r.cx, 2)
+        out.push(",\"cz\":")
+        push_f64(mut out, r.cz, 2)
+        out.push(",\"ring_n\":")
+        std.text.push_u64(mut out, r.ring_n)
+        out.push(",\"area_m2\":")
+        push_f64(mut out, r.area_m2, 1)
+        out.push(",\"ring\":[")
+        let ri = 0u64
+        while ri < r.ring.len() {
+            if ri > 0u64 { out.push(",") }
+            out.push("[")
+            push_f64(mut out, r.ring[ri].x, 1)
+            out.push(",")
+            push_f64(mut out, r.ring[ri].y, 1)
+            out.push("]")
+            ri += 1u64
+        }
+        out.push("],\"tags\":{")
+        let ti = 0u64
+        let first = true
+        while ti < r.tags.len() {
+            push_key_value(mut out, mut first, r.tags[ti].k.clone(), r.tags[ti].v.clone())
+            ti += 1u64
+        }
+        out.push("}}")
+        i += 1u64
+    }
+    out.push("\n ]\n}\n")
+    out
+}
+
+priv fn sha_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res = try {
+        let bytes = std.sys.Fs.read(path)?
+        .Some(std.enc.hex_32(std.crypto.sha256(bytes.view_of())))
+    } catch {
+        _ => .None
+    }
+    res
+}
+
+priv fn save_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        _ => false
+    }
+    ok
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+/// Fetches + writes one site. Returns false on any transport/parse failure.
+priv fn run_site(site: SiteDef, out_root: str, endpoint: str) -> bool needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Process
+} {
+    let bbox = geodesy.bbox_of_radius(site.lat, site.lon, site.radius_m)
+    let origin = geodesy.LatLon.new(site.lat, site.lon)
+    let query = osmgeo.query_buildings(bbox)
+    let url = request_url(endpoint, query.clone())
+    let req = build_request(url)
+    let res = net.get(req)
+    if res.class != net.ResponseClass.Ok {
+        say("${site.name}: transport/HTTP failure (status ${res.status})\n")
+        return false
+    }
+    if res.body.len() == 0u64 {
+        say("${site.name}: empty response body\n")
+        return false
+    }
+    let text_opt: Option<str> = try { Option.Some(std.bytes.to_str(res.body.view_of())?) } catch { _ => Option.None }
+    let .Some(text) = text_opt else {
+        say("${site.name}: response is not UTF-8\n")
+        return false
+    }
+    let centroids_opt: Option<Vec<TagRow>> = try { Option.Some(parse_centroids(text.clone(), origin)?) } catch {
+        _ => Option.None
+    }
+    let .Some(centroids) = centroids_opt else {
+        say("${site.name}: Overpass JSON did not parse\n")
+        return false
+    }
+    let meta = parse_meta(text.clone())
+    let tag_rows_opt: Option<Vec<TagRow>> = try { Option.Some(parse_tags(text)?) } catch { _ => Option.None }
+    let .Some(tag_rows) = tag_rows_opt else {
+        say("${site.name}: tag pass failed\n")
+        return false
+    }
+    let rows = join_rows(centroids, tag_rows)
+    // deterministic order by way id: sort indices (insertion sort; N is hundreds)
+    let order = Vec.with_capacity<u64>(rows.len())
+    let oi = 0u64
+    while oi < rows.len() {
+        order.push(oi)
+        oi += 1u64
+    }
+    let i = 1u64
+    while i < order.len() {
+        let cur = order[i]
+        let j = i
+        while j > 0u64 && rows[order[j - 1u64]].id > rows[cur].id {
+            order[j] = order[j - 1u64]
+            j -= 1u64
+        }
+        order[j] = cur
+        i += 1u64
+    }
+    let json = asset_json(site, bbox, query, meta.0, meta.1, rows, order)
+    let dir = std.path.join(out_root.clone(), site.name.clone())
+    let mk = try { std.sys.Fs.make_dir_all(dir.clone())?; true } catch { _ => false }
+    if !mk {
+        say("${site.name}: could not create ${dir}\n")
+        return false
+    }
+    let path = std.path.join(dir.clone(), "osm_tags.json".clone())
+    if !save_text(path.clone(), json) {
+        say("${site.name}: write failed\n")
+        return false
+    }
+    let sha_path = std.path.join(dir.clone(), "osm_tags.sha256".clone())
+    let sha = sha_file(path.clone()) ?? "".clone()
+    let sha_text = "${sha}  osm_tags.json\n".clone()
+    let _ = save_text(sha_path, sha_text)
+    let cov = coverage(rows)
+    let line = "${site.name}: buildings=${rows.len()} ".clone()
+    let ci = 0u64
+    while ci < cov.len() {
+        if cov[ci].key == "shop|name" {
+            line.push("shop|name=")
+            push_f64(mut line, cov[ci].share, 3)
+        } else if cov[ci].key == "height" {
+            line.push(" height=")
+            push_f64(mut line, cov[ci].share, 3)
+        } else if cov[ci].key == "building:levels" {
+            line.push(" levels=")
+            push_f64(mut line, cov[ci].share, 3)
+        } else if cov[ci].key == "roof:shape" {
+            line.push(" roof:shape=")
+            push_f64(mut line, cov[ci].share, 3)
+        } else if cov[ci].key == "roof:material" {
+            line.push(" roof:material=")
+            push_f64(mut line, cov[ci].share, 3)
+        } else if cov[ci].key == "building" {
+            line.push(" building=")
+            push_f64(mut line, cov[ci].share, 3)
+        }
+        ci += 1u64
+    }
+    line.push("\n")
+    say(line)
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let out_root = "data/assets/osm_tags".clone()
+        let endpoint = ENDPOINT.clone()
+        let all = false
+        let wanted = Vec.with_capacity<str>(5u64)
+        let ai = 0u64
+        while ai < args.len() {
+            let a = args[ai]
+            if a == "--all" {
+                all = true
+            } else if a == "--site" && ai + 1u64 < args.len() {
+                wanted.push(args[ai + 1u64].clone())
+                ai += 1u64
+            } else if a == "--out" && ai + 1u64 < args.len() {
+                out_root = args[ai + 1u64].clone()
+                ai += 1u64
+            } else if a == "--endpoint" && ai + 1u64 < args.len() {
+                endpoint = args[ai + 1u64].clone()
+                ai += 1u64
+            }
+            ai += 1u64
+        }
+        let names: Vec<str> = if all || wanted.len() == 0u64 {
+            let v = Vec.with_capacity<str>(5u64)
+            for nm in site_names() { v.push(nm.clone()) }
+            v
+        } else {
+            wanted
+        }
+        let failed = 0u64
+        let i = 0u64
+        while i < names.len() {
+            match site_def(names[i].clone()) {
+                .Some(def) => {
+                    if !run_site(def, out_root.clone(), endpoint.clone()) { failed += 1u64 }
+                },
+                .None => {
+                    say("unknown site ${names[i]}\n")
+                    failed += 1u64
+                }
+            }
+            i += 1u64
+        }
+        if failed > 0u64 { 1u8 } else { 0u8 }
+    }
+}
