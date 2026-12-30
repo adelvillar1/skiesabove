@@ -252,11 +252,11 @@ pub struct HudData {
     /// `synthetic`).
     pub site_choice: str
     pub site_effective: str
-    /// KI-W16-32: Sky-panel RENDER row — current AA is SSAA 2x (`hq_aa`), and
-    /// whether the row is shown (interactive + `SKY_HUD_AA=1`; hidden in
-    /// captures so earlier HUD pixels stay byte-identical).
-    pub aa_hq: bool
-    pub aa_ready: bool
+    /// KI-W16-33: Settings card state (open + live option values) and pill
+    /// visibility (interactive + `SKY_HUD_SETTINGS=1`; hidden in captures so
+    /// earlier HUD pixels stay byte-identical).
+    pub settings: SettingsState
+    pub settings_ready: bool
 }
 
 // ---------------------------------------------------------------- small pieces
@@ -532,14 +532,6 @@ pub fn draw_site_panel(mut v: ui.View<Msg>, choice: str, effective: str) {
     v.text_box("site_eff", site_effective_text(choice, effective), .Fill, .Hug, eff_st)
 }
 
-/// KI-W16-32: RENDER row chip (`TAA` / `SSAA 2×`) — publishes ids
-/// `aa_row/aa_taa|aa_ssaa`.
-priv fn aa_chip(mut v: ui.View<Msg>, key: str, label: str, ssaa: bool, hq: bool) {
-    let on = if ssaa { hq } else { !hq }
-    let st = style_btn(mut v, on)
-    v.button_box(key, label, .Fill, .Hug, st, Msg.SetAa(if ssaa { "ssaa" } else { "taa" }))
-}
-
 priv fn draw_sky_panel(mut v: ui.View<Msg>, data: HudData) {
     let panel_st = style_panel(mut v)
     let sec_st = style_text(mut v, 10.0, ui.FACE_MONO, c_gold())
@@ -556,13 +548,6 @@ priv fn draw_sky_panel(mut v: ui.View<Msg>, data: HudData) {
             v.text("badge", r.eclipse_badge.clone(), badge_st)
         }
         draw_site_panel(mut v, data.site_choice.clone(), data.site_effective.clone())
-        if data.aa_ready {
-            section(mut v, "s_render", "RENDER")
-            v.row("aa_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                aa_chip(mut v, "aa_taa", "TAA", false, data.aa_hq)
-                aa_chip(mut v, "aa_ssaa", "SSAA 2×", true, data.aa_hq)
-            }
-        }
         section(mut v, "s_sun", "SUN")
         kv_row(mut v, "sun_alt", "Altitude", r.sun_alt_text.clone())
         kv_row(mut v, "sun_az", "Azimuth", r.sun_az_text.clone())
@@ -671,6 +656,10 @@ priv fn draw_right_column(mut v: ui.View<Msg>, data: HudData) {
             v.button_box("milkyway", "MILKY WAY", .Hug, .Hug, view2_st, Msg.OpenMilkyWay)
             let view3_st = style_btn(mut v, false)
             v.button_box("solar", "SOLAR SYSTEM", .Hug, .Hug, view3_st, Msg.OpenSolarSystem)
+            if data.settings_ready {
+                let set_st = style_btn(mut v, data.settings.open)
+                v.button_box("settings", "SETTINGS", .Hug, .Hug, set_st, Msg.ToggleSettings)
+            }
             if data.about_ready {
                 let about_st = style_btn(mut v, data.about.open)
                 v.button_box("about", "ABOUT", .Hug, .Hug, about_st, Msg.ToggleAbout)
@@ -762,6 +751,9 @@ pub fn draw_hud(mut v: ui.View<Msg>, data: HudData, vp_w: f32, vp_h: f32) {
     }
     if data.card.open {
         draw_card(mut v, data.card.clone())
+    }
+    if data.settings.open {
+        draw_settings(mut v, data.settings.clone())
     }
     if data.about.open {
         draw_about(mut v, data.about.clone())

@@ -167,6 +167,7 @@ pub enum QaTextField {
     LocArchetypes,
     LocRoofs,
     LocLodCounts,
+    SettingsState,
     // Wave 12 Phase 4.5 switch status lines
     StatusSite,
     StatusBuildings,
@@ -486,6 +487,7 @@ pub enum QaExpect {
     StripDecals(u64),
     JunctionPaints(u64),
     PlanarOn(bool),
+    SettingsOpen(bool),
     PlanarPlanes(u64),
     PlanarPx(u64),
     MirrorPassMs(f64, f64),
@@ -713,10 +715,25 @@ priv fn parse_msg(ws: [str]) -> Option<QaAction> {
         if ws.len() != 3u64 { return .None }
         return .Some(QaAction.Msg(sky.hud.Msg.SetSite(ws[2u64].clone())))
     }
-    // KI-W16-32: HUD RENDER row HQ AA chip (`taa` | `ssaa`):
+    // KI-W16-32: HQ AA chip (`taa` | `ssaa`):
     if verb == "set_aa" {
         if ws.len() != 3u64 { return .None }
         return .Some(QaAction.Msg(sky.hud.Msg.SetAa(ws[2u64].clone())))
+    }
+    // KI-W16-33: Settings card verbs — open/close the card and toggle an
+    // option chip (`opt ao|shadows|grade|planar|spill on|off`):
+    if verb == "settings_toggle" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.ToggleSettings))
+    }
+    if verb == "settings_close" {
+        if ws.len() != 2u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.CloseSettings))
+    }
+    if verb == "opt" {
+        if ws.len() != 4u64 { return .None }
+        let b = parse_bool(ws[3u64]) ?? return .None
+        return .Some(QaAction.Msg(sky.hud.Msg.SetOpt(ws[2u64].clone(), b)))
     }
     if verb == "spill" {
         if ws.len() != 3u64 { return .None }
@@ -1804,6 +1821,7 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     if f == "loc_archetypes" { return .Some(QaExpect.Text(.LocArchetypes, expected.clone())) }
     if f == "loc_roofs" { return .Some(QaExpect.Text(.LocRoofs, expected.clone())) }
     if f == "loc_lod_counts" { return .Some(QaExpect.Text(.LocLodCounts, expected.clone())) }
+    if f == "settings_state" { return .Some(QaExpect.Text(.SettingsState, expected.clone())) }
     if f == "loc_loaded" {
         let b = parse_bool(ws[2u64]) ?? return .None
         return .Some(QaExpect.LocLoaded(b))
@@ -1959,6 +1977,10 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     if f == "planar_on" {
         let b = parse_bool(ws[2u64]) ?? return .None
         return .Some(QaExpect.PlanarOn(b))
+    }
+    if f == "settings_open" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SettingsOpen(b))
     }
     if f == "overture_parts_on" {
         let b = parse_bool(ws[2u64]) ?? return .None
@@ -2593,6 +2615,7 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         }
         .DecalPrepassPx(v) => count_result(line, "decal_prepass_px", r.app.ground_gpu.decal_prepass_px, v),
         .PlanarOn(b) => bool_result(line, "planar_on", r.app.ground_gpu.glass_planar_on, b),
+        .SettingsOpen(b) => bool_result(line, "settings_open", r.app.settings.open, b),
         .OverturePartsOn(b) => bool_result(line, "overture_parts_on", r.app.ground_gpu.overture_parts_on, b),
         .OsmTagsOn(b) => bool_result(line, "osm_tags_on", r.app.ground_gpu.osm_tags_on, b),
         .RtOn(b) => bool_result(line, "rt_on", r.app.sky_gpu.rt_on, b),
@@ -2829,6 +2852,7 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
                 .LocArchetypes => text_result(line, "loc_archetypes", sky.gpu.loc_archetypes_text(r.app.ground_gpu.loc_stats), want),
                 .LocRoofs => text_result(line, "loc_roofs", sky.gpu.loc_roofs_text(r.app.ground_gpu.loc_stats), want),
                 .LocLodCounts => text_result(line, "loc_lod_counts", sky.gpu.loc_lod_text(r.app.ground_gpu.loc_stats), want),
+                .SettingsState => text_result(line, "settings_state", sky.hud.settings_text(r.app.settings), want),
                 .StatusSite => text_result(line, "status_site", r.app.status_site.clone(), want),
                 .StatusBuildings => text_result(line, "status_buildings", r.app.status_buildings.clone(), want),
                 .StatusTerrainLine => text_result(line, "status_terrain_line", r.app.status_terrain_line.clone(), want),

@@ -1051,3 +1051,29 @@ items are **not implemented yet** (tracked here so nothing is implied done).
   ~2× (bench wall 23–30 → 43–49 ms); per-session (resets to TAA on launch
   unless `SKY_AA=ssaa`). Fresh verify green (385 tests, 171 rows, matrix 6/6,
   QA incl. HQ AA 6/6); DMG 1.6.0 rebuild 6.
+
+- **KI-W16-33 — SETTINGS card (owner: "there is no button to 'hit' that
+  setting, there is no settings page. We should have a settings page/card that
+  allows for managing configurable surfaces").** Added a top-right **SETTINGS**
+  pill (next to ABOUT; shown interactive + `SKY_HUD_SETTINGS=1`, hidden in
+  captures) opening a centred modal card in the About-card style: header
+  ("SETTINGS — Rendering options · applied immediately", ✕, Esc and scrim
+  close), a **RENDERING** section with six segmented chip rows — ANTI-ALIASING
+  `TAA` / `SSAA 2×`, AMBIENT OCCLUSION, SHADOWS, POST LOOK GRADE, PLANAR GLASS
+  REFLECTIONS, SIGN SPILL (NIGHT) each `ON` / `OFF` — and a footnote (per
+  session, SSAA ≈ 2× frame cost). The Sky-panel RENDER row from KI-W16-32 was
+  removed (the card supersedes it); `SKY_HUD_AA` renamed `SKY_HUD_SETTINGS`.
+  Wiring: `sky.hud.SettingsState` + `settings_text`, `settings_draw.blood`,
+  `Msg.ToggleSettings` / `CloseSettings` / `SetOpt(name, on)`,
+  `state.apply_opt` / `sync_settings` / `open|toggle|close_settings` (one modal
+  at a time like About), option values mirrored from the live gpu state after
+  env parsing. QA verbs `settings_toggle`, `settings_close`,
+  `opt <ao|shadows|grade|planar|spill> <on|off>`, probes `settings_open` and
+  `settings_state`; `tests/fixtures/phase22/qa_settings.script` (11/11) in
+  `verify_fresh.sh`. Evidence: each chip changes the frame at runtime
+  (chicago_res day, vs base px > 6: AO off 5.14 %, shadows off 6.80 %, grade
+  off 27.88 %, planar off 3.66 %; night sign spill off 1.95 %), toggling back
+  restores the frame (diff = TAA jitter noise); card vision-checked (all six
+  rows two chips, aligned, no clipping, selection follows state); HUD captures
+  unchanged (pill hidden in captures). Fresh verify green (385 tests, 171 rows,
+  matrix 6/6, QA incl. Settings 11/11 + HQ AA 6/6); DMG 1.6.0 rebuild 7.

@@ -551,3 +551,30 @@
   0.003 / 0.005 / 0.003 DN (≤ 0.03 % px > 10), toggled SSAA paint 13,188; HQ AA
   QA 6/6 from the mounted bundle; copied-out `qa_bundle_site` 41/41.
 - **Source commit:** KI-W16-32 on top of `7cde440`.
+
+## 1.6.0 rebuild 7 — SETTINGS card KI-W16-33 (2026-12-30, same version, in place)
+
+- **Feature (owner):** top-right **SETTINGS** pill opening a modal Settings
+  card (About-card style) with a **RENDERING** section: ANTI-ALIASING
+  `TAA` / `SSAA 2×`, AMBIENT OCCLUSION, SHADOWS, POST LOOK GRADE, PLANAR GLASS
+  REFLECTIONS, SIGN SPILL (NIGHT) each `ON` / `OFF`; changes apply immediately
+  (per session). Sky-panel RENDER row removed (superseded); `SKY_HUD_AA` →
+  `SKY_HUD_SETTINGS`; pill hidden in captures (HUD captures unchanged).
+  QA verbs `settings_toggle` / `settings_close` / `opt <name> <on|off>`,
+  probes `settings_open` / `settings_state`, `tests/fixtures/phase22/
+  qa_settings.script` (11/11) in `verify_fresh.sh`.
+- **Evidence:** every chip changes the frame at runtime (chicago_res day vs
+  base px > 6: AO off 5.14 %, shadows off 6.80 %, grade off 27.88 %, planar off
+  3.66 %; night sign spill off 1.95 %), toggling back restores the frame (diff
+  = TAA jitter noise); card vision-checked (six rows, two chips each, aligned,
+  no clipping, selection follows state); SETTINGS pill vision-checked.
+- **Build:** `scripts/package_dmg.sh 1.6.0`. `dist/SkiesAbove-1.6.0.dmg`
+  **147,393,043 B** (≤ 175 MB) sha256
+  `d8699e03676b4522ad7800c84c34ba95a7ccb681c70c061e897243ee7a32d68a`;
+  `hdiutil verify` VALID; plist 1.6.0, `codesign --verify --deep --strict` ok,
+  binary **6,919,984 B** sha256 `bb0f43281bfaf40eee3040995daa69adcf6c9ec223ffdd105d8cc17d6c1c8526`.
+- **Verification:** fresh `verify_fresh.sh` all green (385 tests, captures
+  check OK 171 rows, selftest 98×2, QA scripts incl. Settings 11/11 + HQ AA
+  6/6, matrix 6/6); mounted-DMG `qa_settings` 11/11, `qa_hq_aa` 6/6,
+  copied-out `qa_bundle_site` 41/41.
+- **Source commit:** KI-W16-33 on top of `21d549f`.

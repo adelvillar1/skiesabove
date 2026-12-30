@@ -1,0 +1,94 @@
+/// KI-W16-33 Settings card modal drawing: full-viewport scrim + centred dark
+/// panel consistent with the About card — header, RENDERING section with
+/// segmented chip rows (ANTI-ALIASING TAA / SSAA 2×, AMBIENT OCCLUSION,
+/// SHADOWS, POST LOOK GRADE, PLANAR GLASS REFLECTIONS, SIGN SPILL — each
+/// ON / OFF) and a footnote. Esc, ✕ and the scrim close it
+/// (`Msg.CloseSettings`). Call as a direct child of the root `zstack` after
+/// the About overlay; when `s.open` is false this declares nothing.
+namespace sky.hud
+
+pub fn draw_settings(mut v: ui.View<Msg>, s: SettingsState) {
+    if !s.open {
+        return
+    }
+    let scrim = ui.Color.srgb(0u8, 0u8, 0u8, 0.62)
+    let stack_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(scrim)
+    })
+    let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+    let panel_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(ui.Color.srgb(10u8, 14u8, 22u8, 0.98)),
+        border_w: 1.0,
+        border: .Some(c_gold_a(0.28)),
+        radius: 12.0,
+        pad: ui.Insets.all(18.0)
+    })
+    let close_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.05)),
+        hover_bg: .Some(c_hover()),
+        color: .Some(c_ink()),
+        border_w: 1.0,
+        border: .Some(c_hairline()),
+        radius: 7.0,
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+    })
+    let kicker_st = style_text(mut v, 9.5, ui.FACE_MONO, c_gold())
+    let sub_st = style_text(mut v, 9.0, ui.FACE_REGULAR, c_dim())
+    let note_st = style_text(mut v, 8.6, ui.FACE_REGULAR, c_faint())
+    let inner = s.clone()
+    v.stack("settings_overlay", ui.Box { style: stack_st, w: .Fill, h: .Fill }) { mut v =>
+        v.rect("settings_backdrop", ui.Box { style: backdrop_st, w: .Fill, h: .Fill })
+        v.on_click(Msg.CloseSettings)
+        v.decorative()
+        v.col("settings_center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("settings_middle", ui.Box { h: .Hug }) { mut v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                v.col("settings_panel", ui.Box {
+                    style: panel_st,
+                    w: .Fixed { pt: SETTINGS_PANEL_W },
+                    h: .Hug,
+                    gap: 8.0
+                }) { mut v =>
+                    v.key(.Escape, ui.Mods {}, Msg.CloseSettings)
+                    v.row("settings_header", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .Start }) { mut v =>
+                        v.col("settings_titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text("settings_kicker", "SETTINGS", kicker_st)
+                            v.text_box("settings_sub", "Rendering options · applied immediately", .Fill, .Hug, sub_st)
+                        }
+                        v.button_box("settings_close", "✕", .Fixed { pt: 30.0 }, .Fixed { pt: 30.0 }, close_st, Msg.CloseSettings)
+                    }
+                    section(mut v, "s_render", "RENDERING")
+                    let taa_on = !inner.aa_ssaa
+                    pair_row(mut v, "aa", "ANTI-ALIASING", "TAA", "SSAA 2×", taa_on, Msg.SetAa("taa"), Msg.SetAa("ssaa"))
+                    pair_row(mut v, "ao", "AMBIENT OCCLUSION", "ON", "OFF", inner.ao, Msg.SetOpt("ao", true), Msg.SetOpt("ao", false))
+                    pair_row(mut v, "shadows", "SHADOWS", "ON", "OFF", inner.shadows, Msg.SetOpt("shadows", true), Msg.SetOpt("shadows", false))
+                    pair_row(mut v, "grade", "POST LOOK GRADE", "ON", "OFF", inner.grade, Msg.SetOpt("grade", true), Msg.SetOpt("grade", false))
+                    pair_row(mut v, "planar", "PLANAR GLASS REFLECTIONS", "ON", "OFF", inner.planar, Msg.SetOpt("planar", true), Msg.SetOpt("planar", false))
+                    pair_row(mut v, "spill", "SIGN SPILL (NIGHT)", "ON", "OFF", inner.spill, Msg.SetOpt("spill", true), Msg.SetOpt("spill", false))
+                    v.text_box("settings_note", "Per session — resets to the saved defaults on relaunch. SSAA 2× costs about 2× frame time.", .Fill, .Hug, note_st)
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+/// One segmented chip row: label on the left, two chips on the right
+/// (`a` selected when `a_on`, else `b`). Publishes ids `l`, `a`, `b` under
+/// `key` (`settings_panel/<key>/a|b`).
+priv fn pair_row(mut v: ui.View<Msg>, key: str, label: str, a: str, b: str, a_on: bool, move ma: Msg, move mb: Msg) {
+    let lbl_st = style_text(mut v, 9.5, ui.FACE_MONO, c_dim())
+    v.row(key, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.text_box("l", label, .Fill, .Hug, lbl_st)
+        let a_st = style_btn(mut v, a_on)
+        v.button_box("a", a, .Fixed { pt: 76.0 }, .Hug, a_st, move ma)
+        let b_st = style_btn(mut v, !a_on)
+        v.button_box("b", b, .Fixed { pt: 76.0 }, .Hug, b_st, move mb)
+    }
+}

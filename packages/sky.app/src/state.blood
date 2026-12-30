@@ -185,15 +185,17 @@ pub struct AppState {
     /// `chicago_res` | `chicago_ind` | `golden` | `synthetic`).
     pub site_choice: str,
     pub site_effective: str,
-    /// KI-W16-32: HUD RENDER row HQ AA (SSAA 2x) toggle state — mirrors
+    /// KI-W16-32/33: HQ AA (SSAA 2x) toggle state — mirrors
     /// `sky_gpu.aa_mode == 3` (ssaa) vs 1 (taa); `aa_taa_sharpen` restores the
     /// boot TAA sharpen; `decal_equal_base` is the boot depth-equal decal flag
-    /// before the SSAA G-buffer-only override; `aa_ready` shows the row
-    /// (interactive + SKY_HUD_AA=1; hidden in captures).
+    /// before the SSAA G-buffer-only override. `settings` is the Settings card
+    /// state (open + live option values); `settings_ready` shows the SETTINGS
+    /// pill (interactive + SKY_HUD_SETTINGS=1; hidden in captures).
     pub hq_aa: bool,
     pub aa_taa_sharpen: f32,
     pub decal_equal_base: bool,
-    pub aa_ready: bool,
+    pub settings: sky.hud.SettingsState,
+    pub settings_ready: bool,
     /// DEM load mode from `SKY_TERRAIN_DEM` (`fixture` | `live` | `off`),
     /// kept so the SYN selector can restore the boot baseline.
     pub terrain_dem_mode: str,
@@ -382,7 +384,8 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         hq_aa: false,
         aa_taa_sharpen: 0.22,
         decal_equal_base: true,
-        aa_ready: false,
+        settings: sky.hud.SettingsState.closed(),
+        settings_ready: false,
         terrain_dem_mode: "fixture".clone(),
         loc_roads: Vec.new<sky.gpu.OsmRoadPath>(),
         ground_site_kind: "synthetic".clone(),
@@ -1722,6 +1725,9 @@ pub fn open_picker(mut app: AppState) needs { std.sys.Fs, std.sys.Clock, std.sys
     if app.about.open {
         close_about(mut app)
     }
+    if app.settings.open {
+        close_settings(mut app)
+    }
     let saved = sky.data.load_saved_places_or_empty(app.cfg.store_dir.clone())
     let obs = app.state.observer.clone()
     let p = sky.hud.PickerState.open_for(obs)
@@ -1982,6 +1988,9 @@ pub fn open_card(mut app: AppState, move name: str) needs { std.sys.Fs, imaging.
     if app.about.open {
         close_about(mut app)
     }
+    if app.settings.open {
+        close_settings(mut app)
+    }
     if app.card.key.len() > 0u64 {
         app.card_release.push(app.card.key.clone())
     }
@@ -2079,6 +2088,7 @@ pub fn open_about(mut app: AppState) needs { std.sys.Fs, imaging.ImageIO } {
     if app.picker.open { close_picker(mut app) }
     if app.card.open { close_card(mut app) }
     if app.views.open { sky.views.ViewState.close(mut app.views) }
+    if app.settings.open { close_settings(mut app) }
     if app.about.key.len() > 0u64 {
         app.about_release.push(app.about.key.clone())
     }
@@ -2277,6 +2287,7 @@ pub fn open_galaxy_view(mut app: AppState, id: str) needs { std.sys.Fs } {
     if app.picker.open { close_picker(mut app) }
     if app.card.open { close_card(mut app) }
     if app.about.open { close_about(mut app) }
+    if app.settings.open { close_settings(mut app) }
     app.hud.preset_open = false
     let mut_vs = app.views.clone()
     let choose = if id.len() > 0u64 { id.clone() } else { "m31".clone() }
@@ -2320,6 +2331,7 @@ pub fn open_milky_view(mut app: AppState) needs { std.sys.Fs } {
     if app.picker.open { close_picker(mut app) }
     if app.card.open { close_card(mut app) }
     if app.about.open { close_about(mut app) }
+    if app.settings.open { close_settings(mut app) }
     app.hud.preset_open = false
     let mut_vs = app.views.clone()
     match mut_vs.milky.clone() {
@@ -2363,6 +2375,7 @@ pub fn open_solar_view(mut app: AppState) needs { std.sys.Fs } {
     if app.picker.open { close_picker(mut app) }
     if app.card.open { close_card(mut app) }
     if app.about.open { close_about(mut app) }
+    if app.settings.open { close_settings(mut app) }
     app.hud.preset_open = false
     let jd = app.state.time.jd
     let mut_vs = app.views.clone()
@@ -2902,6 +2915,61 @@ pub fn apply_aa_choice(mut app: AppState, code: str) {
         // the mesh matches the decal path (else paint z-fights / drops out).
         app.ground_gpu.osm_built = false
     }
+    sync_settings(mut app)
+}
+
+/// KI-W16-33: mirror the live rendering-option state into the Settings card
+/// struct (boot env values + runtime toggles). Keeps `settings.open` as-is.
+pub fn sync_settings(mut app: AppState) {
+    app.settings.aa_ssaa = app.sky_gpu.aa_mode == 3u64
+    app.settings.ao = app.sky_gpu.ao_enabled
+    app.settings.shadows = !app.ground_gpu.shadows_off
+    app.settings.grade = app.sky_gpu.look_on
+    app.settings.planar = app.ground_gpu.glass_planar_on
+    app.settings.spill = app.ground_gpu.sign_spill_on
+}
+
+/// KI-W16-33: Settings card option chips — `ao` | `shadows` | `grade` |
+/// `planar` | `spill`, applied immediately to the live gpu state (AA uses
+/// `apply_aa_choice` via `Msg.SetAa`).
+pub fn apply_opt(mut app: AppState, name: str, on: bool) {
+    if name == "ao" {
+        app.sky_gpu.ao_enabled = on
+    } else if name == "shadows" {
+        app.ground_gpu.shadows_off = !on
+    } else if name == "grade" {
+        app.sky_gpu.look_on = on
+    } else if name == "planar" {
+        app.ground_gpu.glass_planar_on = on
+    } else if name == "spill" {
+        app.ground_gpu.sign_spill_on = on
+    }
+    sync_settings(mut app)
+}
+
+/// Close the Settings overlay (✕ / Esc / scrim / other modal opening).
+pub fn close_settings(mut app: AppState) {
+    app.settings.open = false
+}
+
+/// Open the Settings overlay (one modal at a time: closes picker, card, view
+/// cards and About first) and refresh the option values from live state.
+pub fn open_settings(mut app: AppState) {
+    if app.picker.open { close_picker(mut app) }
+    if app.card.open { close_card(mut app) }
+    if app.views.open { sky.views.ViewState.close(mut app.views) }
+    if app.about.open { close_about(mut app) }
+    sync_settings(mut app)
+    app.settings.open = true
+}
+
+/// Toggle the Settings overlay (SETTINGS pill / `Msg.ToggleSettings`).
+pub fn toggle_settings(mut app: AppState) {
+    if app.settings.open {
+        close_settings(mut app)
+    } else {
+        open_settings(mut app)
+    }
 }
 
 pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>) needs {
@@ -3086,6 +3154,9 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             let _ = apply_site_choice(mut app, cfg, code)
         }
         .SetAa(code) => apply_aa_choice(mut app, code)
+        .ToggleSettings => toggle_settings(mut app)
+        .CloseSettings => close_settings(mut app)
+        .SetOpt(name, on) => apply_opt(mut app, name, on)
         .OpenGalaxyAtlas => open_galaxy_view(mut app, "m31".clone())
         .ViewGalaxy(id) => {
             if app.views.open && app.views.is_galaxy() && app.views.cat is .Some(_) {

@@ -316,8 +316,8 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
                 about_ready: s.about_ready,
                 site_choice: s.site_choice.clone(),
                 site_effective: s.site_effective.clone(),
-                aa_hq: s.hq_aa,
-                aa_ready: s.aa_ready
+                settings: s.settings.clone(),
+                settings_ready: s.settings_ready
             }
             sky.hud.draw_hud(mut v, hud_data, vp.w, vp.h)
             if s.views.open {
@@ -1056,11 +1056,13 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     if std.sys.Env.var_non_empty("SKY_HUD_ABOUT") is .Some(_) {
         app.about_ready = true
     }
-    // KI-W16-32: `SKY_HUD_AA=1` shows the Sky-panel RENDER row in captures
-    // (interactive runs set `aa_ready = true`; default false keeps earlier
-    // HUD captures byte-identical).
-    if std.sys.Env.var_non_empty("SKY_HUD_AA") is .Some(_) {
-        app.aa_ready = true
+    // KI-W16-33: `SKY_HUD_SETTINGS=1` shows the SETTINGS pill + card in
+    // captures (interactive runs set `settings_ready = true`; default false
+    // keeps earlier HUD captures byte-identical). Sync the Settings card
+    // values from the live env-derived state now that every option is parsed.
+    sky.app.sync_settings(mut app)
+    if std.sys.Env.var_non_empty("SKY_HUD_SETTINGS") is .Some(_) {
+        app.settings_ready = true
     }
     if hud_on {
         app.hud = sky.hud.HudUi.new(app.state.observer.clone())
@@ -2415,7 +2417,7 @@ priv fn qa_matrix(assets: sky.data.Assets) -> u8 needs {
         app.card = sky.hud.CardState.closed()
         app.about = sky.hud.AboutState.closed()
         app.about_ready = false
-        app.aa_ready = false
+        app.settings_ready = false
         let rc = capture_once(opath.clone(), mut app)
         if rc != 0u8 {
             print_out("matrix: capture failed for ${mv.name}\n")
@@ -2664,7 +2666,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let app = prepare_app(jd, move assets, DEFAULT_WIDTH, DEFAULT_HEIGHT, cfg, true)
         app.picker_ready = true
         app.about_ready = true
-        app.aa_ready = true
+        app.settings_ready = true
         run_interactive(move app)
     }
     rc
