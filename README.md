@@ -1,4 +1,113 @@
-# Skies Above — Blood app (Wave 13 Phase 5 closeout — version **1.4.0**, DMG `dist/SkiesAbove-1.4.0.dmg` **155,394,997 B** sha256 `77e3dd43…`; current engine pins after Wave 14B A2.4: gpu3d **v0.18.0** `267946a`, terrain **v0.8.0** `f20a361`, facade **v0.9.0** `231c3e2`, flora **v1.0.0** `461474a`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; **352 tests**, selftest 98, 21 QA invocations, matrix 6/6, **127 manifest rows** (120 captures + 7 sheets); bench NOT QUALIFIED)
+# Skies Above — Blood app (Wave 15 Phase A — version **1.5.0**, DMG `dist/SkiesAbove-1.5.0.dmg` **145,769,956 B** sha256 `bccd94bf…`; engine pins: gpu3d **v0.32.0** `30760df`, terrain **v0.9.0** `6fff134`, facade **v0.10.0** `d0182bf`, flora **v1.1.0** `4421a67`, texbake **v0.1.0** `575f0b6`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; **363 tests**, selftest 98, 24 QA invocations, matrix 6/6, **146 manifest rows** (128 captures + 18 sheets); bench NOT QUALIFIED (loaded host))
+
+## Wave 15 Phase A — renderer v2 foundation: app **1.5.0** (2026-12-29)
+
+`CHANGE SET: {facade, doors, signage, kit, terrain, roads, kerbs, markings,
+decals, materials, bcn, flora, trees, sward, shrubs, sites, probes, light-rig,
+dome-key, look, exposure, sky-radiance, frame-graph, tone, shadows}`. Engine
+pins: **gpu3d v0.32.0** `30760df` (combined G-buffer+velocity, BCn upload,
+decal depth gate, shadow cascades, tone curves), **facade v0.10.0** `d0182bf`
+(2048² kit atlas + 2048×1024 sign atlas, recessed doors + R-DOOR, spill
+quads), **terrain v0.9.0** `6fff134` (arc-length kerb UVs, gutter band,
+dropped kerbs + tactile, six road lanes, decal markings, wear normal,
+`DemPatch`), **flora v1.1.0** `4421a67` (hero v11 Full/Light, sward 12–30 m
+band, ground detail tiles), **texbake v0.1.0** `575f0b6` (new submodule);
+weather v0.1.1 unchanged.
+
+- **A.1 BCn pipeline.** New `tools/bcn_bake` (Blood; deps `texbake`, `png`)
+  bakes `data/assets/**` per rule T1 → `data/assets/bcn_manifest.tsv` (**310
+  rows, 112 ship=bcn**, 45 gate failures, 158.6 MB PNG → 82.6 MB shipped
+  `.bcn`, 57 s release). Forced families: kit/sign atlases, terrain
+  ring/road/detail, material maps; CPU-transformed facade families (`*_wall*`,
+  `*_storefront_lights`) never ship BCn. Loader choke point
+  `upload_tex_any` (`.bcn` preferred via `gpu3d.bcn_parse` +
+  `texture_from_bcn`; PNG fallback), `SKY_BCN=off` forces PNG twins;
+  `bcn_textures` 54 / `bcn_mib_saved` 82.5 MiB (chicago_res day), 53 / 82.2
+  (chicago night), 45 / 45.5 (phase3) — BCn trims the first frame by ~355 ms
+  on chicago_res day (858 vs 1214 ms). BCn on/off renders mean |Δ| 0.127 DN
+  (`res_day`) / 0.069 (`res_street_closeup`). Disk is **neutral** (KI-W15-6);
+  `package_dmg.sh` ships the `.bcn` and drops the PNG twin for every
+  `ship=bcn` row (PNG twins stay in the repo for the A/B).
+- **A.2 Kit/sign wiring.** kit 2048² albedo/normal + 1024² ORM/emissive, sign
+  2048×1024 albedo/emissive + 1024×512 normal (`KIT_TEX_BYTES` 41,943,040);
+  recessed doors (`OSM_GROUP_KIT_RECESS`, reveal 0.20 m, interior 0.40 m, cast
+  shadow), spill pools (`OSM_GROUP_KIT_SPILL`), R-DOOR: `kit_doors 36`,
+  `kit_door_invalid 0`, recess 72 tris, spill 28 on chicago_res day (9 / 0 /
+  18 / 24 on the night sign camera). Sign gain 0.40 → night `sign_face_p99
+  211` (≤ 215), `sign_hot_px 0` (≥ 235), in-process spill A/B `sign_spill_dn
+  +67.49 DN` (≥ 6, `SKY_SIGN_SPILL=off` escape).
+- **A.3 Terrain wiring.** Six road lanes + `.bcn` (asphalt / apron / gutter /
+  kerb / tactile / paint), arc-length kerb UVs (`kerb_face_uv_mode
+  arc_length`), tactile strips (`road_tactile_tris 40`), decal markings
+  (`strip_decals 9111`, `junction_paints 220`). Two integration defects found
+  and resolved in the regen: (i) terrain v0.9 `junction_surface_mesh(..., paint
+  = true)` junction-paint cell shears into white wedges over merged rings
+  (terrain KI-48) → the junction now draws with the clean apron lane (`paint =
+  false`, `road_apron_albedo/orm`) and strip decals carry the paint
+  (KI-W15-1); (ii) the gpu3d v0.30 depth-equal decal gate discarded every
+  marking fragment in the 4× MSAA HDR path (byte-identical to
+  `SKY_DECALS=off` with 18,662 tris drawn) → paint quads are drawn
+  depth-tested, `depth_write = false`, lifted `ROAD_DECAL_BIAS_M = 0.012 m`
+  (KI-W15-2, open; Wave 16 to fix the gate); the tactile strip (flush 0.0 m at
+  road lift) got the same 12 mm lift (KI-W15-3).
+- **A.4 Hero coverage LOD + flora v1.1.** `hero_projected_px`, `hero_level_boot`
+  (Full when px ≥ 240 or dist ≤ 12 m, NaN → Light) and `hero_level_step`
+  hysteresis (< 180 px && > 14 m) in `ground.blood`; boot-time selection in
+  `ensure_trees` (KI-W15-4). phase3 FOV 36: 5/5 hero sites Full,
+  `hero_projected_px 1134.5`, hero v11 tris 188,038; sward band 20,336 tris
+  (harbor blend ring retired, `ground_sward_blend 0`), ground detail tiles
+  baked + copied (33 flora files).
+- **A.5 Probes in captures (KI-46).** The static-view dirty-key skip stalled
+  the deferred probe bake; `sky_hdr`'s key now stays dirty while
+  `probe_bake_pending`, and both the env capture and QA capture paths pump to
+  completion (`probe_steps_capture 4`, `valid 921` on chicago_res; max steps
+  `SKY_CAPTURE_PROBE_PUMP`). `qa_light` asserts the count after the capture.
+- **A.6 Single day-phase (KI-40).** `sky.gpu.day_phase_weight(sun_alt_deg)`:
+  0 ≤ −0.5°, 1 ≥ +2.0°, smoothstep between; dome MSL mixes the radiance dome
+  by the weight (`sky_day_phase_uniforms`), ground rig consumes the same `w`
+  (`day_phase_w`); `light_rig_kind` = **v13**; `SKY_DAYPHASE=v12` restores
+  the legacy mixed path; day/night rigs identical to legacy (tests).
+  `scripts/make_tod_strip.py` + manifest command re-make `phase18/tod_strip`
+  (20:15 CD: crushed px 54,006 → 11,588).
+- **A.7 QA + tests.** New QA verbs (bc n/kit/sign/decal/hero/day-phase/memory)
+  + `msg spill|sign_gain|spill_gain`; **`tests/fixtures/phase21/qa_content_c`
+  23/23, `qa_protocol_b` 19/19, `qa_hero_lod` 15/15**; existing QA updated
+  (qa_ground 48/48, qa_terrain 32/32, qa_light 27/27); new
+  `tests/wave15_tests.blood` (9 tests). Tests **363/363** (`--release`, no verdict cache; `tests/wave15_tests.blood` 9 new), fresh-copy verify passed: check ok, selftest 98/98 ×2, 24 QA invocations (the 21 prior + phase21 23/19/15), matrix 6/6, captures check OK 146 rows.
+- **A.8 Captures.** 146 manifest rows (was 127): +4 captures
+  (`phase21/kerb_straight`, `kerb_dropped`, `hero_tree_full_5m|10m`), +4 QA
+  captures, +11 sheets under `phase21/sheets/`; vocabulary +`bcn`, `decals`
+  (50 tags); one global regen (two passes — the first exposed the junction/
+  tactile defects); 119 of the 127 old rows changed, 8 byte-identical
+  (`phase18/saturn_zoom` + 7 historical phase20 sheets); `captures.py check`
+  OK 146 rows, `affected` 146/146, `guard` PASS; matrix re-seeded 6/6
+  byte-identical (`report.json` `fa9081d8…`). Vision: single-session reads
+  logged INSUFFICIENT (`phase21/VISION.md`, `vision_scores.jsonl`) — doors
+  2/5, sign day 2.5/5, sign night 3/5, kerbs 2/5 `roads_closeup` / 3/5
+  `kerb_dropped`, hero 3.5–4/5, junction 3/5 markings + 4/5 kerbs.
+- **A.9 Bench/memory.** Loaded host (load1 3.5–4.8, NOT QUALIFIED): 1× steady
+  median wall 9.1–14.6 ms, 2× 19.9–29.0 ms; first frame 0.41–0.90 s; memory
+  `mem_texture_base_mib 197.69` (res day) / 178.44 (fixture), render targets
+  71.78 — ≤ 230 target PASS. Full table `BENCH.md` §Wave 15.
+- **A.10 Closeout.** About 1.5.0; NOTICE kit-raw courtesy line + texbake;
+  `docs/known-issues.md` KI-W15-1..9; skill `references/wave15-{l,c,s,a}.md`.
+  **DMG:** `dist/SkiesAbove-1.5.0.dmg` **145,769,956 B** sha256 `bccd94bf230ae88d45428e470c831f4954be6a8b251e4904df8469446e3f188c` (≤ 175 MB); `hdiutil verify` VALID ("dmg verify ok"); mounted `-nobrowse -readonly` → plist id `com.alejandrodelvillar.skiesabove` + 1.5.0 in both version keys, adhoc codesign ok, icon `75a66100…`, binary 6,455,088 B `0bfc7556…`, 95 `.bcn` shipped (kit 4 bcn / 0 PNG twins, sign 3 bcn / 0 PNG, terrain lane twins 0 / 12 bcn, 45 wall PNGs kept), NOTICE present, detach clean; copied-out bundle `qa_bundle_site` 41/41, `qa_bundle_weather` 9/9, `qa_about` 6/6 (bundle capture 976,348 B `03f959f1…`), auto day capture 1,019,118 B `45efe09c…`. Details `packaging/NOTES.md` §Wave 15.
+- **Spike verdicts (AC10).** R-AA = **TAA v3** (0AA4; capture protocol v2
+  recorded; 2× wall p95 GATE-UNVALIDATED under load); R-CLOUD = **deck stays**
+  (0W3 NO-GO); R-GLASS = **provisional PLANAR-DEFAULT / GATE-UNVALIDATED**
+  (15.8 single-session; second-session result appended when delivered);
+  R-TONE = pending (0S4, Wave 16 only).
+- **Remaining limits (Wave 15 closeout):** terrain junction-paint cell unused
+  (KI-W15-1); gpu3d decal depth-equal gate open (KI-W15-2, 12 mm paint bias);
+  hero R-LOD boot-time only (KI-W15-4) and hero capture camera fixed 14.5 m
+  from the fixture (KI-W15-5); BCn disk-neutral (KI-W15-6); sign spill is a
+  localized night wash (+67 DN over changed px) that reads weak in a full
+  frame (KI-W15-7: 3/5 vision); kerb-face joints/gutter band weak at 1.4–1.6 m
+  eye vision read (2/5 on `roads_closeup`; 4/5 on `kerb_dropped`); doors
+  recess stays shallow under texture smear (2/5); two-scorer vision gates and
+  the 1.2 s first-frame / p95 perf gates stay open (single-session reads only,
+  loaded-host bench).
+
 
 ## Wave 14B A2.4 — app content integration (2026-12-29, app `111d84f`+)
 

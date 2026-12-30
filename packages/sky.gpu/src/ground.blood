@@ -160,10 +160,28 @@ pub fn bloom_strength_for_alt(alt_deg: f64) -> f64 {
 /// clear-day sun:fill rebalance + zenith-weighted hemi sky + albedo-based
 /// bounce hemi ground + low-sun floor. `v11` fields are mixed in below the
 /// `day_amt` 0.35..0.50 gate so dusk/night stay byte-identical.
-pub fn ground_lighting_v12(render_sun_alt_deg: f64, coverage: f64, ground_albedo: [f64; 3]) -> GroundLight {
+/// Wave 15 Phase A.6: single day-phase weight for the dome MSL and the ground
+/// rig: 0 at `sun_alt_deg ≤ −0.5°`, 1 at `≥ +2.0°`, smoothstep between; NaN → 0.
+/// Day (w = 1) and night (w = 0) frames stay byte-identical to the HEAD mixed
+/// path; the dusk band blends. `SKY_DAYPHASE=v12` restores the HEAD gates.
+pub const DAY_PHASE_LO_DEG: f64 = -0.5;
+pub const DAY_PHASE_HI_DEG: f64 = 2.0;
+
+pub fn day_phase_weight(sun_alt_deg: f64) -> f64 {
+    if !(sun_alt_deg > DAY_PHASE_LO_DEG) { return 0.0 }
+    if sun_alt_deg >= DAY_PHASE_HI_DEG { return 1.0 }
+    let t = (sun_alt_deg - DAY_PHASE_LO_DEG) / (DAY_PHASE_HI_DEG - DAY_PHASE_LO_DEG)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn ground_lighting_v12_impl(render_sun_alt_deg: f64, coverage: f64, ground_albedo: [f64; 3], use_phase: bool) -> GroundLight {
     let b = ground_lighting(render_sun_alt_deg, coverage)
     let spec = b.ground_rgb
-    let w = clamp((spec.day_amt - RIG_V12_GATE_LO) / (RIG_V12_GATE_HI - RIG_V12_GATE_LO), 0.0, 1.0)
+    let w = if use_phase {
+        day_phase_weight(render_sun_alt_deg)
+    } else {
+        clamp((spec.day_amt - RIG_V12_GATE_LO) / (RIG_V12_GATE_HI - RIG_V12_GATE_LO), 0.0, 1.0)
+    }
     if w <= 0.0 { return b }
     let cov = clamp(coverage, 0.0, 1.0)
     let alt = clamp(render_sun_alt_deg, 0.5, 90.0)
@@ -220,6 +238,18 @@ pub fn ground_lighting_v12(render_sun_alt_deg: f64, coverage: f64, ground_albedo
     out.floor = [ff[0].to_f32(), ff[1].to_f32(), ff[2].to_f32()]
     out
 }
+
+/// Wave 15 Phase A.6: rig v13 — v12 with the single `day_phase_weight` gate
+/// (day/night byte-identical, dusk band blended).
+pub fn ground_lighting_v12(render_sun_alt_deg: f64, coverage: f64, ground_albedo: [f64; 3]) -> GroundLight {
+    ground_lighting_v12_impl(render_sun_alt_deg, coverage, ground_albedo, true)
+}
+
+/// HEAD (`SKY_DAYPHASE=v12` escape): the legacy `day_amt` 0.35..0.50 gate.
+pub fn ground_lighting_v12_legacy(render_sun_alt_deg: f64, coverage: f64, ground_albedo: [f64; 3]) -> GroundLight {
+    ground_lighting_v12_impl(render_sun_alt_deg, coverage, ground_albedo, false)
+}
+
 priv fn mix3_v12(a: [f64; 3], c: [f64; 3], t: f64) -> [f64; 3] {
     [a[0] + (c[0] - a[0]) * t, a[1] + (c[1] - a[1]) * t, a[2] + (c[2] - a[2]) * t]
 }
@@ -243,7 +273,19 @@ pub const OCC_SKY_COOL_TINT: [f64; 3] = [0.92, 0.95, 1.02]
 pub const OCC_SHADOW_SOFT_ADD: f64 = 0.60
 
 pub fn ground_lighting_occ(render_sun_alt_deg: f64, coverage: f64, ground_albedo: [f64; 3], occ: f64) -> GroundLight {
-    let light = ground_lighting_v12(render_sun_alt_deg, coverage, ground_albedo)
+    ground_lighting_occ_impl(render_sun_alt_deg, coverage, ground_albedo, occ, true)
+}
+
+pub fn ground_lighting_occ_legacy(render_sun_alt_deg: f64, coverage: f64, ground_albedo: [f64; 3], occ: f64) -> GroundLight {
+    ground_lighting_occ_impl(render_sun_alt_deg, coverage, ground_albedo, occ, false)
+}
+
+priv fn ground_lighting_occ_impl(render_sun_alt_deg: f64, coverage: f64, ground_albedo: [f64; 3], occ: f64, use_phase: bool) -> GroundLight {
+    let light = if use_phase {
+        ground_lighting_v12(render_sun_alt_deg, coverage, ground_albedo)
+    } else {
+        ground_lighting_v12_legacy(render_sun_alt_deg, coverage, ground_albedo)
+    }
     let oc = clamp(occ, 0.0, 1.0)
     if oc <= 0.0 { return light }
     let sun_k = 1.0 - OCC_SUN_DIM * oc
@@ -294,16 +336,21 @@ pub fn sky_horizon_rad(
 /// horizon), so distant haze, ridges and the sky share one colour. Lighting
 /// terms are unchanged (the global rig re-calibration is recorded as
 /// follow-up scope).
-pub fn ground_lighting_rad(
+pub fn ground_lighting_rad_impl(
     render_sun_alt_deg: f64,
     sun_az_deg: f64,
     coverage: f64,
     ground_albedo: [f64; 3],
     occ: f64,
     turbidity: f64,
-    scale: f64
+    scale: f64,
+    use_phase: bool
 ) -> GroundLight {
-    let light = ground_lighting_occ(render_sun_alt_deg, coverage, ground_albedo, occ)
+    let light = if use_phase {
+        ground_lighting_occ(render_sun_alt_deg, coverage, ground_albedo, occ)
+    } else {
+        ground_lighting_occ_legacy(render_sun_alt_deg, coverage, ground_albedo, occ)
+    }
     let hz = sky_horizon_rad(render_sun_alt_deg, sun_az_deg, turbidity, scale)
     light.fog_colour = [
         (hz[0] * HAZE_GAIN).to_f32(), (hz[1] * HAZE_GAIN).to_f32(), (hz[2] * HAZE_GAIN).to_f32()
@@ -316,6 +363,30 @@ pub fn ground_lighting_rad(
     light.horizon_low = hlo
     light.horizon_high = hhi
     light
+}
+
+pub fn ground_lighting_rad(
+    render_sun_alt_deg: f64,
+    sun_az_deg: f64,
+    coverage: f64,
+    ground_albedo: [f64; 3],
+    occ: f64,
+    turbidity: f64,
+    scale: f64
+) -> GroundLight {
+    ground_lighting_rad_impl(render_sun_alt_deg, sun_az_deg, coverage, ground_albedo, occ, turbidity, scale, true)
+}
+
+pub fn ground_lighting_rad_legacy(
+    render_sun_alt_deg: f64,
+    sun_az_deg: f64,
+    coverage: f64,
+    ground_albedo: [f64; 3],
+    occ: f64,
+    turbidity: f64,
+    scale: f64
+) -> GroundLight {
+    ground_lighting_rad_impl(render_sun_alt_deg, sun_az_deg, coverage, ground_albedo, occ, turbidity, scale, false)
 }
 
 /// `day_amt` below which the literal web rig is untouched (dusk day_amt 0.2).
@@ -926,7 +997,10 @@ pub fn shadow_config_lod(sun_dir: geom.Vec3, cutout_lod_max: f32) -> gpu3d.Shado
         pcf: gpu3d.Pcf.Wide,
         cutout_lod_max: cutout_lod_max,
         // Wave 12: PCF Wide tap-spread (1.0 = exact v0.14 arithmetic).
-        softness: 1.0
+        softness: 1.0,
+        // Wave 15 pin (gpu3d v0.32.0): single cascade = exact v0.29 behaviour.
+        cascades: 1,
+        cascade_split_m: 0.0
     }
 }
 
@@ -1823,33 +1897,56 @@ pub fn flora_instance_records_hero(
     out
 }
 
-/// Wave 14B A2.4 (flora v1.0.0 hero v10): hero-band distance hysteresis band
-/// (m). `veg_grid` builds one canonical `Full` and one `Light` hero mesh per
-/// species (identical bark skeleton); the 12 m library switch is a density
-/// step, so a moving/re-evaluated observer swaps Light at 14 m out and back to
-/// Full at 11 m in (`HERO_TREE_BAND_M` 25 m stays the outer band).
-pub const HERO_HYST_OUT_M: f64 = 14.0;
-pub const HERO_HYST_IN_M: f64 = 11.0;
+/// Wave 15 Phase A.4 (rule R-LOD): hero screen-coverage LOD. The ring-radius
+/// 12 m rule is replaced by projected crown height:
+/// `px = height_m / dist_m · h_px / (2·tan(fov/2))`.
+/// `.Full` when `px ≥ 240` or `dist ≤ 12 m`; back to `.Light` when
+/// `px < 180` and `dist > 14 m`; NaN dist → Light. The library rule
+/// `flora.hero_detail_for` (Full ≤ 12 m) stays the inner seed.
+pub const HERO_FULL_PX: f64 = 240.0;
+pub const HERO_LIGHT_PX: f64 = 180.0;
+pub const HERO_FULL_DIST_M: f64 = 12.0;
+pub const HERO_LIGHT_DIST_M: f64 = 14.0;
 
-/// Hero level with hysteresis: `prev_full` = the tree's current level is
-/// Full. Swaps to Light only beyond 14 m and back to Full only inside 11 m.
-pub fn hero_level_step(dist_m: f64, prev_full: bool) -> flora.HeroLevel {
+/// Projected crown height in pixels for a tree of `height_m` at `dist_m`
+/// viewed with vertical FOV `fov_deg` on a `h_px`-tall viewport.
+pub fn hero_projected_px(dist_m: f64, height_m: f64, fov_deg: f64, h_px: f64) -> f64 {
+    if !(dist_m > 0.0) || !(height_m > 0.0) || !(fov_deg > 0.0) || fov_deg >= 179.0 || !(h_px > 0.0) {
+        return 0.0
+    }
+    let t = std.f64.tan(fov_deg * sky.scene.DEG * 0.5)
+    if !(t > 0.0) { return 0.0 }
+    height_m / dist_m * h_px / (2.0 * t)
+}
+
+/// Hero level with R-LOD hysteresis: `prev_full` = the tree's current level is
+/// Full. Full while `px ≥ 240` or `dist ≤ 12 m`; drops to Light only when
+/// `px < 180` and `dist > 14 m`; from Light it returns to Full only at the
+/// Full conditions. NaN dist → Light.
+pub fn hero_level_step(dist_m: f64, height_m: f64, fov_deg: f64, h_px: f64, prev_full: bool) -> flora.HeroLevel {
+    if dist_m != dist_m { return .Light }
+    let px = hero_projected_px(dist_m, height_m, fov_deg, h_px)
     if prev_full {
-        if dist_m > HERO_HYST_OUT_M { .Light } else { .Full }
+        if px < HERO_LIGHT_PX && dist_m > HERO_LIGHT_DIST_M { .Light } else { .Full }
     } else {
-        if dist_m < HERO_HYST_IN_M { .Full } else { .Light }
+        if px >= HERO_FULL_PX || dist_m <= HERO_FULL_DIST_M { .Full } else { .Light }
     }
 }
 
-/// Boot-time hero level for a site distance: seeded with the library rule
-/// (`hero_detail_for`: Full ≤ 12 m) as the previous state, so the first
-/// placement equals `flora.hero_detail_for(dist_m)` exactly and later
-/// re-evaluations (an observer rebuild) follow the 14 m out / 11 m in
-/// hysteresis. NaN distances stay Light (library rule).
-pub fn hero_level_boot(dist_m: f64) -> flora.HeroLevel {
-    let d = if dist_m == dist_m { dist_m } else { 1.0e9 }
-    let prev_full = flora.hero_detail_for(d) is .Full
-    hero_level_step(d, prev_full)
+/// Boot-time hero level for a site: seeded with the rule (no hysteresis
+/// state) — Full when `px ≥ 240` or `dist ≤ 12 m`, else Light; NaN → Light.
+pub fn hero_level_boot(dist_m: f64, height_m: f64, fov_deg: f64, h_px: f64) -> flora.HeroLevel {
+    if dist_m != dist_m { return .Light }
+    let px = hero_projected_px(dist_m, height_m, fov_deg, h_px)
+    if px >= HERO_FULL_PX || dist_m <= HERO_FULL_DIST_M { .Full } else { .Light }
+}
+
+/// Crown height (m) of a scattered tree site: species canonical height ×
+/// instance scale.
+pub fn tree_site_height_m(st: TreeSite) -> f64 {
+    let sp = if st.species < flora.SPECIES_COUNT { st.species } else { flora.SPECIES_BROADLEAF }
+    let p = flora.tree_params(sp, st.seed)
+    p.height * st.scale
 }
 
 /// Wave 14B A2.4: hero instance records for one hero level (Full or Light)
@@ -1859,14 +1956,16 @@ pub fn flora_instance_records_hero_level(
     layout: FloraLayout,
     ti: flora.TreeInstances,
     species: u64,
-    want_full: bool
+    want_full: bool,
+    fov_deg: f64,
+    h_px: f64
 ) -> Vec<f32> {
     let src = flora.export_instance_records(ti, species, flora.LOD_NEAR)
     let out = Vec.with_capacity<f32>(src.len())
     let rec = 0u64
     for st in layout.sites.view_of() {
         if tree_site_is_hero(st) && st.species == species {
-            let is_full = hero_level_boot(std.f64.hypot(st.x, st.z)) is .Full
+            let is_full = hero_level_boot(std.f64.hypot(st.x, st.z), tree_site_height_m(st), fov_deg, h_px) is .Full
             if is_full == want_full && (rec * 20u64 + 20u64) <= src.len() {
                 let base = rec * 20u64
                 let i = 0u64
@@ -2183,10 +2282,20 @@ pub const OSM_GROUP_KIT_CORNICE: u64 = 11
 pub const OSM_GROUP_KIT_SHUTTER: u64 = 12
 pub const OSM_GROUP_KIT_AWNING: u64 = 13
 pub const OSM_GROUP_KIT_COUNT: u64 = 5
+/// Wave 15 Phase A.2 (facade v0.10.0): dark door-interior recess plane (UV 0,
+/// `recess_tint`, cast_shadow = true) and the night-gated sign spill decal
+/// quads (UVs in the storefront spill pool, `KitUnits.spill_on`).
+pub const OSM_GROUP_KIT_RECESS: u64 = 14
+pub const OSM_GROUP_KIT_SPILL: u64 = 15
 
 /// True for the five facade kit-unit draw-group kinds (near-band only).
 pub fn osm_group_is_kit(kind: u64) -> bool {
     kind >= OSM_GROUP_KIT_DOOR && kind <= OSM_GROUP_KIT_AWNING
+}
+
+/// True for the v0.10 kit extras (door recess + sign spill quads).
+pub fn osm_group_is_kit_extra(kind: u64) -> bool {
+    kind == OSM_GROUP_KIT_RECESS || kind == OSM_GROUP_KIT_SPILL
 }
 
 /// One batched facade mesh group: `upper`/`front`/`roofs`/`pitched`/`gables`
@@ -2341,6 +2450,13 @@ pub struct OsmGround {
     pub road_kerb: MeshBuf
     pub road_sidewalk: MeshBuf
     pub road_markings: MeshBuf
+    /// Wave 15 Phase A.3 (terrain v0.9.0): junction paint-UV mesh (drawn with
+    /// the `road_paint` lane) and dropped-kerb tactile strips (drawn with the
+    /// `road_tactile` lane).
+    pub road_junction: MeshBuf
+    pub road_tactile: MeshBuf
+    pub road_junction_tris: u64
+    pub road_tactile_tris: u64
     pub road_kerb_tris: u64
     pub road_sidewalk_tris: u64
     pub road_marking_tris: u64
@@ -2727,6 +2843,10 @@ pub fn build_standin_ground() -> OsmGround {
         road_kerb: MeshBuf.new(),
         road_sidewalk: MeshBuf.new(),
         road_markings: MeshBuf.new(),
+        road_junction: MeshBuf.new(),
+        road_tactile: MeshBuf.new(),
+        road_junction_tris: 0u64,
+        road_tactile_tris: 0u64,
         road_kerb_tris: 0u64,
         road_sidewalk_tris: 0u64,
         road_marking_tris: 0u64,
@@ -2814,6 +2934,10 @@ pub fn build_osm_ground(g: osmgeo.Geometry, kinds: [OsmBuildingHint]) -> OsmGrou
         road_kerb: MeshBuf.new(),
         road_sidewalk: MeshBuf.new(),
         road_markings: MeshBuf.new(),
+        road_junction: MeshBuf.new(),
+        road_tactile: MeshBuf.new(),
+        road_junction_tris: 0u64,
+        road_tactile_tris: 0u64,
         road_kerb_tris: 0u64,
         road_sidewalk_tris: 0u64,
         road_marking_tris: 0u64,
@@ -3400,6 +3524,20 @@ fn city_mesh_groups_shifted_opts(mut cm: facade.CityMesh, variant: u64, y_off: f
         append_facade_mesh(mut mb, ka, y_off)
         groups.push(OsmFacadeGroup { kind: OSM_GROUP_KIT_AWNING, style: 0u64, variant: variant, slot: 0u64, tris: mb.tris(), mesh: mb })
     }
+    // Wave 15 Phase A.2 (facade v0.10.0): door interior recess planes and the
+    // sign spill decal quads (created only when `KitUnits.spill_on`).
+    let kr = std.mem.replace(mut cm.kit_recess, facade.mesh_new())
+    if kr.indices.len() > 0u64 {
+        let mb = MeshBuf.new()
+        append_facade_mesh(mut mb, kr, y_off)
+        groups.push(OsmFacadeGroup { kind: OSM_GROUP_KIT_RECESS, style: 0u64, variant: variant, slot: 0u64, tris: mb.tris(), mesh: mb })
+    }
+    let ksp = std.mem.replace(mut cm.kit_spill, facade.mesh_new())
+    if ksp.indices.len() > 0u64 {
+        let mb = MeshBuf.new()
+        append_facade_mesh(mut mb, ksp, y_off)
+        groups.push(OsmFacadeGroup { kind: OSM_GROUP_KIT_SPILL, style: 0u64, variant: variant, slot: 0u64, tris: mb.tris(), mesh: mb })
+    }
     groups
 }
 
@@ -3451,7 +3589,7 @@ pub fn build_osm_ground_terrain(
     let (total_wall, total_roof, total_pitched, total_gable, total_extra) = facade_group_totals(groups.view_of())
     // Wave 11 Phase 5.2: road network (strips + junction polygons, kerb +
     // sidewalk loops, trimmed markings) on the same heightfield.
-    let RoadNetMeshes { surface, kerb, sidewalk, markings, stats } = build_road_net(hf, road_paths)
+    let RoadNetMeshes { surface, junction, kerb, sidewalk, tactile, markings, stats } = build_road_net(hf, road_paths)
     let road_tris = surface.tris()
     let pavement = build_aprons(recs.view_of(), .Some(clone_heightfield(hf)))
     let pavement_tris = pavement.indices.len() / 3u64
@@ -3472,6 +3610,10 @@ pub fn build_osm_ground_terrain(
         road_kerb: kerb,
         road_sidewalk: sidewalk,
         road_markings: markings,
+        road_junction: junction,
+        road_tactile: tactile,
+        road_junction_tris: stats.junction_paint_tris,
+        road_tactile_tris: stats.tactile_tris,
         road_kerb_tris: stats.kerb_tris,
         road_sidewalk_tris: stats.sidewalk_tris,
         road_marking_tris: stats.marking_tris,
@@ -3528,6 +3670,10 @@ pub fn build_standin_ground_terrain(hf: terrain.Heightfield) -> OsmGround {
         road_kerb: MeshBuf.new(),
         road_sidewalk: MeshBuf.new(),
         road_markings: MeshBuf.new(),
+        road_junction: MeshBuf.new(),
+        road_tactile: MeshBuf.new(),
+        road_junction_tris: 0u64,
+        road_tactile_tris: 0u64,
         road_kerb_tris: 0u64,
         road_sidewalk_tris: 0u64,
         road_marking_tris: 0u64,

@@ -1,10 +1,84 @@
-# Skies Above — app known issues (Wave 13 closeout, v1.4.0)
+# Skies Above — app known issues (Wave 15 closeout, v1.5.0)
 
-The authoritative per-wave record is `README.md` (Wave 13 Phase 5 / 4b / 4
-sections), `tests/fixtures/phase19/NOTES.md` and the plan's
-§Residual limits handed to Wave 14; library KIs live in
-`plasma/<lib>/docs/known-issues.md`. Wave 13 is COMPLETE (plan rev 4); the
-open items below are Wave 14 seeds.
+The authoritative per-wave record is `README.md` (Wave 15 Phase A section),
+`tests/fixtures/phase21/NOTES.md` and the plan's residual list; library KIs
+live in `plasma/<lib>/docs/known-issues.md`. Wave 15 Phase A is COMPLETE
+(app 1.5.0: gpu3d v0.32.0, facade v0.10.0, terrain v0.9.0, flora v1.1.0,
+texbake v0.1.0). Open / accepted items below.
+
+## Wave 15 Phase A — accepted deviations and residuals (v1.5.0)
+
+- **KI-W15-1 — terrain v0.9 junction-paint cell not drawn (accepted).** The
+  terrain `junction_paint_uvs` "baked apron paint" (`junction_surface_mesh(...,
+  paint = true)`) stretches one 4.4 m stop-bar/zebra cell across irregular
+  merged junction rings and renders as sheared white wedges on every junction
+  (terrain KI-48; evidence: `SKY_DECALS=off` junction capture in
+  `phase21/NOTES.md`). The app draws the junction mesh with the clean apron
+  lane (`paint = false`, `apron_strip_uvs`, `road_apron_albedo/orm`) and gets
+  stop bars / zebra / dashes from the strip decals outside the seam. R-MARK's
+  "inside-junction baked paint" is therefore **not** used; a rectangle-aware
+  paint mapping is a Wave 16 terrain candidate.
+- **KI-W15-2 — gpu3d v0.30 depth-equal decal gate discards everything in the
+  app HDR path (open, not root-caused).** With `MeshOpts.decal_depth_equal`
+  + `set_decal_depth(tex, 0.02 m)` (and 3.0 m) the markings draw returns
+  18,662 tris but the frame is byte-identical to `SKY_DECALS=off`: the main
+  target is 1280×880 **4× MSAA** (`rt_samples=4`), the prepass target 1280×880
+  s1, cameras identical (`camera_for_view(view)`), reconstruction formula per
+  gpu3d KI-103. The gpu3d `wave30` decal test passes on a 4× target, so the
+  app-specific cause is still unknown. The app instead draws the paint quads
+  depth-tested, `depth_write = false`, lifted `ROAD_DECAL_BIAS_M = 0.012 m`
+  above the road (`road_markings_mesh` vertices shifted in `roads_net.blood`);
+  `decal_px` / `decal_on` / `SKY_DECALS=off` still gate and count the paint.
+  Wave 16: fix the gpu3d gate, drop the 12 mm bias.
+- **KI-W15-3 — tactile strip 12 mm lift (accepted).** terrain v0.9
+  `KerbSidewalkMesh.tactile` sits flush (0.0 m dropped ramp) at road lift,
+  so it z-fought into pale wedges; lifted by `ROAD_DECAL_BIAS_M` in
+  `roads_net.blood` (pads read on the corners, `road_tactile_tris` 40 on
+  chicago_res).
+- **KI-W15-4 — hero R-LOD selection is boot-time only (accepted).**
+  `hero_level_boot` selects Full/Light per site in `ensure_trees`
+  (Full when `px ≥ 240` or `dist ≤ 12 m`), `hero_level_step` hysteresis
+  (`< 180 px && > 14 m`) is implemented and tested in `ground.blood` but a
+  per-frame level switch would rebuild the hero meshes; captures therefore
+  show **no pop** (levels fixed per camera, 0 DN in-capture) and dynamic
+  switching is a Wave 16 follow-up.
+- **KI-W15-5 — `hero_tree_full_5m|10m` framing (accepted deviation).**
+  `sky.scene.View` carries no world position and `SKY_CAPTURE_VIEW_X/Z` only
+  applies to loc bundles, so the phase3 fixture camera stays at the origin —
+  nearest hero site 14.5 m away. Close framing is done with FOV 36 (projected
+  `hero_projected_px = 1134.5`, 5/5 hero sites Full) and FOV 62 (~613 px);
+  a literal ≤ 5 / 10 m camera needs a fixture-site view override (Wave 16).
+- **KI-W15-6 — BCn rule T1 is disk-neutral (accepted).** 112 of 310 files ship
+  BCn: `bcn_bytes = 82.61 MB` vs the PNG twins' `82.60 MB` (forced families
+  whose BC7 is larger: `kit_albedo` 5.59 vs 4.97 MB, `kit_orm` 1.40 vs 0.30 MB,
+  `sign_albedo` 2.80 vs 1.88 MB; noisy terrain tiles are smaller). The win is
+  decoded texture memory at runtime: `bcn_mib_saved` 45.5–105.0 MiB by site
+  (BCn uploads no generated mip chain). `package_dmg.sh` ships the `.bcn` and
+  drops the PNG twin for every `ship=bcn` row (PNG twins stay in the repo for
+  `SKY_BCN=off` QA A/B).
+- **KI-W15-7 — `SKY_SIGN_SPILL=off` vs on (accepted).** Spill quads
+  (`OSM_GROUP_KIT_SPILL`, 4 per sign, 24 on the loop block, 28 on
+  chicago_res) use the storefront emissive with the night `lit` factor, so
+  the wash is night-only; measured in-process spill A/B on the night sign
+  camera: `sign_spill_dn = +66.19 DN` mean over changed pixels (gate ≥ 6),
+  `sign_face_p99 = 211` (≤ 215), `sign_hot_px = 0` (≥ 235) at sign gain 0.40
+  (unchanged default).
+- **KI-W15-8 — decal counts and `SKY_DECALS`.** Markings are decal quads
+  (`strip_decals 9111`, `junction_paints 220` tris on chicago_res day;
+  `dropped_in_junction` counts interior crossing quads replaced by apron
+  paint — none re-projected); `decal_on` is recomputed at draw from
+  `decals_on && road_marking_tris > 0` (the prepare-time flag was stale for
+  the first frame after a site/spill rebuild — fixed).
+- **KI-W15-9 — spike residuals carried into Wave 16.** 0AA4: TAA v3 selected
+  (0AA4 second-session vision INSUFFICIENT; 2× wall p95 `GATE-UNVALIDATED`
+  under host load). 0W3: cloud field NO-GO (deck stays). 15.8: planar
+  **provisional PLANAR-DEFAULT / GATE-UNVALIDATED** (15.8 single-session;
+  second-session result owed). 0S4 (R-TONE): pending, Wave 16 only. Vision
+  for this wave's gate sheets: single-session reads + sheets/keys delivered
+  (`phase21/VISION.md`, `vision_scores.jsonl` rows `INSUFFICIENT`), two
+  independent sessions not achievable in this run.
+
+## Earlier waves (Wave 14 / Wave 13 archive)
 
 ## Resolved in Phase 4b (were open after Phase 4)
 
@@ -254,3 +328,63 @@ open items below are Wave 14 seeds.
   + source pins), `tests/fixtures/phase20/qa_night_play.script`
   (`sky_cloud_rebuilds`, `sky_sizes_max`, `sky_sizes_clamped`,
   `sky_retire_pending`, `sky_point_size_cap`).
+
+## Wave 15 Phase A — integration known issues (app 1.5.0, 2026-12-29)
+
+- **KI-W15-1 — terrain v0.9 junction-paint cell not drawn (open, library
+  KI-48).** `terrain.junction_surface_mesh(..., paint = true)` projects one
+  4.4 m stop/zebra paint cell phase-locked to the widest approach across a
+  merged junction ring; on the app's irregular Chicago rings it shears into
+  large white wedges (`SKY_DECALS=off` junction capture read 1/5). App draws
+  the junction with `paint = false` on the apron lane and binds
+  `road_apron_albedo/orm`; stop bars / zebra / dashes come from the strip
+  decals outside the seam (junction read 3/5 markings, 4/5 kerbs). Fix belongs
+  to terrain (per-ring paint cells).
+- **KI-W15-2 — gpu3d depth-equal decal gate discards all fragments in the app
+  HDR 4× MSAA path (open, library side).** `MeshOpts.decal_depth_equal` +
+  `ctx.set_decal_depth(tex, ε)` (ε 0.02 and 3.0 both) dropped every marking
+  fragment: decals-on was byte-identical to `SKY_DECALS=off` with 18,662
+  marking tris drawn on rt 1280×880 s4 (prepass s1); the gpu3d `wave30` test
+  passes on 4×. App draws paint as depth-tested quads, `depth_write = false`,
+  lifted `ROAD_DECAL_BIAS_M = 0.012 m` (`roads_net.blood`). Root cause not
+  found; next gpu3d bump should fix the gate.
+- **KI-W15-3 — tactile strip 12 mm lift.** Flush (0.0 m dropped ramp) tactile
+  strips z-fought into pale wedges at road lift; same 12 mm bias applied in
+  `roads_net.blood`.
+- **KI-W15-4 — hero coverage LOD is boot-time only.** `hero_level_boot` (Full
+  when projected px ≥ 240 or dist ≤ 12 m; NaN → Light) chooses per site in
+  `ensure_trees`; `hero_level_step` hysteresis exists but is not wired into the
+  frame loop (a per-frame switch rebuilds hero meshes). No in-capture pop;
+  Wave 16 can wire the step with a cached rebuild.
+- **KI-W15-5 — hero capture camera origin.** `phase21/hero_tree_full_5m|10m`
+  keep the phase3 fixture origin (nearest hero 14.5 m); "5 m / 10 m" framing is
+  done with FOV 36 / 62 (`hero_projected_px` 1134.5 / ≈613 at 880 px). A true
+  5 m / 10 m camera needs a fixture with the tree on the view axis.
+- **KI-W15-6 — BCn is disk-neutral; the win is runtime texture memory.**
+  112 ship rows: 82.61 MB `.bcn` vs 82.60 MB PNG twins (kit_albedo 5.59 vs
+  4.97, kit_orm 1.40 vs 0.30, sign_albedo 2.80 vs 1.88 MB are larger; noisy
+  terrain tiles smaller). `bcn_mib_saved` 45.5–82.5 MiB decoded per site and
+  first frame −355 ms on chicago_res day. Rule T1 kept as approved.
+- **KI-W15-7 — sign spill is a localized night wash.** In-process A/B
+  `sign_spill_dn +67.49 DN` mean over changed px (gate ≥ 6) and the night sign
+  camera is unclipped (p99 211, hot 0), but a full-frame single-session vision
+  read rates the spill 3/5 ("weak"); only night (`lit`) frames draw it;
+  `SKY_SIGN_SPILL=off` / `msg spill off` disable.
+- **KI-W15-8 — `decal_on` now computed at draw.** The prepare-time flag went
+  stale on rebuilds (first frame after `msg spill` showed off); draw sets
+  `g.decal_on = g.decals_on && g.road_marking_tris > 0u64`. `msg spill off|on`
+  no longer rebuilds the site (the spill quads stay built; OFF renders them
+  skipped via gain 0, `kit_spill_quads 0`).
+- **KI-W15-9 — spike residuals and vision gates.** 0AA4 vision subscore
+  INSUFFICIENT (single session); 2× wall p95 GATE-UNVALIDATED under host load
+  (TAA 2× GPU 25.0 ms; quiet re-run owed); 15.8 glass provisional
+  PLANAR-DEFAULT / GATE-UNVALIDATED (second session appended when delivered);
+  0S4 tone sweep pending (Wave 16 only); 0W3 NO-GO (deck stays). All Wave 15
+  Phase A vision reads are single-session INSUFFICIENT (`phase21/VISION.md`);
+  bench ran on a loaded host (load1 3.5–4.8).
+- **KI-W15-10 — `vm`/`ground_forget` handle cleanup.** The `SKY_SKY=legacy`
+  release path (`ground_forget`) now clears the BCn-era handles (road lane
+  atlas, sign atlas, ground-detail tiles, sward/spill meshes); before this
+  the legacy re-pump saw dangling `Some` handles and skipped re-upload
+  (legacy phase10 test failed `image_ready`). Covered by
+  `tests/ground_tests.blood` (`phase10 app path`).

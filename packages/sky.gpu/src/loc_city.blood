@@ -170,7 +170,15 @@ pub struct LocCityStats {
     pub kit_cornices: u64,
     pub kit_shutters: u64,
     pub kit_awnings: u64,
-    pub kit_buildings: u64
+    pub kit_buildings: u64,
+    /// Wave 15 Phase A.2 (facade v0.10.0): door recess tris, R-DOOR rejected
+    /// doors (total + reasons) and sign spill decal quads.
+    pub kit_recess_tris: u64,
+    pub kit_doors_rejected: u64,
+    pub kit_reject_no_wall: u64,
+    pub kit_reject_margin: u64,
+    pub kit_reject_bay: u64,
+    pub kit_spill_quads: u64
 }
 
 pub fn loc_city_stats_new() -> LocCityStats {
@@ -200,7 +208,13 @@ pub fn loc_city_stats_new() -> LocCityStats {
         kit_cornices: 0u64,
         kit_shutters: 0u64,
         kit_awnings: 0u64,
-        kit_buildings: 0u64
+        kit_buildings: 0u64,
+        kit_recess_tris: 0u64,
+        kit_doors_rejected: 0u64,
+        kit_reject_no_wall: 0u64,
+        kit_reject_margin: 0u64,
+        kit_reject_bay: 0u64,
+        kit_spill_quads: 0u64
     }
 }
 
@@ -540,13 +554,20 @@ pub fn loc_extras_overhang(cm: facade.CityMesh, s: LocBldgSpec) -> f64 {
 /// `PolyStats` plus the `BuildingSpec` it used (mutates `cm`, which stays
 /// owned by the caller).
 pub fn loc_build_one(mut cm: facade.CityMesh, s: LocBldgSpec) -> (facade.PolyStats, facade.BuildingSpec) {
-    loc_build_one_kit(mut cm, s, true)
+    loc_build_one_kit(mut cm, s, true, true)
 }
 
 /// Wave 14B A2.4: `loc_build_one` with the facade v0.9.0 kit-unit placement
 /// switch (`kit_on = false` is the `SKY_KIT=off` procedural fallback, i.e.
 /// the pre-A2.4 meshes byte-for-byte).
-pub fn loc_build_one_kit(mut cm: facade.CityMesh, s: LocBldgSpec, kit_on: bool) -> (facade.PolyStats, facade.BuildingSpec) {
+pub fn loc_build_one_kit(mut cm: facade.CityMesh, s: LocBldgSpec, kit_on: bool, spill_on: bool) -> (facade.PolyStats, facade.BuildingSpec) {
+    let (st, spec, _kst) = loc_build_one_kit_s(mut cm, s, kit_on, spill_on)
+    (st, spec)
+}
+
+/// Wave 15 A.2: `loc_build_one_kit` plus the facade v0.10.0 `KitStats`
+/// (R-DOOR reject tallies + spill quad count) for the loc stats.
+pub fn loc_build_one_kit_s(mut cm: facade.CityMesh, s: LocBldgSpec, kit_on: bool, spill_on: bool) -> (facade.PolyStats, facade.BuildingSpec, facade.KitStats) {
     let spec0 = facade.building_spec(s.cx, s.cz, s.w, s.d, s.height_m, s.style, s.variant, s.seed)
     let spec = facade.BuildingSpec {
         x: spec0.x,
@@ -574,6 +595,7 @@ pub fn loc_build_one_kit(mut cm: facade.CityMesh, s: LocBldgSpec, kit_on: bool) 
     }
     let rings = Vec.with_capacity<Vec<facade.P2>>(1u64)
     rings.push(ring.clone())
+    let mut_kst = facade.KitStats { doors: 0u64, signs: 0u64, cornices: 0u64, shutters: 0u64, awnings: 0u64, tris: 0u64, applied: false, doors_rejected: 0u64, reject_no_wall: 0u64, reject_margin: 0u64, reject_bay: 0u64, spill_quads: 0u64 }
     let st = facade.add_building_polygon(mut cm, rings.view_of(), spec.clone())
     // Wave 13 Phase 4 (facade v0.8.0): geometric window relief only on the
     // 80 m near band (do NOT extend relief to the 130 m LOD_NEAR diorama
@@ -591,13 +613,17 @@ pub fn loc_build_one_kit(mut cm: facade.CityMesh, s: LocBldgSpec, kit_on: bool) 
         // houses (door + shutter only) follow the library rules
         // (`kit_rule_units`). `SKY_KIT=off` skips the call (procedural fallback).
         if kit_on {
-            let _kst = facade.add_building_polygon_kit(mut cm, rings.view_of(), spec.clone(), facade.KitUnits.default())
+            let ku = facade.KitUnits.default()
+            // Wave 15 A.2: sign spill decals are opt-in (SKY_SIGN_SPILL=off →
+            // no spill geometry, byte-identical to v0.9 draws on that axis).
+            ku.spill_on = spill_on
+            mut_kst = facade.add_building_polygon_kit(mut cm, rings.view_of(), spec.clone(), ku)
         }
     }
     // Wave 12 Phase 4: facade v0.7.0 anchors extras to the footprint ring
     // (0 extras > 2.6 m outside over the 995 real rings) — the Wave 11
     // app-side `loc_filter_extras` + plinth-drop workaround is deleted.
-    (st, spec)
+    (st, spec, mut_kst)
 }
 
 /// Zero-height 4×4 heightfield used when no DEM is loaded (`SKY_TERRAIN_DEM=off`):
@@ -637,7 +663,7 @@ pub fn build_loc_ground(
     road_paths: [OsmRoadPath],
     hf_opt: Option<terrain.Heightfield>
 ) -> (OsmGround, LocCityStats) {
-    build_loc_ground_kit(bldgs, region_name, obs_x, obs_z, lod_near, lod_mid, road_paths, hf_opt, true)
+    build_loc_ground_kit(bldgs, region_name, obs_x, obs_z, lod_near, lod_mid, road_paths, hf_opt, true, true)
 }
 
 /// Wave 14B A2.4: `build_loc_ground` with the facade kit-unit switch threaded
@@ -651,7 +677,8 @@ pub fn build_loc_ground_kit(
     lod_mid: f64,
     road_paths: [OsmRoadPath],
     hf_opt: Option<terrain.Heightfield>,
-    kit_on: bool
+    kit_on: bool,
+    spill_on: bool
 ) -> (OsmGround, LocCityStats) {
     let resolved = loc_resolve_all(bldgs, region_name, obs_x, obs_z, lod_near, lod_mid)
     let hf = match hf_opt {
@@ -665,7 +692,7 @@ pub fn build_loc_ground_kit(
     let recs = Vec.with_capacity<OsmBuildingRec>(resolved.len())
     for s in resolved.view_of() {
         let cm = facade.city_mesh_new()
-        let (st, _spec) = loc_build_one_kit(mut cm, s.clone(), kit_on)
+        let (st, _spec, kst) = loc_build_one_kit_s(mut cm, s.clone(), kit_on, spill_on)
         if st.total_tris == 0u64 {
             continue
         }
@@ -682,9 +709,22 @@ pub fn build_loc_ground_kit(
         mut_stats.kit_cornices += cm.kit_cornice_units
         mut_stats.kit_shutters += cm.kit_shutter_units
         mut_stats.kit_awnings += cm.kit_awning_units
+        mut_stats.kit_recess_tris += cm.kit_recess.indices.len() / 3u64
+        mut_stats.kit_doors_rejected += kst.doors_rejected
+        mut_stats.kit_reject_no_wall += kst.reject_no_wall
+        mut_stats.kit_reject_margin += kst.reject_margin
+        mut_stats.kit_reject_bay += kst.reject_bay
+        mut_stats.kit_spill_quads += kst.spill_quads
         if cm.kit_tris > 0u64 { mut_stats.kit_buildings += 1u64 }
         let near_b = s.lod == facade.LOD_NEAR && s.dist_m <= facade.RELIEF_NEAR_ONLY_M
-        for bg in city_mesh_groups_shifted_near(mut cm, s.variant, (GROUND_Y + base).to_f32(), near_b) {
+        for bg0 in city_mesh_groups_shifted_near(mut cm, s.variant, (GROUND_Y + base).to_f32(), near_b) {
+            // Wave 15 A.2: the sign spill group samples the building's
+            // storefront lights tile (spill pool UVs), so carry style+variant.
+            let bg = bg0
+            if bg.kind == OSM_GROUP_KIT_SPILL {
+                bg.style = s.style
+                bg.variant = s.variant
+            }
             append_osm_group(mut groups, bg)
         }
         add_plinth_skirt(mut groups, s.cx, s.cz, s.w, s.d, base, fill)
@@ -716,7 +756,7 @@ pub fn build_loc_ground_kit(
     // Wave 11 Phase 5.2: road network from the site's `roads.json` ways —
     // trimmed strips + junction polygons (asphalt), kerb + sidewalk loops,
     // trimmed markings.
-    let RoadNetMeshes { surface, kerb, sidewalk, markings, stats } = build_road_net(hf, road_paths)
+    let RoadNetMeshes { surface, junction, kerb, sidewalk, tactile, markings, stats } = build_road_net(hf, road_paths)
     let road_tris = surface.tris()
     let pavement = build_aprons(recs.view_of(), .Some(clone_heightfield(hf)))
     let pavement_tris = pavement.indices.len() / 3u64
@@ -737,6 +777,10 @@ pub fn build_loc_ground_kit(
         road_kerb: kerb,
         road_sidewalk: sidewalk,
         road_markings: markings,
+        road_junction: junction,
+        road_tactile: tactile,
+        road_junction_tris: stats.junction_paint_tris,
+        road_tactile_tris: stats.tactile_tris,
         road_kerb_tris: stats.kerb_tris,
         road_sidewalk_tris: stats.sidewalk_tris,
         road_marking_tris: stats.marking_tris,

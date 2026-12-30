@@ -805,6 +805,32 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     }
     app.ground_gpu.light_v12 = rig_v12
     app.sky_gpu.rig_v12 = rig_v12
+    // Wave 15 Phase A.6: single day-phase weight feeding dome + ground
+    // (`SKY_DAYPHASE=v12` restores the HEAD mixed gates as an A/B escape).
+    let dayphase_legacy = match std.sys.Env.var_non_empty("SKY_DAYPHASE") {
+        .Some(v) => v == "v12",
+        .None => false
+    }
+    app.ground_gpu.day_phase_legacy = dayphase_legacy
+    app.sky_gpu.day_phase_legacy = dayphase_legacy
+    // Wave 15 Phase A.1: BCn texture loader (`SKY_BCN=off` → PNG twins A/B).
+    let bcn_on = match std.sys.Env.var_non_empty("SKY_BCN") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.ground_gpu.bcn_on = bcn_on
+    // Wave 15 Phase A.3: depth-equal decal pass (`SKY_DECALS=off` A/B).
+    let decals_on = match std.sys.Env.var_non_empty("SKY_DECALS") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.ground_gpu.decals_on = decals_on
+    // Wave 15 Phase A.2: night-gated sign spill decals (`SKY_SIGN_SPILL=off`).
+    let sign_spill_on = match std.sys.Env.var_non_empty("SKY_SIGN_SPILL") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.ground_gpu.sign_spill_on = sign_spill_on
     app.sky_gpu.look_on = match std.sys.Env.var_non_empty("SKY_GRADE") {
         .Some(v) => v != "off",
         .None => true
@@ -981,8 +1007,9 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
     // Wave 11 Phase 6: the 6-face env capture renders one face per frame after
     // the first frame; a capture pumps until the set is ready so glass
     // reflections show the actual scene (deterministic, 6 extra frames).
+    let pump_max = parse_u64_or(env_or("SKY_CAPTURE_PROBE_PUMP", "16"), 16u64)
     let env_iter = 0u64
-    while env_iter < 16u64 && ((app.ground_gpu.env_on && app.ground_gpu.env_mode == 2u8
+    while env_iter < pump_max && ((app.ground_gpu.env_on && app.ground_gpu.env_mode == 2u8
         && (sky.gpu.env_capture_pending(app.ground_gpu) || app.ground_gpu.env_faces_captures == 0u64))
         || sky.gpu.probe_bake_pending(app.ground_gpu.probe_bake)) {
         let ch2 = pump_ground(mut app, mut sh)
@@ -990,6 +1017,8 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
         env_iter += 1u64
     }
     if app.ground_gpu.probes_on {
+        // Wave 15 A.5: capture probe pump runs to completion before this print.
+        app.ground_gpu.probe_steps_capture = app.ground_gpu.probe_steps
         let ps = sky.gpu.probe_bake_summary(app.ground_gpu.probe_bake)
         print_out("sky.app: probes on: bake_ms=${sky.gpu.fixed1(ps[0])} probes=${ps[1].to_u64()} valid=${ps[2].to_u64()} sky_vis=${sky.gpu.fixed1(ps[3])} sun_vis=${sky.gpu.fixed1(ps[4])} atlas_bytes=${ps[5].to_u64()} steps=${app.ground_gpu.probe_steps} bound=${app.ground_gpu.probe_bound}\n")
     }
@@ -1012,8 +1041,106 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
         print_out("sky.app: capture_png failed for ${path}\n")
         return 3u8
     }
+    // Wave 15 A.2/A.7: capture pixel probes for the sign gates + spill A/B.
+    let mut_app = app
+    update_capture_probes(mut mut_app, path.clone())
+    app = mut_app
     print_out("sky.app: captured ${path} (${app.width.to_u32()}x${app.height.to_u32()} px, headless)\n")
     0u8
+}
+
+/// Wave 15 A.2/A.7: decode the just-captured PNG and update the sign probes:
+/// `sign_face_p99` = 99th percentile Rec.709 luma (DN) over the frame,
+/// `sign_hot_px` = pixels with luma ≥ 235 DN, `sign_spill_dn` = mean luma
+/// increase over the changed pixels vs the previous capture when that capture
+/// was spill-off and this one spill-on at the same size.
+priv fn update_capture_probes(mut app: AppState, path: str) needs { std.sys.Fs, imaging.ImageIO, std.sys.Stdio } {
+    let img_opt: Option<png.Image> = try { .Some(png.decode(std.sys.Fs.read(path.clone())?)?) } catch { _ => .None }
+    let .Some(img) = img_opt else {
+        print_out("sky.app: capture probes: decode failed for ${path}\n")
+        return
+    }
+    let n = img.w * img.h
+    if n == 0u64 { return }
+    let g = app.ground_gpu.clone()
+    let prev_w = g.cap_w
+    let prev_h = g.cap_h
+    let prev_spill = g.cap_spill_on
+    let prev_luma = g.cap_luma
+    // Wave 15 A.7: sign-face probes inside the projected kit-sign box (whole
+    // frame when no sign box is projected).
+    let bx0 = if g.sign_box_x1 > g.sign_box_x0 { g.sign_box_x0 } else { 0u64 }
+    let by0 = if g.sign_box_y1 > g.sign_box_y0 { g.sign_box_y0 } else { 0u64 }
+    let bx1 = if g.sign_box_x1 > g.sign_box_x0 { g.sign_box_x1 } else { img.w }
+    let by1 = if g.sign_box_y1 > g.sign_box_y0 { g.sign_box_y1 } else { img.h }
+    let sx0 = if bx0 > img.w - 1u64 { img.w - 1u64 } else { bx0 }
+    let sy0 = if by0 > img.h - 1u64 { img.h - 1u64 } else { by0 }
+    let sx1 = if bx1 > img.w { img.w } else { if bx1 <= sx0 { sx0 + 1u64 } else { bx1 } }
+    let sy1 = if by1 > img.h { img.h } else { if by1 <= sy0 { sy0 + 1u64 } else { by1 } }
+    let hist = Vec.with_capacity<u64>(256u64)
+    let z = 0u64
+    while z < 256u64 {
+        hist.push(0u64)
+        z += 1u64
+    }
+    let mut_roi_n = 0u64
+    let lum = Vec.with_capacity<u8>(n)
+    let i = 0u64
+    while i < n {
+        let r = img.rgba[i * 4u64].to_f64()
+        let g0 = img.rgba[i * 4u64 + 1u64].to_f64()
+        let b = img.rgba[i * 4u64 + 2u64].to_f64()
+        let l = 0.2126 * r + 7152.0 / 10000.0 * 0.0 + 0.7152 * g0 + 0.0722 * b
+        let li = if l > 255.0 { 255u64 } else { l.to_u64() }
+        lum.push(li.to_u8())
+        let px = i % img.w
+        let py = i / img.w
+        if px >= sx0 && px < sx1 && py >= sy0 && py < sy1 {
+            hist[li] += 1u64
+            mut_roi_n += 1u64
+        }
+        i += 1u64
+    }
+    let target = (mut_roi_n.to_f64() * 0.99).to_u64()
+    let acc = 0u64
+    let p99 = 255u64
+    let b1 = 0u64
+    while b1 < 256u64 {
+        acc += hist[b1]
+        if acc > target { p99 = b1; break }
+        b1 += 1u64
+    }
+    let mut_hot = 0u64
+    let b2 = 235u64
+    while b2 < 256u64 {
+        mut_hot += hist[b2]
+        b2 += 1u64
+    }
+    g.sign_face_p99 = p99.to_f64()
+    g.sign_hot_px = mut_hot
+    if g.sign_spill_on && !prev_spill && prev_w == img.w && prev_h == img.h && prev_luma.len() == n {
+        let mut_sum = 0.0
+        let mut_cnt = 0u64
+        let j = 0u64
+        while j < n {
+            let dlt = lum[j].to_f64() - prev_luma[j].to_f64()
+            if dlt >= 1.0 { mut_sum += dlt; mut_cnt += 1u64 }
+            j += 1u64
+        }
+        g.sign_spill_dn = if mut_cnt > 0u64 { mut_sum / mut_cnt.to_f64() } else { 0.0 }
+    } else if !g.sign_spill_on {
+        g.sign_spill_dn = 0.0
+    }
+    g.cap_luma = lum
+    g.cap_w = img.w
+    g.cap_h = img.h
+    g.cap_spill_on = g.sign_spill_on
+    let gs = g.sign_face_p99
+    let gh = g.sign_hot_px
+    let gd = g.sign_spill_dn
+    let go = g.sign_spill_on
+    app.ground_gpu = g
+    print_out("sky.app: capture probes p99=${gs} hot=${gh} spill_dn=${gd} spill_on=${go} roi=${mut_roi_n}\n")
 }
 
 // ---------------------------------------------------------------- interactive
@@ -1821,6 +1948,15 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
                     let _ = pump_ground(mut qs.app, mut sh)
                     env_it += 1u64
                 }
+                // Wave 15 A.5 (KI-46): the QA capture path also pumps the probe
+                // bake to completion before capturing (steps = 4).
+                let pump_max_qa = parse_u64_or(env_or("SKY_CAPTURE_PROBE_PUMP", "12"), 12u64)
+                let pr_it = 0u64
+                while pr_it < pump_max_qa && qs.app.ground_gpu.probes_on && sky.gpu.probe_bake_pending(qs.app.ground_gpu.probe_bake) {
+                    let _ = pump_ground(mut qs.app, mut sh)
+                    pr_it += 1u64
+                }
+                qs.app.ground_gpu.probe_steps_capture = qs.app.ground_gpu.probe_steps
                 // Captures are full headless renders of the current app state:
                 // direct QA state mutations (set_jd/look/toggles) bypass the
                 // normal msg-driven invalidation, so always invalidate here.
@@ -1832,7 +1968,12 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
                 }
                 let _ = ui.Window.present(mut sh, mut scene, kind, true)
                 let ok = golden.capture_png(sh, cap_path.clone())
-                qa_record_capture(mut qs, line, cap_path, ok)
+                qa_record_capture(mut qs, line, cap_path.clone(), ok)
+                if ok {
+                    let mut_app = qs.app
+                    update_capture_probes(mut mut_app, cap_path)
+                    qs.app = mut_app
+                }
             }
             .Done => {
                 // Wave 7 Phase 3: keep the ground/HDR pass current after QA

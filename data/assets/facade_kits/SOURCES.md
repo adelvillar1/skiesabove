@@ -77,38 +77,53 @@ below pin the exact bytes used.
 
 > A shopfront canvas awning fabric panel with vertical stripes of deep burgundy red and cream, fine woven canvas texture with a little sun fading and a scalloped valance edge along the bottom, flat orthographic front elevation view, straight-on and square to the camera, no perspective, no tilt, no cast shadow, no shading gradient, even shadowless flat studio lighting, centred, subject fills about 80 percent of the frame, sharp focus, high detail, realistic material texture, isolated on a completely flat solid pure magenta #FF00FF chroma-key background, the background occupies the entire border of the image, the awning fabric only, 2:1 landscape
 
-## Derived assets (this spike)
+## Raw fixtures (committed for v0.10.0)
+
+The nine raw 1024×1024 generations and `gen_records.json` are committed under
+`tests/fixtures/kit/raw/` (11,116,863 B total). The scratch spike is prunable;
+the repo is the owner. `scripts/gen_kit_atlas.py` re-derives the atlases from
+these raws; it verifies every raw sha256 against `gen_records.json` first.
+
+## Derived assets (v0.10.0 atlas bake)
 
 | File | Bytes | sha256 |
 |---|---:|---|
-| `out/atlas/kit_albedo.png` | 1169204 | `c5843fa9e289df6850ff08b997d15e23ebc0b22dceb2a874ebfdf61c892a9903` |
-| `out/atlas/kit_normal.png` | 980566 | `ed21ae49d7a427cee2a56dd0cf64f0ed9cf1f1e30f52a77f7cc8be591a8c64dd` |
-| `out/atlas/kit_orm.png` | 65018 | `80c8b131fc2ba800f2f0812e1faa763f3504bc714e1546592e207c6b056ed576` |
-| `out/atlas/kit_emissive.png` | 91872 | `f66bd44bdf877178e28f1052d1a3c962459ef82a03701f34916a53661f7e779a` |
-| `out/atlas/kit_atlas.json` | 12833 | `4a2d5f281a6e0a8544f95d98af385f5e183c7996b5e8bc0a3ab1d41adfd5c466` |
+| `kit_albedo.png` (2048² RGBA) | 4966596 | `27eeae758f518e1dc836ea70a32b7d8367f98eb732a14c0c32c1401fcd64694c` |
+| `kit_normal.png` (2048² RGB) | 2870063 | `3b1377de07c23c46bfe1ddcfbe90c5cc7d57118a5b3ea4b1454974ff5fbe239a` |
+| `kit_orm.png` (1024² RGB) | 302271 | `831dbf3a6f6181d72e26775a0693ae465203bbf200bab9c37588d5658b035feb` |
+| `kit_emissive.png` (1024² RGB, blank) | 3129 | `d69112264db6c2c1b6f6bc930b7d7cf38c27a4fead1b5000259265c5405c66ef` |
+| `sign_albedo.png` (2048×1024 RGBA) | 1883508 | `62c242159c0d99f92bafb39e0135509e92d03077aa737a05d2344b115e4af844` |
+| `sign_normal.png` (1024×512 RGB) | 376978 | `986d7e4bbd9b0f6737a5cf0c4f30355f7f236edca19cabe24fbf773fd9e1c30f` |
+| `sign_emissive.png` (2048×1024 RGB) | 268373 | `a96e460fed013c40c83553249b90d4871118ba5fe3d6bca4ca58e1a2f29e17f7` |
+| `kit_atlas.json` | manifest | cells + sign emissive metrics |
+| `cells.tsv` | 9 cell rows | kind/name/role/atlas/pixel rect/UV rect/aspect/raw sha |
+| `atlas_manifest.tsv` | 7 PNG rows | dims/bytes/sha256 |
 
-Atlas manifest (`out/atlas/kit_atlas.json`) carries per-cell UV rects, roles, raw sha256 and
-normalisation metrics; `out/elements/metrics.json` carries the per-element numbers.
+The six kit cells are packed at a uniform 0.91 fit scale (largest scale that
+fits 2048²; no upscale, no regeneration); the three sign cells at native
+isolated resolution. ORM/emissive/normal copies sit at exactly half
+coordinates, so one normalised UV rect addresses every map of an atlas. Sign
+emissive is a board-face gradient with edge falloff (face p99 150–152 DN,
+letters 188–190 DN, frame 63 DN).
 
-## Atlas layout (proposal for facade v0.9.0)
+## Atlas layout (facade v0.10.0)
 
-- **kit_albedo.png** 1024×1024 RGBA sRGB (4.0 MiB base): 9 cells, MaxRects packed, 6 px gutter,
-  RGB bleed under transparent pixels (no key colour in mips).
-- **kit_normal.png** 1024×1024 RGB linear (3.0 MiB): same cell rects as albedo.
-- **kit_orm.png** 512×512 RGB linear (0.75 MiB): ORM at half res (R AO 255, G roughness, B metallic 0).
-- **kit_emissive.png** 512×512 RGB sRGB (0.75 MiB): warm lightbox mask for sign cells only.
-- Total raw 8.5 MiB (gate ≤ 12 MiB); PNG on disk: 2.31 MB.
-- GPU upload as decoded today (RGBA8 + mips): albedo 4 + normal 4 + ORM 1 + emissive 1 = 10.0 MiB
-  base, ×4/3 = 13.3 MiB with mips. **Recommendation for v0.9.0:** pack ORM RGB + emissive in
-  alpha into one 512×512 RGBA `kit_aux` (2 MiB) → 10.0 MiB base / 13.3 → 12.0 MiB with mips, or
-  drop the normal atlas to 512² if the memory ledger needs it (≈ 11 MiB with mips).
+- **kit_albedo.png** 2048×2048 RGBA sRGB: 6 cells (door_panel6, door_glazed,
+  door_double, cornice_ornament, shutter_leaf, awning_fabric), deterministic
+  skyline pack, 4 px gutter with edge-texel bleed.
+- **kit_normal.png** 2048×2048 RGB linear: same rects as albedo.
+- **kit_orm.png** 1024×1024 RGB linear: half-res, half coordinates.
+- **kit_emissive.png** 1024×1024 RGB: blank (signs moved to the sign atlas).
+- **sign_albedo.png** 2048×1024 RGBA sRGB: sign_bakery, sign_coffee,
+  sign_books at native isolated resolution.
+- **sign_normal.png** 1024×512 RGB linear: half-res sign normals.
+- **sign_emissive.png** 2048×1024 RGB: board-face gradient with edge falloff.
+- Total raw 51.9 MB; decoded RGBA8 base 60.8 MB (mips ×4/3 ≈ 81 MB).
 
 ## Calls
 
-- `element_for(style, role, seed)` (proposed): `role` ∈ {door, sign, cornice_band, shutter, awning};
-  door → 3 cells (panel6 / glazed / double), sign → 3 cells (bakery / coffee / books), cornice_band,
-  shutter, awning single cells; `style` picks the sub-cell by a fixed table, `seed` rotates.
-- `kit_cell(role, variant)` returns the UV rect + sha256 + source record (provenance carried in code).
-- Sign cells carry the emissive mask; facade storefront lightbox uses it instead of the
-  procedural pseudo-lettering when `SKY_KIT=on`.
-
+- `element_for(style, role, seed)`: `role` ∈ {door, sign, cornice_band,
+  shutter, awning}; door → 3 cells, sign → 3 sign-atlas cells, cornice_band /
+  shutter / awning single cells.
+- `kit_rect(kind)` returns the atlas id, UV rect, pixel rect and the exact
+  content aspect (`w/h`); `SignFit.LockAspect` uses that ratio.

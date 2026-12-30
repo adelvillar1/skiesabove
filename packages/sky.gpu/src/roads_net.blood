@@ -31,6 +31,13 @@ pub const ROAD_UV_TILE_M: f64 = 8.0
 /// marking `surface_lift_m` match it (paint stays `ROAD_PAINT_LIFT_M` above
 /// the asphalt).
 pub const ROAD_LIFT_M: f64 = 0.08
+/// Wave 15 Phase A.3 (R-MARK): extra height (m) for the marking decal quads
+/// above the coplanar road surface (`ROAD_LIFT_M`). The gpu3d v0.30
+/// depth-equal decal gate rejected every marking fragment in the app's 4×
+/// MSAA HDR path (decals-on == `SKY_DECALS=off` byte-identical with 18,662
+/// marking tris drawn), so the app draws the paint as depth-tested quads
+/// held 12 mm above the road instead (see docs/known-issues.md KI-W15-3).
+pub const ROAD_DECAL_BIAS_M: f32 = 0.012f32
 /// Kerb cross-section (terrain v0.8.0 8-column profile: 0.24 m kerbstone top
 /// × 0.15 m rise with a 0.30 m concrete gutter pan 5 mm above the asphalt,
 /// dropped-kerb zone half-length 3.4 m / ramp 1.5 m so dropped kerbs read
@@ -69,6 +76,8 @@ pub const ROAD_MARKING_CLIP_M: f64 = 6.0
 /// `ROAD_PAINT_ALBEDO_MAX` = 0.34). Lower than the old 0.67-linear painted
 /// road-texture lines: no sunlit clipping and far less grazing-angle moiré.
 pub const ROAD_PAINT_ROUGHNESS: f32 = 0.82
+/// Tactile paving strip roughness (concrete dot/blister tiles, matte).
+pub const ROAD_TACTILE_ROUGHNESS: f32 = 0.90
 pub const ROAD_PAINT_SPECULAR: f32 = 0.03
 pub const ROAD_PAINT_ENV_REFLECT: f32 = 0.02
 pub const ROAD_PAINT_TINT: f32 = 0.45
@@ -163,6 +172,18 @@ pub struct RoadNetStats {
     /// Junction aprons built with the planar per-apron UV frame
     /// (`apron_uv_mode(ROAD_UV_ROLE_APRON) == .PlanarApron`, u 0.15–0.85).
     pub apron_uv_planar: u64
+    /// Wave 15 Phase A.3 (terrain v0.9.0): junction paint UV triangles
+    /// (`junction_surface_mesh(..., paint = true)`), tactile strip triangles
+    /// (`ks.tactile`), kerb UV mode (0 = Legacy, 1 = ArcLength), and the
+    /// R-MARK decal counters (`strip_decals`, `junction_paints`,
+    /// `dropped_in_junction`).
+    pub junction_paint_tris: u64
+    pub tactile_tris: u64
+    pub tactile_zones: u64
+    pub kerb_uv_mode: u64
+    pub strip_decals: u64
+    pub junction_paints: u64
+    pub dropped_in_junction: u64
 }
 
 /// Zeroed `RoadNetStats`.
@@ -204,7 +225,14 @@ pub fn road_net_stats_new() -> RoadNetStats {
         kerb_orient_flips: 0u64,
         ribbon_clip_tris: 0u64,
         ribbon_clip_m2: 0.0,
-        apron_uv_planar: 0u64
+        apron_uv_planar: 0u64,
+        junction_paint_tris: 0u64,
+        tactile_tris: 0u64,
+        tactile_zones: 0u64,
+        kerb_uv_mode: 1u64,
+        strip_decals: 0u64,
+        junction_paints: 0u64,
+        dropped_in_junction: 0u64
     }
 }
 
@@ -213,8 +241,10 @@ pub fn road_net_stats_new() -> RoadNetStats {
 /// (each a ground-pass `MeshBuf` with `GROUND_Y` applied), plus stats.
 pub struct RoadNetMeshes {
     pub surface: MeshBuf
+    pub junction: MeshBuf
     pub kerb: MeshBuf
     pub sidewalk: MeshBuf
+    pub tactile: MeshBuf
     pub markings: MeshBuf
     pub stats: RoadNetStats
 }
@@ -855,13 +885,15 @@ priv fn road_surface_overlap_area(
 /// meshes and zero stats. Deterministic for the same input.
 pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetMeshes {
     let surface = MeshBuf.new()
+    let junction_m = MeshBuf.new()
     let kerb_m = MeshBuf.new()
     let sidewalk_m = MeshBuf.new()
+    let tactile_m = MeshBuf.new()
     let markings_m = MeshBuf.new()
     let mut_stats = road_net_stats_new()
     let ways = road_ways_from_paths(paths)
     if ways.len() == 0u64 {
-        return RoadNetMeshes { surface: surface, kerb: kerb_m, sidewalk: sidewalk_m, markings: markings_m, stats: mut_stats }
+        return RoadNetMeshes { surface: surface, junction: junction_m, kerb: kerb_m, sidewalk: sidewalk_m, tactile: tactile_m, markings: markings_m, stats: mut_stats }
     }
     let net = terrain.road_network_from_polylines(ways)
     let ns = terrain.network_stats(net)
@@ -898,30 +930,28 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
     mut_stats.strips = strips.strips
     mut_stats.strip_tris = strip_tris
 
-    // 2. Draped junction polygons, ear-clipped per ring and appended to the
-    // same asphalt mesh; keep each ring's xz triangles for the overlap probe.
-    // Wave 14B A2.4 (KI-38 root cause, terrain v0.8.0): aprons sample the road
-    // wear tile in the planar per-apron frame (`apron_strip_uvs`: u squeezed
-    // 0.15–0.85 so the kerb-edge grime ramp / gutter streak never land on a
-    // junction) instead of world UVs (x/8, z/8), which put the polygon on the
-    // albedo's dark range and read as a near-black trapezoid against the
-    // lane-relative strips.
-    let mut_planar = terrain.apron_uv_mode(terrain.ROAD_UV_ROLE_APRON) is .PlanarApron
-    let mut_planar_aprons = 0u64
-    let jtris = Vec.with_capacity<Vec<f64>>(junctions.len())
+    // 2. Draped junction polygons in the v0.9.0 apron lane UV frame:
+    // `junction_surface_mesh(..., paint = false)` keeps the clean low-contrast
+    // apron lane (`apron_strip_uvs`); the terrain v0.9 `paint = true`
+    // junction-paint cell (one 4.4 m cell phase-locked to the widest approach,
+    // KI-48) shears into stretched white wedges over our irregular merged
+    // junction rings (A.8 vision evidence: `SKY_DECALS=off` junction capture)
+    // and is NOT drawn — the junction interior stays clean apron asphalt and
+    // stop bars / zebra bars come from the strip decals outside the seam.
+    // Per-ring xz triangles are still tessellated with `drape_polygon_mesh`
+    // for the strip∩junction overlap probe.
     let mut_jtris = 0u64
     let mut_area = 0.0
+    let jp_mesh = terrain.junction_surface_mesh(junctions, hf, ROAD_LIFT_M, ROAD_UV_TILE_M, false)
+    let junction_tris = append_road_mesh(
+        mut junction_m, jp_mesh.positions.view_of(), jp_mesh.normals.view_of(),
+        jp_mesh.uvs.view_of(), jp_mesh.indices.view_of(), 1.0f32, 1.0f32
+    )
+    mut_jtris = junction_tris
+    let jtris = Vec.with_capacity<Vec<f64>>(junctions.len())
     let j = 0u64
     while j < junctions.len() {
         let p = terrain.drape_polygon_mesh(hf, junctions[j].ring_xz.view_of(), ROAD_LIFT_M, ROAD_UV_TILE_M)
-        let auv = terrain.apron_strip_uvs(junctions[j], p.positions.view_of())
-        let uv_use = if mut_planar { auv.view_of() } else { p.uvs.view_of() }
-        if mut_planar { mut_planar_aprons += 1u64 }
-        let nt = append_road_mesh(
-            mut surface, p.positions.view_of(), p.normals.view_of(),
-            uv_use, p.indices.view_of(), 1.0f32, 1.0f32
-        )
-        mut_jtris += nt
         mut_area += junctions[j].area_m2
         let tl = Vec.with_capacity<f64>(p.indices.len() * 2u64)
         let k = 0u64
@@ -940,8 +970,10 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
         jtris.push(tl)
         j += 1u64
     }
+    let mut_planar_aprons = junctions.len()
     mut_stats.junction_tris = mut_jtris
-    mut_stats.surface_tris = strip_tris + mut_jtris
+    mut_stats.junction_paint_tris = junction_tris
+    mut_stats.surface_tris = strip_tris
     mut_stats.junction_area_m2 = mut_area
 
     // 3. Zebra crossings (two approaches of the nearest main junction) and
@@ -951,7 +983,10 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
 
     let mut_mo = terrain.MarkingOpts.default()
     mut_mo.surface_lift_m = ROAD_LIFT_M
-    mut_mo.paint_lift_m = terrain.ROAD_PAINT_LIFT_M
+    // Wave 15 Phase A.3 (R-MARK): markings are decal quads sitting on the
+    // asphalt (`lift_m = 0` returned by `road_markings_trimmed`); stop bars +
+    // zebra paint moved into the junction apron cell via `junction_paint_uvs`.
+    mut_mo.paint_lift_m = 0.0
     mut_mo.uv_tile_m = ROAD_UV_TILE_M
     mut_mo.zebra_offset_m = ROAD_ZEBRA_OFFSET_M
     mut_mo.clip_m = ROAD_MARKING_CLIP_M
@@ -962,8 +997,19 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
         zi += 1u64
     }
     let mk = terrain.road_markings_trimmed(hf, net, junctions, mut_mo)
+    // Wave 15 Phase A.3 (R-MARK): the markings are decal paint (terrain
+    // returns `lift_m 0`, `decal = true`); the app lifts the paint quads by
+    // ROAD_DECAL_BIAS_M so they sit just above the coplanar road surface.
+    let mk_pos = Vec.with_capacity<f32>(mk.positions.len())
+    let mki = 0u64
+    while mki + 2u64 < mk.positions.len() {
+        mk_pos.push(mk.positions[mki])
+        mk_pos.push(mk.positions[mki + 1u64] + ROAD_DECAL_BIAS_M)
+        mk_pos.push(mk.positions[mki + 2u64])
+        mki += 3u64
+    }
     let marking_tris = append_road_mesh(
-        mut markings_m, mk.positions.view_of(), mk.normals.view_of(),
+        mut markings_m, mk_pos.view_of(), mk.normals.view_of(),
         mk.uvs.view_of(), mk.indices.view_of(), 1.0f32, 1.0f32
     )
     mut_stats.marking_tris = marking_tris
@@ -971,6 +1017,9 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
     mut_stats.edge_lines = mk.edge_lines
     mut_stats.stop_bars = mk.stop_bars
     mut_stats.zebra_bars = mk.zebra_bars
+    mut_stats.strip_decals = mk.strip_decals
+    mut_stats.junction_paints = mk.junction_paints
+    mut_stats.dropped_in_junction = mk.dropped_in_junction
 
     // 4. Kerb + sidewalk loops that stop at the junction mouths, wrap the
     // corner arcs and flatten at the dropped-kerb zones. Wave 14B A2.4
@@ -1013,6 +1062,30 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
         mut sidewalk_m, ks.sidewalk.positions.view_of(), ks.sidewalk.normals.view_of(),
         ks.sidewalk.uvs.view_of(), ks.sidewalk.indices.view_of(), su, sv
     )
+    // Wave 15 Phase A.3: dropped-kerb tactile strips (terrain v0.9.0
+    // `ks.tactile`: u across the 0.6 m tactile band, v = arc / TACTILE_W_M,
+    // 1×1 UV scale) drawn with the `road_tactile` lane texture.
+    let mut_tactile_tris = 0u64
+    if ks.tactile.indices.len() > 0u64 {
+        // Lift the tactile strip a hair above the flush (0.0 m) dropped-kerb
+        // ramp it lies on — coplanar with the road lift it z-fights into pale
+        // wedges (same 12 mm bias as the paint decals).
+        let tc_pos = Vec.with_capacity<f32>(ks.tactile.positions.len())
+        let ti = 0u64
+        while ti + 2u64 < ks.tactile.positions.len() {
+            tc_pos.push(ks.tactile.positions[ti])
+            tc_pos.push(ks.tactile.positions[ti + 1u64] + ROAD_DECAL_BIAS_M)
+            tc_pos.push(ks.tactile.positions[ti + 2u64])
+            ti += 3u64
+        }
+        mut_tactile_tris = append_road_mesh(
+            mut tactile_m, tc_pos.view_of(), ks.tactile.normals.view_of(),
+            ks.tactile.uvs.view_of(), ks.tactile.indices.view_of(), 1.0f32, 1.0f32
+        )
+    }
+    mut_stats.tactile_tris = mut_tactile_tris
+    mut_stats.tactile_zones = ks.tactile_zones
+    mut_stats.kerb_uv_mode = 1u64
     mut_stats.kerb_tris = kerb_tris
     mut_stats.sidewalk_tris = sidewalk_tris
     mut_stats.kerb_paths = ks.paths
@@ -1037,8 +1110,10 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
 
     RoadNetMeshes {
         surface: surface,
+        junction: junction_m,
         kerb: kerb_m,
         sidewalk: sidewalk_m,
+        tactile: tactile_m,
         markings: markings_m,
         stats: mut_stats
     }

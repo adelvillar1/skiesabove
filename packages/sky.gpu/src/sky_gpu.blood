@@ -718,8 +718,16 @@ fragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(
     // the palette path byte-identical. U[10] = (rad_on, turbidity,
     // radiance_scale, sun_disc_gain); sky pixels are capped below the bloom
     // threshold derived on the CPU so only sun glints bloom.
-    if (U[10].x > 0.5f && sunAlt > -0.005f) {
-        col = sb_sky_radiance(d, sunDir, U[10]);
+    if (U[10].x > 0.5f) {
+        float3 radCol = sb_sky_radiance(d, sunDir, U[10]);
+        if (U[11].y > 0.5f) {
+            // Wave 15 escape (`SKY_DAYPHASE=v12`): HEAD hard sun-above-horizon switch.
+            if (sunAlt > -0.005f) { col = radCol; }
+        } else {
+            // Wave 15 Phase A.6: single day-phase weight (0 night / 1 day;
+            // smoothstep −0.5° .. +2.0°), shared with the ground rig.
+            col = mix(col, radCol, U[11].x);
+        }
     }
 
     // --- Wave 10 Phase 5 (spike 0c): analytic hash-FBM cloud canopy (2 layers).
@@ -2238,6 +2246,16 @@ pub fn sky_rad_exposure_scale(sun_alt_deg: f64, sun_az_deg: f64, turbidity: f64,
 pub fn sky_rad_bloom_threshold(sun_alt_deg: f64, sun_az_deg: f64, turbidity: f64, scale: f64) -> f64 {
     let mx = sky_rad_max_luma(sun_alt_deg, sun_az_deg, turbidity, scale)
     geom.clamp(mx * 1.05, 0.60, 2.40)
+}
+
+/// Wave 15 Phase A.6: day-phase weight lanes U[11] = `(w, legacy_escape, 0, 0)`;
+/// `w = day_phase_weight(sun_alt_deg)` feeds the dome MSL radiance blend (0
+/// night / 1 day), `legacy_escape` restores the HEAD hard switch for
+/// `SKY_DAYPHASE=v12`.
+pub fn sky_day_phase_uniforms(move u: Vec<f32>, w: f64, legacy_escape: bool) -> Vec<f32> {
+    u[44u64] = geom.clamp(w, 0.0, 1.0).to_f32()
+    u[45u64] = if legacy_escape { 1.0f32 } else { 0.0f32 }
+    u
 }
 
 /// Writes the radiance lanes into the 56-float dome uniform block (U[10] =

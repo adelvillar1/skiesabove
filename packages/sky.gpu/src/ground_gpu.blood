@@ -620,6 +620,99 @@ pub struct GroundGpu {
     /// Hero v10 two-level split (Full ≤ 12 m / Light 12–25 m) instance counts.
     pub hero_full_trees: u64,
     pub hero_light_trees: u64,
+    /// Wave 15 Phase A.1: BCn loader switch (`SKY_BCN=off` → false forces the
+    /// PNG twins) + loader counters (`bcn_textures` uploaded via BC7, bytes
+    /// saved vs RGBA8 + mips).
+    pub bcn_on: bool,
+    pub bcn_textures: u64,
+    pub bcn_saved_bytes: u64,
+    /// Wave 15 Phase A.2: sign atlas (2048×1024 albedo/emissive sRGB,
+    /// 1024×512 normal linear), night-gated spill decals and the sign gain.
+    pub sign_albedo: Option<gpu3d.Texture>,
+    pub sign_normal: Option<gpu3d.Texture>,
+    pub sign_emissive: Option<gpu3d.Texture>,
+    pub sign_tex_bytes: u64,
+    /// Wave 15 Phase A.2/A.7: capture-time pixel probes (p99 luma, hot pixels
+    /// ≥ 235 DN, spill delta vs the previous spill-off capture) + the previous
+    /// capture's luma buffer for the A/B delta.
+    pub sign_face_p99: f64,
+    pub sign_hot_px: u64,
+    pub sign_spill_dn: f64,
+    pub cap_luma: Vec<u8>,
+    pub cap_w: u64,
+    pub cap_h: u64,
+    pub cap_spill_on: bool,
+    /// CPU copy of the kit sign meshes + their projected screen box (px) for
+    /// the sign-face probes (`sign_face_p99` / `sign_hot_px`).
+    pub sign_pos: Vec<f32>,
+    pub sign_idx: Vec<u32>,
+    pub sign_box_x0: u64,
+    pub sign_box_y0: u64,
+    pub sign_box_x1: u64,
+    pub sign_box_y1: u64,
+    pub sign_gain: f32,
+    pub sign_spill_on: bool,
+    pub sign_spill_gain: f32,
+    pub kit_door_invalid: u64,
+    pub kit_spill_mesh: Option<gpu3d.Mesh>,
+    pub kit_spill_tris: u64,
+    pub kit_spill_built: u64,
+    pub kit_recess_mesh: Option<gpu3d.Mesh>,
+    pub kit_recess_tris: u64,
+    /// Wave 15 Phase A.3: six road-lane albedo/ORM pairs, junction paint /
+    /// tactile meshes, the 1× decal depth target and the decal counters.
+    pub road_lane_albedo: Option<gpu3d.Texture>,
+    pub road_lane_orm: Option<gpu3d.Texture>,
+    pub road_apron_albedo: Option<gpu3d.Texture>,
+    pub road_apron_orm: Option<gpu3d.Texture>,
+    pub road_gutter_albedo: Option<gpu3d.Texture>,
+    pub road_gutter_orm: Option<gpu3d.Texture>,
+    pub road_kerb_albedo: Option<gpu3d.Texture>,
+    pub road_kerb_orm: Option<gpu3d.Texture>,
+    pub road_tactile_albedo: Option<gpu3d.Texture>,
+    pub road_tactile_orm: Option<gpu3d.Texture>,
+    pub road_paint_albedo: Option<gpu3d.Texture>,
+    pub road_paint_orm: Option<gpu3d.Texture>,
+    pub road_lane_bytes: u64,
+    pub junction_mesh: Option<gpu3d.Mesh>,
+    pub junction_tris: u64,
+    pub tactile_mesh: Option<gpu3d.Mesh>,
+    pub tactile_tris: u64,
+    pub decals_on: bool,
+    pub decal_on: bool,
+    pub decal_px: u64,
+    /// Wave 15 A.3 diagnostics: `decal_draw_*` (last markings decal draw tris /
+    /// call count) and the ground draw target size (decal depth mismatch debug).
+    pub decal_draw_tris: u64,
+    pub decal_draw_n: u64,
+    pub rt_w: u64,
+    pub rt_h: u64,
+    pub rt_samples: u64,
+    pub kerb_uv_mode: u64,
+    pub strip_decals: u64,
+    pub junction_paints: u64,
+    pub dropped_in_junction: u64,
+    pub tactile_zones: u64,
+    /// CPU copy of the marking decal mesh (positions + indices) for the
+    /// projected decal pixel counter (`decal_px`).
+    pub markings_pos: Vec<f32>,
+    pub markings_idx: Vec<u32>,
+    /// Wave 15 Phase A.4: hero coverage LOD inputs (view FOV / pixel height)
+    /// and counters (`hero_full_built`, max projected hero px).
+    pub hero_fov_deg: f64,
+    pub hero_h_px: f64,
+    pub hero_full_built: u64,
+    pub hero_projected_px: f64,
+    pub ground_detail_albedo: Option<gpu3d.Texture>,
+    pub ground_detail_normal: Option<gpu3d.Texture>,
+    pub ground_detail_bytes: u64,
+    /// Wave 15 Phase A.5/A.6/A.7: capture probe pump counter + day-phase weight
+    /// readouts (v13 single source; `SKY_DAYPHASE=v12` escape).
+    pub probe_steps_capture: u64,
+    pub day_phase_w: f64,
+    pub day_phase_legacy: bool,
+    pub tone_curve_code: u64,
+    pub cascades: u64,
     pub osm_build_ms: f64
     pub horizon_built: bool
     pub horizon_built_rev: u64
@@ -984,6 +1077,79 @@ pub fn ground_gpu_new() -> GroundGpu {
         grass_tile_path: "".clone(),
         hero_full_trees: 0u64,
         hero_light_trees: 0u64,
+        bcn_on: true,
+        bcn_textures: 0u64,
+        bcn_saved_bytes: 0u64,
+        sign_albedo: .None,
+        sign_normal: .None,
+        sign_emissive: .None,
+        sign_tex_bytes: 0u64,
+        sign_face_p99: 0.0,
+        sign_hot_px: 0u64,
+        sign_spill_dn: 0.0,
+        cap_luma: Vec.new<u8>(),
+        cap_w: 0u64,
+        cap_h: 0u64,
+        cap_spill_on: false,
+        sign_pos: Vec.new<f32>(),
+        sign_idx: Vec.new<u32>(),
+        sign_box_x0: 0u64,
+        sign_box_y0: 0u64,
+        sign_box_x1: 0u64,
+        sign_box_y1: 0u64,
+        sign_gain: KIT_SIGN_EMISSIVE_GAIN,
+        sign_spill_on: true,
+        sign_spill_gain: 0.90f32,
+        kit_door_invalid: 0u64,
+        kit_spill_mesh: .None,
+        kit_spill_tris: 0u64,
+        kit_spill_built: 0u64,
+        kit_recess_mesh: .None,
+        kit_recess_tris: 0u64,
+        road_lane_albedo: .None,
+        road_lane_orm: .None,
+        road_apron_albedo: .None,
+        road_apron_orm: .None,
+        road_gutter_albedo: .None,
+        road_gutter_orm: .None,
+        road_kerb_albedo: .None,
+        road_kerb_orm: .None,
+        road_tactile_albedo: .None,
+        road_tactile_orm: .None,
+        road_paint_albedo: .None,
+        road_paint_orm: .None,
+        road_lane_bytes: 0u64,
+        junction_mesh: .None,
+        junction_tris: 0u64,
+        tactile_mesh: .None,
+        tactile_tris: 0u64,
+        decals_on: true,
+        decal_on: false,
+        decal_px: 0u64,
+        decal_draw_tris: 0u64,
+        decal_draw_n: 0u64,
+        rt_w: 0u64,
+        rt_h: 0u64,
+        rt_samples: 0u64,
+        kerb_uv_mode: 1u64,
+        strip_decals: 0u64,
+        junction_paints: 0u64,
+        dropped_in_junction: 0u64,
+        tactile_zones: 0u64,
+        markings_pos: Vec.new<f32>(),
+        markings_idx: Vec.new<u32>(),
+        hero_fov_deg: 62.0,
+        hero_h_px: 880.0,
+        hero_full_built: 0u64,
+        hero_projected_px: 0.0,
+        ground_detail_albedo: .None,
+        ground_detail_normal: .None,
+        ground_detail_bytes: 0u64,
+        probe_steps_capture: 0u64,
+        day_phase_w: 0.0,
+        day_phase_legacy: false,
+        tone_curve_code: 0u64,
+        cascades: 1u64,
         osm_build_ms: 0.0,
         horizon_built: false,
         horizon_built_rev: 0u64,
@@ -1080,7 +1246,7 @@ priv fn upload_tex(ctx: gpu3d.GpuContext, t: TexRgba, srgb: bool, wrap: bool) ->
 /// Uploads an RGBA8 texture with a full mip chain + 8× anisotropic filtering
 /// (gpu3d v0.11 `TextureOpts.mip = .Aniso8`; all Wave 9 asset textures).
 priv fn upload_rgba_mip(ctx: gpu3d.GpuContext, rgba: [u8], w: u64, h: u64, srgb: bool, wrap: bool) -> Option<gpu3d.Texture> needs { gpu3d.GpuMetal } {
-    let opts = gpu3d.TextureOpts { w: w, h: h, srgb: srgb, wrap: wrap, mip: gpu3d.MipMode.Aniso8 }
+    let opts = gpu3d.TextureOpts { w: w, h: h, srgb: srgb, wrap: wrap, mip: gpu3d.MipMode.Aniso8, format: gpu3d.TexFormat.Rgba8 }
     let res: Option<gpu3d.Texture> = try {
         .Some(ctx.texture_opts(rgba, opts)?)
     } catch {
@@ -1093,6 +1259,66 @@ priv fn upload_tex_mip(ctx: gpu3d.GpuContext, t: TexRgba, srgb: bool, wrap: bool
     upload_rgba_mip(ctx, t.rgba.view_of(), t.w, t.h, srgb, wrap)
 }
 
+/// Wave 15 Phase A.1: `.bcn` twin path of a PNG asset path (`x.png` → `x.bcn`).
+priv fn bcn_path_for(png_path: str) -> str {
+    if std.text.ends_with(png_path, ".png") {
+        let n = png_path.len()
+        return "${png_path[0u64 .. n - 4u64]}.bcn".clone()
+    }
+    png_path.clone()
+}
+
+/// Wave 15 Phase A.1 loader choke point: uploads a texture asset, preferring
+/// the pre-baked `.bcn` twin when `g.bcn_on` and the file exists (`gpu3d
+/// v0.31` `bcn_parse` + `texture_from_bcn`, pre-baked mip chain), otherwise
+/// decodes the PNG twin and uploads RGBA8 + mips. Tracks `bcn_textures` and
+/// the RGBA8-decoded bytes saved (`w*h*4 − Texture.bytes(level_bytes)`).
+priv fn upload_tex_any(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    png_path: str,
+    w: u64,
+    h: u64,
+    srgb: bool,
+    wrap: bool
+) -> Option<gpu3d.Texture> needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
+    if g.bcn_on {
+        let bpath = bcn_path_for(png_path.clone())
+        let has = std.sys.Fs.exists(bpath.clone()) ?? false
+        if has {
+            let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(bpath.clone())?) } catch { _ => .None }
+            match bytes_opt {
+                .Some(bytes) => {
+                    let parsed: Option<gpu3d.BcnImage> = try { .Some(gpu3d.bcn_parse(bytes.view_of())?) } catch { _ => .None }
+                    match parsed {
+                        .Some(img) => {
+                            let opts = gpu3d.TextureOpts { w: img.w, h: img.h, srgb: img.srgb, wrap: wrap, mip: gpu3d.MipMode.Aniso8, format: img.format }
+                            let made: Option<gpu3d.Texture> = try { .Some(ctx.texture_from_bcn(img, opts)?) } catch { _ => .None }
+                            match made {
+                                .Some(t) => {
+                                    g.bcn_textures += 1u64
+                                    let decoded = w * h * 4u64
+                                    let stored = gpu3d.Texture.bytes(t)
+                                    if decoded > stored { g.bcn_saved_bytes += decoded - stored }
+                                    return .Some(t)
+                                }
+                                .None => ()
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    let rgba = load_rgba_png(png_path, w, h)
+    match rgba {
+        .Some(r) => upload_rgba_mip(ctx, r.view_of(), w, h, srgb, wrap),
+        .None => .None
+    }
+}
+
 /// Releases the ground pass's GPU resources (unbind slot, free textures,
 /// meshes, target, context, clear counts). Returns true when anything was live.
 /// Wave 13 Phase 4 memory report: base ground-pass texture bytes uploaded for
@@ -1100,13 +1326,31 @@ priv fn upload_tex_mip(ctx: gpu3d.GpuContext, t: TexRgba, srgb: bool, wrap: bool
 /// atlases/barks/normals + leaf ORM + hero ORM, road albedo + ORM, pavement).
 /// Excludes env faces, shadow map, probes and HDR targets.
 pub fn mem_texture_base_bytes(g: GroundGpu) -> u64 {
-    g.terrain_tex_bytes + g.facade_tex_bytes + g.flora_tex_bytes + g.flora_orm_bytes
+    let gross = g.terrain_tex_bytes + g.facade_tex_bytes + g.flora_tex_bytes + g.flora_orm_bytes
         + g.flora_hero_orm_bytes + g.road_tex_bytes + g.road_orm_bytes + g.pavement_tex_bytes
-        + g.kit_tex_bytes
+        + g.kit_tex_bytes + g.sign_tex_bytes + g.road_lane_bytes + g.ground_detail_bytes
+    // Wave 15 Phase A.1: BCn textures occupy `level_bytes` instead of the
+    // decoded RGBA8 base bytes the family counters add; subtract the saving.
+    if gross >= g.bcn_saved_bytes { gross - g.bcn_saved_bytes } else { 0u64 }
 }
 
 pub fn mem_texture_base_mib(g: GroundGpu) -> f64 {
     mem_texture_base_bytes(g).to_f64() / 1_048_576.0
+}
+
+/// Wave 15 Phase A.9: render-target footprint at `w × h` (the reported
+/// `mem_render_targets_mib` row): HDR 4× MSAA colour + resolve + MSAA depth +
+/// resolved depth, ground RGBA8 target, 1× decal depth target, env face pair
+/// and the probe atlas. Excludes the shadow map (4096² Depth32Float = 64 MiB,
+/// reported separately in the memory table).
+pub fn mem_render_targets_mib(w: u64, h: u64) -> f64 {
+    let px = w * h
+    let hdr = px * 56u64
+    let ground = px * 4u64
+    let decal = px * 4u64
+    let env = 3u64 * 1024u64 * 1024u64
+    let probes = 64u64 * 64u64 * 8u64
+    (hdr + ground + decal + env + probes).to_f64() / 1_048_576.0
 }
 
 /// Releases every GPU handle held by the ground pass and resets the context
@@ -1139,6 +1383,45 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
             g.kit_orm = .None
             g.kit_emissive = .None
             g.kit_tex_bytes = 0u64
+            // Wave 15 A.1/A.2/A.3: BCn-era handles (road lane atlas, sign
+            // atlas, sward band, kit spill) must not dangle across release.
+            release_tex(g.road_lane_albedo, c)
+            release_tex(g.road_lane_orm, c)
+            release_tex(g.road_apron_albedo, c)
+            release_tex(g.road_apron_orm, c)
+            release_tex(g.road_gutter_albedo, c)
+            release_tex(g.road_gutter_orm, c)
+            release_tex(g.road_kerb_albedo, c)
+            release_tex(g.road_kerb_orm, c)
+            release_tex(g.road_tactile_albedo, c)
+            release_tex(g.road_tactile_orm, c)
+            release_tex(g.road_paint_albedo, c)
+            release_tex(g.road_paint_orm, c)
+            release_tex(g.sign_albedo, c)
+            release_tex(g.sign_normal, c)
+            release_tex(g.sign_emissive, c)
+            release_mesh(g.sward_horizon_mesh, c)
+            release_mesh(g.kit_spill_mesh, c)
+            g.road_lane_albedo = .None
+            g.road_lane_orm = .None
+            g.road_apron_albedo = .None
+            g.road_apron_orm = .None
+            g.road_gutter_albedo = .None
+            g.road_gutter_orm = .None
+            g.road_kerb_albedo = .None
+            g.road_kerb_orm = .None
+            g.road_tactile_albedo = .None
+            g.road_tactile_orm = .None
+            g.road_paint_albedo = .None
+            g.road_paint_orm = .None
+            g.sign_albedo = .None
+            g.sign_normal = .None
+            g.sign_emissive = .None
+            g.sign_tex_bytes = 0u64
+            g.sward_horizon_mesh = .None
+            g.kit_spill_mesh = .None
+            g.kit_spill_tris = 0u64
+            g.kit_spill_built = 0u64
             g.road_orm = .None
             g.road_orm_bytes = 0u64
             g.road_tex = .None
@@ -1368,6 +1651,25 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     g.kit_orm = .None
     g.kit_emissive = .None
     g.kit_tex_bytes = 0u64
+    g.road_lane_albedo = .None
+    g.road_lane_orm = .None
+    g.road_apron_albedo = .None
+    g.road_apron_orm = .None
+    g.road_gutter_albedo = .None
+    g.road_gutter_orm = .None
+    g.road_kerb_albedo = .None
+    g.road_kerb_orm = .None
+    g.road_tactile_albedo = .None
+    g.road_tactile_orm = .None
+    g.road_paint_albedo = .None
+    g.road_paint_orm = .None
+    g.sign_albedo = .None
+    g.sign_normal = .None
+    g.sign_emissive = .None
+    g.sign_tex_bytes = 0u64
+    g.kit_spill_mesh = .None
+    g.kit_spill_tris = 0u64
+    g.kit_spill_built = 0u64
     g.kit_tris = 0u64
     g.kit_doors = 0u64
     g.kit_signs = 0u64
@@ -1489,30 +1791,22 @@ priv fn ensure_terrain(
             let w = spec.tex_w
             let h = spec.tex_h
             let mb = terrain_chunk_to_mesh(ch)
-            let mut_alb = Vec.new<u8>()
-            let mut_nrm = Vec.new<u8>()
-            let mut_orm = Vec.new<u8>()
-            let mut_loaded = false
             let na = if use_hires { terrain_tile_name_hires("albedo".clone()) } else { terrain_tile_name(ring_id, "albedo".clone()) }
             let nn = if use_hires { terrain_tile_name_hires("normal".clone()) } else { terrain_tile_name(ring_id, "normal".clone()) }
             let no = if use_hires { terrain_tile_name_hires("orm".clone()) } else { terrain_tile_name(ring_id, "orm".clone()) }
-            let a_opt = load_rgba_png(std.path.join(tiles_dir.clone(), na), w, h)
-            let n_opt = load_rgba_png(std.path.join(tiles_dir.clone(), nn), w, h)
-            let o_opt = load_rgba_png(std.path.join(tiles_dir.clone(), no), w, h)
-            if a_opt is .Some(a) && n_opt is .Some(nm) && o_opt is .Some(o) {
-                let a_v = match a_opt { .Some(v) => v, .None => Vec.new<u8>() }
-                let n_v = match n_opt { .Some(v) => v, .None => Vec.new<u8>() }
-                let o_v = match o_opt { .Some(v) => v, .None => Vec.new<u8>() }
-                mut_alb = a_v
-                mut_nrm = n_v
-                mut_orm = o_v
-                mut_loaded = true
-                mut_png += 3u64
-            }
-            if mut_loaded {
-                let Some(alb_tex) = upload_rgba_mip(ctx, mut_alb.view_of(), w, h, true, false) else { return false }
-                let Some(nrm_tex) = upload_rgba_mip(ctx, mut_nrm.view_of(), w, h, false, false) else { return false }
-                let Some(orm_tex) = upload_rgba_mip(ctx, mut_orm.view_of(), w, h, false, false) else { return false }
+            let pa = std.path.join(tiles_dir.clone(), na)
+            let pn = std.path.join(tiles_dir.clone(), nn)
+            let po = std.path.join(tiles_dir.clone(), no)
+            let a_opt = upload_tex_any(mut g, ctx, pa, w, h, true, false)
+            let n_opt = upload_tex_any(mut g, ctx, pn, w, h, false, false)
+            let o_opt = upload_tex_any(mut g, ctx, po, w, h, false, false)
+            if a_opt is .Some(alb_tex) && n_opt is .Some(nrm_tex) && o_opt is .Some(orm_tex) {
+                let bcn_before = g.bcn_textures
+                let alb_tex = match a_opt { .Some(v) => v, .None => return false }
+                let nrm_tex = match n_opt { .Some(v) => v, .None => return false }
+                let orm_tex = match o_opt { .Some(v) => v, .None => return false }
+                // Count PNG decodes only when none of the three came from `.bcn`.
+                if g.bcn_textures == bcn_before { mut_png += 3u64 }
                 let Some(mesh) = upload_mesh(ctx, mb) else { return false }
                 mut_orm_bytes += w * h * 4u64
                 mut_tex_bytes += w * h * 4u64 * 3u64
@@ -1624,6 +1918,27 @@ priv fn ensure_terrain(
     }
     g.terrain_detail_px = 1024u64
     g.terrain_orm_bytes = mut_orm_bytes
+    if g.ground_detail_normal is .None && g.flora_tiles_dir.len() > 0u64 {
+        let dir = g.flora_tiles_dir.clone()
+        let bcn_before = g.bcn_textures
+        let alb_opt = upload_tex_any(mut g, ctx, std.path.join(dir.clone(), "atlas_ground_detail_albedo.png".clone()), 512u64, 512u64, true, false)
+        let nrm_opt = upload_tex_any(mut g, ctx, std.path.join(dir.clone(), "atlas_ground_detail_normal.png".clone()), 512u64, 512u64, false, false)
+        if g.bcn_textures == bcn_before && alb_opt is .Some(_) { mut_png += 2u64 }
+        match alb_opt {
+            .Some(t) => { g.ground_detail_albedo = .Some(t) }
+            .None => ()
+        }
+        match nrm_opt {
+            .Some(t) => {
+                g.ground_detail_normal = .Some(t)
+                g.ground_detail_bytes = 512u64 * 512u64 * 4u64 * 2u64
+            }
+            .None => ()
+        }
+    }
+    if g.road_lane_albedo is .None {
+        let _ = ensure_road_lanes(mut g, ctx, tiles_dir.clone())
+    }
     if g.road_tex is .None || g.road_orm is .None {
         // Wave 13 Phase 4 (terrain v0.7.0 road wear): prefer the baked
         // `road_albedo.png` + `road_orm.png` pair (scanned asphalt with wheel
@@ -1680,6 +1995,64 @@ priv fn ensure_terrain(
     true
 }
 
+/// Wave 15 Phase A.3 (terrain v0.9.0 road-tile atlas): loads the six road
+/// lanes (`road_{lane,apron,gutter,kerb,tactile,paint}_{albedo,orm}.png`,
+/// 512² PNG twins with `.bcn` compressed twins) from `tiles_dir`; when the
+/// lane set is absent (runtime bake fallback / unbaked assets) returns false
+/// and the legacy single-tile path runs. The asphalt lane also fills the
+/// legacy `road_tex`/`road_orm` slots. `road_lane_bytes` counts decoded
+/// RGBA8 bytes for the memory ledger.
+priv fn ensure_road_lanes(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    tiles_dir: str
+) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
+    if g.road_lane_albedo is .Some(_) {
+        return true
+    }
+    if tiles_dir.len() == 0u64 {
+        return false
+    }
+    if !(std.sys.Fs.exists(std.path.join(tiles_dir.clone(), "road_lane_albedo.png".clone())) ?? false) {
+        return false
+    }
+    let names: [str; 6] = ["road_lane".clone(), "road_apron".clone(), "road_gutter".clone(), "road_kerb".clone(), "road_tactile".clone(), "road_paint".clone()]
+    let ti = 0u64
+    while ti < 6u64 {
+        let stem = names[ti]
+        let pa = std.path.join(tiles_dir.clone(), "${stem}_albedo.png".clone())
+        let po = std.path.join(tiles_dir.clone(), "${stem}_orm.png".clone())
+        let a_opt = upload_tex_any(mut g, ctx, pa, 512u64, 512u64, true, true)
+        let o_opt = upload_tex_any(mut g, ctx, po, 512u64, 512u64, false, true)
+        let .Some(a_tex) = a_opt else { return false }
+        let .Some(o_tex) = o_opt else { return false }
+        g.road_lane_bytes += 512u64 * 512u64 * 4u64 * 2u64
+        if ti == 0u64 {
+            g.road_lane_albedo = .Some(a_tex)
+            g.road_lane_orm = .Some(o_tex)
+            g.road_tex = .Some(a_tex)
+            g.road_orm = .Some(o_tex)
+        } else if ti == 1u64 {
+            g.road_apron_albedo = .Some(a_tex)
+            g.road_apron_orm = .Some(o_tex)
+        } else if ti == 2u64 {
+            g.road_gutter_albedo = .Some(a_tex)
+            g.road_gutter_orm = .Some(o_tex)
+        } else if ti == 3u64 {
+            g.road_kerb_albedo = .Some(a_tex)
+            g.road_kerb_orm = .Some(o_tex)
+        } else if ti == 4u64 {
+            g.road_tactile_albedo = .Some(a_tex)
+            g.road_tactile_orm = .Some(o_tex)
+        } else {
+            g.road_paint_albedo = .Some(a_tex)
+            g.road_paint_orm = .Some(o_tex)
+        }
+        ti += 1u64
+    }
+    true
+}
+
 /// Wave 12: select v12 (sun-elevation keyed) or v11 rig per `g.light_v12`.
 /// Wave 13 Phase 3 (0S): when `sky_rad_on` and the sun is above the horizon,
 /// `ground_lighting_rad` takes the haze/fog + ridge palette from the physical
@@ -1687,10 +2060,19 @@ priv fn ensure_terrain(
 pub fn rig_light(g: GroundGpu, render_sun_alt_deg: f64, sun_az_deg: f64, coverage: f64) -> GroundLight {
     if g.light_v12 {
         if g.sky_rad_on && render_sun_alt_deg > 0.0 {
-            ground_lighting_rad(
-                render_sun_alt_deg, sun_az_deg, coverage, g.ground_albedo, g.sky_occ,
-                g.sky_rad_turbidity, g.sky_rad_scale
-            )
+            if g.day_phase_legacy {
+                ground_lighting_rad_legacy(
+                    render_sun_alt_deg, sun_az_deg, coverage, g.ground_albedo, g.sky_occ,
+                    g.sky_rad_turbidity, g.sky_rad_scale
+                )
+            } else {
+                ground_lighting_rad(
+                    render_sun_alt_deg, sun_az_deg, coverage, g.ground_albedo, g.sky_occ,
+                    g.sky_rad_turbidity, g.sky_rad_scale
+                )
+            }
+        } else if g.day_phase_legacy {
+            ground_lighting_occ_legacy(render_sun_alt_deg, coverage, g.ground_albedo, g.sky_occ)
         } else {
             ground_lighting_occ(render_sun_alt_deg, coverage, g.ground_albedo, g.sky_occ)
         }
@@ -1843,22 +2225,21 @@ priv fn ensure_flora_atlas(
     let w = dims[0]
     let h = dims[1]
     let dir = g.flora_tiles_dir.clone()
-    let rgba_opt: Option<Vec<u8>> = if dir.len() > 0u64 {
-        load_rgba_png(std.path.join(dir, "atlas_${flora_atlas_name(kind)}.png".clone()), w, h)
-    } else {
-        .None
-    }
-    let rgba = match rgba_opt {
-        .Some(v) => {
-            g.flora_tiles_png += 1u64
-            v
-        }
-        .None => {
-            let a = flora.leaf_atlas(kind)
-            a.rgba
+    if dir.len() > 0u64 {
+        let path = std.path.join(dir, "atlas_${flora_atlas_name(kind)}.png".clone())
+        let bcn_before = g.bcn_textures
+        match upload_tex_any(mut g, ctx, path, w, h, true, false) {
+            .Some(t) => {
+                if g.bcn_textures == bcn_before { g.flora_tiles_png += 1u64 }
+                g.flora_atlases[kind] = .Some(t)
+                g.flora_tex_bytes += w * h * 4u64
+                return true
+            }
+            .None => ()
         }
     }
-    let t_opt = upload_rgba_mip(ctx, rgba.view_of(), w, h, true, false)
+    let a = flora.leaf_atlas(kind)
+    let t_opt = upload_rgba_mip(ctx, a.rgba.view_of(), w, h, true, false)
     match t_opt {
         .Some(t) => {
             g.flora_atlases[kind] = .Some(t)
@@ -1883,25 +2264,21 @@ priv fn ensure_flora_bark(
         return true
     }
     let dir = g.flora_tiles_dir.clone()
-    let rgba_opt: Option<Vec<u8>> = if dir.len() > 0u64 {
-        load_rgba_png(
-            std.path.join(dir, "bark_${flora_bark_name(kind)}.png".clone()),
-            flora.BARK_W, flora.BARK_H
-        )
-    } else {
-        .None
-    }
-    let rgba = match rgba_opt {
-        .Some(v) => {
-            g.flora_tiles_png += 1u64
-            v
-        }
-        .None => {
-            let bt = flora.bark_texture(kind)
-            bt.rgba
+    if dir.len() > 0u64 {
+        let path = std.path.join(dir, "bark_${flora_bark_name(kind)}.png".clone())
+        let bcn_before = g.bcn_textures
+        match upload_tex_any(mut g, ctx, path, flora.BARK_W, flora.BARK_H, true, true) {
+            .Some(t) => {
+                if g.bcn_textures == bcn_before { g.flora_tiles_png += 1u64 }
+                g.flora_barks[kind] = .Some(t)
+                g.flora_tex_bytes += flora.BARK_W * flora.BARK_H * 4u64
+                return true
+            }
+            .None => ()
         }
     }
-    let t_opt = upload_rgba_mip(ctx, rgba.view_of(), flora.BARK_W, flora.BARK_H, true, true)
+    let bt = flora.bark_texture(kind)
+    let t_opt = upload_rgba_mip(ctx, bt.rgba.view_of(), flora.BARK_W, flora.BARK_H, true, true)
     match t_opt {
         .Some(t) => {
             g.flora_barks[kind] = .Some(t)
@@ -1990,25 +2367,21 @@ priv fn ensure_flora_bark_normal(
         return true
     }
     let dir = g.flora_tiles_dir.clone()
-    let rgba_opt: Option<Vec<u8>> = if dir.len() > 0u64 {
-        load_rgba_png(
-            std.path.join(dir, "bark_${flora_bark_name(kind)}_normal.png".clone()),
-            flora.BARK_W, flora.BARK_H
-        )
-    } else {
-        .None
-    }
-    let rgba = match rgba_opt {
-        .Some(v) => {
-            g.flora_tiles_png += 1u64
-            v
-        }
-        .None => {
-            let bn = flora.bark_normal(kind)
-            bn.rgba
+    if dir.len() > 0u64 {
+        let path = std.path.join(dir, "bark_${flora_bark_name(kind)}_normal.png".clone())
+        let bcn_before = g.bcn_textures
+        match upload_tex_any(mut g, ctx, path, flora.BARK_W, flora.BARK_H, false, true) {
+            .Some(t) => {
+                if g.bcn_textures == bcn_before { g.flora_tiles_png += 1u64 }
+                g.flora_bark_normals[kind] = .Some(t)
+                g.flora_tex_bytes += flora.BARK_W * flora.BARK_H * 4u64
+                return true
+            }
+            .None => ()
         }
     }
-    let t_opt = upload_rgba_mip(ctx, rgba.view_of(), flora.BARK_W, flora.BARK_H, false, true)
+    let bn = flora.bark_normal(kind)
+    let t_opt = upload_rgba_mip(ctx, bn.rgba.view_of(), flora.BARK_W, flora.BARK_H, false, true)
     match t_opt {
         .Some(t) => {
             g.flora_bark_normals[kind] = .Some(t)
@@ -2037,18 +2410,20 @@ priv fn ensure_flora_orm(
     }
     let dir = g.flora_tiles_dir.clone()
     let fname = if idx == 1u64 { "leaf_orm_maple.png".clone() } else { "leaf_orm_broadleaf.png".clone() }
-    let rgba_opt: Option<Vec<u8>> = if dir.len() > 0u64 {
-        load_rgba_png(std.path.join(dir, fname), 1024u64, 1024u64)
-    } else {
-        .None
-    }
-    let rgba = match rgba_opt {
-        .Some(v) => {
-            g.flora_orm_png += 1u64
-            v
+    if dir.len() > 0u64 {
+        let path = std.path.join(dir, fname)
+        let bcn_before = g.bcn_textures
+        match upload_tex_any(mut g, ctx, path, 1024u64, 1024u64, false, false) {
+            .Some(t) => {
+                if g.bcn_textures == bcn_before { g.flora_orm_png += 1u64 }
+                g.flora_orms[idx] = .Some(t)
+                g.flora_orm_bytes += 1024u64 * 1024u64 * 4u64
+                return true
+            }
+            .None => ()
         }
-        .None => flora.leaf_orm_texture(species).rgba
     }
+    let rgba = flora.leaf_orm_texture(species).rgba
     let t_opt = upload_rgba_mip(ctx, rgba.view_of(), 1024u64, 1024u64, false, false)
     match t_opt {
         .Some(t) => {
@@ -2070,22 +2445,26 @@ priv fn ensure_flora_hero_orm(
         return true
     }
     let dir = g.flora_tiles_dir.clone()
-    let rgba_opt: Option<Vec<u8>> = if dir.len() > 0u64 {
-        load_rgba_png(std.path.join(dir, "atlas_leaf_hero_orm.png".clone()), 1024u64, 1024u64)
-    } else { .None }
-    let rgba = match rgba_opt {
-        .Some(v) => { g.flora_orm_png += 1u64; v }
-        .None => {
-            let z = Vec.with_capacity<u8>(1024u64 * 1024u64 * 4u64)
-            let k = 0u64
-            while k < 1024u64 * 1024u64 {
-                z.push(255u8); z.push(160u8); z.push(0u8); z.push(0u8)
-                k += 1u64
+    if dir.len() > 0u64 {
+        let path = std.path.join(dir, "atlas_leaf_hero_orm.png".clone())
+        let bcn_before = g.bcn_textures
+        match upload_tex_any(mut g, ctx, path, 1024u64, 1024u64, false, false) {
+            .Some(t) => {
+                if g.bcn_textures == bcn_before { g.flora_orm_png += 1u64 }
+                g.flora_hero_orm = .Some(t)
+                g.flora_hero_orm_bytes = 1024u64 * 1024u64 * 4u64
+                return true
             }
-            z
+            .None => ()
         }
     }
-    let t_opt = upload_rgba_mip(ctx, rgba.view_of(), 1024u64, 1024u64, false, false)
+    let z = Vec.with_capacity<u8>(1024u64 * 1024u64 * 4u64)
+    let k = 0u64
+    while k < 1024u64 * 1024u64 {
+        z.push(255u8); z.push(160u8); z.push(0u8); z.push(0u8)
+        k += 1u64
+    }
+    let t_opt = upload_rgba_mip(ctx, z.view_of(), 1024u64, 1024u64, false, false)
     match t_opt {
         .Some(t) => {
             g.flora_hero_orm = .Some(t)
@@ -2096,62 +2475,39 @@ priv fn ensure_flora_hero_orm(
     }
 }
 
-/// Wave 14B A2.4 (facade v0.9.0 kit units): uploads the single shared kit
-/// atlas — albedo 1024² sRGB + normal 1024² linear + ORM 512² linear +
-/// emissive 512² sRGB (sign lightbox mask) — from `kit_dir` (the committed
-/// `data/assets/facade_kits/` PNGs, byte-identical to the library fixtures).
-/// Called once when any kit group is drawn; `kit_tex_bytes` is
-/// `KIT_TEX_BYTES` (10 MiB decoded).
+/// Wave 15 Phase A.2 (facade v0.10.0 kit + sign atlases): uploads the 2048²
+/// kit atlas (albedo sRGB + normal linear 2048², ORM linear + emissive sRGB
+/// 1024²) and the dedicated 2048×1024 sign atlas (albedo + emissive sRGB,
+/// normal 1024×512 linear) from `kit_dir`; prefers the `.bcn` twins via
+/// `upload_tex_any` (`SKY_BCN=off` forces the PNG twins). Called once when any
+/// kit group is drawn; `kit_tex_bytes` = `facade.KIT_ATLAS_DECODED_BYTES`,
+/// `sign_tex_bytes` = `facade.SIGN_ATLAS_DECODED_BYTES`.
 priv fn ensure_kit_textures(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> bool needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
-    if g.kit_albedo is .Some(_) && g.kit_normal is .Some(_) && g.kit_orm is .Some(_) && g.kit_emissive is .Some(_) {
+    if g.kit_albedo is .Some(_) && g.kit_normal is .Some(_) && g.kit_orm is .Some(_) && g.kit_emissive is .Some(_)
+        && g.sign_albedo is .Some(_) && g.sign_normal is .Some(_) && g.sign_emissive is .Some(_) {
         return true
     }
     let dir = g.kit_dir.clone()
     if dir.len() == 0u64 {
         return false
     }
-    let alb_o = load_rgba_png(std.path.join(dir.clone(), "kit_albedo.png".clone()), 1024u64, 1024u64)
-    let nrm_o = load_rgba_png(std.path.join(dir.clone(), "kit_normal.png".clone()), 1024u64, 1024u64)
-    let orm_o = load_rgba_png(std.path.join(dir.clone(), "kit_orm.png".clone()), 512u64, 512u64)
-    let emi_o = load_rgba_png(std.path.join(dir.clone(), "kit_emissive.png".clone()), 512u64, 512u64)
-    match alb_o {
-        .Some(alb) => {
-            match nrm_o {
-                .Some(nrm) => {
-                    match orm_o {
-                        .Some(orm) => {
-                            match emi_o {
-                                .Some(emi) => {
-                                    match upload_rgba_mip(ctx, alb.view_of(), 1024u64, 1024u64, true, false) {
-                                        .Some(t) => { g.kit_albedo = .Some(t) }
-                                        .None => return false
-                                    }
-                                    match upload_rgba_mip(ctx, nrm.view_of(), 1024u64, 1024u64, false, false) {
-                                        .Some(t) => { g.kit_normal = .Some(t) }
-                                        .None => return false
-                                    }
-                                    match upload_rgba_mip(ctx, orm.view_of(), 512u64, 512u64, false, false) {
-                                        .Some(t) => { g.kit_orm = .Some(t) }
-                                        .None => return false
-                                    }
-                                    match upload_rgba_mip(ctx, emi.view_of(), 512u64, 512u64, true, false) {
-                                        .Some(t) => { g.kit_emissive = .Some(t) }
-                                        .None => return false
-                                    }
-                                    g.kit_tex_bytes = KIT_TEX_BYTES
-                                    true
-                                }
-                                .None => false
-                            }
-                        }
-                        .None => false
-                    }
-                }
-                .None => false
-            }
-        }
-        .None => false
-    }
+    let .Some(alb_t) = upload_tex_any(mut g, ctx, std.path.join(dir.clone(), "kit_albedo.png".clone()), 2048u64, 2048u64, true, false) else { return false }
+    let .Some(nrm_t) = upload_tex_any(mut g, ctx, std.path.join(dir.clone(), "kit_normal.png".clone()), 2048u64, 2048u64, false, false) else { return false }
+    let .Some(orm_t) = upload_tex_any(mut g, ctx, std.path.join(dir.clone(), "kit_orm.png".clone()), 1024u64, 1024u64, false, false) else { return false }
+    let .Some(emi_t) = upload_tex_any(mut g, ctx, std.path.join(dir.clone(), "kit_emissive.png".clone()), 1024u64, 1024u64, true, false) else { return false }
+    let .Some(salb_t) = upload_tex_any(mut g, ctx, std.path.join(dir.clone(), "sign_albedo.png".clone()), 2048u64, 1024u64, true, false) else { return false }
+    let .Some(snrm_t) = upload_tex_any(mut g, ctx, std.path.join(dir.clone(), "sign_normal.png".clone()), 1024u64, 512u64, false, false) else { return false }
+    let .Some(semi_t) = upload_tex_any(mut g, ctx, std.path.join(dir.clone(), "sign_emissive.png".clone()), 2048u64, 1024u64, true, false) else { return false }
+    g.kit_albedo = .Some(alb_t)
+    g.kit_normal = .Some(nrm_t)
+    g.kit_orm = .Some(orm_t)
+    g.kit_emissive = .Some(emi_t)
+    g.kit_tex_bytes = facade.KIT_ATLAS_DECODED_BYTES
+    g.sign_albedo = .Some(salb_t)
+    g.sign_normal = .Some(snrm_t)
+    g.sign_emissive = .Some(semi_t)
+    g.sign_tex_bytes = facade.SIGN_ATLAS_DECODED_BYTES
+    true
 }
 
 /// Uploads the facade tile sets for the union of (style, variant) sets needed
@@ -2245,7 +2601,7 @@ priv fn ensure_facade_styles(
                 gable_tris: info.gable_tris,
                 extra_tris: info.extra_tris
             }
-            match upload_facade_style(ctx, info2, tiles_dir.clone(), mut mut_png) {
+            match upload_facade_style(mut g, ctx, info2, tiles_dir.clone(), mut mut_png) {
                 .Some(st) => {
                     g.facade_styles.push(st)
                     g.facade_tiles_png += mut_png
@@ -2268,30 +2624,34 @@ priv fn ensure_facade_styles(
             }
         }
         if used && g.facade_details[si_d] is .None {
-            let det_opt: Option<Vec<u8>> = if tiles_dir.len() > 0u64 {
-                let name = facade.style_name(si_d)
-                load_rgba_png(std.path.join(tiles_dir.clone(), "${name}_v${first_variant}_detail_normal.png".clone()), facade.DETAIL_W, facade.DETAIL_H)
-            } else {
-                .None
-            }
-            let det_rgba = match det_opt {
-                .Some(v) => { g.facade_detail_png += 1u64; v }
-                .None => {
-                    let dt = facade.detail_normal_texture(si_d)
-                    let out = Vec.with_capacity<u8>(dt.rgba.len())
-                    let k = 0u64
-                    while k < dt.rgba.len() {
-                        out.push(dt.rgba[k])
-                        k += 1u64
+            let name = facade.style_name(si_d)
+            let mut_done = false
+            if tiles_dir.len() > 0u64 {
+                let dpath = std.path.join(tiles_dir.clone(), "${name}_v${first_variant}_detail_normal.png".clone())
+                let bcn_before = g.bcn_textures
+                match upload_tex_any(mut g, ctx, dpath, facade.DETAIL_W, facade.DETAIL_H, false, true) {
+                    .Some(t) => {
+                        if g.bcn_textures == bcn_before { g.facade_detail_png += 1u64 }
+                        g.facade_details[si_d] = .Some(t)
+                        mut_done = true
                     }
-                    out
+                    .None => ()
                 }
             }
-            // Wave 11 Phase 5: facade v0.6.0 detail tile is 1024² RGBA normal
-            // + height alpha (linear upload, slot 9 / sampler 7).
-            match upload_rgba_mip(ctx, det_rgba.view_of(), facade.DETAIL_W, facade.DETAIL_H, false, true) {
-                .Some(t) => g.facade_details[si_d] = .Some(t),
-                .None => return false
+            if !mut_done {
+                let dt = facade.detail_normal_texture(si_d)
+                let out = Vec.with_capacity<u8>(dt.rgba.len())
+                let k = 0u64
+                while k < dt.rgba.len() {
+                    out.push(dt.rgba[k])
+                    k += 1u64
+                }
+                // Wave 11 Phase 5: facade v0.6.0 detail tile is 1024² RGBA normal
+                // + height alpha (linear upload, slot 9 / sampler 7).
+                match upload_rgba_mip(ctx, out.view_of(), facade.DETAIL_W, facade.DETAIL_H, false, true) {
+                    .Some(t) => g.facade_details[si_d] = .Some(t),
+                    .None => return false
+                }
             }
         }
         si_d += 1u64
@@ -2388,6 +2748,8 @@ priv fn release_flora(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu
     g.hero_bark_tris = 0u64
     g.hero_full_trees = 0u64
     g.hero_light_trees = 0u64
+    g.hero_full_built = 0u64
+    g.hero_projected_px = 0.0
     g.hero_card_tris = 0u64
 }
 
@@ -2617,7 +2979,9 @@ priv fn ensure_cover(
     }
     g.sward_blend_count = 0u64
     g.sward_blend_tris = 0u64
-    if g.cover_blades_on {
+    // Wave 15 Phase A.4: the v1.1 12–30 m sward band replaces the v1.0 blend
+    // ring + feather band (no double density inside 12–26 m).
+    if false && g.cover_blades_on {
         // Wave 13 Phase 4 (flora v0.9.0): sward blend ring 12–22 m @ 3.0/m²
         // + feather 22–26 m @ 0.9/m² (16-tri clumps, same clump mesh/atlas).
         let sb = match avoid_geom {
@@ -2658,7 +3022,11 @@ priv fn ensure_cover(
     g.sward_horizon_count = 0u64
     g.sward_horizon_tris = 0u64
     if g.cover_blades_on {
-        let hm = flora.sward_feather_band_mesh(BLADE_COVER_SEED ^ 0x40F1u64)
+        // Wave 15 Phase A.4 (flora v1.1.0): the 12–30 m sward band mesh
+        // (`sward_band_mesh`: 8-tri four-blade clumps, 1.6/0.8 clumps/m²,
+        // 2,542 clumps / 20,336 tris), terrain-seated and tinted by
+        // `sward_band_colour_v11` (replaces the v1.0 blend ring + feather band).
+        let hm = flora.sward_band_mesh(BLADE_COVER_SEED ^ 0x40F1u64)
         let nt_h = hm.mesh.indices.len() / 3u64
         if nt_h > 0u64 {
             let mb_h = sward_horizon_ground_mesh(hm, hf_opt)
@@ -2677,7 +3045,7 @@ priv fn ensure_cover(
         if gt.len() > 0u64 {
             match load_rgba_png(gt, 512u64, 512u64) {
                 .Some(grgba) => {
-                    g.sward_band_tint = flora.sward_band_colour(grgba.view_of(), 512u64, 512u64)
+                    g.sward_band_tint = flora.sward_band_colour_v11(grgba.view_of(), 512u64, 512u64)
                 }
                 .None => ()
             }
@@ -2765,8 +3133,8 @@ priv fn build_hero_level(
     }
     let spec_h = flora.textures_for(hsp)
     let hseed = flora.canonical_seed(hsp)
-    let hct = flora.build_tree_v10_hero(hsp, hseed, hlevel)
-    let hrecs = flora_instance_records_hero_level(layout, hti, hsp, is_full)
+    let hct = flora.build_tree_v11_hero(hsp, hseed, hlevel)
+    let hrecs = flora_instance_records_hero_level(layout, hti, hsp, is_full, g.hero_fov_deg, g.hero_h_px)
     let made_h: Option<gpu3d.InstanceBatch> = try { .Some(ctx.instance_batch(hrecs.view_of())?) } catch { _ => .None }
     let .Some(hbatch) = made_h else { return false }
     g.flora_batches.push(hbatch)
@@ -2805,7 +3173,7 @@ priv fn build_hero_level(
             band += 1u64
         }
     }
-    if is_full { g.hero_full_trees += hcnt } else { g.hero_light_trees += hcnt }
+    if is_full { g.hero_full_trees += hcnt; g.hero_full_built += hcnt } else { g.hero_light_trees += hcnt }
     g.hero_trees += hcnt
     true
 }
@@ -3016,11 +3384,18 @@ priv fn ensure_trees(
         let ti = flora.tree_instances_new()
         let hero_ti = flora.tree_instances_new()
         let hero_light_ti = flora.tree_instances_new()
+        // Wave 15 Phase A.4 (rule R-LOD): screen-coverage hero level with the
+        // view's FOV / pixel height (`px = h/dist · h_px/(2·tan(fov/2))`).
+        g.hero_projected_px = 0.0
         for st in layout.sites.view_of() {
             let sp0 = if st.species < flora.SPECIES_COUNT { st.species } else { flora.SPECIES_BROADLEAF }
             if tree_site_is_hero(st) {
-                if hero_level_boot(std.f64.hypot(st.x, st.z)) is .Full {
+                let dist = std.f64.hypot(st.x, st.z)
+                let hgt = tree_site_height_m(st)
+                let px = hero_projected_px(dist, hgt, g.hero_fov_deg, g.hero_h_px)
+                if hero_level_boot(dist, hgt, g.hero_fov_deg, g.hero_h_px) is .Full {
                     flora.tree_instances_add(mut hero_ti, sp0, st.seed, st.lod, st.x, st.z, st.scale)
+                    if px > g.hero_projected_px { g.hero_projected_px = px }
                 } else {
                     flora.tree_instances_add(mut hero_light_ti, sp0, st.seed, st.lod, st.x, st.z, st.scale)
                 }
@@ -3374,6 +3749,7 @@ priv fn sqrt_u64(v: u64) -> u64 {
 /// `png_tiles` += 8); otherwise the facade v0.4.1 generators run at runtime
 /// (tests / unbaked variants) and nothing is added to `png_tiles`.
 priv fn upload_facade_style(
+    mut g: GroundGpu,
     ctx: gpu3d.GpuContext,
     info: OsmStyleInfo,
     tiles_dir: str,
@@ -3381,6 +3757,7 @@ priv fn upload_facade_style(
 ) -> Option<FacadeStyleGpu> needs { gpu3d.GpuMetal, std.sys.Fs, imaging.ImageIO } {
     let bytes = facade.texset_bytes_per_style()
     if tiles_dir.len() > 0u64 {
+        let bcn_start = g.bcn_textures
         let name = facade.style_name(info.style)
         let pre = "${name}_v${info.variant}_".clone()
         let .Some(wall_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}wall.png".clone()), 1024u64, 1024u64) else { return .None }
@@ -3390,12 +3767,15 @@ priv fn upload_facade_style(
         window_lights_clamp(mut wl_rgba, 512u64, 512u64, WINDOW_LIGHTS_MAX)
         storefront_pane_process(mut sl_rgba, info.style, info.variant, 256u64, 128u64)
         let .Some(rf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof.png".clone()), 256u64, 256u64) else { return .None }
-        let .Some(rp_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof_pitched.png".clone()), 256u64, 256u64) else { return .None }
-        let .Some(gb_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}gable.png".clone()), 512u64, 256u64) else { return .None }
-        let .Some(wn_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}wall_normal.png".clone()), 512u64, 512u64) else { return .None }
-        let .Some(orm_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}orm.png".clone()), 512u64, 512u64) else { return .None }
         let .Some(sorm_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}storefront_orm.png".clone()), 256u64, 128u64) else { return .None }
         let .Some(rom_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof_orm.png".clone()), 256u64, 256u64) else { return .None }
+        // Wave 15 Phase A.1: the raw-upload tiles (roof_pitched, gable, wall
+        // normal, ORM) go through the BCn-aware loader; wall / lights / storefront
+        // stay PNG-backed because they take app-side pixel transforms below.
+        let orm_for_split: Vec<u8> = match load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}orm.png".clone()), 512u64, 512u64) {
+            .Some(v) => v,
+            .None => return .None
+        }
         // Wave 13 Phase 4b: move the wall opening mask from albedo alpha
         // (which the straight-alpha HDR present would render transparent)
         // into the ORM alpha for the near-band `alpha_from_orm` cut.
@@ -3405,20 +3785,21 @@ priv fn upload_facade_style(
         // the near-band cut and the shadow caster. Mirrors facade v0.9.0
         // `wall_mask_split`/`orm_pane`/`orm_open` and keeps the HEAD opening
         // mask bytes for the pre-sheen A/B.
-        let (wall_split, orm_open_split) = wall_alpha_split(wall_rgba.view_of(), orm_rgba.view_of(), 512u64, 512u64)
+        let (wall_split, orm_open_split) = wall_alpha_split(wall_rgba.view_of(), orm_for_split.view_of(), 512u64, 512u64)
         let .Some(wall) = upload_rgba_mip(ctx, wall_split.view_of(), 1024u64, 1024u64, true, true) else { return .None }
         let .Some(wall_lights) = upload_rgba_mip(ctx, wl_rgba.view_of(), 512u64, 512u64, true, true) else { return .None }
         let .Some(storefront) = upload_rgba_mip(ctx, sf_rgba.view_of(), 256u64, 128u64, true, true) else { return .None }
         let .Some(storefront_lights) = upload_rgba_mip(ctx, sl_rgba.view_of(), 256u64, 128u64, true, true) else { return .None }
         let .Some(roof) = upload_rgba_mip(ctx, rf_rgba.view_of(), 256u64, 256u64, true, true) else { return .None }
-        let .Some(roof_pitched) = upload_rgba_mip(ctx, rp_rgba.view_of(), 256u64, 256u64, true, true) else { return .None }
-        let .Some(gable) = upload_rgba_mip(ctx, gb_rgba.view_of(), 512u64, 256u64, true, true) else { return .None }
-        let .Some(wall_normal) = upload_rgba_mip(ctx, wn_rgba.view_of(), 512u64, 512u64, false, true) else { return .None }
-        let .Some(orm) = upload_rgba_mip(ctx, orm_rgba.view_of(), 512u64, 512u64, false, true) else { return .None }
+        let .Some(roof_pitched) = upload_tex_any(mut g, ctx, std.path.join(tiles_dir.clone(), "${pre}roof_pitched.png".clone()), 256u64, 256u64, true, true) else { return .None }
+        let .Some(gable) = upload_tex_any(mut g, ctx, std.path.join(tiles_dir.clone(), "${pre}gable.png".clone()), 512u64, 256u64, true, true) else { return .None }
+        let .Some(wall_normal) = upload_tex_any(mut g, ctx, std.path.join(tiles_dir.clone(), "${pre}wall_normal.png".clone()), 512u64, 512u64, false, true) else { return .None }
+        let .Some(orm) = upload_tex_any(mut g, ctx, std.path.join(tiles_dir.clone(), "${pre}orm.png".clone()), 512u64, 512u64, false, true) else { return .None }
         let .Some(orm_open) = upload_rgba_mip(ctx, orm_open_split.view_of(), 512u64, 512u64, false, true) else { return .None }
         let .Some(storefront_orm) = upload_rgba_mip(ctx, sorm_rgba.view_of(), 256u64, 128u64, false, true) else { return .None }
         let .Some(roof_orm) = upload_rgba_mip(ctx, rom_rgba.view_of(), 256u64, 256u64, false, true) else { return .None }
-        png_tiles += 11u64
+        let bcn_added = g.bcn_textures - bcn_start
+        png_tiles += 11u64 - bcn_added
         return .Some(FacadeStyleGpu {
             style: info.style,
             variant: info.variant,
@@ -3525,7 +3906,7 @@ priv fn ensure_osm(
         let t0 = std.perf.now_ns()
         let (og, lst) = build_loc_ground_kit(
             g.loc_bldgs.view_of(), loc_region(g.loc_site.clone()),
-            0.0, 0.0, g.loc_near_m, g.loc_mid_m, road_paths, hf_opt, g.kit_on
+            0.0, 0.0, g.loc_near_m, g.loc_mid_m, road_paths, hf_opt, g.kit_on, g.sign_spill_on
         )
         g.loc_stats = lst
         g.kit_tris = lst.kit_tris
@@ -3534,6 +3915,10 @@ priv fn ensure_osm(
         g.kit_cornices = lst.kit_cornices
         g.kit_shutters = lst.kit_shutters
         g.kit_awnings = lst.kit_awnings
+        g.kit_door_invalid = lst.kit_doors_rejected
+        g.kit_recess_tris = lst.kit_recess_tris
+        g.kit_spill_tris = lst.kit_spill_quads
+        g.kit_spill_built = lst.kit_spill_quads
         if !apply_osm_ground(mut g, ctx, move og, road_paths, hf_opt) {
             return false
         }
@@ -3578,8 +3963,10 @@ priv fn apply_osm_ground(
     g.extra_tris = og.extra_tris
     g.road_tris = og.road_tris
     let road_mb = og.roads
+    let junction_mb = og.road_junction
     let kerb_mb = og.road_kerb
     let sidewalk_mb = og.road_sidewalk
+    let tactile_mb = og.road_tactile
     let markings_mb = og.road_markings
     let rst = og.road_stats
     let pav_mb = og.pavement
@@ -3589,6 +3976,13 @@ priv fn apply_osm_ground(
     g.kerb_tris = og.road_kerb_tris
     g.sidewalk_tris = og.road_sidewalk_tris
     g.road_marking_tris = og.road_marking_tris
+    g.junction_tris = og.road_junction_tris
+    g.tactile_tris = og.road_tactile_tris
+    g.kerb_uv_mode = rst.kerb_uv_mode
+    g.strip_decals = rst.strip_decals
+    g.junction_paints = rst.junction_paints
+    g.dropped_in_junction = rst.dropped_in_junction
+    g.tactile_zones = rst.tactile_zones
     g.road_nodes = rst.nodes
     g.road_half_ways = rst.half_ways
     g.road_junctions = rst.junctions
@@ -3634,6 +4028,12 @@ priv fn apply_osm_ground(
         }
     }
     for grp in group_list {
+        if grp.kind == OSM_GROUP_KIT_SIGN && grp.tris > 0u64 {
+            // Wave 15 A.2/A.7: keep the sign mesh CPU copy for the projected
+            // sign-face probe box.
+            g.sign_pos = grp.mesh.positions.clone()
+            g.sign_idx = grp.mesh.indices.clone()
+        }
         match upload_mesh(ctx, grp.mesh) {
             .Some(m) => {
                 g.facade_groups.push(FacadeGroupGpu {
@@ -3649,11 +4049,11 @@ priv fn apply_osm_ground(
         }
     }
     g.osm_styles = style_list
-    // Wave 14B A2.4 (facade v0.9.0 kit units): upload the single kit atlas
-    // when any kit group was built (near-band frontage units).
+    // Wave 14B A2.4 (facade v0.9.0 kit units) / A.2 v0.10.0: upload the kit +
+    // sign atlases when any kit group (units, recess, spill) was built.
     let mut_has_kit = false
     for fg in g.facade_groups.view_of() {
-        if osm_group_is_kit(fg.kind) { mut_has_kit = true }
+        if osm_group_is_kit(fg.kind) || osm_group_is_kit_extra(fg.kind) { mut_has_kit = true }
     }
     if mut_has_kit && g.kit_on {
         if !ensure_kit_textures(mut g, ctx) {
@@ -3669,7 +4069,7 @@ priv fn apply_osm_ground(
     // (uploaded from the `OsmGround` parts; no second network build).
     let _ = road_paths
     let _ = hf_opt
-    if !upload_road_parts(mut g, ctx, kerb_mb, sidewalk_mb, markings_mb) {
+    if !upload_road_parts(mut g, ctx, junction_mb, kerb_mb, sidewalk_mb, tactile_mb, markings_mb) {
         return false
     }
     true
@@ -3924,7 +4324,7 @@ priv fn ensure_shadow(
                 // Wave 13 Phase 4: relief/unit meshes never cast shadows;
                 // near-band walls cast through the wall albedo alpha mask
                 // (alpha_test 0.5) so window openings let sun through.
-                if grp.kind == OSM_GROUP_RELIEF || grp.kind == OSM_GROUP_UNIT || osm_group_is_kit(grp.kind) {
+                if grp.kind == OSM_GROUP_RELIEF || grp.kind == OSM_GROUP_UNIT || (osm_group_is_kit(grp.kind) && grp.kind != OSM_GROUP_KIT_DOOR) {
                     continue
                 }
                 let o = gpu3d.MeshOpts.default()
@@ -4009,6 +4409,33 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.terrain_build_ms = 0.0
     g.terrain_detail = .None
     g.terrain_detail_rock = .None
+    // Wave 15 A.1/A.2/A.3: BCn-era handles live in the dropped context; the
+    // legacy/SKY_SKY path rebuilds them, so clear them here (dangling handles
+    // made ensure_road_lanes / ground-detail uploads skip -> failed legacy draw).
+    g.road_lane_albedo = .None
+    g.road_lane_orm = .None
+    g.road_apron_albedo = .None
+    g.road_apron_orm = .None
+    g.road_gutter_albedo = .None
+    g.road_gutter_orm = .None
+    g.road_kerb_albedo = .None
+    g.road_kerb_orm = .None
+    g.road_tactile_albedo = .None
+    g.road_tactile_orm = .None
+    g.road_paint_albedo = .None
+    g.road_paint_orm = .None
+    g.road_lane_bytes = 0u64
+    g.ground_detail_albedo = .None
+    g.ground_detail_normal = .None
+    g.ground_detail_bytes = 0u64
+    g.sign_albedo = .None
+    g.sign_normal = .None
+    g.sign_emissive = .None
+    g.sign_tex_bytes = 0u64
+    g.sward_horizon_mesh = .None
+    g.kit_spill_mesh = .None
+    g.kit_spill_tris = 0u64
+    g.kit_spill_built = 0u64
     g.terrain_detail_px = 0u64
     g.terrain_v4 = false
     g.terrain_orm_bytes = 0u64
@@ -4122,6 +4549,25 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.kit_orm = .None
     g.kit_emissive = .None
     g.kit_tex_bytes = 0u64
+    g.road_lane_albedo = .None
+    g.road_lane_orm = .None
+    g.road_apron_albedo = .None
+    g.road_apron_orm = .None
+    g.road_gutter_albedo = .None
+    g.road_gutter_orm = .None
+    g.road_kerb_albedo = .None
+    g.road_kerb_orm = .None
+    g.road_tactile_albedo = .None
+    g.road_tactile_orm = .None
+    g.road_paint_albedo = .None
+    g.road_paint_orm = .None
+    g.sign_albedo = .None
+    g.sign_normal = .None
+    g.sign_emissive = .None
+    g.sign_tex_bytes = 0u64
+    g.kit_spill_mesh = .None
+    g.kit_spill_tris = 0u64
+    g.kit_spill_built = 0u64
     g.kit_tris = 0u64
     g.kit_doors = 0u64
     g.kit_signs = 0u64
@@ -4307,9 +4753,10 @@ pub const KIT_SIGN_ROUGHNESS: f32 = 0.58f32
 pub const KIT_SIGN_SPECULAR: f32 = 0.22f32
 pub const KIT_SIGN_ENV: f32 = 0.10f32
 pub const KIT_SIGN_EMISSIVE_GAIN: f32 = 0.40f32
-/// Decoded kit atlas bytes (albedo 1024² RGBA + normal 1024² RGBA + ORM 512²
-/// RGBA + emissive 512² RGBA = `facade.KIT_ATLAS_DECODED_BYTES` = 10 MiB).
-pub const KIT_TEX_BYTES: u64 = 10_485_760u64
+/// Decoded kit atlas bytes (v0.10.0: kit 2048²/2048²/1024²/1024² =
+/// `facade.KIT_ATLAS_DECODED_BYTES` 40 MiB; sign 2048×1024 ×2 + 1024×512 =
+/// `facade.SIGN_ATLAS_DECODED_BYTES` 18 MiB). Kept for legacy docs.
+pub const KIT_TEX_BYTES: u64 = 41_943_040u64
 
 /// The four kit-atlas textures (one shared set, unlike the per-style facade
 /// tile sets) passed to `draw_facade_groups`.
@@ -4317,7 +4764,14 @@ pub struct KitTextures {
     pub albedo: Option<gpu3d.Texture>,
     pub normal: Option<gpu3d.Texture>,
     pub orm: Option<gpu3d.Texture>,
-    pub emissive: Option<gpu3d.Texture>
+    pub emissive: Option<gpu3d.Texture>,
+    /// Wave 15 A.2 (facade v0.10.0): dedicated sign atlas (2048×1024 albedo +
+    /// board-gradient emissive, 1024×512 normal) and the night emissive gains.
+    pub sign_albedo: Option<gpu3d.Texture>,
+    pub sign_normal: Option<gpu3d.Texture>,
+    pub sign_emissive: Option<gpu3d.Texture>,
+    pub sign_gain: f32,
+    pub spill_gain: f32
 }
 
 /// Resolved material v2 parameters for one facade group kind
@@ -4533,14 +4987,74 @@ priv fn draw_facade_groups(
             rt.draw_mesh(grp.mesh, cam, o)?
             tris += grp.tris
             }
-        } else if osm_group_is_kit(grp.kind) {
-            // Wave 14B A2.4 (facade v0.9.0 kit units): recessed near-band
-            // frontage units on the single kit atlas — albedo + normal + ORM
-            // on every role, the emissive lightbox map bound on `kit_sign`
-            // only, scallop `alpha_test` on `kit_awning` only; every kit draw
-            // is `cast_shadow = false` (and skipped by the shadow pass).
+        } else if grp.kind == OSM_GROUP_KIT_RECESS {
+            // Wave 15 A.2 (facade v0.10.0): dark door-interior recess plane,
+            // UV 0, `recess_tint()` linear RGB, cast_shadow = true.
             if mask == 0u8 {
-                match kit.albedo {
+                let o = gpu3d.MeshOpts.default()
+                let rc = facade.recess_tint()
+                o.tint = [rc[0], rc[1], rc[2]]
+                o.roughness = 0.95f32
+                o.specular = 0.02f32
+                o.env_reflect = 0.0f32
+                o.cast_shadow = true
+                o.sun_dir = sun_dir
+                o.sun_color = light.sun_color
+                o.ambient = add_rgb(light.ambient, fill)
+                o.hemi = .Some(hemi)
+                o.fog = .Some(fog)
+                o.cull_back = false
+                o.ao = ao
+                rt.draw_mesh(grp.mesh, cam, o)?
+                tris += grp.tris
+            }
+        } else if grp.kind == OSM_GROUP_KIT_SPILL {
+            // Wave 15 A.2: sign spill decal quads sampling the building's
+            // storefront lights tile inside the spill pool; night-gated by the
+            // emissive factor (day frames get no spill draw at all).
+            if mask == 0u8 && light.emissive_strength > 0.001f32 && kit.spill_gain > 0.0f32 {
+                let found_sp = -1i64
+                let si = 0u64
+                while si < styles.len() {
+                    if styles[si].style == grp.style && styles[si].variant == grp.variant { found_sp = si.to_i64() }
+                    si += 1u64
+                }
+                if found_sp >= 0i64 {
+                    let st = styles[found_sp.to_u64()]
+                    match st.storefront_lights {
+                        .Some(tex) => {
+                            let o = gpu3d.MeshOpts.default()
+                            o.albedo = .Some(tex)
+                            o.emissive_map = .Some(tex)
+                            o.emissive_strength = light.emissive_strength * emissive_front * kit.spill_gain
+                            o.roughness = 0.90f32
+                            o.specular = 0.02f32
+                            o.env_reflect = 0.0f32
+                            o.cast_shadow = false
+                            o.sun_dir = sun_dir
+                            o.sun_color = light.sun_color
+                            o.ambient = add_rgb(light.ambient, fill)
+                            o.hemi = .Some(hemi)
+                            o.fog = .Some(fog)
+                            o.cull_back = false
+                            o.ao = ao
+                            rt.draw_mesh(grp.mesh, cam, o)?
+                            tris += grp.tris
+                        }
+                        .None => ()
+                    }
+                }
+            }
+        } else if osm_group_is_kit(grp.kind) {
+            // Wave 14B A2.4 (facade v0.9.0 kit units) + Wave 15 A.2 (v0.10.0):
+            // kit atlas for doors/cornices/shutters/awnings, the dedicated sign
+            // atlas (albedo + normal + board-gradient emissive) for signs; the
+            // door casts a shadow (R-DOOR recessed door), all other kit draws
+            // stay `cast_shadow = false`.
+            if mask == 0u8 {
+                let is_sign = grp.kind == OSM_GROUP_KIT_SIGN
+                let alb_opt: Option<gpu3d.Texture> = if is_sign { kit.sign_albedo } else { kit.albedo }
+                match alb_opt {
                     .Some(alb) => {
                         let o = gpu3d.MeshOpts.default()
                         o.albedo = .Some(alb)
@@ -4549,8 +5063,9 @@ priv fn draw_facade_groups(
                         o.specular = mp.specular
                         o.env_reflect = mp.env_reflect
                         o.metallic = mp.metallic
+                        let nrm_opt: Option<gpu3d.Texture> = if is_sign { kit.sign_normal } else { kit.normal }
                         if mp.normal && normal_on {
-                            match kit.normal {
+                            match nrm_opt {
                                 .Some(t) => {
                                     o.normal_texture = .Some(t)
                                     o.normal_strength = mp.normal_strength
@@ -4562,12 +5077,12 @@ priv fn draw_facade_groups(
                             match kit.orm { .Some(t) => o.orm_texture = .Some(t), .None => () }
                         }
                         o.tint = [1.0f32, 1.0f32, 1.0f32]
-                        o.cast_shadow = false
-                        if grp.kind == OSM_GROUP_KIT_SIGN {
-                            match kit.emissive {
+                        o.cast_shadow = grp.kind == OSM_GROUP_KIT_DOOR
+                        if is_sign {
+                            match kit.sign_emissive {
                                 .Some(e) => {
                                     o.emissive_map = .Some(e)
-                                    o.emissive_strength = light.emissive_strength * emissive_upper * KIT_SIGN_EMISSIVE_GAIN
+                                    o.emissive_strength = light.emissive_strength * emissive_upper * kit.sign_gain
                                 }
                                 .None => ()
                             }
@@ -5581,6 +6096,7 @@ priv fn draw_terrain(
     cam: gpu3d.Camera,
     chunks: [TerrainChunkGpu],
     detail: Option<gpu3d.Texture>,
+    detail2: Option<gpu3d.Texture>,
     aerial: gpu3d.Aerial,
     light: GroundLight,
     hemi: gpu3d.Hemi,
@@ -5631,6 +6147,16 @@ priv fn draw_terrain(
                 o.detail_world_uv = true
                 o.detail_scale = TERRAIN_DETAIL_SCALE
                 o.detail_strength = TERRAIN_DETAIL_STRENGTH
+                // Wave 15 Phase A.4 (flora v1.1.0 ground detail normal tile as
+                // gpu3d v0.14 detail layer B, world XZ frame).
+                match detail2 {
+                    .Some(t2) => {
+                        o.detail2_texture = .Some(t2)
+                        o.detail2_scale = TERRAIN_DETAIL2_SCALE
+                        o.detail2_strength = TERRAIN_DETAIL2_STRENGTH
+                    }
+                    .None => ()
+                }
             }
             .None => ()
         }
@@ -5668,6 +6194,8 @@ priv fn draw_roads(
     mesh_opt: Option<gpu3d.Mesh>,
     road_tex_opt: Option<gpu3d.Texture>,
     road_orm_opt: Option<gpu3d.Texture>,
+    tris: u64,
+    rough: f32,
     light: GroundLight,
     hemi: gpu3d.Hemi,
     fog: gpu3d.Fog,
@@ -5682,7 +6210,7 @@ priv fn draw_roads(
                 let o = gpu3d.MeshOpts.default()
                 o.albedo = .Some(tex)
                 o.tint = [rk, rk, rk]
-                o.roughness = ROAD_V2_ROUGHNESS
+                o.roughness = rough
                 o.specular = ROAD_V2_SPECULAR
                 o.env_reflect = ROAD_V2_ENV_REFLECT
                 match road_orm_opt {
@@ -5704,7 +6232,7 @@ priv fn draw_roads(
                 o.cull_back = false
                 o.ao = ao
                 rt.draw_mesh(m, cam, o)?
-                1u64
+                tris
             }
             .None => 0u64
         }
@@ -6002,6 +6530,7 @@ priv fn env_scene_capture_step(
         ),
         g.sky_rad_on, g.sky_rad_turbidity, g.sky_rad_scale, 0.0, cov
     )
+    g.day_phase_w = day_phase_weight(render_sun_alt_deg)
     let light = rig_light(g, render_sun_alt_deg, sun_az_deg, coverage)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
@@ -6039,17 +6568,20 @@ priv fn env_scene_capture_step(
                     TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), TERRAIN_AERIAL_SUN_HINT
                 )
             }
-            let _ = draw_terrain(rt0, cam, g.terrain_chunks.view_of(), if g.detail_on { g.terrain_detail } else { .None }, aerial_t, light, hemi, terrain_fog, sun_dir, false, false)?
+            let _ = draw_terrain(rt0, cam, g.terrain_chunks.view_of(), if g.detail_on { g.terrain_detail } else { .None }, if g.detail_on { g.ground_detail_normal } else { .None }, aerial_t, light, hemi, terrain_fog, sun_dir, false, false)?
             if !g.flora_legacy4 && g.vegetation_on {
                 let _ = draw_flora_bark_inst(rt0, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_barks.view_of(), g.flora_bark_normals.view_of(), light, hemi, flora_fog, sun_dir, false, g.normal_on)?
                 let _ = draw_flora_cards_inst(rt0, cam, g.flora_inst.view_of(), g.flora_batches.view_of(), g.flora_batch_counts.view_of(), g.flora_atlases.view_of(), g.flora_orms.view_of(), g.flora_hero_orm, light, hemi, flora_fog, sun_dir, false, g.a2c_on, g.translucency_on, false, g.leaf_orm_on && g.leaf_transmission_on)?
             }
-            let _ = draw_facade_groups(rt0, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
+            let _ = draw_facade_groups(rt0, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain })?
         }
         if osm_on {
-            let _ = draw_roads(rt0, cam, g.roads_mesh, g.road_tex, g.road_orm, light, hemi, fog, sun_dir, false, false)?
-            let _ = draw_kerb_sidewalk(rt0, cam, g.kerb_mesh, g.kerb_tex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, false, false)?
-            let _ = draw_facade_groups(rt0, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
+            let _ = draw_roads(rt0, cam, g.roads_mesh, g.road_lane_albedo, g.road_lane_orm, g.road_tris, ROAD_V2_ROUGHNESS, light, hemi, fog, sun_dir, false, false)?
+            let _ = draw_roads(rt0, cam, g.junction_mesh, g.road_paint_albedo, g.road_paint_orm, g.junction_tris, ROAD_V2_ROUGHNESS, light, hemi, fog, sun_dir, false, false)?
+            let _ = draw_roads(rt0, cam, g.tactile_mesh, g.road_tactile_albedo, g.road_tactile_orm, g.tactile_tris, ROAD_TACTILE_ROUGHNESS, light, hemi, fog, sun_dir, false, false)?
+            let ktex0: Option<gpu3d.Texture> = match g.road_kerb_albedo { .Some(t) => .Some(t), .None => g.kerb_tex }
+            let _ = draw_kerb_sidewalk(rt0, cam, g.kerb_mesh, ktex0, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, false, false)?
+            let _ = draw_facade_groups(rt0, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain })?
         }
         rt0.end_frame()?
         .Some(rt0.readback_rgba8()?)
@@ -6518,6 +7050,8 @@ pub fn ground_pump(
         g.image_ready = false
         return false
     }
+    g.hero_fov_deg = view.fov_y_deg
+    g.hero_h_px = view.height
     if !ensure_trees(mut g, ctx, tree_key, osm_avoid, g.terrain_hf) {
         g.failed = true
         g.image_ready = false
@@ -6534,8 +7068,10 @@ pub fn ground_pump(
     g.build_ms = (b1 - b0).to_f64() / 1_000_000.0
     if site_changed { g.site_rebuild_ms = g.build_ms }
 
+    g.day_phase_w = day_phase_weight(render_sun_alt_deg)
     let light = rig_light(g, render_sun_alt_deg, sun_az_deg, coverage)
     let cam = camera_for_view(view)
+    update_sign_box(mut g, cam, view)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     // Wave 13 Phase 3 (0B): incremental probe bake, then atlas upload + bind.
     if g.probes_on {
@@ -6627,7 +7163,7 @@ pub fn ground_pump(
                     TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), TERRAIN_AERIAL_SUN_HINT
                 )
             }
-            let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), if g.detail_on { g.terrain_detail } else { .None }, aerial_t, light, hemi, terrain_fog, sun_dir, shadows_on, false)?
+            let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), if g.detail_on { g.terrain_detail } else { .None }, if g.detail_on { g.ground_detail_normal } else { .None }, aerial_t, light, hemi, terrain_fog, sun_dir, shadows_on, false)?
             tris += t_tris
             // opaque flora bark + far silhouettes (legacy4) or instanced v5.1
             // canonical bark + ground cover, then the 6 stand-in buildings.
@@ -6648,28 +7184,40 @@ pub fn ground_pump(
                 mut_acc
             }
             tris += mut_ft_fl
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain })?
             tris += ft_st
         }
         // 2. OSM roads (draped) + building aprons + buildings (facade albedo,
         // window emissive, pre-light aerial fade per web `applyAerialFade`).
         if osm_on {
-            let _ = draw_roads(rt, cam, g.roads_mesh, g.road_tex, g.road_orm, light, hemi, fog, sun_dir, shadows_on, false)?
-            tris += g.road_tris
-            tris += draw_road_markings(rt, cam, g.road_markings_mesh, g.paint_tex, g.road_marking_tris, light, hemi, fog, sun_dir, shadows_on, false)?
-            tris += draw_kerb_sidewalk(rt, cam, g.kerb_mesh, g.kerb_tex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, shadows_on, false)?
+            let _ = draw_roads(rt, cam, g.roads_mesh, g.road_lane_albedo, g.road_lane_orm, g.road_tris, ROAD_V2_ROUGHNESS, light, hemi, fog, sun_dir, shadows_on, false)?
+            let j_albedo: Option<gpu3d.Texture> = match g.road_apron_albedo { .Some(t) => .Some(t), .None => g.road_lane_albedo }
+            let j_orm: Option<gpu3d.Texture> = match g.road_apron_orm { .Some(t) => .Some(t), .None => g.road_lane_orm }
+            let _ = draw_roads(rt, cam, g.junction_mesh, j_albedo, j_orm, g.junction_tris, ROAD_V2_ROUGHNESS, light, hemi, fog, sun_dir, shadows_on, false)?
+            let _ = draw_roads(rt, cam, g.tactile_mesh, g.road_tactile_albedo, g.road_tactile_orm, g.tactile_tris, ROAD_TACTILE_ROUGHNESS, light, hemi, fog, sun_dir, shadows_on, false)?
+            tris += g.road_tris + g.junction_tris + g.tactile_tris
+            g.decal_on = g.decals_on && g.road_marking_tris > 0u64
+            if g.decal_on {
+                let dtr = draw_road_markings(rt, cam, g.road_markings_mesh, g.paint_tex, g.road_marking_tris, light, hemi, fog, sun_dir, shadows_on, false, true)?
+                g.decal_draw_tris = dtr
+                g.decal_draw_n += 1u64
+                tris += dtr
+                g.decal_px = decal_screen_px(g, cam, view)
+            }
+            let ktex: Option<gpu3d.Texture> = match g.road_kerb_albedo { .Some(t) => .Some(t), .None => g.kerb_tex }
+            tris += draw_kerb_sidewalk(rt, cam, g.kerb_mesh, ktex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, shadows_on, false)?
             let _ = draw_pavement(rt, cam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, shadows_on, false)?
             tris += g.pavement_tris
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain })?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain })?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, 1.0f32, 1.0f32, false, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain })?
                     tris += ft
                 }
             }
@@ -6798,6 +7346,8 @@ pub fn ground_prepare(
         g.image_ready = false
         return false
     }
+    g.hero_fov_deg = view.fov_y_deg
+    g.hero_h_px = view.height
     if !ensure_trees(mut g, ctx, tree_key, osm_avoid, g.terrain_hf) {
         g.failed = true
         g.image_ready = false
@@ -6837,6 +7387,13 @@ pub fn ground_prepare(
         let _ = try { ctx.clear_env_faces()?; true } catch { _ => false }
         let _ = try { ctx.clear_env()?; true } catch { _ => false }
     }
+    // Wave 15 Phase A.3 (R-MARK): 1× decal pass off — the gpu3d v0.30
+    // depth-equal gate discarded every marking fragment in the 4× MSAA HDR
+    // path (decals-on == SKY_DECALS=off byte-identical, 18,662 tris drawn);
+    // the markings draw as depth-tested quads `ROAD_DECAL_BIAS_M` above the
+    // road (`SKY_DECALS=off` hides them).
+    g.decal_on = g.decals_on && g.road_marking_tris > 0u64
+    g.decal_px = 0u64
     let shadows_on = shadow_active(sun_alt_deg, daylight) && !g.shadows_off
     g.shadow_enabled = shadows_on
     if shadows_on {
@@ -6867,6 +7424,7 @@ pub fn ground_prepass(
     horizon_on: bool
 ) -> bool needs { gpu3d.GpuMetal } {
     let cam = camera_for_view(view)
+    update_sign_box(mut g, cam, view)
     let o = gpu3d.MeshOpts.default()
     o.cull_back = false
     o.depth_test = true
@@ -7158,8 +7716,13 @@ pub fn ground_draw_prepared(
     horizon_on: bool,
     ao: bool
 ) -> bool needs { gpu3d.GpuMetal } {
+    g.day_phase_w = day_phase_weight(render_sun_alt_deg)
+    g.rt_w = rt.w
+    g.rt_h = rt.h
+    g.rt_samples = rt.samples
     let light = rig_light(g, render_sun_alt_deg, sun_az_deg, coverage)
     let cam = camera_for_view(view)
+    update_sign_box(mut g, cam, view)
     let sun_dir = sun_dir_world(sun_alt_deg, sun_az_deg)
     let map_view = view.eye_y_m > 50.0
     let fog = if map_view {
@@ -7209,7 +7772,7 @@ pub fn ground_draw_prepared(
     let draw_res: Option<u64> = try {
         if terrain {
             let tt0 = std.perf.now_ns()
-            let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), if g.detail_on { g.terrain_detail } else { .None }, aerial_h, light, hemi, terrain_fog, sun_dir, shadows_on, ao)?
+            let t_tris = draw_terrain(rt, cam, g.terrain_chunks.view_of(), if g.detail_on { g.terrain_detail } else { .None }, if g.detail_on { g.ground_detail_normal } else { .None }, aerial_h, light, hemi, terrain_fog, sun_dir, shadows_on, ao)?
             g.cpu_terrain_ms = (std.perf.now_ns() - tt0).to_f64() / 1_000_000.0
             tris += t_tris
             // opaque flora bark + far silhouettes (legacy4) or instanced v5.1
@@ -7232,7 +7795,7 @@ pub fn ground_draw_prepared(
             }
             tris += mut_ft_fl
             let fl0 = std.perf.now_ns()
-            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
+            let ft_st = draw_facade_groups(rt, cam, g.standin_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain })?
             tris += ft_st
             g.cpu_flora_ms = (fl0 - tt0).to_f64() / 1_000_000.0 - g.cpu_terrain_ms
             g.cpu_facade_ms = (std.perf.now_ns() - fl0).to_f64() / 1_000_000.0
@@ -7244,10 +7807,22 @@ pub fn ground_draw_prepared(
         let mut_fc0 = std.perf.now_ns()
         if osm_on {
             let rd0 = std.perf.now_ns()
-            let _ = draw_roads(rt, cam, g.roads_mesh, g.road_tex, g.road_orm, light, hemi, fog, sun_dir, shadows_on, ao)?
-            tris += g.road_tris
-            tris += draw_road_markings(rt, cam, g.road_markings_mesh, g.paint_tex, g.road_marking_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
-            tris += draw_kerb_sidewalk(rt, cam, g.kerb_mesh, g.kerb_tex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
+            let _ = draw_roads(rt, cam, g.roads_mesh, g.road_lane_albedo, g.road_lane_orm, g.road_tris, ROAD_V2_ROUGHNESS, light, hemi, fog, sun_dir, shadows_on, ao)?
+            let j_albedo: Option<gpu3d.Texture> = match g.road_apron_albedo { .Some(t) => .Some(t), .None => g.road_lane_albedo }
+            let j_orm: Option<gpu3d.Texture> = match g.road_apron_orm { .Some(t) => .Some(t), .None => g.road_lane_orm }
+            let _ = draw_roads(rt, cam, g.junction_mesh, j_albedo, j_orm, g.junction_tris, ROAD_V2_ROUGHNESS, light, hemi, fog, sun_dir, shadows_on, ao)?
+            let _ = draw_roads(rt, cam, g.tactile_mesh, g.road_tactile_albedo, g.road_tactile_orm, g.tactile_tris, ROAD_TACTILE_ROUGHNESS, light, hemi, fog, sun_dir, shadows_on, ao)?
+            tris += g.road_tris + g.junction_tris + g.tactile_tris
+            g.decal_on = g.decals_on && g.road_marking_tris > 0u64
+            if g.decal_on {
+                let dtr = draw_road_markings(rt, cam, g.road_markings_mesh, g.paint_tex, g.road_marking_tris, light, hemi, fog, sun_dir, shadows_on, ao, true)?
+                g.decal_draw_tris = dtr
+                g.decal_draw_n += 1u64
+                tris += dtr
+                g.decal_px = decal_screen_px(g, cam, view)
+            }
+            let ktex: Option<gpu3d.Texture> = match g.road_kerb_albedo { .Some(t) => .Some(t), .None => g.kerb_tex }
+            tris += draw_kerb_sidewalk(rt, cam, g.kerb_mesh, ktex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
             let _ = draw_pavement(rt, cam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
             tris += g.pavement_tris
             g.cpu_roads_ms = (std.perf.now_ns() - rd0).to_f64() / 1_000_000.0
@@ -7255,13 +7830,13 @@ pub fn ground_draw_prepared(
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain })?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain })?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive })?
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain })?
                     tris += ft
                 }
             }
@@ -7321,17 +7896,107 @@ pub fn ground_draw_prepared(
 
 // ---------------------------------------------------------------- Wave 11 Phase 5.2 road network parts
 
+/// Wave 15 A.7: projected pixel bounding box of the kit sign meshes for the
+/// sign-face probes (0..0 when no sign vertex projects inside the viewport).
+priv fn update_sign_box(mut g: GroundGpu, cam: gpu3d.Camera, view: sky.scene.View) {
+    g.sign_box_x0 = 0u64
+    g.sign_box_y0 = 0u64
+    g.sign_box_x1 = 0u64
+    g.sign_box_y1 = 0u64
+    if g.sign_pos.len() < 3u64 { return }
+    let w = view.width.to_f32()
+    let h = view.height.to_f32()
+    if !(w > 0.0) || !(h > 0.0) { return }
+    let aspect = w / h
+    let np = g.sign_pos.len() / 3u64
+    let mut_min_x = w
+    let mut_min_y = h
+    let mut_max_x = -1.0f32
+    let mut_max_y = -1.0f32
+    let i = 0u64
+    while i < np {
+        let p = cam.project(aspect, w, h, geom.Vec3.new(
+            g.sign_pos[i * 3u64].to_f64(), g.sign_pos[i * 3u64 + 1u64].to_f64(), g.sign_pos[i * 3u64 + 2u64].to_f64()))
+        match p {
+            .Some(px) => {
+                if px.0 >= 0.0 && px.0 <= w && px.1 >= 0.0 && px.1 <= h {
+                    if px.0 < mut_min_x { mut_min_x = px.0 }
+                    if px.0 > mut_max_x { mut_max_x = px.0 }
+                    if px.1 < mut_min_y { mut_min_y = px.1 }
+                    if px.1 > mut_max_y { mut_max_y = px.1 }
+                }
+            }
+            .None => ()
+        }
+        i += 1u64
+    }
+    if mut_max_x >= mut_min_x && mut_max_y >= mut_min_y {
+        let x0 = if mut_min_x < 0.0 { 0u64 } else { mut_min_x.to_u64() }
+        let y0 = if mut_min_y < 0.0 { 0u64 } else { mut_min_y.to_u64() }
+        let x1 = if mut_max_x > w { w.to_u64() } else { mut_max_x.to_u64() }
+        let y1 = if mut_max_y > h { h.to_u64() } else { mut_max_y.to_u64() }
+        g.sign_box_x0 = x0
+        g.sign_box_y0 = y0
+        g.sign_box_x1 = x1
+        g.sign_box_y1 = y1
+    }
+}
+
+/// Projected screen area (px) of the marking decal triangles (CPU copy in
+/// `markings_pos`/`markings_idx`): sum of triangle areas whose centroid lands
+/// inside the viewport. 0 with no markings in view / `SKY_DECALS=off`.
+priv fn decal_screen_px(g: GroundGpu, cam: gpu3d.Camera, view: sky.scene.View) -> u64 {
+    let w = view.width.to_f32()
+    let h = view.height.to_f32()
+    if !(w > 0.0) || !(h > 0.0) { return 0u64 }
+    let aspect = w / h
+    let np = g.markings_pos.len() / 3u64
+    let ni = g.markings_idx.len()
+    let mut_sum = 0.0
+    let i = 0u64
+    while i + 2u64 < ni {
+        let i0 = g.markings_idx[i].to_u64()
+        let i1 = g.markings_idx[i + 1u64].to_u64()
+        let i2 = g.markings_idx[i + 2u64].to_u64()
+        if i0 < np && i1 < np && i2 < np {
+            let p0 = cam.project(aspect, w, h, geom.Vec3.new(
+                g.markings_pos[i0 * 3u64].to_f64(), g.markings_pos[i0 * 3u64 + 1u64].to_f64(), g.markings_pos[i0 * 3u64 + 2u64].to_f64()))
+            let p1 = cam.project(aspect, w, h, geom.Vec3.new(
+                g.markings_pos[i1 * 3u64].to_f64(), g.markings_pos[i1 * 3u64 + 1u64].to_f64(), g.markings_pos[i1 * 3u64 + 2u64].to_f64()))
+            let p2 = cam.project(aspect, w, h, geom.Vec3.new(
+                g.markings_pos[i2 * 3u64].to_f64(), g.markings_pos[i2 * 3u64 + 1u64].to_f64(), g.markings_pos[i2 * 3u64 + 2u64].to_f64()))
+            match (p0, p1, p2) {
+                (.Some(pa), .Some(pb), .Some(pc)) => {
+                    let cx = (pa.0 + pb.0 + pc.0) / 3.0
+                    let cy = (pa.1 + pb.1 + pc.1) / 3.0
+                    if cx >= 0.0 && cx <= w && cy >= 0.0 && cy <= h {
+                        let area = std.f32.abs((pb.0 - pa.0) * (pc.1 - pa.1) - (pc.0 - pa.0) * (pb.1 - pa.1)) * 0.5
+                        mut_sum += area.to_f64()
+                    }
+                }
+                _ => ()
+            }
+        }
+        i += 3u64
+    }
+    mut_sum.to_u64()
+}
+
 /// Releases the road-network kerb / sidewalk / markings GPU handles (meshes,
 /// kerb + paint textures). Counters are reset separately (`reset_road_counters`)
 /// so re-uploading inside `apply_osm_ground` keeps the freshly built counts.
 priv fn release_ribbons(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu3d.GpuMetal } {
+    release_mesh(g.junction_mesh, ctx)
     release_mesh(g.kerb_mesh, ctx)
     release_mesh(g.sidewalk_mesh, ctx)
+    release_mesh(g.tactile_mesh, ctx)
     release_mesh(g.road_markings_mesh, ctx)
     release_tex(g.kerb_tex, ctx)
     release_tex(g.paint_tex, ctx)
+    g.junction_mesh = .None
     g.kerb_mesh = .None
     g.sidewalk_mesh = .None
+    g.tactile_mesh = .None
     g.road_markings_mesh = .None
     g.kerb_tex = .None
     g.paint_tex = .None
@@ -7343,6 +8008,14 @@ priv fn reset_road_counters(mut g: GroundGpu) -> () {
     g.kerb_tris = 0u64
     g.sidewalk_tris = 0u64
     g.road_marking_tris = 0u64
+    g.junction_tris = 0u64
+    g.tactile_tris = 0u64
+    g.strip_decals = 0u64
+    g.junction_paints = 0u64
+    g.dropped_in_junction = 0u64
+    g.tactile_zones = 0u64
+    g.decal_on = false
+    g.decal_px = 0u64
     g.road_nodes = 0u64
     g.road_half_ways = 0u64
     g.road_junctions = 0u64
@@ -7369,19 +8042,29 @@ priv fn reset_road_counters(mut g: GroundGpu) -> () {
     g.road_overlap_jj_pairs = 0u64
 }
 
-/// Uploads the kerb / sidewalk / markings meshes and their textures (kerb
-/// concrete `build_kerb_texture`, worn paint `build_paint_texture`) from the
-/// road-network build (`OsmGround.road_kerb/road_sidewalk/road_markings`).
-/// Both textures are mipmapped + 8× anisotropic (`upload_tex_mip`) so the
-/// thin paint quads filter cleanly at grazing angles (no dash moiré).
+/// Uploads the road-network meshes (`OsmGround.road_junction/road_kerb/
+/// road_sidewalk/road_tactile/road_markings`) and the worn-paint texture
+/// (`build_paint_texture`, mipmapped Aniso8 sRGB repeat) for the decal
+/// markings. Wave 15 Phase A.3: the kerb profile samples the `road_kerb`
+/// lane texture (gutter band v 0..0.3509 + kerbstone, arc-length UVs) when the
+/// lane set is loaded (`g.road_kerb_albedo`), else the procedural
+/// `build_kerb_texture` fallback.
 priv fn upload_road_parts(
     mut g: GroundGpu,
     ctx: gpu3d.GpuContext,
+    junction_mb: MeshBuf,
     kerb_mb: MeshBuf,
     sidewalk_mb: MeshBuf,
+    tactile_mb: MeshBuf,
     markings_mb: MeshBuf
 ) -> bool needs { gpu3d.GpuMetal } {
     release_ribbons(mut g, ctx)
+    if junction_mb.tris() > 0u64 {
+        match upload_mesh(ctx, junction_mb) {
+            .Some(m) => g.junction_mesh = .Some(m),
+            .None => return false
+        }
+    }
     if kerb_mb.tris() > 0u64 {
         match upload_mesh(ctx, kerb_mb) {
             .Some(m) => g.kerb_mesh = .Some(m),
@@ -7394,16 +8077,26 @@ priv fn upload_road_parts(
             .None => return false
         }
     }
-    if markings_mb.tris() > 0u64 {
-        match upload_mesh(ctx, markings_mb) {
-            .Some(m) => g.road_markings_mesh = .Some(m),
+    if tactile_mb.tris() > 0u64 {
+        match upload_mesh(ctx, tactile_mb) {
+            .Some(m) => g.tactile_mesh = .Some(m),
             .None => return false
         }
     }
-    let kt_tex = build_kerb_texture()
-    match upload_tex_mip(ctx, kt_tex, true, true) {
-        .Some(t) => g.kerb_tex = .Some(t),
-        .None => return false
+    if markings_mb.tris() > 0u64 {
+        match upload_mesh(ctx, markings_mb.clone()) {
+            .Some(m) => g.road_markings_mesh = .Some(m),
+            .None => return false
+        }
+        g.markings_pos = markings_mb.positions.clone()
+        g.markings_idx = markings_mb.indices.clone()
+    }
+    if g.road_kerb_albedo is .None {
+        let kt_tex = build_kerb_texture()
+        match upload_tex_mip(ctx, kt_tex, true, true) {
+            .Some(t) => g.kerb_tex = .Some(t),
+            .None => return false
+        }
     }
     let p_tex = build_paint_texture()
     match upload_tex_mip(ctx, p_tex, true, true) {
@@ -7503,7 +8196,8 @@ priv fn draw_road_markings(
     fog: gpu3d.Fog,
     sun_dir: geom.Vec3,
     shadows_on: bool,
-    ao: bool
+    ao: bool,
+    decal: bool
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     match mesh_opt {
         .Some(m) => match paint_tex_opt {
@@ -7516,6 +8210,12 @@ priv fn draw_road_markings(
                 o.roughness = ROAD_PAINT_ROUGHNESS
                 o.specular = ROAD_PAINT_SPECULAR
                 o.env_reflect = ROAD_PAINT_ENV_REFLECT
+                // Wave 15 Phase A.3 (R-MARK): paint decal quads held
+                // ROAD_DECAL_BIAS_M above the road; depth-tested, no write.
+                if decal {
+                    o.depth_test = true
+                    o.depth_write = false
+                }
                 o.sun_dir = sun_dir
                 o.sun_color = light.sun_color
                 o.ambient = add_rgb(light.ambient, light.floor)

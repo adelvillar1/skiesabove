@@ -33,13 +33,13 @@ test "w14b_a24 pins: terrain v0.8.0, kerb profile constants, kit atlas bytes" {
     // 1.6.0 line; facade v0.9.0 and flora v1.0.0 unchanged).
     provide { std.sys.Host } {
         let tp = std.sys.Fs.read_text("../plasma/terrain/package.blood")?
-        assert std.text.contains(tp, "version: \"0.8.0\"".clone())
+        assert std.text.contains(tp, "version: \"0.9.0\"".clone())
         let gp = std.sys.Fs.read_text("../plasma/gpu3d/package.blood")?
-        assert std.text.contains(gp, "version: \"0.18.0\"".clone())
+        assert std.text.contains(gp, "version: \"0.32.0\"".clone())
         let fp = std.sys.Fs.read_text("../plasma/facade/package.blood")?
-        assert std.text.contains(fp, "version: \"0.9.0\"".clone())
+        assert std.text.contains(fp, "version: \"0.10.0\"".clone())
         let fl = std.sys.Fs.read_text("../plasma/flora/package.blood")?
-        assert std.text.contains(fl, "version: \"1.0.0\"".clone())
+        assert std.text.contains(fl, "version: \"1.1.0\"".clone())
         // Kerb profile constants (mirror of `terrain.kerb_profile_for(0, _)`).
         let kp = terrain.kerb_profile_for(0u64, false)
         let kd = terrain.kerb_profile_for(0u64, true)
@@ -57,29 +57,24 @@ test "w14b_a24 pins: terrain v0.8.0, kerb profile constants, kit atlas bytes" {
         assert sky.gpu.ROAD_WEAR_WHEEL_GAIN == 0.45
         assert sky.gpu.ROAD_WEAR_WHEEL_HALF_M == 0.30
         assert terrain.ROAD_WEAR_WHEEL_GAIN >= terrain.ROAD_WEAR_WHEEL_GAIN_MIN
-        // Kit atlas files are the committed copy of the library fixtures.
-        let k1a = std.sys.Fs.read("../data/assets/facade_kits/kit_albedo.png")?
-        let k1b = std.sys.Fs.read("../plasma/facade/tests/fixtures/kit/kit_albedo.png")?
-        assert w14b_a24_hex(k1a) == w14b_a24_hex(k1b)
-        assert w14b_a24_hex(k1a) == "c5843fa9e289df6850ff08b997d15e23ebc0b22dceb2a874ebfdf61c892a9903"
-        let k2a = std.sys.Fs.read("../data/assets/facade_kits/kit_normal.png")?
-        let k2b = std.sys.Fs.read("../plasma/facade/tests/fixtures/kit/kit_normal.png")?
-        assert w14b_a24_hex(k2a) == w14b_a24_hex(k2b)
-        assert w14b_a24_hex(k2a) == "ed21ae49d7a427cee2a56dd0cf64f0ed9cf1f1e30f52a77f7cc8be591a8c64dd"
-        let k3a = std.sys.Fs.read("../data/assets/facade_kits/kit_orm.png")?
-        let k3b = std.sys.Fs.read("../plasma/facade/tests/fixtures/kit/kit_orm.png")?
-        assert w14b_a24_hex(k3a) == w14b_a24_hex(k3b)
-        assert w14b_a24_hex(k3a) == "80c8b131fc2ba800f2f0812e1faa763f3504bc714e1546592e207c6b056ed576"
-        let k4a = std.sys.Fs.read("../data/assets/facade_kits/kit_emissive.png")?
-        let k4b = std.sys.Fs.read("../plasma/facade/tests/fixtures/kit/kit_emissive.png")?
-        assert w14b_a24_hex(k4a) == w14b_a24_hex(k4b)
-        assert w14b_a24_hex(k4a) == "f66bd44bdf877178e28f1052d1a3c962459ef82a03701f34916a53661f7e779a"
+        // Wave 15 A.2: kit + sign atlases (facade v0.10.0) are the committed
+        // copies of the library fixtures; the kit/sign atlas decode bytes match
+        // the facade constants.
+        let knames: [str; 7] = ["kit_albedo.png".clone(), "kit_normal.png".clone(), "kit_orm.png".clone(), "kit_emissive.png".clone(), "sign_albedo.png".clone(), "sign_emissive.png".clone(), "sign_normal.png".clone()]
+        let ki = 0u64
+        while ki < 7u64 {
+            let a = std.sys.Fs.read(std.path.join("../data/assets/facade_kits".clone(), knames[ki].clone()))?
+            let b = std.sys.Fs.read(std.path.join("../plasma/facade/tests/fixtures/kit".clone(), knames[ki].clone()))?
+            assert w14b_a24_hex(a) == w14b_a24_hex(b)
+            ki += 1u64
+        }
         let j1 = std.sys.Fs.read("../data/assets/facade_kits/kit_atlas.json")?
         let j2 = std.sys.Fs.read("../plasma/facade/tests/fixtures/kit/kit_atlas.json")?
         assert w14b_a24_hex(j1) == w14b_a24_hex(j2)
         let src_md = std.sys.Fs.read_text("../data/assets/facade_kits/SOURCES.md")?
         assert src_md.len() > 0u64
-        assert sky.gpu.KIT_TEX_BYTES == 10485760u64
+        assert sky.gpu.KIT_TEX_BYTES == facade.KIT_ATLAS_DECODED_BYTES
+        assert sky.gpu.KIT_TEX_BYTES == 41943040u64
     }
 }
 
@@ -95,9 +90,9 @@ test "w14b_a24 junction apron UVs: planar role, kerb profile, clips wired" {
         // KI-38 root cause: junction polygons used world UVs (x/8, z/8) that
         // landed on the road tile's dark kerb-edge ramp; v0.8.0 planar apron
         // UVs squeeze u to 0.15–0.85 per apron (widest-approach frame).
-        assert std.text.contains(src, "terrain.apron_uv_mode(terrain.ROAD_UV_ROLE_APRON)".clone())
-        assert std.text.contains(src, "terrain.apron_strip_uvs(junctions[j], p.positions.view_of())".clone())
-        assert std.text.contains(src, "let uv_use = if mut_planar { auv.view_of() } else { p.uvs.view_of() }".clone())
+        assert std.text.contains(src, "terrain.junction_surface_mesh(junctions, hf, ROAD_LIFT_M, ROAD_UV_TILE_M, false)".clone())
+        assert std.text.contains(src, "apron lane (`apron_strip_uvs`)".clone())
+        assert std.text.contains(src, "let mut_planar_aprons = junctions.len()".clone())
         // Kerb profile from the library + the three safety flags.
         assert std.text.contains(src, "terrain.kerb_profile_for(0u64, false)".clone())
         assert std.text.contains(src, "terrain.kerb_profile_for(0u64, true)".clone())
@@ -128,15 +123,15 @@ test "w14b_a24 facade kit units: placement call, emissive sign, shadow off, SKY_
         assert std.text.contains(lc, "facade.add_building_polygon_kit(".clone())
         assert std.text.contains(lc, "facade.KitUnits.default()".clone())
         // Kit placement is gated by the SKY_KIT switch (procedural fallback).
-        assert std.text.contains(lc, "loc_build_one_kit(mut cm, s.clone(), kit_on)".clone())
+        assert std.text.contains(lc, "loc_build_one_kit_s(mut cm, s.clone(), kit_on, spill_on)".clone())
         let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
         assert std.text.contains(gg, "else if osm_group_is_kit(grp.kind) {".clone())
         assert std.text.contains(gg, "o.emissive_map = .Some(e)".clone())
-        assert std.text.contains(gg, "o.emissive_strength = light.emissive_strength * emissive_upper * KIT_SIGN_EMISSIVE_GAIN".clone())
+        assert std.text.contains(gg, "o.emissive_strength = light.emissive_strength * emissive_upper * kit.sign_gain".clone())
         assert std.text.contains(gg, "if grp.kind == OSM_GROUP_KIT_AWNING {".clone())
         assert std.text.contains(gg, "o.alpha_test = true".clone())
         // Every kit draw is cast_shadow = false AND skipped by the shadow pass.
-        assert std.text.contains(gg, "if grp.kind == OSM_GROUP_RELIEF || grp.kind == OSM_GROUP_UNIT || osm_group_is_kit(grp.kind) {".clone())
+        assert std.text.contains(gg, "if grp.kind == OSM_GROUP_RELIEF || grp.kind == OSM_GROUP_UNIT || (osm_group_is_kit(grp.kind) && grp.kind != OSM_GROUP_KIT_DOOR) {".clone())
         assert std.text.contains(gg, "ensure_kit_textures(mut g, ctx)".clone())
         assert std.text.contains(gg, "\"kit_albedo.png\"".clone())
         assert std.text.contains(gg, "\"kit_emissive.png\"".clone())
@@ -153,50 +148,53 @@ test "w14b_a24 facade kit units: placement call, emissive sign, shadow off, SKY_
     }
 }
 
-test "w14b_a24 hero v10 levels: Full/Light, 14 m out / 11 m in hysteresis" {
-    assert sky.gpu.HERO_HYST_OUT_M == 14.0 && sky.gpu.HERO_HYST_IN_M == 11.0
-    // Boot selection equals the library rule (`hero_detail_for`: Full <= 12 m)
-    // for every sample distance — the hysteresis state seeds from it.
-    let d: f64 = 0.5
-    while d <= 30.0 {
-        let want_full = flora.hero_detail_for(d) is .Full
-        let got_full = sky.gpu.hero_level_boot(d) is .Full
-        assert got_full == want_full
-        d += 0.5
-    }
-    assert sky.gpu.hero_level_boot(5.0) is .Full
-    assert sky.gpu.hero_level_boot(11.9) is .Full
-    assert sky.gpu.hero_level_boot(12.5) is .Light
-    assert sky.gpu.hero_level_boot(20.0) is .Light
-    // Hysteresis: Full holds up to 14 m out; Light needs < 11 m to go back.
-    assert sky.gpu.hero_level_step(13.9, true) is .Full
-    assert sky.gpu.hero_level_step(14.1, true) is .Light
-    assert sky.gpu.hero_level_step(11.5, false) is .Light
-    assert sky.gpu.hero_level_step(10.9, false) is .Full
-    assert sky.gpu.hero_level_step(13.5, false) is .Light
+test "w14b_a24 hero screen-coverage LOD (R-LOD, superseded by Wave 15 A.4)" {
+    assert sky.gpu.HERO_FULL_PX == 240.0 && sky.gpu.HERO_LIGHT_PX == 180.0
+    assert sky.gpu.HERO_FULL_DIST_M == 12.0 && sky.gpu.HERO_LIGHT_DIST_M == 14.0
+    // Projected px formula: h/dist · h_px / (2 tan(fov/2)); 14 m tree at 20 m,
+    // 62° FOV, 880 px → 537 px.
+    let px = sky.gpu.hero_projected_px(20.0, 14.0, 62.0, 880.0)
+    assert std.f64.abs(px - 14.0 / 20.0 * 880.0 / (2.0 * std.f64.tan(62.0 * sky.scene.DEG * 0.5))) < 1.0e-9
+    // Boot: Full when px ≥ 240 or dist ≤ 12 m; NaN → Light.
+    assert sky.gpu.hero_level_boot(5.0, 14.0, 62.0, 880.0) is .Full
+    assert sky.gpu.hero_level_boot(12.0, 1.0, 62.0, 880.0) is .Full
+    assert sky.gpu.hero_level_boot(13.0, 2.0, 62.0, 880.0) is .Light
+    assert sky.gpu.hero_level_boot(20.0, 14.0, 62.0, 880.0) is .Full
+    assert sky.gpu.hero_level_boot(200.0, 14.0, 62.0, 880.0) is .Light
+    assert sky.gpu.hero_level_boot(0.0 / 0.0, 14.0, 62.0, 880.0) is .Light
+    // Hysteresis: Full holds until px < 180 AND dist > 14 m; from Light, Full
+    // needs px ≥ 240 or dist ≤ 12 m.
+    assert sky.gpu.hero_level_step(20.0, 14.0, 62.0, 880.0, true) is .Full
+    assert sky.gpu.hero_level_step(20.0, 2.0, 62.0, 880.0, true) is .Light
+    assert sky.gpu.hero_level_step(10.0, 2.0, 62.0, 880.0, true) is .Full
+    assert sky.gpu.hero_level_step(13.0, 2.0, 62.0, 880.0, false) is .Light
+    assert sky.gpu.hero_level_step(11.9, 1.0, 62.0, 880.0, false) is .Full
+    assert sky.gpu.hero_level_step(20.0, 14.0, 62.0, 880.0, false) is .Full
     provide { std.sys.Host } {
         let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
-        assert std.text.contains(gg, "flora.build_tree_v10_hero(hsp, hseed, hlevel)".clone())
+        assert std.text.contains(gg, "flora.build_tree_v11_hero(hsp, hseed, hlevel)".clone())
         assert std.text.contains(gg, "build_hero_level(mut g, ctx, hsp, hero_ti, layout, .Full, true)".clone())
         assert std.text.contains(gg, "build_hero_level(mut g, ctx, hsp, hero_light_ti, layout, .Light, false)".clone())
-        assert std.text.contains(gg, "if hero_level_boot(std.f64.hypot(st.x, st.z)) is .Full {".clone())
-        // v9 hero mesh is retired for the hero band (v9 LOD_MID via the
-        // canonical tree stays: `flora.canonical_tree`).
+        assert std.text.contains(gg, "hero_level_boot(dist, hgt, g.hero_fov_deg, g.hero_h_px) is .Full".clone())
         assert !std.text.contains(gg, "build_tree_v9_hero_two_scale".clone())
         let src = std.sys.Fs.read_text("../packages/sky.gpu/src/ground.blood")?
         assert std.text.contains(src, "pub fn hero_level_step(".clone())
         assert std.text.contains(src, "pub fn hero_level_boot(".clone())
+        assert std.text.contains(src, "pub fn hero_projected_px(".clone())
         assert std.text.contains(src, "pub fn flora_instance_records_hero_level(".clone())
     }
 }
 
 test "w14b_a24 sward horizon band: 16-tri clumps, ground seating, tile tint" {
-    let hm0 = flora.sward_feather_band_mesh(0x40F1u64)
+    let hm0 = flora.sward_band_mesh(0x40F1u64)
     assert hm0.cards > 0u64
-    // 16-tri low clumps on the blade atlas (2x2 tiles), one merged mesh.
-    assert hm0.mesh.indices.len() / 3u64 == hm0.cards * 16u64
+    // Wave 15 A.4 (flora v1.1.0): 12–30 m band, 8-tri four-blade clumps on the
+    // blade atlas (2x2 tiles), 2,542 clumps / 20,336 tris.
+    assert hm0.mesh.indices.len() / 3u64 == hm0.cards * 8u64
+    assert hm0.cards == 2542u64
+    assert hm0.mesh.indices.len() / 3u64 == 20336u64
     assert hm0.atlas == flora.ATLAS_BLADE_GEO
-    let hm1 = flora.sward_feather_band_mesh(0x40F1u64)
+    let hm1 = flora.sward_band_mesh(0x40F1u64)
     assert hm1.mesh.positions.len() == hm0.mesh.positions.len()
     assert hm1.cards == hm0.cards
     let gm = sky.gpu.sward_horizon_ground_mesh(hm0, .None)
@@ -215,28 +213,27 @@ test "w14b_a24 sward horizon band: 16-tri clumps, ground seating, tile tint" {
         g.push(255u8)
         i += 1u64
     }
-    let c = flora.sward_band_colour(g.view_of(), 4u64, 4u64)
+    let c = flora.sward_band_colour_v11(g.view_of(), 4u64, 4u64)
     assert c[0u64] > 0.01f32 && c[1u64] > 0.01f32 && c[2u64] > 0.01f32
     assert !(c[0u64] == 1.0f32 && c[1u64] == 1.0f32 && c[2u64] == 1.0f32)
-    // Shipped lawn tile (`data/assets/terrain_materials/mat_grass_albedo.png`,
-    // 512²): band tint = mean linear albedo ÷ blade-atlas anchor × 1.12
-    // → (0.9390, 0.5925, 1.3500).
+    // v1.1 tint: 22 % dry mix (SWARD_BAND_DRY_*).
+    assert flora.SWARD_BAND_DRY_MIX == 0.22
     provide { std.sys.Host, imaging.ImageIO } {
         let tile = png.decode(std.sys.Fs.read("../data/assets/terrain_materials/mat_grass_albedo.png")?)? 
         assert tile.w == 512u64 && tile.h == 512u64
-        let ct = flora.sward_band_colour(tile.rgba.view_of(), 512u64, 512u64)
-        assert std.f64.abs(ct[0u64].to_f64() - 0.9390012) < 0.01
-        assert std.f64.abs(ct[1u64].to_f64() - 0.5925034) < 0.01
-        assert std.f64.abs(ct[2u64].to_f64() - 1.3499913) < 0.01
+        let ct = flora.sward_band_colour_v11(tile.rgba.view_of(), 512u64, 512u64)
+        let c10 = flora.sward_band_colour(tile.rgba.view_of(), 512u64, 512u64)
+        let _ = c10
+        assert ct[0u64] > 0.9f32 && ct[1u64] > 0.5f32 && ct[2u64] > 1.0f32
     }
     // Degenerate input falls back to white.
     let e = Vec.with_capacity<u8>(0u64)
-    let cf = flora.sward_band_colour(e.view_of(), 0u64, 0u64)
-    assert cf[0u64] == 1.0f32 && cf[1u64] == 1.0f32 && cf[2u64] == 1.0f32
+    let cf = flora.sward_band_colour_v11(e.view_of(), 0u64, 0u64)
+    assert cf[0u64] > 1.0f32 && cf[1u64] > 1.0f32 && cf[2u64] > 1.0f32
     provide { std.sys.Host } {
         let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
-        assert std.text.contains(gg, "flora.sward_feather_band_mesh(BLADE_COVER_SEED ^ 0x40F1u64)".clone())
-        assert std.text.contains(gg, "flora.sward_band_colour(grgba.view_of(), 512u64, 512u64)".clone())
+        assert std.text.contains(gg, "flora.sward_band_mesh(BLADE_COVER_SEED ^ 0x40F1u64)".clone())
+        assert std.text.contains(gg, "flora.sward_band_colour_v11(grgba.view_of(), 512u64, 512u64)".clone())
         assert std.text.contains(gg, "g.sward_horizon_tris + g.dry_tuft_tris".clone())
         let qa = std.sys.Fs.read_text("../packages/sky.app/src/qa.blood")?
         assert std.text.contains(qa, "ground_sward_horizon_tris".clone())

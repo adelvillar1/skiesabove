@@ -39,7 +39,7 @@ VOCAB = [
     "sky-points", "milky", "sky-lines", "planets", "stars", "moon",
     "weather", "clouds", "night-sky", "glass", "sheen", "facade", "kit", "doors", "signage",
     "terrain", "flora", "trees", "sward", "shrubs", "roads", "kerbs", "materials", "tone",
-    "markings", "dem", "sites", "hud", "panels", "chips", "about", "toggles",
+    "markings", "decals", "bcn", "dem", "sites", "hud", "panels", "chips", "about", "toggles",
     "sheets", "envelope", "matrix", "golden", "sunface",
 ]
 
@@ -285,6 +285,36 @@ put(["phase20/sheets/hero_v9_v10.png"],
 put(["phase20/sheets/junction_before_after.png"],
     ["sheets", "kerbs", "roads", "markings", "terrain", "sites", "facade", "exposure"])
 
+# --- Wave 15 Phase A: renderer v2 foundation (phase21) ---------------------
+# Captures reframed/added for app 1.5.0 (gpu3d v0.32, facade v0.10, terrain
+# v0.9, flora v1.1, BCn textures, decal markings, day-phase weight).
+W15_BCN = ["bcn"]
+W15_DEC = ["decals"]
+put(["phase21/kerb_straight.png"], SITE_DAY + ["materials"] + W15_BCN + W15_DEC)
+put(["phase21/kerb_dropped.png"], SITE_DAY + ["materials"] + W15_BCN + W15_DEC)
+put(["phase21/hero_tree_full_5m.png", "phase21/hero_tree_full_10m.png"],
+    DAY_GROUND + ["sites"] + W15_BCN)
+put(["phase21/qa_content_day.png"],
+    SITE_DAY + ["materials", "kit", "doors", "signage"] + W15_BCN + W15_DEC)
+put(["phase21/qa_protocol_spill_off.png", "phase21/qa_protocol_sign_on.png"],
+    SITE_NIGHT + ["kit", "doors", "signage", "materials"] + W15_BCN + W15_DEC)
+put(["phase21/qa_hero_lod.png"], DAY_GROUND + ["sites"] + W15_BCN)
+put(["phase21/sheets/doors_v09_v10.png"],
+    ["sheets", "kit", "doors", "signage", "facade", "terrain", "flora", "trees", "roads", "sites"] + W15_BCN)
+put(["phase21/sheets/kerb_v08_v09.png"],
+    ["sheets", "kerbs", "roads", "markings", "terrain", "materials", "sites"] + W15_BCN + W15_DEC)
+put(["phase21/sheets/hero_v10_v11.png", "phase21/sheets/hero_light_full.png"],
+    ["sheets", "flora", "trees", "sward", "terrain", "sites"] + W15_BCN)
+put(["phase21/sheets/sign_day_v09_v10.png", "phase21/sheets/sign_night_v09_v10.png",
+     "phase21/sheets/kit_sign_night_off_on.png"],
+    ["sheets", "kit", "doors", "signage", "facade", "terrain", "roads", "sites"] + W15_BCN)
+put(["phase21/sheets/bcn_on_off.png", "phase21/sheets/bcn_off_on_terrain.png"],
+    SITE_DAY + ["materials", "tone"] + W15_BCN + ["sheets"])
+put(["phase21/sheets/tod_strip_before_after.png"],
+    ["sheets", "dome-key", "look", "exposure", "terrain", "flora", "trees", "sward", "roads", "sites"] + W15_BCN)
+put(["phase21/sheets/junction_apron_before_after.png"],
+    ["sheets", "kerbs", "roads", "markings", "terrain", "sites", "facade"] + W15_BCN + W15_DEC)
+
 # --- Wave 13 Phase 4: content closeups (phase19) ---------------------------
 PHASE19 = SITE_DAY + ["materials", "tone"]
 put(["phase19/res_street_closeup.png", "phase19/res_tree_closeup.png",
@@ -373,6 +403,12 @@ def p18(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
 
 P19_BASE = P18_BASE.replace("phase18/", "phase19/")
 P20_BASE = P18_BASE.replace("phase18/", "phase20/")
+P21_BASE = P18_BASE.replace("phase18/", "phase21/")
+
+
+def p21(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
+    status = "SKY_STATUS=off " if status_off else ""
+    return P21_BASE % (site, status, vx, vz, yaw, pitch, fov, eye, jd, extra, png)
 
 
 def p19(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
@@ -591,7 +627,11 @@ COMMANDS = {
         "tests/fixtures/phase18/qa_site.script", "SKY_OFFLINE=1 SKY_HUD_PANELS=sky "),
     # Composite of six chicago_res frames at fixed JDs (mosaic helper is not
     # in the repo — command intentionally null, see captures_NOTES.md).
-    "phase18/tod_strip.png": None,
+    # Wave 15 A.6: the mosaic helper is now scripts/make_tod_strip.py and the
+    # strip is re-made with the single day-phase source (JD 2461213.552083
+    # = 20:15 CDT panel).
+    "phase18/tod_strip.png": ("SKY_OFFLINE=1 python3 scripts/make_tod_strip.py "
+                              "tests/fixtures/phase18/tod_strip.png $APP"),
     # --- Wave 14B Phase R.2: phase18 golden-hour commands, look toward the Sun
     # res: eye 30 m (phase18 street eye 2.4 m buries the 10 deg Sun behind the
     # res street wall — a scratch probe at 2.4 m put the disc behind a building,
@@ -641,6 +681,49 @@ COMMANDS = {
     "phase20/sheets/kerbs_before_after.png": None,
     "phase20/sheets/hero_v9_v10.png": None,
     "phase20/sheets/junction_before_after.png": None,
+    # --- Wave 15 Phase A: renderer v2 foundation (phase21) ------------------
+    "phase21/kerb_straight.png": p21(
+        "kerb_straight.png", "chicago_res", "125.36", "114.42", "80", "-12", "45", "1.4", "2461213.333333"),
+    "phase21/kerb_dropped.png": p21(
+        "kerb_dropped.png", "chicago_res", "125.36", "114.42", "72.7", "-22", "45", "1.5", "2461213.333333"),
+    "phase21/hero_tree_full_5m.png": cap(
+        "tests/fixtures/phase21/hero_tree_full_5m.png", "2461213.25",
+        P3_OSM + "SKY_CAPTURE_YAW=-140 SKY_CAPTURE_PITCH=16 SKY_CAPTURE_FOV=36 SKY_CAPTURE_EYE_Y=1.6 "),
+    "phase21/hero_tree_full_10m.png": cap(
+        "tests/fixtures/phase21/hero_tree_full_10m.png", "2461213.25",
+        P3_OSM + "SKY_CAPTURE_YAW=-140 SKY_CAPTURE_PITCH=10 SKY_CAPTURE_FOV=62 SKY_CAPTURE_EYE_Y=1.6 "),
+    "phase21/qa_content_day.png": qa(
+        "tests/fixtures/phase21/qa_content_c.script",
+        "SKY_QA_HUD=off SKY_OFFLINE=1 SKY_SITE=chicago_res SKY_LAYERS=osm SKY_STATUS=off "
+        "SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=121.5 SKY_CAPTURE_VIEW_Z=112.5 "
+        "SKY_QA_FOV=30 SKY_QA_EYE_Y=1.7 "),
+    "phase21/qa_protocol_spill_off.png": qa(
+        "tests/fixtures/phase21/qa_protocol_b.script",
+        "SKY_QA_HUD=off SKY_OFFLINE=1 SKY_SITE=chicago SKY_LAYERS=osm SKY_STATUS=off "
+        "SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=45 SKY_CAPTURE_VIEW_Z=-6.5 "
+        "SKY_QA_FOV=26 SKY_QA_EYE_Y=1.8 "),
+    "phase21/qa_protocol_sign_on.png": qa(
+        "tests/fixtures/phase21/qa_protocol_b.script",
+        "SKY_QA_HUD=off SKY_OFFLINE=1 SKY_SITE=chicago SKY_LAYERS=osm SKY_STATUS=off "
+        "SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=45 SKY_CAPTURE_VIEW_Z=-6.5 "
+        "SKY_QA_FOV=26 SKY_QA_EYE_Y=1.8 "),
+    "phase21/qa_hero_lod.png": qa(
+        "tests/fixtures/phase21/qa_hero_lod.script",
+        "SKY_QA_HUD=off SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase3 "
+        "SKY_LAYERS=osm,horizon SKY_QA_FOV=36 SKY_QA_EYE_Y=1.6 "),
+    # Contact sheets (PIL pairs; provenance in phase21/NOTES.md): no single
+    # capture command — intentionally null.
+    "phase21/sheets/doors_v09_v10.png": None,
+    "phase21/sheets/kerb_v08_v09.png": None,
+    "phase21/sheets/hero_v10_v11.png": None,
+    "phase21/sheets/hero_light_full.png": None,
+    "phase21/sheets/sign_day_v09_v10.png": None,
+    "phase21/sheets/sign_night_v09_v10.png": None,
+    "phase21/sheets/kit_sign_night_off_on.png": None,
+    "phase21/sheets/bcn_on_off.png": None,
+    "phase21/sheets/bcn_off_on_terrain.png": None,
+    "phase21/sheets/tod_strip_before_after.png": None,
+    "phase21/sheets/junction_apron_before_after.png": None,
 }
 
 # Matrix baselines are produced by the golden matrix run (all six at once).

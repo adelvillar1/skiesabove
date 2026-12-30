@@ -419,3 +419,62 @@ headroom **1.2 ms**).
 - Raw: `~/.hermes/cache/scratch/w14-phase-a/out/bench_quiet_w3annot.{log,json}`,
   `bench_summary_w3annot.json`, `load_trace_w1..w3.log` (scripts
   `bench_quiet14.py`, `parse_bench14.py`; not committed).
+
+## Wave 15 Phase A — app 1.5.0 (gpu3d v0.32.0, facade v0.10.0, terrain v0.9.0, flora v1.1.0, BCn)
+
+Measured 2026-12-29 on `~/Projects/skiesabove-blood` (release binary of the
+1.5.0 tree; `SKY_HDR_BENCH=1 SKY_BENCH_FRAMES=8`, OSM layer, 1280×880 unless
+`SKY_BENCH_SCALE=2x`). **Host LOADED: load1 3.49–4.76 (gate < 2.0) — NOT
+QUALIFIED.** The harness prints the steady **median** wall/GPU plus the
+first-frame breakdown; min/p95 are not exposed by this run (p95 gate is
+Wave 16). Raw log: `~/.hermes/cache/scratch/wave15-a/out/bench.log`.
+
+### Steady frames (median wall / GPU ms, day / night)
+
+| site | 1× day wall/GPU | 1× night wall/GPU | 2× day wall/GPU | 2× night wall/GPU | first day (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| chicago | 11.4 / 2.3 | 11.7 / 4.2 | 19.9 / 7.1 | 22.4 / 11.1 | 672.2 |
+| chicago_res | 12.3 / 2.9 | 14.6 / 4.5 | 20.0 / 7.9 | 29.0 / 12.6 | 858.2 |
+| chicago_ind | 9.1 / 1.8 | 10.1 / 3.7 | — | — | 414.7 |
+| golden | 12.7 / 3.0 | 11.4 / 2.9 | — | — | 895.5 |
+| phase3 fixture | 11.8 / 3.2 | 13.3 / 6.1 | — | — | 650.3 |
+
+All 1× medians ≤ 16.7 ms and 2× medians ≤ 33 ms on a loaded host; first frame
+0.41–0.90 s (the ≤ 1.2 s gate is Wave 16; first frame dominated by
+`ground_build_ms`).
+
+### First frame with / without BCn (`chicago_res` 1× day, same load window)
+
+| build | first total ms | `ground_build_ms` | steady median wall |
+| --- | ---: | ---: | ---: |
+| BCn on (default) | 858.2 | 841.5 | 12.3 |
+| `SKY_BCN=off` (PNG twins) | 1213.8 | 1151.9 | 14.4 |
+
+BCn shortens the first frame by ~355 ms on chicago_res day (no PNG decode +
+no generated mip chain). `SKY_SIGN_SPILL=off`: first 846.8 ms, steady 13.6 /
+13.1 ms (no measurable spill cost).
+
+### Memory (`mem_texture_base_mib` / `mem_render_targets_mib`, QA verbs)
+
+| site / camera | base MiB | render targets MiB | BCn textures / MiB saved |
+| --- | ---: | ---: | ---: |
+| chicago_res day (doors camera) | 197.69 | 71.78 | 54 / 82.50 |
+| chicago night (sign camera) | — | 71.78 | 53 / 82.17 |
+| phase3 fixture (FOV 36) | 178.44 | 71.78 | 45 / 45.50 |
+
+Target ≤ 230 MiB, ceiling ≤ 500 MiB — PASS. BCn family table (all 112 ship
+rows, decoded mip chain avoided − `.bcn` bytes):
+
+| family | files ship BCn | PNG MB | BCn MB | decoded mip chain avoided MiB |
+| --- | ---: | ---: | ---: | ---: |
+| facade_kits | 7 | 10.7 | 20.3 | 58.0 |
+| facade_tiles | 17 | 7.4 | 4.9 | 14.0 |
+| flora_tiles | 9 | 8.4 | 5.7 | 16.2 |
+| terrain_materials | 17 | 9.4 | 7.0 | 20.0 |
+| terrain_tiles | 31 | 22.1 | 22.4 | 64.0 |
+| terrain_tiles/golden | 31 | 24.7 | 22.4 | 64.0 |
+| **total** | **112** | **82.6** | **82.6** | **236.2** |
+
+Only the site's used subset loads at runtime (`bcn_mib_saved` above). Disk is
+neutral (KI-W15-6); `package_dmg.sh` ships the `.bcn` and drops the PNG twin
+for every `ship=bcn` row.

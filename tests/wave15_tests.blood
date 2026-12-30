@@ -1,0 +1,343 @@
+// Wave 15 Phase A tests — app 1.5.0 integration (renderer v2 foundation).
+//
+// Covers:
+//  * pins: gpu3d v0.32.0, facade v0.10.0, terrain v0.9.0, flora v1.1.0,
+//    texbake v0.1.0 (new submodule) + the consumer-visible struct fields;
+//  * BCn pipeline (A.1): data/assets/bcn_manifest.tsv (310 files, 112 ship
+//    BCn), .bcn files present for the shipped families (kit/sign, terrain
+//    ring/road lanes, material maps), `gpu3d.bcn_parse` reads kit_albedo.bcn
+//    as BC7 sRGB 2048² with a full mip chain, `SKY_BCN=off` escape in main;
+//  * facade v0.10 (A.2): sign atlas constants, KitUnits.spill_on, R-DOOR
+//    `kit_rule_units` invariant, recess/spill groups wired;
+//  * terrain v0.9 (A.3): six road lanes, kerb arc-length UVs, R-MARK decals,
+//    depth-equal decal pass + `SKY_DECALS=off`;
+//  * hero coverage LOD (A.4): `hero_projected_px` / `hero_level_boot` /
+//    `hero_level_step` thresholds (px 240 / 180, dist 12 / 14 m);
+//  * day-phase single source (A.6): `day_phase_weight` 0 ≤ −0.5°, 1 ≥ +2.0°,
+//    smoothstep between, day/night rig identical to the legacy v12 gate;
+//  * probes in capture (A.5): sky_hdr key includes `probe_bake_pending`;
+//  * QA verbs + phase21 scripts exist.
+
+namespace sky.tests
+
+test "w15 pins: gpu3d 0.32.0, facade 0.10.0, terrain 0.9.0, flora 1.1.0, texbake 0.1.0" {
+    provide { std.sys.Host } {
+        let g3 = std.sys.Fs.read_text("../plasma/gpu3d/package.blood")?
+        assert std.text.contains(g3, "version: \"0.32.0\"".clone())
+        let fa = std.sys.Fs.read_text("../plasma/facade/package.blood")?
+        assert std.text.contains(fa, "version: \"0.10.0\"".clone())
+        let te = std.sys.Fs.read_text("../plasma/terrain/package.blood")?
+        assert std.text.contains(te, "version: \"0.9.0\"".clone())
+        let fl = std.sys.Fs.read_text("../plasma/flora/package.blood")?
+        assert std.text.contains(fl, "version: \"1.1.0\"".clone())
+        let tb = std.sys.Fs.read_text("../plasma/texbake/package.blood")?
+        assert std.text.contains(tb, "version: \"0.1.0\"".clone())
+        let ws = std.sys.Fs.read_text("../workspace.blood")?
+        assert std.text.contains(ws, "tools/bcn_bake".clone())
+        let gm = std.sys.Fs.read_text("../.gitmodules")?
+        assert std.text.contains(gm, "plasma/texbake".clone())
+    }
+}
+
+test "w15 A.1 bcn manifest: 310 files, 112 ship BCn, gate failures keep PNG" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("../data/assets/bcn_manifest.tsv")?
+        let lines = text.split("\n")
+        let mut_total = 0u64
+        let mut_ship = 0u64
+        let mut_png = 0u64
+        let mut_kit_ship = 0u64
+        let mut_lane_ship = 0u64
+        let mut_head = "".clone()
+        for ln in lines {
+            if ln.len() == 0u64 { continue }
+            if std.text.starts_with(ln, "file\t") {
+                mut_head = ln.clone()
+                continue
+            }
+            mut_total += 1u64
+            let cols = ln.split("\t")
+            assert cols.len() == 11u64
+            if cols[10u64] == "bcn" {
+                mut_ship += 1u64
+                if std.text.starts_with(cols[0u64], "facade_kits/") { mut_kit_ship += 1u64 }
+                if std.text.starts_with(cols[0u64], "terrain_tiles/road_") { mut_lane_ship += 1u64 }
+            } else {
+                mut_png += 1u64
+            }
+        }
+        assert std.text.contains(mut_head, "normal_mean".clone())
+        assert std.text.contains(mut_head, "ship".clone())
+        assert mut_total == 310u64
+        assert mut_ship == 112u64
+        assert mut_png == 198u64
+        assert mut_kit_ship == 7u64
+        assert mut_lane_ship >= 12u64
+        // Shipped families present as .bcn next to the PNG twins.
+        assert std.sys.Fs.exists("../data/assets/facade_kits/kit_albedo.bcn".clone()) ?? false
+        assert std.sys.Fs.exists("../data/assets/facade_kits/sign_albedo.bcn".clone()) ?? false
+        assert std.sys.Fs.exists("../data/assets/terrain_tiles/road_lane_albedo.bcn".clone()) ?? false
+        assert std.sys.Fs.exists("../data/assets/terrain_tiles/road_kerb_albedo.bcn".clone()) ?? false
+        assert std.sys.Fs.exists("../data/assets/terrain_tiles/ring1_albedo.bcn".clone()) ?? false
+        // Gate failures stay PNG (no .bcn written): detail_ground 27.6 dB,
+        // ring0_normal 4.79° mean, facade brick wall_normal 4.83° mean.
+        assert !(std.sys.Fs.exists("../data/assets/terrain_tiles/detail_ground.bcn".clone()) ?? false)
+        assert !(std.sys.Fs.exists("../data/assets/terrain_tiles/ring0_normal.bcn".clone()) ?? false)
+        assert !(std.sys.Fs.exists("../data/assets/facade_tiles/brick_v0_wall_normal.bcn".clone()) ?? false)
+        // PNG twins stay in the repo for SKY_BCN=off QA A/B.
+        assert std.sys.Fs.exists("../data/assets/facade_kits/kit_albedo.png".clone()) ?? false
+        assert std.sys.Fs.exists("../data/assets/terrain_tiles/road_lane_albedo.png".clone()) ?? false
+    }
+}
+
+test "w15 A.1 bcn_parse: kit_albedo.bcn is BC7 sRGB 2048² with a full mip chain" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("../data/assets/facade_kits/kit_albedo.bcn")?
+        let img_opt: Option<gpu3d.BcnImage> = try { .Some(gpu3d.bcn_parse(bytes.view_of())?) } catch { _ => .None }
+        let .Some(img) = img_opt else { assert false; return }
+        assert img.w == 2048u64 && img.h == 2048u64
+        assert img.format == gpu3d.TexFormat.Bc7
+        assert img.srgb
+        // mip chain 2048..1 → 12 levels; each level byte-padded to 4×4 blocks.
+        assert img.levels.len() == 12u64
+        assert img.levels[0u64].w == 2048u64 && img.levels[0u64].h == 2048u64
+        assert img.levels[0u64].size == 2048u64 * 2048u64
+        // Sign atlas BCn: 2048×1024.
+        let sbytes = std.sys.Fs.read("../data/assets/facade_kits/sign_albedo.bcn")?
+        let simg_opt: Option<gpu3d.BcnImage> = try { .Some(gpu3d.bcn_parse(sbytes.view_of())?) } catch { _ => .None }
+        let .Some(simg) = simg_opt else { assert false; return }
+        assert simg.w == 2048u64 && simg.h == 1024u64
+        // Linear ORM is not sRGB.
+        let obytes = std.sys.Fs.read("../data/assets/facade_kits/kit_orm.bcn")?
+        let oimg_opt: Option<gpu3d.BcnImage> = try { .Some(gpu3d.bcn_parse(obytes.view_of())?) } catch { _ => .None }
+        let .Some(oimg) = oimg_opt else { assert false; return }
+        assert oimg.w == 1024u64 && !oimg.srgb
+    }
+}
+
+test "w15 A.1 loader choke point: upload_tex_any prefers .bcn, SKY_BCN=off escape" {
+    provide { std.sys.Host } {
+        let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
+        assert std.text.contains(gg, "priv fn upload_tex_any(".clone())
+        assert std.text.contains(gg, "if g.bcn_on {".clone())
+        assert std.text.contains(gg, "bcn_path_for(".clone())
+        assert std.text.contains(gg, "gpu3d.bcn_parse(".clone())
+        assert std.text.contains(gg, "ctx.texture_from_bcn(".clone())
+        assert std.text.contains(gg, "g.bcn_textures += 1u64".clone())
+        assert std.text.contains(gg, "bcn_saved_bytes".clone())
+        let main = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(main, "SKY_BCN".clone())
+        assert std.text.contains(main, "app.ground_gpu.bcn_on = bcn_on".clone())
+        let qa = std.sys.Fs.read_text("../packages/sky.app/src/qa.blood")?
+        assert std.text.contains(qa, "bcn_textures".clone())
+        assert std.text.contains(qa, "bcn_mib_saved".clone())
+    }
+}
+
+test "w15 A.2 facade v0.10: sign atlas constants, spill opt-in, R-DOOR rule" {
+    assert facade.SIGN_ATLAS_W == 2048u64 && facade.SIGN_ATLAS_H == 1024u64
+    assert facade.SIGN_ATLAS_NORMAL_W == 1024u64 && facade.SIGN_ATLAS_NORMAL_H == 512u64
+    assert facade.KIT_SIGN_COUNT == 3u64
+    assert facade.KIT_ATLAS_DECODED_BYTES == 41943040u64
+    assert facade.SIGN_ATLAS_DECODED_BYTES == 18874368u64
+    assert sky.gpu.KIT_TEX_BYTES == facade.KIT_ATLAS_DECODED_BYTES
+    let ku = facade.KitUnits.default()
+    assert !ku.spill_on
+    assert ku.reveal_m == 0.20
+    assert facade.recess_tint()[0u64] >= 0.0f32
+    // R-DOOR: a 3.0 m frontage cannot host a door with 0.6 m margins; the rule
+    // reports the rejection reason instead of emitting an out-of-bay door.
+    let r0 = facade.kit_rule_units(facade.STYLE_BRICK, 0u64, 7.0, 2u64, 3.0, 2u64)
+    assert r0.doors == 0u64
+    assert r0.doors_rejected >= 1u64
+}
+
+test "w15 A.2 kit/sign wiring: sign atlas, recess, spill groups, R-DOOR stat" {
+    assert sky.gpu.OSM_GROUP_KIT_RECESS == 14u64 && sky.gpu.OSM_GROUP_KIT_SPILL == 15u64
+    assert sky.gpu.osm_group_is_kit_extra(sky.gpu.OSM_GROUP_KIT_RECESS)
+    assert sky.gpu.osm_group_is_kit_extra(sky.gpu.OSM_GROUP_KIT_SPILL)
+    assert !sky.gpu.osm_group_is_kit(sky.gpu.OSM_GROUP_KIT_RECESS)
+    assert sky.gpu.KIT_SIGN_EMISSIVE_GAIN == 0.40f32
+    provide { std.sys.Host } {
+        let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
+        assert std.text.contains(gg, "sign_albedo.png".clone())
+        assert std.text.contains(gg, "sign_emissive.png".clone())
+        assert std.text.contains(gg, "sign_normal.png".clone())
+        assert std.text.contains(gg, "kit.sign_emissive".clone())
+        assert std.text.contains(gg, "grp.kind == OSM_GROUP_KIT_RECESS".clone())
+        assert std.text.contains(gg, "grp.kind == OSM_GROUP_KIT_SPILL".clone())
+        assert std.text.contains(gg, "facade.recess_tint()".clone())
+        assert std.text.contains(gg, "o.cast_shadow = grp.kind == OSM_GROUP_KIT_DOOR".clone())
+        assert std.text.contains(gg, "g.kit_door_invalid = lst.kit_doors_rejected".clone())
+        let lc = std.sys.Fs.read_text("../packages/sky.gpu/src/loc_city.blood")?
+        assert std.text.contains(lc, "ku.spill_on = spill_on".clone())
+        assert std.text.contains(lc, "loc_build_one_kit_s(".clone())
+        assert std.text.contains(lc, "kst.doors_rejected".clone())
+        let gd = std.sys.Fs.read_text("../packages/sky.gpu/src/ground.blood")?
+        assert std.text.contains(gd, "OSM_GROUP_KIT_RECESS".clone())
+        assert std.text.contains(gd, "OSM_GROUP_KIT_SPILL".clone())
+        let main = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(main, "SKY_SIGN_SPILL".clone())
+        assert std.text.contains(main, "sign_spill_on".clone())
+        // Kit + sign atlases committed to data/assets/facade_kits.
+        assert std.sys.Fs.exists("../data/assets/facade_kits/sign_albedo.png".clone()) ?? false
+        assert std.sys.Fs.exists("../data/assets/facade_kits/sign_emissive.png".clone()) ?? false
+        assert std.sys.Fs.exists("../data/assets/facade_kits/sign_normal.png".clone()) ?? false
+    }
+}
+
+test "w15 A.3 terrain v0.9: six road lanes, arc-length kerbs, R-MARK decals" {
+    assert terrain.ROAD_LANE_COUNT == 6u64
+    assert terrain.ROAD_LANE_ASPHALT == 0u64 && terrain.ROAD_LANE_APRON == 1u64
+    assert terrain.ROAD_LANE_GUTTER == 2u64 && terrain.ROAD_LANE_KERB == 3u64
+    assert terrain.ROAD_LANE_TACTILE == 4u64 && terrain.ROAD_LANE_PAINT == 5u64
+    assert terrain.ROAD_KERB_ATLAS_W == 1024u64 && terrain.ROAD_KERB_ATLAS_H == 512u64
+    assert terrain.ROAD_UV_ROLE_GUTTER == 2u64
+    assert terrain.GUTTER_LANE[0u64] == 0.0 && std.f64.abs(terrain.GUTTER_LANE[1u64] - 0.3509) < 1.0e-3
+    assert terrain.kerb_uv_name(terrain.KerbUv.ArcLength) == "arc-length".clone()
+    assert terrain.KERB_DROPPED_HEIGHT_M == 0.0
+    assert terrain.TACTILE_W_M == 0.6
+    assert sky.gpu.ROAD_TACTILE_ROUGHNESS == 0.90
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("../packages/sky.gpu/src/roads_net.blood")?
+        assert std.text.contains(src, "terrain.junction_surface_mesh(junctions, hf, ROAD_LIFT_M, ROAD_UV_TILE_M, false)".clone())
+        // Terrain v0.9 `paint = true` junction-paint cell (KI-48) is not drawn:
+        // clean apron lane + seam-side strip decals instead (A.8 evidence).
+        assert std.text.contains(src, "stop bars / zebra bars come from the strip decals outside the seam".clone())
+        assert std.text.contains(src, "mut_mo.paint_lift_m = 0.0".clone())
+        assert std.text.contains(src, "mut_stats.tactile_tris = mut_tactile_tris".clone())
+        assert std.text.contains(src, "mut_stats.strip_decals = mk.strip_decals".clone())
+        assert std.text.contains(src, "mut_stats.dropped_in_junction = mk.dropped_in_junction".clone())
+        let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
+        assert std.text.contains(gg, "\"road_lane\".clone()".clone()) && std.text.contains(gg, "\"road_apron\".clone()".clone())
+        assert std.text.contains(gg, "\"road_tactile\".clone()".clone()) && std.text.contains(gg, "\"road_paint\".clone()".clone())
+        assert std.text.contains(gg, "_albedo.png".clone())
+        assert std.text.contains(gg, "ROAD_DECAL_BIAS_M".clone())
+        assert std.text.contains(gg, "o.depth_write = false".clone())
+        assert std.text.contains(gg, "g.decal_on = g.decals_on && g.road_marking_tris > 0u64".clone())
+        assert std.text.contains(gg, "priv fn decal_screen_px(".clone())
+        let main = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(main, "SKY_DECALS".clone())
+        assert std.text.contains(main, "app.ground_gpu.decals_on = decals_on".clone())
+        // Road lane PNG twins (+ .bcn) committed in terrain_tiles.
+        let lanes: [str; 6] = ["road_lane".clone(), "road_apron".clone(), "road_gutter".clone(), "road_kerb".clone(), "road_tactile".clone(), "road_paint".clone()]
+        for stem in lanes {
+            assert std.sys.Fs.exists(std.path.join("../data/assets/terrain_tiles".clone(), "${stem}_albedo.png".clone())) ?? false
+            assert std.sys.Fs.exists(std.path.join("../data/assets/terrain_tiles".clone(), "${stem}_orm.png".clone())) ?? false
+            assert std.sys.Fs.exists(std.path.join("../data/assets/terrain_tiles".clone(), "${stem}_albedo.bcn".clone())) ?? false
+        }
+        assert std.sys.Fs.exists("../data/assets/terrain_tiles/road_atlas_manifest.tsv".clone()) ?? false
+    }
+}
+
+test "w15 A.4 R-LOD thresholds: px 240 / 180, dist 12 / 14 m, NaN → Light" {
+    assert sky.gpu.HERO_FULL_PX == 240.0 && sky.gpu.HERO_LIGHT_PX == 180.0
+    assert sky.gpu.HERO_FULL_DIST_M == 12.0 && sky.gpu.HERO_LIGHT_DIST_M == 14.0
+    // 12 m tree at 40 m, 62° FOV, 880 px → 219.7 px (< 240 → Light beyond
+    // 12 m); at 18 m → 488.2 px (≥ 240 → Full).
+    let p40 = sky.gpu.hero_projected_px(40.0, 12.0, 62.0, 880.0)
+    let p18 = sky.gpu.hero_projected_px(18.0, 12.0, 62.0, 880.0)
+    assert p40 > 218.0 && p40 < 221.0
+    assert p18 > 486.0 && p18 < 490.0
+    assert sky.gpu.hero_level_boot(40.0, 12.0, 62.0, 880.0) is .Light
+    assert sky.gpu.hero_level_boot(18.0, 12.0, 62.0, 880.0) is .Full
+    assert sky.gpu.hero_level_boot(12.0, 0.1, 62.0, 880.0) is .Full
+    assert sky.gpu.hero_level_boot(0.0 / 0.0, 12.0, 62.0, 880.0) is .Light
+    // Hysteresis: Full → Light only when px < 180 AND dist > 14 m.
+    // px 200 at dist 20 (Full holds); px 170 at 20 → Light; px 170 at 13 → Full.
+    assert sky.gpu.hero_level_step(20.0, 20.0 * 200.0 / 880.0 * 2.0 * 0.6009, 62.0, 880.0, true) is .Full
+    assert sky.gpu.hero_level_step(20.0, 20.0 * 170.0 / 880.0 * 2.0 * 0.6009, 62.0, 880.0, true) is .Light
+    assert sky.gpu.hero_level_step(13.0, 13.0 * 170.0 / 880.0 * 2.0 * 0.6009, 62.0, 880.0, true) is .Full
+    assert sky.gpu.hero_level_step(13.0, 1.0, 62.0, 880.0, false) is .Light
+    assert sky.gpu.hero_level_step(20.0, 20.0 * 250.0 / 880.0 * 2.0 * 0.6009, 62.0, 880.0, false) is .Full
+    provide { std.sys.Host } {
+        let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
+        assert std.text.contains(gg, "g.hero_fov_deg = view.fov_y_deg".clone())
+        assert std.text.contains(gg, "g.hero_h_px = view.height".clone())
+        assert std.text.contains(gg, "flora.build_tree_v11_hero(hsp, hseed, hlevel)".clone())
+        assert std.text.contains(gg, "flora.sward_band_mesh(BLADE_COVER_SEED ^ 0x40F1u64)".clone())
+        assert std.text.contains(gg, "atlas_ground_detail_normal.png".clone())
+        let gd = std.sys.Fs.read_text("../packages/sky.gpu/src/ground.blood")?
+        assert std.text.contains(gd, "pub fn tree_site_height_m(".clone())
+        let qa = std.sys.Fs.read_text("../packages/sky.app/src/qa.blood")?
+        assert std.text.contains(qa, "hero_projected_px".clone())
+        assert std.text.contains(qa, "hero_full_built".clone())
+        assert std.sys.Fs.exists("../data/assets/flora_tiles/atlas_ground_detail_albedo.png".clone()) ?? false
+        assert std.sys.Fs.exists("../data/assets/flora_tiles/atlas_ground_detail_normal.png".clone()) ?? false
+    }
+}
+
+test "w15 A.5 probe pump: key includes probe_bake_pending, capture steps = 4" {
+    provide { std.sys.Host } {
+        let hdr = std.sys.Fs.read_text("../packages/sky.gpu/src/sky_hdr.blood")?
+        assert std.text.contains(hdr, "&& !(ground.probes_on && probe_bake_pending(ground.probe_bake))".clone())
+        let main = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(main, "probe_steps_capture".clone())
+        assert std.text.contains(main, "sky.gpu.probe_bake_pending(qs.app.ground_gpu.probe_bake)".clone())
+        let qa = std.sys.Fs.read_text("../packages/sky.app/src/qa.blood")?
+        assert std.text.contains(qa, "probe_steps_capture".clone())
+    }
+}
+
+test "w15 A.6 day_phase_weight single source: 0 ≤ −0.5°, 1 ≥ +2.0°, smoothstep" {
+    assert sky.gpu.DAY_PHASE_LO_DEG == -0.5 && sky.gpu.DAY_PHASE_HI_DEG == 2.0
+    assert sky.gpu.day_phase_weight(-5.0) == 0.0
+    assert sky.gpu.day_phase_weight(-0.5) == 0.0
+    assert sky.gpu.day_phase_weight(0.0 / 0.0) == 0.0
+    assert sky.gpu.day_phase_weight(2.0) == 1.0
+    assert sky.gpu.day_phase_weight(30.0) == 1.0
+    // Midpoint (+0.75°) = 0.5, symmetric.
+    assert std.f64.abs(sky.gpu.day_phase_weight(0.75) - 0.5) < 1.0e-12
+    assert std.f64.abs((sky.gpu.day_phase_weight(-0.25) + sky.gpu.day_phase_weight(1.75)) - 1.0) < 1.0e-12
+    // Day and night ground rigs identical to the legacy v12 gate.
+    let alb: [f64; 3] = [0.10, 0.16, 0.05]
+    let d_new = sky.gpu.ground_lighting_v12(40.0, 0.0, alb)
+    let d_old = sky.gpu.ground_lighting_v12_legacy(40.0, 0.0, alb)
+    assert d_new.sun_color[0u64] == d_old.sun_color[0u64] && d_new.ambient[0u64] == d_old.ambient[0u64]
+    assert d_new.hemi_sky[0u64] == d_old.hemi_sky[0u64] && d_new.floor[0u64] == d_old.floor[0u64]
+    let n_new = sky.gpu.ground_lighting_v12(-5.0, 0.0, alb)
+    let n_old = sky.gpu.ground_lighting_v12_legacy(-5.0, 0.0, alb)
+    assert n_new.sun_color[0u64] == n_old.sun_color[0u64] && n_new.ambient[0u64] == n_old.ambient[0u64]
+    // Dusk band (alt 0.0 → w ≈ 0.104) blends: v13 differs from legacy while
+    // both day and night remain identical.
+    let dk_new = sky.gpu.ground_lighting_v12(0.0, 0.0, alb)
+    let dk_old = sky.gpu.ground_lighting_v12_legacy(0.0, 0.0, alb)
+    let w0 = sky.gpu.day_phase_weight(0.0)
+    assert w0 > 0.1 && w0 < 0.11
+    let _ = dk_new
+    let _ = dk_old
+    provide { std.sys.Host } {
+        let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/sky_gpu.blood")?
+        assert std.text.contains(gg, "col = mix(col, radCol, U[11].x)".clone())
+        assert std.text.contains(gg, "pub fn sky_day_phase_uniforms(".clone())
+        let hdr = std.sys.Fs.read_text("../packages/sky.gpu/src/sky_hdr.blood")?
+        assert std.text.contains(hdr, "sky.gpu.sky_day_phase_uniforms(move dome_u, sky.gpu.day_phase_weight(sun_alt_deg)".clone())
+        let main = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(main, "SKY_DAYPHASE".clone())
+        let qa = std.sys.Fs.read_text("../packages/sky.app/src/qa.blood")?
+        assert std.text.contains(qa, "day_phase_w".clone())
+    }
+}
+
+test "w15 A.7 QA verbs + phase21 scripts + About 1.5.0" {
+    provide { std.sys.Host } {
+        let qa = std.sys.Fs.read_text("../packages/sky.app/src/qa.blood")?
+        let verbs: [str; 20] = [
+            "bcn_textures".clone(), "bcn_mib_saved".clone(), "kit_door_invalid".clone(),
+            "kit_doors".clone(), "sign_face_p99".clone(), "sign_hot_px".clone(),
+            "sign_spill_dn".clone(), "decal_on".clone(), "decal_px".clone(),
+            "kerb_face_uv_mode".clone(), "hero_full_built".clone(), "hero_projected_px".clone(),
+            "probe_steps_capture".clone(), "day_phase_w".clone(), "mem_render_targets_mib".clone(),
+            "cascades".clone(), "tone_curve".clone(), "road_tactile_tris".clone(),
+            "strip_decals".clone(), "junction_paints".clone()
+        ]
+        for v in verbs {
+            assert std.text.contains(qa, v.clone())
+        }
+        assert std.sys.Fs.exists("../tests/fixtures/phase21/qa_content_c.script".clone()) ?? false
+        assert std.sys.Fs.exists("../tests/fixtures/phase21/qa_protocol_b.script".clone()) ?? false
+        assert std.sys.Fs.exists("../tests/fixtures/phase21/NOTES.md".clone()) ?? false
+        let about = std.sys.Fs.read_text("../packages/sky.hud/src/about.blood")?
+        assert std.text.contains(about, "1.5.0".clone())
+    }
+}

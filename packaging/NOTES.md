@@ -300,3 +300,23 @@
 - **Not included:** README; build-time scan sources (`terrain_materials/`,
   `facade_substrate/`); phase capture PNG/NOTES; no credentials, no Qwen
   assets, no GBA data, no live weather fetch in tests.
+
+## Release artifact — 1.5.0 (Wave 15 Phase A, 2026-12-29)
+
+- **DMG:** `dist/SkiesAbove-1.5.0.dmg` **145,769,956 B** sha256
+  `bccd94bf230ae88d45428e470c831f4954be6a8b251e4904df8469446e3f188c`
+  (≤ 175 MB; previous 1.4.0 155,394,997 B). `hdiutil verify` VALID; mounted
+  `-nobrowse -readonly`: plist `CFBundleIdentifier com.alejandrodelvillar.skiesabove`
+  + `CFBundleShortVersionString/CFBundleVersion 1.5.0`; adhoc codesign ok;
+  icon `75a66100…`; binary 6,455,088 B `0bfc7556…`; detach clean.
+- **BCn packaging (A.1 rule T1):** `package_dmg.sh` parses
+  `data/assets/bcn_manifest.tsv` and removes the PNG twin of every `ship=bcn`
+  row from the bundle: 95 `.bcn` shipped (4 kit atlas bcn / 0 kit PNG twins;
+  3 sign bcn / 0 sign PNG; terrain road lanes 12 bcn / 0 PNG twins; 45 wall
+  PNGs kept — CPU-transformed `*_wall*`/`*_storefront_lights` families never
+  ship BCn). PNG twins remain in the repo for QA A/B (`SKY_BCN=off`).
+- **Copied-out runs (bundle Resources cwd):** `qa_bundle_site` 41/41,
+  `qa_bundle_weather` (SKY_WEATHER=fixture:sct_kmdw_281153Z, SKY_QA_HUD=off)
+  9/9, `qa_about` 6/6 (bundle capture `03f959f1…`, 976,348 B — bundle About
+  card, differs from repo `phase16/about_hud.png` e1a08f1a… as before),
+  default auto day capture 1,019,118 B `45efe09c…` (1280×880).

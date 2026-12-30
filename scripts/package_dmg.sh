@@ -2,7 +2,7 @@
 # Package Skies Above (Blood native macOS app) as SkiesAbove.app + SkiesAbove-<ver>.dmg
 #
 # Usage: scripts/package_dmg.sh [version]
-#   version defaults to 1.4.0
+#   version defaults to 1.5.0
 #
 # Wave 12 Phase 6 (D15): bundles the real data under Contents/Resources/data:
 #   data/sites/{chicago,chicago_res,chicago_ind,golden}/ (site.json,
@@ -17,7 +17,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-1.4.0}"
+VERSION="${1:-1.5.0}"
 BUILD="$ROOT/build/package"
 APP="$BUILD/SkiesAbove.app"
 DIST="$ROOT/dist"
@@ -57,6 +57,16 @@ cp -R "$ROOT/data/assets" "$APP/Contents/Resources/data/assets"
 # Excluding them keeps the DMG inside the <= 175 MB ceiling.
 rm -rf "$APP/Contents/Resources/data/assets/terrain_materials" \
        "$APP/Contents/Resources/data/assets/facade_substrate"
+# Wave 15 Phase A (A.1, rule T1): ship the BCn file for every ship=bcn row and
+# drop its PNG twin from the bundle (PNG twins stay in the repo for SKY_BCN=off
+# QA A/B; the app falls back to PNG only when no .bcn exists).
+if [ -f "$ROOT/data/assets/bcn_manifest.tsv" ]; then
+  while IFS=$'\t' read -r m_file m_fmt m_w m_h m_lev m_png m_bcn m_psnr m_nm m_np m_ship; do
+    if [ "$m_ship" = "bcn" ]; then
+      rm -f "$APP/Contents/Resources/data/assets/$m_file"
+    fi
+  done < <(tail -n +2 "$ROOT/data/assets/bcn_manifest.tsv")
+fi
 cp -R "$ROOT/data/gpu" "$APP/Contents/Resources/data/gpu"
 cp -R "$ROOT/data/art" "$APP/Contents/Resources/data/art"
 

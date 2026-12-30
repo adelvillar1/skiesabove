@@ -172,6 +172,18 @@ and terrain from local data and committed fixtures:
   pins the zip sha256 digests. No Qwen-generated assets ship (Wave 13 Qwen
   licence gate NO-GO: DashScope Token Plan is interactive-only and Model
   Studio trials are evaluation/non-commercial).
+- **Facade kit elements — AI-generated original work (Wave 15 app 1.5.0).**
+  The nine facade kit elements (three door panels, the kit props and the
+  BAKERY / COFFEE / BOOKS sign artwork) composited into
+  `data/assets/facade_kits/` were generated for this project with
+  **Qwen-Image 3.0 Pro** on the DashScope Model Studio endpoint from
+  per-element elevation prompts written for the kit, then re-derived into the
+  v0.10 kit and sign atlases (no third-party art, photos or maps are used).
+  Provenance — model, endpoint, prompt and the sha256 of every raw 1024²
+  generation — is recorded in `data/assets/facade_kits/SOURCES.md` and
+  `atlas_manifest.tsv`; raw generations stay in `plasma/facade/tests/fixtures/kit/raw/`
+  and are not shipped. Courtesy record only: per Wave 14 plan decision D8 the
+  app is the owner's personal, non-commercial testbed.
 - **Weather — NOAA/NWS AWC METAR (public domain), Open-Meteo (CC BY 4.0).**
   The data-driven cloud layer (Wave 12 Phase 5b/6) draws real observed
   conditions when available: METAR reports from the **NOAA/NWS Aviation Weather Center** data API
@@ -201,7 +213,7 @@ and terrain from local data and committed fixtures:
   record counts, retrieval timestamps, raw sha256) and the shared
   `tests/fixtures/loc/bake_manifest.json`.
 - **Plasma libraries.** The renderer and its supporting libraries — `gpu3d`,
-  `terrain`, `facade`, `flora`, `typology`, `showcase`, `viewcard`, `geom`,
+  `texbake`, `terrain`, `facade`, `flora`, `typology`, `showcase`, `viewcard`, `geom`,
   `imaging`, `png`, `golden`, `gauge`, `overlay`, `ui3d`, `micro3d`, `dem`,
   `tiles`, `net`, `cache`, `store`, `geocode`, `geodesy`, `astro`, `starcat`,
   `osmgeo`, `maptile`, `tz` — are the author's own Plasma project and are used

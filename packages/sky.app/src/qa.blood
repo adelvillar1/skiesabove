@@ -114,6 +114,11 @@ pub enum QaAction {
     ViewTime(f64)
     // Wave 12 Phase 4.5: observer change through the real apply_observer path.
     SetObserver(f64, f64)
+    /// Wave 15 A.2: sign spill toggled at runtime (in-process spill A/B:
+    /// off → capture → on → capture → `sign_spill_dn`).
+    Spill(bool)
+    SignGain(f64)
+    SpillGain(f64)
 }
 
 /// Text-valued `expect` fields (exact string compare).
@@ -440,6 +445,30 @@ pub enum QaExpect {
     LayerWeather(bool),
     LayerVegetation(bool),
     GroundVegetationOn(bool),
+    // Wave 15 Phase A gates (A.1–A.7).
+    BcnTextures(u64),
+    BcnMibSaved(f64, f64),
+    KitDoorInvalid(u64),
+    KitDoors(u64),
+    KitRecessTris(u64),
+    KitSpillQuads(u64),
+    SignFaceP99(f64, f64),
+    SignHotPx(u64),
+    SignSpillDn(f64, f64),
+    DecalOn(bool),
+    DecalPx(u64),
+    DecalDebug(str),
+    KerbFaceUvMode(str),
+    HeroFullBuilt(u64),
+    HeroProjectedPx(f64, f64),
+    ProbeStepsCapture(u64),
+    DayPhaseW(f64, f64),
+    MemRenderTargetsMib(f64, f64),
+    ToneCurve(str),
+    Cascades(u64),
+    RoadTactileTris(u64),
+    StripDecals(u64),
+    JunctionPaints(u64),
     Text(QaTextField, str)
 }
 
@@ -647,6 +676,21 @@ priv fn parse_msg(ws: [str]) -> Option<QaAction> {
     if verb == "set_site" {
         if ws.len() != 3u64 { return .None }
         return .Some(QaAction.Msg(sky.hud.Msg.SetSite(ws[2u64].clone())))
+    }
+    if verb == "spill" {
+        if ws.len() != 3u64 { return .None }
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaAction.Spill(b))
+    }
+    if verb == "sign_gain" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.SignGain(v))
+    }
+    if verb == "spill_gain" {
+        if ws.len() != 3u64 { return .None }
+        let v = parse_f64(ws[2u64]) ?? return .None
+        return .Some(QaAction.SpillGain(v))
     }
     if verb == "toggle_playing" {
         if ws.len() != 2u64 { return .None }
@@ -1759,6 +1803,85 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     if f == "env_ms" {
         match expect_num(ws, 0.5) { .Some((v, t)) => return .Some(QaExpect.EnvMs(v, t)), .None => return .None }
     }
+    if f == "bcn_textures" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.BcnTextures(v))
+    }
+    if f == "bcn_mib_saved" {
+        match expect_num(ws, 0.5) { .Some((v, t)) => return .Some(QaExpect.BcnMibSaved(v, t)), .None => return .None }
+    }
+    if f == "kit_door_invalid" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.KitDoorInvalid(v))
+    }
+    if f == "kit_doors" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.KitDoors(v))
+    }
+    if f == "kit_recess_tris" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.KitRecessTris(v))
+    }
+    if f == "kit_spill_quads" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.KitSpillQuads(v))
+    }
+    if f == "sign_face_p99" {
+        match expect_num(ws, 2.0) { .Some((v, t)) => return .Some(QaExpect.SignFaceP99(v, t)), .None => return .None }
+    }
+    if f == "sign_hot_px" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SignHotPx(v))
+    }
+    if f == "sign_spill_dn" {
+        match expect_num(ws, 0.5) { .Some((v, t)) => return .Some(QaExpect.SignSpillDn(v, t)), .None => return .None }
+    }
+    if f == "decal_on" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.DecalOn(b))
+    }
+    if f == "decal_px" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.DecalPx(v))
+    }
+    if f == "decal_debug" {
+        return .Some(QaExpect.DecalDebug(expected.clone()))
+    }
+    if f == "kerb_face_uv_mode" { return .Some(QaExpect.KerbFaceUvMode(expected.clone())) }
+    if f == "hero_full_built" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.HeroFullBuilt(v))
+    }
+    if f == "hero_projected_px" {
+        match expect_num(ws, 5.0) { .Some((v, t)) => return .Some(QaExpect.HeroProjectedPx(v, t)), .None => return .None }
+    }
+    if f == "probe_steps_capture" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.ProbeStepsCapture(v))
+    }
+    if f == "day_phase_w" {
+        match expect_num(ws, 0.01) { .Some((v, t)) => return .Some(QaExpect.DayPhaseW(v, t)), .None => return .None }
+    }
+    if f == "mem_render_targets_mib" {
+        match expect_num(ws, 2.0) { .Some((v, t)) => return .Some(QaExpect.MemRenderTargetsMib(v, t)), .None => return .None }
+    }
+    if f == "tone_curve" { return .Some(QaExpect.ToneCurve(expected.clone())) }
+    if f == "cascades" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.Cascades(v))
+    }
+    if f == "road_tactile_tris" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.RoadTactileTris(v))
+    }
+    if f == "strip_decals" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.StripDecals(v))
+    }
+    if f == "junction_paints" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.JunctionPaints(v))
+    }
     if f == "light_rig_kind" { return .Some(QaExpect.LightRigKind(expected.clone())) }
     if f == "light_sun_rgb" {
         if ws.len() < 5u64 { return .None }
@@ -2250,8 +2373,41 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
         .GroundDemBaseM(v, t) => num_result(line, "ground_dem_base_m", r.app.terrain_dem_base_m, v, t),
         .GroundRebuildMs(v, t) => num_result(line, "ground_rebuild_ms", r.app.ground_rebuild_ms, v, t),
         .GroundRebuildCount(v) => count_result(line, "ground_rebuild_count", r.app.ground_rebuild_count, v),
+        .BcnTextures(v) => count_result(line, "bcn_textures", r.app.ground_gpu.bcn_textures, v),
+        .BcnMibSaved(v, t) => num_result(line, "bcn_mib_saved", r.app.ground_gpu.bcn_saved_bytes.to_f64() / 1_048_576.0, v, t),
+        .KitDoorInvalid(v) => count_result(line, "kit_door_invalid", r.app.ground_gpu.kit_door_invalid, v),
+        .KitDoors(v) => count_result(line, "kit_doors", r.app.ground_gpu.kit_doors, v),
+        .KitRecessTris(v) => count_result(line, "kit_recess_tris", r.app.ground_gpu.kit_recess_tris, v),
+        .KitSpillQuads(v) => count_result(line, "kit_spill_quads", r.app.ground_gpu.kit_spill_tris, v),
+        .SignFaceP99(v, t) => num_result(line, "sign_face_p99", r.app.ground_gpu.sign_face_p99, v, t),
+        .SignHotPx(v) => count_result(line, "sign_hot_px", r.app.ground_gpu.sign_hot_px, v),
+        .SignSpillDn(v, t) => num_result(line, "sign_spill_dn", r.app.ground_gpu.sign_spill_dn, v, t),
+        .DecalOn(b) => bool_result(line, "decal_on", r.app.ground_gpu.decal_on, b),
+        .DecalPx(v) => count_result(line, "decal_px", r.app.ground_gpu.decal_px, v),
+        .DecalDebug(want) => {
+            let gd = r.app.ground_gpu
+            let got = "rt=${gd.rt_w}x${gd.rt_h}s${gd.rt_samples} dn=${gd.decal_draw_n} dt=${gd.decal_draw_tris} on=${if gd.decal_on { "1" } else { "0" }} t=${gd.road_marking_tris} px=${gd.decal_px}".clone()
+            text_result(line, "decal_debug", got, want)
+        }
+        .KerbFaceUvMode(want) => {
+            let got = if r.app.ground_gpu.kerb_uv_mode == 1u64 { "arc_length".clone() } else { "legacy".clone() }
+            text_result(line, "kerb_face_uv_mode", got, want)
+        }
+        .HeroFullBuilt(v) => count_result(line, "hero_full_built", r.app.ground_gpu.hero_full_built, v),
+        .HeroProjectedPx(v, t) => num_result(line, "hero_projected_px", r.app.ground_gpu.hero_projected_px, v, t),
+        .ProbeStepsCapture(v) => count_result(line, "probe_steps_capture", r.app.ground_gpu.probe_steps_capture, v),
+        .DayPhaseW(v, t) => num_result(line, "day_phase_w", r.app.ground_gpu.day_phase_w, v, t),
+        .MemRenderTargetsMib(v, t) => num_result(line, "mem_render_targets_mib", sky.gpu.mem_render_targets_mib(r.app.ground_gpu.r_w.to_u64(), r.app.ground_gpu.r_h.to_u64()), v, t),
+        .ToneCurve(want) => {
+            let got = if r.app.sky_gpu.tone_curve_code == 0u64 { "aces_r160".clone() } else { "agx".clone() }
+            text_result(line, "tone_curve", got, want)
+        }
+        .Cascades(v) => count_result(line, "cascades", r.app.ground_gpu.cascades, v),
+        .RoadTactileTris(v) => count_result(line, "road_tactile_tris", r.app.ground_gpu.tactile_tris, v),
+        .StripDecals(v) => count_result(line, "strip_decals", r.app.ground_gpu.strip_decals, v),
+        .JunctionPaints(v) => count_result(line, "junction_paints", r.app.ground_gpu.junction_paints, v),
         .LightRigKind(want) => {
-            let got = if r.app.ground_gpu.light_v12 { "v12".clone() } else { "v11".clone() }
+            let got = if !r.app.ground_gpu.light_v12 { "v11".clone() } else if r.app.ground_gpu.day_phase_legacy { "v12".clone() } else { "v13".clone() }
             text_result(line, "light_rig_kind", got, want)
         }
         .LightSunRgb(wr, wg, wb, tol) => {
@@ -2537,6 +2693,24 @@ priv fn apply_action(mut r: QaRunner, move a: QaAction) needs { std.sys.Fs, std.
                 zone: "".clone()
             }
             apply_observer(mut r.app, obs)
+        }
+        .Spill(b) => {
+            // Wave 15 A.2 in-process spill A/B: the spill quads stay in the
+            // built scene; OFF renders them skipped (gain 0) and reports 0
+            // quads. No site rebuild (that would drop the loc road meshes);
+            // only the HDR dirty flag is cleared so the next pump re-renders.
+            r.app.ground_gpu.sign_spill_on = b
+            r.app.ground_gpu.sign_spill_gain = if b { 0.90f32 } else { 0.0f32 }
+            r.app.ground_gpu.kit_spill_tris = if b { r.app.ground_gpu.kit_spill_built } else { 0u64 }
+            r.app.sky_gpu.r_valid = false
+        }
+        .SignGain(v) => {
+            r.app.ground_gpu.sign_gain = v.to_f32()
+            r.app.sky_gpu.r_valid = false
+        }
+        .SpillGain(v) => {
+            r.app.ground_gpu.sign_spill_gain = v.to_f32()
+            r.app.sky_gpu.r_valid = false
         }
     }
     refresh_clock(mut r.app)

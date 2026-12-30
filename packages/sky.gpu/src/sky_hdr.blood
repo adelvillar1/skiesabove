@@ -210,6 +210,11 @@ pub struct SkyGpu {
     /// derived from the brightest non-disc sky radiance. Default ON; off =
     /// byte-identical keyed-palette path.
     pub sky_rad_on: bool
+    /// Wave 15 Phase A.7 (gpu3d v0.32.0): post tone-curve code (0 = AcesR160
+    /// default, 1 = AgX) + shadow cascade count reported by QA (1 default).
+    pub tone_curve_code: u64
+    /// Wave 15 Phase A.6 (`SKY_DAYPHASE=v12` escape): HEAD hard dome switch.
+    pub day_phase_legacy: bool
     pub sky_rad_turbidity: f64
     pub sky_rad_scale: f64
     pub sky_rad_disc_gain: f64
@@ -481,6 +486,8 @@ pub fn sky_gpu_new() -> SkyGpu {
         exposure_scale: 1.0f32,
         exposure_table_on: true,
         sky_rad_on: true,
+        tone_curve_code: 0u64,
+        day_phase_legacy: false,
         sky_rad_turbidity: sky.gpu.SKY_RAD_TURBIDITY_DEFAULT,
         sky_rad_scale: sky.gpu.SKY_RAD_SCALE_DEFAULT,
         sky_rad_disc_gain: sky.gpu.SKY_RAD_DISC_GAIN_DEFAULT,
@@ -823,6 +830,10 @@ pub fn sky_hdr_pump(
         // face-set capture (scene geometry or dome) is still incomplete.
         && !(ground.env_on && ground.env_mode == 2u8 && ground.env_scene_on && ground.env_faces_captures == 0u64)
         && !(ground.env_on && ground.env_mode == 2u8 && !ground.env_scene_on && (ground.env_faces_captures == 0u64 || env_capture_pending(ground)))
+        // Wave 15 Phase A.5 (KI-46): the static-view dirty-key skip must not
+        // stall an in-flight probe bake — keep pumping until the grid completes
+        // (capture path then prints steps=4 instead of the first step only).
+        && !(ground.probes_on && probe_bake_pending(ground.probe_bake))
     if key_same {
         return false
     }
@@ -888,7 +899,9 @@ pub fn sky_hdr_pump(
                 format: .Rgba16f,
                 samples: gpu3d.TARGET_SAMPLES_4X,
                 depth_readable: true,
-                depth_only: false
+                depth_only: false,
+                velocity: false,
+                gbuffer: false
             })?)
         } catch { _ => .None }
         let hdr_rt = match made_hdr {
@@ -1254,6 +1267,8 @@ pub fn sky_hdr_pump(
         move dome_u, g.sky_rad_on, g.sky_rad_turbidity, g.sky_rad_scale, g.sky_rad_disc_gain,
         coverage
     )
+    // Wave 15 Phase A.6: single day-phase weight lanes (U[11]).
+    let dome_u = sky.gpu.sky_day_phase_uniforms(move dome_u, sky.gpu.day_phase_weight(sun_alt_deg), g.day_phase_legacy)
     let line_col = line_colour_hdr_linear(line_alpha)
     let line_dim = line_hdr_dim(render_sun_alt_deg)
     let line_opts_col: [f32; 3] = [

@@ -1,0 +1,219 @@
+/// Wave 15 Phase A.1 — `tools/bcn_bake`: rule-T1 BCn bake of `data/assets/**`.
+///
+/// For every PNG under `--assets` (default `data/assets`; `facade_substrate/`
+/// is build-time-only for `tools/facade_bake` and skipped):
+///   1. classify the map — sRGB (albedo, light/emissive maps as uploaded by
+///      the app), linear normal (`*_normal.png`), or linear data (ORM/detail);
+///   2. bake BC7 with the texbake linear-light / normal-aware mip chain
+///      (`BakeOpts { format: .Bc7, quality: 1, srgb, normal }`);
+///   3. apply the family gate: noisy families (terrain ring/road/detail,
+///      material albedo+ORM) PSBR >= 36 dB; flat families (kit/sign atlases,
+///      material detail maps) >= 40 dB; normals mean <= 2 deg / p99 <= 8 deg;
+///   4. rule T1 ship choice: families that always ship BCn when the gate
+///      passes = `terrain_tiles/**`, `terrain_materials/**`, `facade_kits/kit_*`
+///      and `facade_kits/sign_*`; every other file ships BCn iff
+///      `bcn_bytes < png_bytes` and the gate passes; else PNG;
+///   5. write `<stem>.bcn` (ship rows only) and `--out bcn_manifest.tsv`:
+///      `file  format  w  h  levels  png_bytes  bcn_bytes  psnr  normal_mean
+///       normal_p99  ship`.
+namespace bcn_bake
+
+priv fn say(s: str) needs { std.sys.Stdio } {
+    let _ = (std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? ())
+}
+
+priv fn line_count(s: str, needle: str) -> bool {
+    std.text.contains(s, needle)
+}
+
+/// True when the file stem (no directory, no `.png`) ends with `tail`.
+priv fn stem_ends_with(stem: str, tail: str) -> bool {
+    std.text.ends_with(stem, tail)
+}
+
+/// File stem of a relative path (`a/b/c.png` -> `c`).
+priv fn stem_of(rel: str) -> str {
+    let parts = rel.split("/")
+    let last = parts[parts.len() - 1u64]
+    if std.text.ends_with(last, ".png") {
+        let n = last.len()
+        return last[0u64 .. n - 4u64].clone()
+    }
+    last.clone()
+}
+
+/// Directory prefix test (`rel` starts with `dir + "/"`).
+priv fn in_dir(rel: str, dir: str) -> bool {
+    std.text.starts_with(rel, "${dir}/")
+}
+
+/// Normal map: `*_normal.png` (terrain ring/road/mat, facade wall/detail,
+/// flora bark, kit/sign, ground detail).
+priv fn is_normal_map(stem: str) -> bool {
+    stem_ends_with(stem, "_normal")
+}
+
+/// sRGB decode matches the app's PNG-twin upload flags: albedo maps,
+/// `*_albedo.png`, flora `atlas_*.png` + `bark_*.png` (not ORM/normal),
+/// kit/sign albedo, and the light/emissive maps (`*_lights.png`,
+/// `*_emissive.png`) which the app uploads sRGB.
+priv fn is_srgb(stem: str, rel: str) -> bool {
+    if is_normal_map(stem) { return false }
+    if stem_ends_with(stem, "_orm") { return false }
+    if stem == "detail_ground" || stem == "detail_rock" { return false }
+    if stem == "atlas_leaf_hero_orm" { return false }
+    if stem_ends_with(stem, "_albedo") { return true }
+    if stem == "kit_albedo" || stem == "sign_albedo" { return true }
+    if std.text.starts_with(stem, "atlas_") { return true }
+    if std.text.starts_with(stem, "bark_") { return true }
+    if stem_ends_with(stem, "_wall") || stem_ends_with(stem, "_lights") || stem_ends_with(stem, "_emissive") { return true }
+    if stem_ends_with(stem, "_storefront") || stem_ends_with(stem, "_roof") || stem_ends_with(stem, "_roof_pitched") || stem_ends_with(stem, "_gable") { return true }
+    if stem == "sign_albedo" || stem == "kit_albedo" { return true }
+    if in_dir(rel, "facade_substrate") { return true }
+    true
+}
+
+/// Facade tiles consumed through an app-side CPU transform (`wall_alpha_split`
+/// moves the opening mask out of the wall albedo alpha; the lights maps are
+/// clamped / pane-masked) can not upload a raw `.bcn`: the loader keeps their
+/// PNG twins and they never ship BCn.
+priv fn transformed_family(rel: str, stem: str) -> bool {
+    if in_dir(rel, "facade_tiles") {
+        if stem_ends_with(stem, "_wall") || stem_ends_with(stem, "_wall_lights") || stem_ends_with(stem, "_storefront_lights") { return true }
+    }
+    false
+}
+
+/// Rule T1 family that always ships BCn when its gate passes.
+priv fn always_bcn(rel: str, stem: str) -> bool {
+    if in_dir(rel, "terrain_tiles") { return true }
+    if in_dir(rel, "terrain_materials") { return true }
+    if in_dir(rel, "facade_kits") {
+        if std.text.starts_with(stem, "kit_") || std.text.starts_with(stem, "sign_") { return true }
+    }
+    false
+}
+
+/// Flat (>= 40 dB) vs noisy (>= 36 dB) PSNR gate.
+priv fn flat_family(rel: str, stem: str) -> bool {
+    if in_dir(rel, "facade_kits") { return true }
+    if in_dir(rel, "terrain_materials") {
+        if std.text.starts_with(stem, "mat_") || stem == "detail_ground" || stem == "detail_rock" { return true }
+    }
+    false
+}
+
+priv fn save_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        _ => false
+    }
+    ok
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let assets = "data/assets".clone()
+    let out_path = "".clone()
+    let quality = 1u64
+    let dry = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--assets" && i + 1u64 < args.len() {
+            assets = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--out" && i + 1u64 < args.len() {
+            out_path = args[i + 1u64].clone()
+            i = i + 2u64
+        } else if a == "--quality" && i + 1u64 < args.len() {
+            quality = std.text.parse_u64(args[i + 1u64]) ?? 1u64
+            i = i + 2u64
+        } else if a == "--dry" {
+            dry = true
+            i = i + 1u64
+        } else {
+            i = i + 1u64
+        }
+    }
+    if out_path.len() == 0u64 {
+        out_path = std.path.join(assets.clone(), "bcn_manifest.tsv".clone())
+    }
+    // Deterministic file list: `find . -type f -name '*.png' | LC_ALL=C sort`.
+    let cmd = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, "cd \"${assets}\" && find . -type f -name '*.png' | LC_ALL=C sort".clone())
+    let out = try { std.sys.Process.run(cmd)? } catch { _ => {
+        say("bcn_bake: find failed\n")
+        return 1u8
+    } }
+    let lines = out.stdout.split("\n")
+    let manifest = std.bytes.Bytes.new()
+    manifest.push_str("file\tformat\tw\th\tlevels\tpng_bytes\tbcn_bytes\tpsnr\tnormal_mean\tnormal_p99\tship\n")
+    let total = 0u64
+    let shipped = 0u64
+    let gate_fail = 0u64
+    let png_total = 0u64
+    let bcn_ship_total = 0u64
+    let bake_ms = 0.0
+    for raw in lines {
+        let ln = raw.trim()
+        if ln.len() == 0u64 { continue }
+        let rel0 = if std.text.starts_with(ln, "./") { ln[2u64 .. ln.len()].clone() } else { ln.clone() }
+        if rel0.len() == 0u64 { continue }
+        if in_dir(rel0, "facade_substrate") { continue }
+        let stem = stem_of(rel0)
+        let normal = is_normal_map(stem)
+        let srgb = is_srgb(stem, rel0)
+        let opts = texbake.BakeOpts { format: texbake.TexFormat.Bc7, quality: quality, srgb: srgb, normal: normal }
+        let abs_in = std.path.join(assets.clone(), rel0.clone())
+        let baked = try { texbake.bake_png_image(abs_in.clone(), opts)? } catch { _ => {
+            say("bcn_bake: FAILED to bake ${rel0}\n")
+            return 1u8
+        } }
+        let rep = baked.report
+        total += 1u64
+        bake_ms += rep.ms
+        png_total += rep.png_bytes
+        let gated = if normal {
+            rep.normal_mean_deg <= 2.0 && rep.normal_p99_deg <= 8.0
+        } else {
+            let floor = if flat_family(rel0, stem) { 40.0 } else { 36.0 }
+            rep.psnr_db >= floor
+        }
+        let smaller = rep.bcn_bytes < rep.png_bytes
+        let ship = gated && !transformed_family(rel0, stem) && (always_bcn(rel0, stem) || smaller)
+        if !gated { gate_fail += 1u64 }
+        if ship {
+            shipped += 1u64
+            bcn_ship_total += rep.bcn_bytes
+            if !dry {
+                let bcn_rel = "${rel0[0u64 .. rel0.len() - 4u64]}.bcn"
+                let abs_out = std.path.join(assets.clone(), bcn_rel.clone())
+                let wrote = try { texbake.write_bcn(abs_out.clone(), baked.image)?; true } catch { _ => false }
+                if !wrote {
+                    say("bcn_bake: FAILED to write ${bcn_rel}\n")
+                    return 1u8
+                }
+            }
+        }
+        let ship_s = if ship { "bcn".clone() } else { "png".clone() }
+        manifest.push_str("${rel0}\tbc7\t${rep.w}\t${rep.h}\t${rep.levels}\t${rep.png_bytes}\t${rep.bcn_bytes}\t${texbake.fmt_fixed(rep.psnr_db, 2u64)}\t${texbake.fmt_fixed(rep.normal_mean_deg, 3u64)}\t${texbake.fmt_fixed(rep.normal_p99_deg, 3u64)}\t${ship_s}\n")
+    }
+    if !dry {
+        if !save_text(out_path.clone(), std.bytes.to_str(manifest.view_of()) ?? "") {
+            say("bcn_bake: cannot write ${out_path}\n")
+            return 1u8
+        }
+    }
+    say("bcn_bake: files=${total} ship=bcn ${shipped} gate_fail=${gate_fail} png_bytes=${png_total} bcn_ship_bytes=${bcn_ship_total} bake_ms=${texbake.fmt_fixed(bake_ms, 0u64)} manifest=${out_path}\n")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run(args)
+    }
+}
