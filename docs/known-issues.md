@@ -1004,3 +1004,26 @@ items are **not implemented yet** (tracked here so nothing is implied done).
   gone, dropped kerbs still 4; `ground_zebra_count` 0; `phase17/qa_loc.script`,
   `wave11p52_tests` / `wave11p5_tests` pins updated; captures regen (same
   change tags) + repin; fresh verify green; DMG 1.6.0 rebuild 4.
+
+- **KI-W16-31 FIXED — DAYLIGHT off at daytime kept the daylight sky (owner:
+  "turning daylight off doesn't show the dark night skies").** The ground rig
+  already followed the RENDER Sun altitude (`render_sun_alt_deg` = −18° with
+  DAYLIGHT off, `ground_gpu.day_phase_w` → 0), but the v2 HDR dome's day-phase
+  lane was built from the **real** Sun altitude
+  (`sky_hdr.blood`: `sky_day_phase_uniforms(..., day_phase_weight(sun_alt_deg))`
+  → 1.0 at noon), so the dome blended to the Preetham daytime radiance
+  (`col = mix(nightPalette, radCol, 1.0)`) while the ground and stars/line
+  alphas were already night → bright pale-blue sky, faint constellation lines
+  against it, white night fog, no visible stars (same-camera sky-top mean
+  185.6/209.5/224.4 vs 155.6/188.7/211.7 daylight-on). Fix: the dome lane
+  uses `day_phase_weight(render_sun_alt_deg)` (identical to daylight-on frames
+  since `render_sun_alt_deg == sun_alt_deg` then; `sky.gpu.SkyGpu.dome_day_w`
+  records the weight). QA probe `sky_day_phase_w` + new
+  `tests/fixtures/phase22/qa_daylight_off.script` (noon: on → 1.0/1.0, toggle
+  daylight → 0.0/0.0), wired into `verify_fresh.sh`. Evidence: Thicket Court
+  2026-06-21 11:36 LMT yaw 38: DAYLIGHT off → dark navy sky with stars +
+  constellation lines, night ground, no bright fog band (sky-top mean
+  0.6/9.5/27.0; looking up 35° 0.3/6.7/22.9); vision before/after clean.
+  Captures unchanged (no capture toggles daylight at daytime; qa_night_play is
+  pre-dawn where the weight is 0 either way). Fresh verify green; DMG 1.6.0
+  rebuild 5.

@@ -215,6 +215,9 @@ pub struct SkyGpu {
     pub tone_curve_code: u64
     /// Wave 15 Phase A.6 (`SKY_DAYPHASE=v12` escape): HEAD hard dome switch.
     pub day_phase_legacy: bool
+    /// KI-W16-31: dome day-phase weight of the last frame (0 night / 1 day),
+    /// derived from the RENDER Sun altitude (DAYLIGHT off → -18° → 0).
+    pub dome_day_w: f64
     pub sky_rad_turbidity: f64
     pub sky_rad_scale: f64
     pub sky_rad_disc_gain: f64
@@ -634,6 +637,7 @@ pub fn sky_gpu_new() -> SkyGpu {
         sky_rad_on: true,
         tone_curve_code: 0u64,
         day_phase_legacy: false,
+        dome_day_w: 0.0,
         sky_rad_turbidity: sky.gpu.SKY_RAD_TURBIDITY_DEFAULT,
         sky_rad_scale: sky.gpu.SKY_RAD_SCALE_DEFAULT,
         sky_rad_disc_gain: sky.gpu.SKY_RAD_DISC_GAIN_DEFAULT,
@@ -1679,7 +1683,13 @@ pub fn sky_hdr_pump(
         coverage
     )
     // Wave 15 Phase A.6: single day-phase weight lanes (U[11]).
-    let dome_u = sky.gpu.sky_day_phase_uniforms(move dome_u, sky.gpu.day_phase_weight(sun_alt_deg), g.day_phase_legacy)
+    // KI-W16-31: the dome lane must follow the RENDER Sun altitude (DAYLIGHT
+    // off → -18°, exactly like the ground rig's day_phase_w), not the real
+    // Sun: DAYLIGHT off at midday kept the dome on the Preetham day palette
+    // (bright blue sky, no stars) while the ground had already gone to night.
+    let dome_day_w = sky.gpu.day_phase_weight(render_sun_alt_deg)
+    g.dome_day_w = dome_day_w
+    let dome_u = sky.gpu.sky_day_phase_uniforms(move dome_u, dome_day_w, g.day_phase_legacy)
     let line_col = line_colour_hdr_linear(line_alpha)
     let line_dim = line_hdr_dim(render_sun_alt_deg)
     let line_opts_col: [f32; 3] = [

@@ -494,3 +494,32 @@
   same-camera road-region temporal diff 0.67 % → 0.46 % px > 10 DN;
   copied-out `qa_bundle_site` 41/41, `qa_bundle_weather` 9/9, `qa_about` 6/6.
 - **Source commit:** KI-W16-30 on top of `5211ffb`.
+
+## 1.6.0 rebuild 5 — bugfix KI-W16-31, DAYLIGHT off now shows the night sky (2026-12-30, same version, in place)
+
+- **Bug fixed (owner: "turning daylight off doesn't show the dark night skies"):**
+  the v2 HDR dome's day-phase lane used the REAL Sun altitude
+  (`sky_hdr.blood`: `day_phase_weight(sun_alt_deg)` → 1.0 at noon) instead of
+  the render Sun altitude (−18° with DAYLIGHT off), so the dome stayed on the
+  Preetham day palette while the ground/stars/line alphas were already night.
+  Fix: `day_phase_weight(render_sun_alt_deg)`; `SkyGpu.dome_day_w` records the
+  weight; QA probe `sky_day_phase_w`; new
+  `tests/fixtures/phase22/qa_daylight_off.script` (4/4) wired into
+  `verify_fresh.sh`; w15 A.6 source pin updated.
+- **Evidence:** Thicket Court 2026-06-21 11:36 LMT yaw 38: DAYLIGHT on sky-top
+  mean 155.6/188.7/211.7; off now 0.6/9.5/27.0 (dark navy, stars +
+  constellation lines, night ground, no bright fog band; looking up 35°
+  0.3/6.7/22.9); vision before/after clean. Captures unchanged (no capture
+  toggles daylight at daytime).
+- **Build:** `scripts/package_dmg.sh 1.6.0`. `dist/SkiesAbove-1.6.0.dmg`
+  **147,382,594 B** (≤ 175 MB) sha256
+  `0161bc5f3cd20e385e73113af4d8c105be890e100bb8a29b592cf8ebe04d4962`;
+  `hdiutil verify` VALID; plist 1.6.0, `codesign --verify --deep --strict` ok,
+  binary **6,919,984 B** sha256 `0f855f00a3be49343518b953c078bef10c2ecea6c964f14c2bfa88e7fa7b0d5a`.
+- **Verification:** fresh `verify_fresh.sh` all green (385 tests, captures
+  check OK 171 rows, selftest 98×2, QA scripts incl. the new daylight-off
+  script, matrix 6/6); mounted-DMG binary at Thicket noon DAYLIGHT on/off vs
+  repo-built binary: mean 0.003 / 0.000 DN (max 5 / 2), daylight-off sky-top
+  mean 0.6/9.5/27.0; copied-out `qa_bundle_site` 41/41, `qa_bundle_weather`
+  9/9, `qa_about` 6/6.
+- **Source commit:** KI-W16-31 on top of `bd8ab42`.
