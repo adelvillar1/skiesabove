@@ -1984,7 +1984,7 @@ priv fn ensure_terrain(
     // them across a site rebuild (only build when missing).
     if g.terrain_detail is .None {
         let det_g_opt: Option<Vec<u8>> = if tiles_dir.len() > 0u64 {
-            load_rgba_png(std.path.join(tiles_dir.clone(), "detail_ground.png".clone()), 1024u64, 1024u64)
+            load_rgba_tile(std.path.join(tiles_dir.clone(), "detail_ground.png".clone()), 1024u64, 1024u64)
         } else {
             .None
         }
@@ -2008,7 +2008,7 @@ priv fn ensure_terrain(
     }
     if g.terrain_detail_rock is .None {
         let det_r_opt: Option<Vec<u8>> = if tiles_dir.len() > 0u64 {
-            load_rgba_png(std.path.join(tiles_dir.clone(), "detail_rock.png".clone()), 1024u64, 1024u64)
+            load_rgba_tile(std.path.join(tiles_dir.clone(), "detail_rock.png".clone()), 1024u64, 1024u64)
         } else {
             .None
         }
@@ -2059,10 +2059,10 @@ priv fn ensure_terrain(
         // polish / kerb grime / gutter streaks baked from `road_wear_for`);
         // fall back to the procedural 512² tile when tiles are absent.
         let ra_opt: Option<Vec<u8>> = if tiles_dir.len() > 0u64 {
-            load_rgba_png(std.path.join(tiles_dir.clone(), "road_albedo.png".clone()), 1024u64, 1024u64)
+            load_rgba_tile(std.path.join(tiles_dir.clone(), "road_albedo.png".clone()), 1024u64, 1024u64)
         } else { .None }
         let ro_opt: Option<Vec<u8>> = if tiles_dir.len() > 0u64 {
-            load_rgba_png(std.path.join(tiles_dir.clone(), "road_orm.png".clone()), 1024u64, 1024u64)
+            load_rgba_tile(std.path.join(tiles_dir.clone(), "road_orm.png".clone()), 1024u64, 1024u64)
         } else { .None }
         match ra_opt {
             .Some(ra) => {
@@ -2252,6 +2252,44 @@ priv fn load_rgba_png(path: str, want_w: u64, want_h: u64) -> Option<Vec<u8>> ne
             }
         }
         .None => .None
+    }
+}
+
+/// Wave 16 fix (KI-W16-27): PNG-or-BCn decoded tile loader. The shipped app
+/// bundle carries only the `.bcn` twin of every `ship=bcn` manifest row (its
+/// PNG twin is dropped by `scripts/package_dmg.sh`), so loaders that need
+/// decoded RGBA8 pixels (baked facade style tiles, detail / road tiles) must
+/// fall back to decoding the `.bcn` level 0. BC7 only; wrong dimensions or a
+/// non-BC7 container return `.None` (callers keep their procedural fallback).
+pub fn load_rgba_tile(png_path: str, want_w: u64, want_h: u64) -> Option<Vec<u8>> needs { std.sys.Fs, imaging.ImageIO } {
+    match load_rgba_png(png_path.clone(), want_w, want_h) {
+        .Some(v) => .Some(v),
+        .None => {
+            let bpath = bcn_path_for(png_path)
+            if !(std.sys.Fs.exists(bpath.clone()) ?? false) { return .None }
+            let bytes_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(bpath)?) } catch { _ => .None }
+            match bytes_opt {
+                .Some(bytes) => {
+                    let parsed: Option<gpu3d.BcnImage> = try { .Some(gpu3d.bcn_parse(bytes.view_of())?) } catch { _ => .None }
+                    match parsed {
+                        .Some(img) => {
+                            if !(img.format is .Bc7) { return .None }
+                            if img.w != want_w || img.h != want_h { return .None }
+                            if img.levels.len() == 0u64 { return .None }
+                            let lv = img.levels[0]
+                            let need = ((img.w + 3u64) / 4u64) * ((img.h + 3u64) / 4u64) * 16u64
+                            if lv.offset > img.data.len() || lv.size < need || need > img.data.len() - lv.offset { return .None }
+                            let data = img.data[lv.offset .. lv.offset + need]
+                            let rgba = texbake.decode_bc7(data, img.w, img.h)
+                            if rgba.len() != want_w * want_h * 4u64 { return .None }
+                            .Some(rgba)
+                        }
+                        .None => .None
+                    }
+                }
+                .None => .None
+            }
+        }
     }
 }
 
@@ -3891,19 +3929,24 @@ priv fn upload_facade_style(
         let bcn_start = g.bcn_textures
         let name = facade.style_name(info.style)
         let pre = "${name}_v${info.variant}_".clone()
-        let .Some(wall_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}wall.png".clone()), 1024u64, 1024u64) else { return .None }
-        let .Some(wl_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}wall_lights.png".clone()), 512u64, 512u64) else { return .None }
-        let .Some(sf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}storefront.png".clone()), 256u64, 128u64) else { return .None }
-        let .Some(sl_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}storefront_lights.png".clone()), 256u64, 128u64) else { return .None }
+        // Wave 16 fix (KI-W16-27): decoded tiles load PNG-or-BCn
+        // (`load_rgba_tile`) — the bundle ships only the `.bcn` twin of
+        // `ship=bcn` rows, and the OSM-only facade path has no runtime
+        // generator fallback (a missing PNG twin used to abort the style
+        // set and with it the whole GPU frame).
+        let .Some(wall_rgba) = load_rgba_tile(std.path.join(tiles_dir.clone(), "${pre}wall.png".clone()), 1024u64, 1024u64) else { return .None }
+        let .Some(wl_rgba) = load_rgba_tile(std.path.join(tiles_dir.clone(), "${pre}wall_lights.png".clone()), 512u64, 512u64) else { return .None }
+        let .Some(sf_rgba) = load_rgba_tile(std.path.join(tiles_dir.clone(), "${pre}storefront.png".clone()), 256u64, 128u64) else { return .None }
+        let .Some(sl_rgba) = load_rgba_tile(std.path.join(tiles_dir.clone(), "${pre}storefront_lights.png".clone()), 256u64, 128u64) else { return .None }
         window_lights_clamp(mut wl_rgba, 512u64, 512u64, WINDOW_LIGHTS_MAX)
         storefront_pane_process(mut sl_rgba, info.style, info.variant, 256u64, 128u64)
-        let .Some(rf_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof.png".clone()), 256u64, 256u64) else { return .None }
-        let .Some(sorm_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}storefront_orm.png".clone()), 256u64, 128u64) else { return .None }
-        let .Some(rom_rgba) = load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}roof_orm.png".clone()), 256u64, 256u64) else { return .None }
+        let .Some(rf_rgba) = load_rgba_tile(std.path.join(tiles_dir.clone(), "${pre}roof.png".clone()), 256u64, 256u64) else { return .None }
+        let .Some(sorm_rgba) = load_rgba_tile(std.path.join(tiles_dir.clone(), "${pre}storefront_orm.png".clone()), 256u64, 128u64) else { return .None }
+        let .Some(rom_rgba) = load_rgba_tile(std.path.join(tiles_dir.clone(), "${pre}roof_orm.png".clone()), 256u64, 256u64) else { return .None }
         // Wave 15 Phase A.1: the raw-upload tiles (roof_pitched, gable, wall
         // normal, ORM) go through the BCn-aware loader; wall / lights / storefront
-        // stay PNG-backed because they take app-side pixel transforms below.
-        let orm_for_split: Vec<u8> = match load_rgba_png(std.path.join(tiles_dir.clone(), "${pre}orm.png".clone()), 512u64, 512u64) {
+        // take app-side pixel transforms below, so they are decoded first.
+        let orm_for_split: Vec<u8> = match load_rgba_tile(std.path.join(tiles_dir.clone(), "${pre}orm.png".clone()), 512u64, 512u64) {
             .Some(v) => v,
             .None => return .None
         }

@@ -1,0 +1,86 @@
+// Wave 16 bugfix (KI-W16-27) — bundled app assets are BCn-only for `ship=bcn`
+// manifest rows (the DMG drops their PNG twins). The OSM-only facade-style
+// loader reads decoded RGBA8 tiles, so it must decode the `.bcn` twin when the
+// PNG is absent; otherwise the style set aborts and the whole GPU frame falls
+// back to the illustrative placeholder (flat ground, no vegetation/structures).
+//
+// Before the fix: enabling OSM BUILDINGS at an unbundled site in the 1.6.0
+// bundle failed on `render_v1_orm.png` (ship=bcn) and the scene went blank.
+
+namespace sky.tests
+
+test "bundle assets: load_rgba_tile decodes every ship=bcn facade tile from its .bcn twin (no PNG present)" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let td = std.r#test.TempDir.with_prefix("wallbundle")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        // Copy the .bcn twins only — no PNG twin in the temp dir (bundle layout).
+        let n256 = ["brick_v0_roof_pitched", "brick_v1_roof_pitched", "civic_v0_roof_pitched",
+            "civic_v3_roof_pitched", "render_v1_roof_pitched", "render_v2_roof_pitched",
+            "siding_v0_roof_pitched", "siding_v1_roof_pitched"]
+        for n in n256 {
+            let b = std.sys.Fs.read("../data/assets/facade_tiles/${n}.bcn".clone())?
+            std.sys.Fs.write_atomic("${root}/${n}.bcn".clone(), b.view_of())?
+            let got = sky.gpu.load_rgba_tile("${root}/${n}.png".clone(), 256u64, 256u64)
+            assert got is .Some(_)
+        }
+        let n512x256 = ["civic_v0_gable", "civic_v3_gable", "render_v1_gable", "render_v2_gable",
+            "warehouse_v0_gable", "warehouse_v3_gable"]
+        for n in n512x256 {
+            let b = std.sys.Fs.read("../data/assets/facade_tiles/${n}.bcn".clone())?
+            std.sys.Fs.write_atomic("${root}/${n}.bcn".clone(), b.view_of())?
+            let got = sky.gpu.load_rgba_tile("${root}/${n}.png".clone(), 512u64, 256u64)
+            assert got is .Some(_)
+        }
+        let n1024 = ["render_v1_detail_normal", "render_v2_detail_normal"]
+        for n in n1024 {
+            let b = std.sys.Fs.read("../data/assets/facade_tiles/${n}.bcn".clone())?
+            std.sys.Fs.write_atomic("${root}/${n}.bcn".clone(), b.view_of())?
+            let got = sky.gpu.load_rgba_tile("${root}/${n}.png".clone(), 1024u64, 1024u64)
+            assert got is .Some(_)
+        }
+        // The tile that broke the 1.6.0 bundle: render_v1_orm (512x512, ship=bcn).
+        let bo = std.sys.Fs.read("../data/assets/facade_tiles/render_v1_orm.bcn".clone())?
+        std.sys.Fs.write_atomic("${root}/render_v1_orm.bcn".clone(), bo.view_of())?
+        match sky.gpu.load_rgba_tile("${root}/render_v1_orm.png".clone(), 512u64, 512u64) {
+            .Some(rgba) => {
+                assert rgba.len() == 512u64 * 512u64 * 4u64
+                let nz = 0u64
+                let i = 0u64
+                while i < rgba.len() {
+                    if rgba[i] != 0u8 { nz += 1u64 }
+                    i += 1u64
+                }
+                assert nz > 100_000u64
+            }
+            .None => assert false
+        }
+        // Wrong dimensions are rejected (callers keep their procedural fallback).
+        assert sky.gpu.load_rgba_tile("${root}/render_v1_orm.png".clone(), 256u64, 256u64) is .None
+        // PNG is preferred when the twin exists (repo layout): decoded from the
+        // PNG twin, pixel difference to the BCn decode small (BC7 is lossy).
+        let ref = sky.gpu.load_rgba_tile("../data/assets/facade_tiles/render_v1_orm.png".clone(), 512u64, 512u64)
+        match ref {
+            .Some(p) => {
+                match sky.gpu.load_rgba_tile("${root}/render_v1_orm.png".clone(), 512u64, 512u64) {
+                    .Some(q) => {
+                        let acc = 0u64
+                        let k = 0u64
+                        let lim = p.len()
+                        while k < lim {
+                            let a = p[k].to_i64()
+                            let b = q[k].to_i64()
+                            let d = if a > b { a - b } else { b - a }
+                            acc += d.to_u64()
+                            k += 1u64
+                        }
+                        let mean_x100 = acc * 100u64 / lim
+                        assert mean_x100 <= 1200u64 // <= 12 DN mean per channel
+                    }
+                    .None => assert false
+                }
+            }
+            .None => assert false
+        }
+    }
+}

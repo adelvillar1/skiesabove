@@ -372,3 +372,32 @@
   `verify_fresh.sh` fresh copy all green (383 tests, selftest 98×2, QA
   scripts, matrix 6/6, captures 171 rows).
 
+## 1.6.0 rebuild — bugfix (2026-12-30, same version, in place)
+
+- **Bug fixed:** KI-W16-27 — bundle-only regression where enabling OSM
+  BUILDINGS at an unbundled site collapsed the scene to the illustrative
+  placeholder (flat pale-green ground, dark horizon band; no terrain texture,
+  no vegetation, no structures). The DMG drops the PNG twin of every
+  `ship=bcn` manifest row; the OSM-only facade-style loader
+  (`upload_facade_style`) still read 8 tiles as PNG (`render_v1_orm.png`
+  `ship=bcn` was the fatal one) → style set aborted → GPU frame never
+  rendered. Fix: `sky.gpu.load_rgba_tile` (PNG first, else decode the `.bcn`
+  BC7 level 0 via `texbake.decode_bc7`) applied to the facade-style tiles and
+  detail/road tiles; `sky.gpu` gains the `texbake` dep; repo layout
+  (PNG twins present) byte-identical.
+- **Build:** `scripts/package_dmg.sh 1.6.0` at the fix commit.
+  `dist/SkiesAbove-1.6.0.dmg` **147,381,938 B** (≤ 175 MB) sha256
+  `6139797ca9846fc9ba1fce7cebf132ef9a2ef3111281159912c07831b7b60e7d`;
+  `hdiutil verify` VALID; mounted: plist 1.6.0, id
+  com.alejandrodelvillar.skiesabove, `codesign --verify --deep --strict` ok,
+  binary **6,919,984 B** sha256 `29308c5e8e6fdda5c8ede53a817aa8c1c4984a0999c4a933c5c0449f46dd80ac`,
+  **94 `.bcn`**, 0 PNG twins of ship=bcn rows, NOTICE bundled.
+- **Verification:** fresh `verify_fresh.sh` all green (**384 tests** = 383 + 1
+  `tests/bundle_tiles_tests.blood`, captures check OK 171 rows, selftest
+  98×2, QA scripts, matrix 6/6); mounted-DMG binary at Thicket Court
+  (29.677 N, 95.903 W; 2026-06-21 11:36 LMT; yaw 179 pitch 3 eye 1.7):
+  OSM off → textured ground 41,594 colours; `msg toggle osm` → textured
+  ground **37,679 colours** + trees + OSM roads (old bundle: 2 colours =
+  placeholder); copied-out runs from the mounted bundle (Resources cwd):
+  `qa_bundle_site` **41/41**, `qa_bundle_weather` **9/9**, `qa_about` **6/6**.
+- **Source commit:** KI-W16-27 fix on top of `dd3057a` (Wave 16 closeout).

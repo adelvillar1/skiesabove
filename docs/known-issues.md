@@ -895,3 +895,40 @@ items are **not implemented yet** (tracked here so nothing is implied done).
   22/22 PASS), matrix 6/6 re-seeded + byte-identical, DMG 1.6.0 147,377,846 B
   sha256 `4ffe104d…` (see `packaging/NOTES.md` §1.6.0), `verify_fresh.sh`
   fresh copy green.
+
+## 1.6.0 bugfix — bundle BCn fallback for decoded tile loaders (2026-12-30)
+
+- **KI-W16-27 FIXED — bundle-only regression: enabling OSM BUILDINGS at an
+  unbundled site collapsed the scene to the illustrative placeholder (flat
+  pale-green ground, dark horizon band; no terrain texture, no vegetation, no
+  structures).** Root cause: `scripts/package_dmg.sh` drops the PNG twin of
+  every `ship=bcn` manifest row (the bundle carries only the `.bcn`), and the
+  OSM-only facade-style loader (`upload_facade_style` in
+  `packages/sky.gpu/src/ground_gpu.blood`) loaded
+  `wall/wall_lights/storefront/storefront_lights/roof/storefront_orm/roof_orm/orm`
+  PNGs directly with `load_rgba_png`. At Thicket Court the single building
+  resolves to style `render_v1`, whose `render_v1_orm.png` is `ship=bcn`
+  (absent from the bundle) → style `.None` → `ensure_osm`/`apply_osm_ground`
+  fail → `sky_hdr_pump` returns false forever → HUD placeholder. The repo
+  layout has both PNG + `.bcn` so captures/tests never saw it; any unbundled
+  1.6.0 DMG site using a `ship=bcn` tile reproduces. Reproduced headless with
+  the installed bundle binary: OSM off → 41.5k ground colours, OSM on → 2.
+  - Fix: new `sky.gpu.load_rgba_tile(png, w, h)` — PNG twin first
+    (`load_rgba_png`), else decode the `.bcn` twin's BC7 level 0 with
+    `texbake.decode_bc7` (dims checked; non-BC7 / wrong dims → `.None`, keeping
+    the procedural fallback); applied to the 8 facade-style tile loads (incl.
+    `orm` for the mask split) and `detail_ground/detail_rock/road_albedo/road_orm`;
+    `sky.gpu` gains the `texbake` dep. Repo layout (PNG present) byte-identical
+    to before.
+  - Evidence: `tests/bundle_tiles_tests.blood` (all 17 `ship=bcn` facade tiles
+    decode from `.bcn` with no PNG present; `render_v1_orm` 512² nonzero; wrong
+    dims `.None`; PNG preferred + BC7 mean diff ≤ 12 DN); repo tests 384/384;
+    simulated bundle asset tree (mounted DMG `Resources/data`, PNG twins absent)
+    at 29.677 N 95.903 W 2026-06-21 11:36 LMT yaw 179 pitch 3 eye 1.7 with OSM
+    on: textured ground 37.7k colours + trees + OSM roads (was 2-colour
+    placeholder); rebuilt DMG 1.6.0 re-verified (bytes/sha in
+    `packaging/NOTES.md` §1.6.0 bugfix).
+  - Residual parity note: `terrain_materials/` (incl. `mat_grass_albedo.png`
+    used for the sward band tint) stays excluded from the bundle (size), so
+    the band tint falls back to default in the DMG; detail/road tiles now
+    decode from `.bcn` when the PNG twin is absent (same pixels, BC7 lossy).
