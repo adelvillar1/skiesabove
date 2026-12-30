@@ -382,6 +382,64 @@ pub struct SkyGpu {
     pub c_cloud_deck_key: u64
     /// Per-constellation-line mesh deck transmission (1 without data clouds).
     pub c_line_trans: Vec<f64>,
+    // ---- Wave 15 0AA4 (scratch): AA bake-off — TAA v3 / MetalFX Temporal / SSAA.
+    /// 0 = off (MSAA 4x), 1 = TAA v3, 2 = MetalFX Temporal, 3 = SSAA 2x Box.
+    pub aa_mode: u64,
+    /// Render scale vs display for MetalFX (0.5 / 0.67); SSAA is fixed 2.0.
+    pub aa_scale: f64,
+    /// Jitter-only stack (`SKY_AA_SEQ` on the stateless off path).
+    pub aa_jitter: bool,
+    pub aa_sharpen: f32,
+    pub aa_blend_min: f32,
+    pub aa_blend_max: f32,
+    pub aa_clip_gamma: f32,
+    pub aa_lod_bias: f32,
+    pub aa_filter_cr: bool,
+    pub aa_taps16: bool,
+    /// Capture/QA warm-up frames (`SKY_AA_WARMUP`, default 16).
+    pub aa_warmup: u64,
+    /// QA stability sequence length (`SKY_AA_SEQ`, 0 = off).
+    pub aa_seq: u64,
+    pub aa_frame: u64,
+    pub aa_resets: u64,
+    pub aa_vp_prev: Option<geom.Mat4>,
+    pub aa_prev_wind: f32,
+    pub aa_prev_yaw: f64,
+    pub aa_prev_pitch: f64,
+    pub aa_prev_fov: f64,
+    pub aa_prev_jd: f64,
+    pub aa_prev_lat: f64,
+    pub aa_prev_lon: f64,
+    pub aa_last_jx: f32,
+    pub aa_last_jy: f32,
+    /// Target-layout key (mode + scale) so a mode switch rebuilds targets.
+    pub aa_target_mode: u64,
+    pub aa_target_scale: f64,
+    /// Display-only sharpen output (TAA arm).
+    pub out_s: Option<gpu3d.RenderTarget>,
+    /// 1x post input for the SSAA arm (Box2x2 downsample of `hdr`).
+    pub hdr1: Option<gpu3d.RenderTarget>,
+    /// MetalFX output target (display size, `Rgba16f`, fx_output).
+    pub mfx_dst: Option<gpu3d.RenderTarget>,
+    /// GPU ms of the last MetalFX Temporal / downsample resolve.
+    pub aa_gpu_ms: f64,
+    /// 16-spp reference builder (`SKY_AA_REF`): spp, scale, frame, accumulator.
+    pub aa_ref_spp: u64,
+    pub aa_ref_scale: u64,
+    pub aa_ref_frame: u64,
+    pub aa_ref_acc: Vec<f32>,
+    pub aa_ref_pending: bool,
+    pub aa_ref_copy: Option<gpu3d.CustomShader>,
+    pub aa_ref_tex: Option<gpu3d.Texture>,
+    /// Wave 16 A.2: renderer v2 is the default path (single-sample + TAA v3,
+    /// G-buffer ambient, planar glass, depth-equal decals, no SSR/sheen). The
+    /// legacy 1.5.0 frame graph stays in-tree but is reachable only through
+    /// the internal test-only gate (`SKY_INTERNAL_TEST=1 SKY_RENDERER=legacy`).
+    pub renderer_v2: bool,
+    /// Wave 16 A.4: capture-protocol v2 warm-up counter (frames rendered
+    /// since the last dirty-key reset; a static key still renders while
+    /// `warmup_frame < aa_warmup` so TAA history converges).
+    pub warmup_frame: u64,
 }
 
 /// Wave 13 Phase A: the frame-budget bubble = wall − Σ per-pass GPU − measured
@@ -594,8 +652,97 @@ pub fn sky_gpu_new() -> SkyGpu {
         r_cloud_occ: 0.0,
         r_planet_disc_on: false,
         c_cloud_deck_key: 0u64,
-        c_line_trans: Vec.new<f64>()
+        c_line_trans: Vec.new<f64>(),
+        aa_mode: 0u64,
+        aa_scale: 1.0,
+        aa_jitter: false,
+        aa_sharpen: 0.0f32,
+        aa_blend_min: 0.1f32,
+        aa_blend_max: 0.9f32,
+        aa_clip_gamma: 1.0f32,
+        aa_lod_bias: 0.0f32,
+        aa_filter_cr: true,
+        aa_taps16: true,
+        aa_warmup: 16u64,
+        aa_seq: 0u64,
+        aa_frame: 0u64,
+        aa_resets: 0u64,
+        aa_vp_prev: .None,
+        aa_prev_wind: 0.0f32,
+        aa_prev_yaw: 0.0,
+        aa_prev_pitch: 0.0,
+        aa_prev_fov: 0.0,
+        aa_prev_jd: 0.0,
+        aa_prev_lat: 0.0,
+        aa_prev_lon: 0.0,
+        aa_last_jx: 0.0f32,
+        aa_last_jy: 0.0f32,
+        aa_target_mode: 0u64,
+        aa_target_scale: 1.0,
+        out_s: .None,
+        hdr1: .None,
+        mfx_dst: .None,
+        aa_gpu_ms: 0.0,
+        aa_ref_spp: 0u64,
+        aa_ref_scale: 1u64,
+        aa_ref_frame: 0u64,
+        aa_ref_acc: Vec.new<f32>(),
+        aa_ref_pending: false,
+        aa_ref_copy: .None,
+        aa_ref_tex: .None,
+        renderer_v2: true,
+        warmup_frame: 0u64
     }
+}
+
+/// Wave 15 0AA4: radical inverse (Halton) — base `b` digit reversal of `n`.
+priv fn aa_halton_at(n: u64, b: u64) -> f64 {
+    let f = 1.0
+    let r = 0.0
+    let m = n
+    while m > 0u64 {
+        f = f / b.to_f64()
+        r = r + f * (m % b).to_f64()
+        m = m / b
+    }
+    r
+}
+
+/// Sub-pixel jitter in pixels for frame `k` — Halton(2,3) mapped to `[-0.5, 0.5]`.
+pub fn aa_jitter_for(k: u64) -> [f32; 2] {
+    let hx = aa_halton_at(k + 1u64, 2u64)
+    let hy = aa_halton_at(k + 1u64, 3u64)
+    [(hx - 0.5).to_f32(), (hy - 0.5).to_f32()]
+}
+
+/// 4x4 rotated-grid reference offsets for sample `s` — `((s%4)+0.5)/4 - 0.5`.
+pub fn aa_ref_offset(s: u64) -> [f32; 2] {
+    let ox = ((s % 4u64).to_f64() + 0.5) / 4.0 - 0.5
+    let oy = ((s / 4u64).to_f64() + 0.5) / 4.0 - 0.5
+    [ox.to_f32(), oy.to_f32()]
+}
+
+/// IEEE f32 -> IEEE half bits (round-to-nearest-even).
+pub fn aa_f16_bits(x: f32) -> u16 {
+    let b = std.f32.to_bits(x)
+    let sign = (b >> 16u32) & 0x8000u32
+    let exp = (b >> 23u32) & 0xffu32
+    let man = b & 0x7fffffu32
+    let e = exp.to_i64() - 127i64
+    if exp == 0xffu32 {
+        if man == 0u32 { return (sign | 0x7c00u32).to_u16() }
+        return (sign | 0x7e00u32).to_u16()
+    }
+    if e > 15i64 { return (sign | 0x7c00u32).to_u16() }
+    if e < -24i64 { return sign.to_u16() }
+    if e < -14i64 {
+        let sh = (14i64 - e).to_u32()
+        let mant = (man | 0x800000u32) >> sh
+        return (sign | mant).to_u16()
+    }
+    let he = ((e + 15i64).to_u32() << 10u32)
+    let hm = man >> 13u32
+    (sign | he | hm).to_u16()
 }
 
 /// External slot the HDR post output (`Srgba8`) is bound to.
@@ -834,8 +981,44 @@ pub fn sky_hdr_pump(
         // stall an in-flight probe bake — keep pumping until the grid completes
         // (capture path then prints steps=4 instead of the first step only).
         && !(ground.probes_on && probe_bake_pending(ground.probe_bake))
-    if key_same {
+    // Wave 16 A.4 (capture protocol v2): identical keys still render through
+    // the warm-up frames (`aa_warmup`, default 16) so TAA history converges.
+    let warmup_pending = g.renderer_v2 && g.warmup_frame < g.aa_warmup
+    if key_same && g.aa_mode == 0u64 && !g.aa_jitter && !warmup_pending {
         return false
+    }
+    // Count this rendered frame toward the warm-up; any dirty-key change
+    // resets the counter to zero after the render.
+    if !key_same {
+        g.warmup_frame = 0u64
+    }
+    g.warmup_frame += 1u64
+
+    // ---- Wave 15 0AA4: render scale per AA arm. `tw/th` stay the display
+    // size (out/post/present); `rw/rh` are the scene render size:
+    //   TAA / off  -> 1x display; SSAA -> 2x display; MetalFX -> aa_scale x display.
+    let aa_mode = g.aa_mode
+    let rw = if aa_mode == 3u64 {
+        (tw.to_f64() * g.aa_scale + 0.5).to_u64()
+    } else if aa_mode == 2u64 {
+        (tw.to_f64() * g.aa_scale + 0.5).to_u64()
+    } else {
+        tw
+    }
+    let rh = if aa_mode == 3u64 {
+        (th.to_f64() * g.aa_scale + 0.5).to_u64()
+    } else if aa_mode == 2u64 {
+        (th.to_f64() * g.aa_scale + 0.5).to_u64()
+    } else {
+        th
+    }
+    let view = sky.scene.View {
+        yaw_deg: view.yaw_deg,
+        pitch_deg: view.pitch_deg,
+        fov_y_deg: view.fov_y_deg,
+        width: rw.to_f64(),
+        height: rh.to_f64(),
+        eye_y_m: view.eye_y_m
     }
 
     // Context (created on first HDR frame).
@@ -867,6 +1050,7 @@ pub fn sky_hdr_pump(
 
     // Targets + post chain sized to the viewport.
     let need_target = g.hdr is .None || g.out is .None || g.target_w != tw || g.target_h != th
+        || g.aa_target_mode != aa_mode || g.aa_target_scale != g.aa_scale
     if need_target {
         if g.bound {
             gpu3d.unbind_window(mut window, sky_hdr_slot())
@@ -882,6 +1066,21 @@ pub fn sky_hdr_pump(
             .None => ()
         }
         g.out = .None
+        match g.out_s {
+            .Some(rt) => { let _ = try { rt.release()?; true } catch { _ => false } }
+            .None => ()
+        }
+        g.out_s = .None
+        match g.hdr1 {
+            .Some(rt) => { let _ = try { rt.release()?; true } catch { _ => false } }
+            .None => ()
+        }
+        g.hdr1 = .None
+        match g.mfx_dst {
+            .Some(rt) => { let _ = try { rt.release()?; true } catch { _ => false } }
+            .None => ()
+        }
+        g.mfx_dst = .None
         match g.hdr {
             .Some(rt) => { let _ = try { rt.release()?; true } catch { _ => false } }
             .None => ()
@@ -894,13 +1093,13 @@ pub fn sky_hdr_pump(
         g.hdr = .None
         let made_hdr: Option<gpu3d.RenderTarget> = try {
             .Some(ctx.target_opts(gpu3d.TargetOpts {
-                w: tw,
-                h: th,
+                w: rw,
+                h: rh,
                 format: .Rgba16f,
-                samples: gpu3d.TARGET_SAMPLES_4X,
+                samples: if aa_mode != 0u64 { gpu3d.TARGET_SAMPLES_1X } else { gpu3d.TARGET_SAMPLES_4X },
                 depth_readable: true,
                 depth_only: false,
-                velocity: false,
+                velocity: aa_mode == 1u64 || aa_mode == 2u64,
                 gbuffer: false
             })?)
         } catch { _ => .None }
@@ -921,6 +1120,47 @@ pub fn sky_hdr_pump(
                 return false
             }
         }
+        // Wave 15 0AA4: mode-specific extra targets.
+        if aa_mode == 1u64 && g.aa_sharpen > 0.0 {
+            let made_s: Option<gpu3d.RenderTarget> = try { .Some(ctx.target(tw, th)?) } catch { _ => .None }
+            match made_s {
+                .Some(rt) => g.out_s = .Some(rt),
+                .None => {
+                    g.failed = true
+                    g.image_ready = false
+                    return false
+                }
+            }
+        }
+        if aa_mode == 3u64 {
+            let made_h1: Option<gpu3d.RenderTarget> = try {
+                .Some(ctx.target_opts(gpu3d.TargetOpts {
+                    w: tw, h: th, format: .Rgba16f, samples: gpu3d.TARGET_SAMPLES_1X,
+                    depth_readable: false, depth_only: false, velocity: false, gbuffer: false
+                })?)
+            } catch { _ => .None }
+            match made_h1 {
+                .Some(rt) => g.hdr1 = .Some(rt),
+                .None => {
+                    g.failed = true
+                    g.image_ready = false
+                    return false
+                }
+            }
+        }
+        if aa_mode == 2u64 {
+            let made_m: Option<gpu3d.RenderTarget> = try {
+                .Some(ctx.metalfx_target(tw, th, gpu3d.TargetFormat.Rgba16f)?)
+            } catch { _ => .None }
+            match made_m {
+                .Some(rt) => g.mfx_dst = .Some(rt),
+                .None => {
+                    g.failed = true
+                    g.image_ready = false
+                    return false
+                }
+            }
+        }
         let made_post: Option<gpu3d.PostChain> = try { .Some(ctx.post_chain()?) } catch { _ => .None }
         match made_post {
             .Some(pc) => g.post = .Some(pc),
@@ -932,6 +1172,8 @@ pub fn sky_hdr_pump(
         }
         g.target_w = tw
         g.target_h = th
+        g.aa_target_mode = aa_mode
+        g.aa_target_scale = g.aa_scale
         let _ = hdr_rt
     }
     let hdr = match g.hdr {
@@ -1257,7 +1499,7 @@ pub fn sky_hdr_pump(
     }
     let dome_u = dome_uniforms_cloud_data(
         sun_alt_deg, sun_az_deg, render_sun_alt_deg, coverage,
-        view.yaw_deg, view.pitch_deg, view.fov_y_deg, tw, th,
+        view.yaw_deg, view.pitch_deg, view.fov_y_deg, rw, rh,
         g.cloud_time, g.cloud_coverage, g.cloud_density, g.clouds_on,
         g.cloud_data_on, g.cloud_alpha_gain, g.cloud_erosion_amount,
         g.cloud_erosion_scale, g.cloud_shade_gain, g.cloud_silver_gain
@@ -1316,6 +1558,42 @@ pub fn sky_hdr_pump(
     // ---- Wave 7 Phase 4: SSAO depth pre-pass + compute (v0.8.0)
     // Depth-only frame of every depth-writing ground-pass mesh (colour writes
     // masked) → `AoPass.compute` half-res hemisphere AO + bilateral blur →
+    // ---- Wave 15 0AA4: sub-pixel jitter + velocity block (TAA v3 / MetalFX).
+    let aa_vel = aa_mode == 1u64 || aa_mode == 2u64 || g.aa_jitter
+    let mut_jx = 0.0f32
+    let mut_jy = 0.0f32
+    let aspect_now = rw.to_f32() / rh.to_f32()
+    let mut_vp_unji = cam.view_projection(aspect_now)
+    let mut_vp_prev = mut_vp_unji
+    let mut_reset = true
+    let cur_wind_t = if g.wind_on { g.wind_time } else { 0.0f32 }
+    let mut_prev_wind_t = cur_wind_t
+    if aa_vel {
+        let jit = aa_jitter_for(g.aa_frame)
+        mut_jx = jit[0]
+        mut_jy = jit[1]
+        mut_reset = g.aa_frame == 0u64 || g.aa_vp_prev is .None
+        if !mut_reset {
+            let dyaw = std.f64.abs(view.yaw_deg - g.aa_prev_yaw)
+            let dpitch = std.f64.abs(view.pitch_deg - g.aa_prev_pitch)
+            let dfov = std.f64.abs(view.fov_y_deg - g.aa_prev_fov)
+            let djd = std.f64.abs(jd - g.aa_prev_jd)
+            let dlat = std.f64.abs(lat_deg - g.aa_prev_lat)
+            let dlon = std.f64.abs(lon_deg - g.aa_prev_lon)
+            let dwind = std.f64.abs(cur_wind_t.to_f64() - g.aa_prev_wind.to_f64())
+            if dyaw > 2.0 || dpitch > 2.0 || dfov > 2.0 || djd > 0.01 || dlat > 1.0e-7 || dlon > 1.0e-7 || dwind > 0.5 {
+                mut_reset = true
+            }
+        }
+        if !mut_reset {
+            match g.aa_vp_prev {
+                .Some(p) => { mut_vp_prev = p; mut_prev_wind_t = g.aa_prev_wind }
+                .None => ()
+            }
+        }
+        let _ = try { ctx.set_jitter(mut_jx, mut_jy)?; true } catch { _ => false }
+        let _ = try { ctx.set_velocity(gpu3d.velocity_uniform_floats(mut_vp_prev, mut_prev_wind_t, cur_wind_t, mut_jx, mut_jy, 1.0 / rw.to_f32(), 1.0 / rh.to_f32(), true), true)?; true } catch { _ => false }
+    }
     // full-res AO bound to `hdr`; the forward ground draws below sample it for
     // ambient + hemisphere only. `ao_enabled = false` (`SKY_AO=off`) skips all
     // of this and reproduces the Phase 3 path byte-for-byte.
@@ -1705,7 +1983,7 @@ pub fn sky_hdr_pump(
     let mut_ssr_ran = false
     let mut_ssr_ms = 0.0
     let mut_ssr_used: Option<gpu3d.SsrPass> = .None
-    if ground.ssr_on {
+    if ground.ssr_on && aa_mode <= 1u64 {
         if g.ssr_pass is .None {
             let made_ssr: Option<gpu3d.SsrPass> = try { .Some(ctx.ssr_pass()?) } catch { _ => .None }
             match made_ssr {
@@ -1778,7 +2056,59 @@ pub fn sky_hdr_pump(
         }
         let pc0 = std.perf.now_ns()
         batch_tag_quiet(mut_batch, gpu3d.PassKind.Post)
-        if mut_ssr_ran {
+        if aa_mode == 1u64 {
+            // TAA v3 final config (0AA3b) + display-only sharpen.
+            let taa = gpu3d.Taa.new()
+            taa.blend_min = g.aa_blend_min
+            taa.blend_max = g.aa_blend_max
+            taa.clip_gamma = g.aa_clip_gamma
+            taa.lod_bias = g.aa_lod_bias
+            taa.sharpen = g.aa_sharpen
+            if !g.aa_filter_cr {
+                taa.history_filter = gpu3d.HistoryFilter.Nearest
+            }
+            if !g.aa_taps16 {
+                taa.resolve_taps = gpu3d.ResolveTaps.T5
+            }
+            taa.enabled = true
+            let tc = gpu3d.TaaCam {
+                vp_cur: mut_vp_unji,
+                vp_prev: mut_vp_prev,
+                jitter_px: [mut_jx, mut_jy],
+                frame_index: g.aa_frame,
+                reset: mut_reset
+            }
+            // Wave 16: SSR is off in v2 (no process_taa_ssr in mainline —
+            // gpu3d v0.34 reads velocity from the combined target).
+            chain.process_taa(hdr, hdr, out_rt, ps, taa, tc)?
+            if g.aa_sharpen > 0.0 {
+                match g.out_s {
+                    .Some(sr) => { chain.process_sharpen(out_rt, sr, g.aa_sharpen)? }
+                    .None => ()
+                }
+            }
+        } else if aa_mode == 2u64 {
+            match g.mfx_dst {
+                .Some(dst) => {
+                    let mo = gpu3d.TemporalOpts.default()
+                    mo.reset = mut_reset
+                    mo.jitter_x = mut_jx
+                    mo.jitter_y = mut_jy
+                    g.aa_gpu_ms = gpu3d.process_metalfx_temporal(ctx, hdr, hdr, dst, mo)?
+                    chain.process(dst, out_rt, ps)?
+                }
+                .None => { chain.process(hdr, out_rt, ps)? }
+            }
+        } else if aa_mode == 3u64 {
+            match g.hdr1 {
+                .Some(h1) => {
+                    chain.process_downsample(hdr, h1, gpu3d.Downsampler.Box2x2)?
+                    g.aa_gpu_ms = h1.gpu_ms_last()
+                    chain.process(h1, out_rt, ps)?
+                }
+                .None => { chain.process(hdr, out_rt, ps)? }
+            }
+        } else if mut_ssr_ran {
             match mut_ssr_used {
                 .Some(sp) => {
                     chain.process_ssr(hdr, out_rt, ps, sp)?
@@ -1799,7 +2129,32 @@ pub fn sky_hdr_pump(
         g.image_ready = false
         return false
     }
-    let post_gpu = if mut_batch_inst { 0.0 } else { out_rt.gpu_ms_last() }
+    // 0AA4: the display-only sharpen output becomes the display target.
+    let mut_disp = out_rt
+    if aa_mode == 1u64 && g.aa_sharpen > 0.0 {
+        match g.out_s {
+            .Some(sr) => { mut_disp = sr }
+            .None => ()
+        }
+    }
+    let post_gpu = if mut_batch_inst { 0.0 } else { mut_disp.gpu_ms_last() }
+    // 0AA4: advance temporal history state.
+    if aa_vel {
+        g.aa_frame += 1u64
+        if mut_reset { g.aa_resets += 1u64 }
+        g.aa_vp_prev = .Some(mut_vp_unji)
+        g.aa_prev_wind = cur_wind_t
+        g.aa_prev_yaw = view.yaw_deg
+        g.aa_prev_pitch = view.pitch_deg
+        g.aa_prev_fov = view.fov_y_deg
+        g.aa_prev_jd = jd
+        g.aa_prev_lat = lat_deg
+        g.aa_prev_lon = lon_deg
+        g.aa_last_jx = mut_jx
+        g.aa_last_jy = mut_jy
+        let _ = try { ctx.set_jitter(0.0f32, 0.0f32)?; true } catch { _ => false }
+        let _ = try { ctx.set_velocity(gpu3d.velocity_uniform_floats(mut_vp_unji, cur_wind_t, cur_wind_t, 0.0f32, 0.0f32, 1.0 / rw.to_f32(), 1.0 / rh.to_f32(), false), false)?; true } catch { _ => false }
+    }
 
     // ---- Wave 13 Phase 3: close the frame batch (single commit + wait) before
     // any readback / present (present fails .FrameState inside an open batch).
@@ -1859,7 +2214,7 @@ pub fn sky_hdr_pump(
 
     if !g.bound {
         let bound_ok = try {
-            gpu3d.present_to_window(ctx, mut window, out_rt, sky_hdr_slot(), false)?
+            gpu3d.present_to_window(ctx, mut window, mut_disp, sky_hdr_slot(), false)?
         } catch { _ => false }
         g.bound = bound_ok
     }

@@ -481,6 +481,21 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     app.art_dir = art_dir()
     app.gpu_dir = gpu_dir()
     app.assets_dir = assets_dir()
+    // ---- Wave 16 A.2: renderer v2 is the default frame graph. The legacy
+    // 1.5.0 path (MSAA 4x, SSR, env face-set, pane sheen, 12 mm lifted
+    // decals) stays in-tree but is disabled as a user-facing switch: it is
+    // reachable only through the internal test gate (`SKY_INTERNAL_TEST=1`
+    // + `SKY_RENDERER=legacy`) used by the 10-pin byte-identity guard.
+    let internal_test = match std.sys.Env.var_non_empty("SKY_INTERNAL_TEST") {
+        .Some(v) => v == "1",
+        .None => false
+    }
+    let want_legacy = match std.sys.Env.var_non_empty("SKY_RENDERER") {
+        .Some(v) => v == "legacy",
+        .None => false
+    }
+    let renderer_v2 = !(internal_test && want_legacy)
+    app.sky_gpu.renderer_v2 = renderer_v2
     app.ground_legacy = match std.sys.Env.var_non_empty("SKY_GROUND") {
         .Some(v) => v == "legacy",
         .None => false
@@ -616,6 +631,11 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     app.ground_gpu.ssr_on = match std.sys.Env.var_non_empty("SKY_SSR") {
         .Some(v) => v != "off",
         .None => true
+    }
+    // Wave 16 (D5): SSR is off in v2 (no process_taa_ssr in mainline; 0AA4
+    // measured its effect at 0.004 DN); `SKY_SSR*` hooks are legacy-only.
+    if renderer_v2 {
+        app.ground_gpu.ssr_on = false
     }
     if std.sys.Env.var_non_empty("SKY_SSR_STEPS") is .Some(_) {
         app.ground_gpu.ssr_steps = parse_u64_or(env_or("SKY_SSR_STEPS", "12"), 12u64)
@@ -756,6 +776,10 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => v != "off" && v != "0" && v != "false" && v != "no",
         .None => true
     }
+    // Wave 16: pane sheen is never set in v2 (KI-41 closes by construction).
+    if renderer_v2 {
+        app.ground_gpu.sheen_on = false
+    }
     // Wave 14B A2.3 (0S2 / S1): shadow half-extent. Default `auto` =
     // elevation-scaled via gpu3d `shadow_half_extent_for` (280 m ≥ 15° →
     // 560 m ≤ 8°); `SKY_SHADOW_EXTENT=280` pins the pre-flip 280 m extent.
@@ -794,6 +818,40 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     app.sky_gpu.bloom_enabled = match std.sys.Env.var_non_empty("SKY_BLOOM") {
         .Some(v) => v != "off",
         .None => true
+    }
+    // ---- Wave 16 A.3: AA switch. `SKY_AA=off|taa|ssaa` (default taa in v2;
+    // legacy internal guard path stays MSAA 4x). `SKY_AA_SCALE` = ssaa 2|4
+    // (stills/16-spp GT); `SKY_AA_SHARPEN` 0.2 display-only.
+    let aa_def_name = if renderer_v2 { "taa" } else { "off" }
+    let aa_name = env_or("SKY_AA", aa_def_name)
+    let aa_parsed = if aa_name == "taa" { 1u64 } else if aa_name == "ssaa" { 3u64 } else { 0u64 }
+    let aa_mode = if renderer_v2 { aa_parsed } else { 0u64 }
+    app.sky_gpu.aa_mode = aa_mode
+    let aa_def_scale = if aa_mode == 3u64 { 2.0 } else { 1.0 }
+    app.sky_gpu.aa_scale = parse_f64_or(env_or("SKY_AA_SCALE", "0"), 0.0)
+    if app.sky_gpu.aa_scale <= 0.0 {
+        app.sky_gpu.aa_scale = aa_def_scale
+    }
+    let aa_def_sharpen = if aa_mode == 1u64 { "0.2" } else { "0.0" }
+    app.sky_gpu.aa_sharpen = parse_f64_or(env_or("SKY_AA_SHARPEN", aa_def_sharpen), 0.0).to_f32()
+    app.sky_gpu.aa_blend_min = parse_f64_or(env_or("SKY_AA_BLEND_MIN", "0.1"), 0.1).to_f32()
+    app.sky_gpu.aa_blend_max = parse_f64_or(env_or("SKY_AA_BLEND_MAX", "0.9"), 0.9).to_f32()
+    app.sky_gpu.aa_clip_gamma = parse_f64_or(env_or("SKY_AA_GAMMA", "1.0"), 1.0).to_f32()
+    app.sky_gpu.aa_lod_bias = parse_f64_or(env_or("SKY_AA_LOD", "0.0"), 0.0).to_f32()
+    app.sky_gpu.aa_filter_cr = match std.sys.Env.var_non_empty("SKY_AA_FILTER") {
+        .Some(v) => v != "nearest",
+        .None => true
+    }
+    app.sky_gpu.aa_taps16 = match std.sys.Env.var_non_empty("SKY_AA_TAPS") {
+        .Some(v) => v != "5",
+        .None => true
+    }
+    app.sky_gpu.aa_warmup = parse_u64_or(env_or("SKY_AA_WARMUP", "16"), 16u64)
+    let aa_seq_n = parse_u64_or(env_or("SKY_AA_SEQ", "0"), 0u64)
+    app.sky_gpu.aa_seq = aa_seq_n
+    if aa_seq_n > 0u64 && aa_mode == 0u64 {
+        // Stateless off path: jitter-only stack (the aliased baseline control).
+        app.sky_gpu.aa_jitter = true
     }
     // Wave 12 Phase 4: light rig v12 (`SKY_LIGHT_RIG=v11` restores the v11
     // rig), post-ACES Look (`SKY_GRADE=off` → `None` parity), exposure table
@@ -1022,10 +1080,47 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
         let ps = sky.gpu.probe_bake_summary(app.ground_gpu.probe_bake)
         print_out("sky.app: probes on: bake_ms=${sky.gpu.fixed1(ps[0])} probes=${ps[1].to_u64()} valid=${ps[2].to_u64()} sky_vis=${sky.gpu.fixed1(ps[3])} sun_vis=${sky.gpu.fixed1(ps[4])} atlas_bytes=${ps[5].to_u64()} steps=${app.ground_gpu.probe_steps} bound=${app.ground_gpu.probe_bound}\n")
     }
+    // ---- Wave 16 A.4: capture protocol v2 — 16-frame equal warm-up before
+    // any capture on every arm in v2 (TAA history convergence; stateless arms
+    // are pumped the same number so captures are always compared at equal
+    // warm-up).
+    let aa_warm = if app.sky_gpu.renderer_v2 || app.sky_gpu.aa_mode != 0u64 { app.sky_gpu.aa_warmup } else { 1u64 }
+    let wf = 1u64
+    while wf < aa_warm {
+        let _ = pump_ground(mut app, mut sh)
+        wf += 1u64
+    }
     let scene = ui.Scene.open<sky.hud.Msg>(64u64, app.width, app.height)
     scene.prefer(ui.MotionPref.Instant)
     if app.views.open || art_changed || ground_changed || (app.state.layers.art && app.art_gpu.image_ready) {
         scene.invalidate()
+    }
+    // Stability frame stack (`SKY_AA_SEQ=n`, one PNG per pumped frame).
+    let aa_seq = app.sky_gpu.aa_seq
+    if aa_seq > 0u64 {
+        let seq_dir = env_or("SKY_AA_SEQ_DIR", ".")
+        let k = 0u64
+        while k < aa_seq {
+            if k > 0u64 {
+                let _ = pump_ground(mut app, mut sh)
+            }
+            scene.invalidate()
+            let kind_k = if app.hud_on {
+                scene.step_host_with(app, mut sh, draw_app)
+            } else {
+                scene.step_with(app, mut sh, ui.OutlineText {}, draw_app)
+            }
+            let _ = ui.Window.present(mut sh, mut scene, kind_k, true)
+            let p = std.path.join(seq_dir.clone(), "f_${k}.png".clone())
+            let ok_k = golden.capture_png(sh, p)
+            if !ok_k {
+                print_out("sky.app: seq capture failed at frame ${k}\n")
+                return 3u8
+            }
+            k += 1u64
+        }
+        print_out("sky.app: seq captured ${aa_seq} frames\n")
+        return 0u8
     }
     // HUD captures step through the host text metrics (`step_host_with`) so
     // measured label/panel boxes match the rendered glyphs; plain sky captures
@@ -1957,6 +2052,14 @@ priv fn qa_script(assets: sky.data.Assets) -> u8 needs {
                     pr_it += 1u64
                 }
                 qs.app.ground_gpu.probe_steps_capture = qs.app.ground_gpu.probe_steps
+                // Wave 16 A.4 (capture protocol v2): QA script captures pump
+                // the 16-frame equal warm-up before the capture frame.
+                let warm_qa = if qs.app.sky_gpu.renderer_v2 || qs.app.sky_gpu.aa_mode != 0u64 { qs.app.sky_gpu.aa_warmup } else { 1u64 }
+                let wqa = 1u64
+                while wqa < warm_qa {
+                    let _ = pump_ground(mut qs.app, mut sh)
+                    wqa += 1u64
+                }
                 // Captures are full headless renders of the current app state:
                 // direct QA state mutations (set_jd/look/toggles) bypass the
                 // normal msg-driven invalidation, so always invalidate here.
@@ -2112,6 +2215,93 @@ priv fn qa_matrix(assets: sky.data.Assets) -> u8 needs {
     if any_fail { 1u8 } else { 0u8 }
 }
 
+/// Wave 15 0AA4: per-arm capture-path timing (`SKY_AA_BENCH=1`).
+/// Pumps 16 warm-up frames (equal warm-up) then `SKY_AA_BENCH_FRAMES` measured
+/// frames at a fixed look; one row per frame with wall + post/output GPU ms.
+/// `SKY_AA_BENCH_ITERS` repeats the whole measurement (min-of-medians policy).
+priv fn run_aa_bench(move assets: sky.data.Assets, cfg: DataConfig) -> u8 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process,
+    ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO
+} {
+    let jd = parse_f64_or(env_or("SKY_CAPTURE_JD", "2461213.25"), DEFAULT_JD)
+    let (w, h) = parse_size(env_or("SKY_CAPTURE_SIZE", "1280x880"))
+    let frames_n = parse_u64_or(env_or("SKY_AA_BENCH_FRAMES", "21"), 21u64)
+    let iters = parse_u64_or(env_or("SKY_AA_BENCH_ITERS", "3"), 3u64)
+    let mut_app = prepare_app(jd, move assets, w, h, cfg, false)
+    let cy = std.sys.Env.var_non_empty("SKY_CAPTURE_YAW")
+    let cp = std.sys.Env.var_non_empty("SKY_CAPTURE_PITCH")
+    if cy.is_some() || cp.is_some() {
+        let yv = match cy {
+            .Some(ys) => parse_f64_or(ys, mut_app.state.look.yaw_deg),
+            .None => mut_app.state.look.yaw_deg
+        }
+        let pv = match cp {
+            .Some(ps) => parse_f64_or(ps, mut_app.state.look.pitch_deg),
+            .None => mut_app.state.look.pitch_deg
+        }
+        mut_app.state = sky.model.reduce(mut_app.state, sky.model.Action.LookAt(yv, pv))
+        match cp {
+            .Some(ps) => { mut_app.capture_pitch = .Some(parse_f64_or(ps, pv)) }
+            .None => ()
+        }
+    }
+    match std.sys.Env.var_non_empty("SKY_CAPTURE_FOV") {
+        .Some(fs) => { mut_app.capture_fov = .Some(parse_f64_or(fs, sky.model.FOV_DEFAULT_DEG)) }
+        .None => ()
+    }
+    let sh = ui.Window.open(mut_app.width, mut_app.height, "aa bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+    if !sh.is_open() {
+        print_out("aa bench: headless window failed\n")
+        return 2u8
+    }
+    let mut_sh = sh
+    let _ = flush_picker_uploads(mut mut_app, mut mut_sh)
+    let _ = flush_card_uploads(mut mut_app, mut mut_sh)
+    let _ = flush_about_uploads(mut mut_app, mut mut_sh)
+    let _ = pump_view(mut mut_app, mut mut_sh)
+    let _ = pump_art(mut mut_app, mut mut_sh)
+    let t0 = std.perf.now_ns()
+    let first_ok = pump_ground(mut mut_app, mut mut_sh)
+    let t1 = std.perf.now_ns()
+    if !first_ok {
+        print_out("aa bench: first pump failed\n")
+        return 1u8
+    }
+    let env_iter = 0u64
+    while env_iter < 16u64 && ((mut_app.ground_gpu.env_on && mut_app.ground_gpu.env_mode == 2u8
+        && (sky.gpu.env_capture_pending(mut_app.ground_gpu) || mut_app.ground_gpu.env_faces_captures == 0u64))
+        || sky.gpu.probe_bake_pending(mut_app.ground_gpu.probe_bake)) {
+        let _ = pump_ground(mut mut_app, mut mut_sh)
+        env_iter += 1u64
+    }
+    let warm = if mut_app.sky_gpu.renderer_v2 || mut_app.sky_gpu.aa_mode != 0u64 { mut_app.sky_gpu.aa_warmup } else { 1u64 }
+    let wf = 1u64
+    while wf < warm {
+        let _ = pump_ground(mut mut_app, mut mut_sh)
+        wf += 1u64
+    }
+    print_out("aa bench first_frame_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} mode=${mut_app.sky_gpu.aa_mode} scale=${mut_app.sky_gpu.aa_scale}\n")
+    let yaw0 = mut_app.state.look.yaw_deg
+    let pitch0 = mut_app.state.look.pitch_deg
+    let it = 0u64
+    while it < iters {
+        let f = 0u64
+        while f < frames_n {
+            let yaw = yaw0 + (f + 1u64).to_f64() * 0.000001
+            mut_app.state = sky.model.reduce(mut_app.state, sky.model.Action.LookAt(yaw, pitch0))
+            let w0 = std.perf.now_ns()
+            let did = pump_ground(mut mut_app, mut mut_sh)
+            let w1 = std.perf.now_ns()
+            if !did { break }
+            let wall = (w1 - w0).to_f64() / 1_000_000.0
+            print_out("aa bench it=${it} frame=${f} wall_ms=${sky.gpu.fixed1(wall)} gpu_ms=${sky.gpu.fixed1(mut_app.sky_gpu.post_gpu_ms)} scene_gpu_ms=${sky.gpu.fixed1(mut_app.sky_gpu.sky_gpu_ms)} aa_gpu_ms=${sky.gpu.fixed1(mut_app.sky_gpu.aa_gpu_ms)} ssr=${if mut_app.sky_gpu.ssr_ran { "on" } else { "off" }}\n")
+            f += 1u64
+        }
+        it += 1u64
+    }
+    0u8
+}
+
 // ---------------------------------------------------------------- main
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } {
@@ -2171,6 +2361,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let iters = parse_u64_or(env_or("SKY_BENCH_ITERS", "41"), DEFAULT_BENCH_ITERS)
         run_bench(assets, iters)
         return 0u8
+    }
+    if std.sys.Env.var_non_empty("SKY_AA_BENCH") is .Some(_) {
+        let rc = provide { ui.WindowHost, ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO } {
+            run_aa_bench(move assets, cfg.clone())
+        }
+        return rc
     }
     if std.sys.Env.var_non_empty("SKY_CAPTURE_PNG") is .Some(path) {
         let jd = parse_f64_or(env_or("SKY_CAPTURE_JD", "2461213.25"), DEFAULT_JD)
