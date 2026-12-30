@@ -962,3 +962,34 @@ items are **not implemented yet** (tracked here so nothing is implied done).
     layout mean **0.003 DN**, 0.00 % pixels > 8 DN (was 16.72 DN / 31.8 %),
     dark-asphalt fraction 0.541; rebuilt DMG 1.6.0 re-verified (bytes/sha in
     `packaging/NOTES.md` §1.6.0 rebuild 2).
+
+- **KI-W16-29 FIXED — v2 depth-equal decal paint fragmented / flickering
+  (broken zebra bars, triangular slivers and dark wedges over the asphalt;
+  `SKY_DECAL_MODE=lift` was clean, equal was not).** Root cause: the depth-equal
+  decal gate assumes the decal is coplanar with the receiver within ε 0.02 m
+  and relies on the hardware `less_equal` test, but the receiver (coarse
+  road/junction triangulation over a bilinear DEM heightfield: 2 m rows, 3
+  columns) bulges 1–4 cm above the finer marking quads at places → the decal
+  fails the hardware depth test in triangles along the diagonal seams; TAA
+  jitter flips the boundary every frame (same-camera capture diff road region
+  1.33 % px > 10 DN). Raising `SKY_DECAL_EPS` alone changed nothing (hardware
+  test was the blocker). gpu3d `setDepthBias` was tried first and rejected
+  (Metal adds positive bias away from camera; slope-scaled bias jumps from 0 to
+  decimetres of tolerance at grazing angles, constant bias is distance-
+  dependent) — reverted.
+  - Fix: **gpu3d v0.36.0** (`94f0ef6`, tag `v0.36.0`, 233/233) — depth-equal
+    decal draws (probe_pad0.z) move the decal vertex **5 cm toward the camera
+    along its view ray** in the four lit vertex shaders (screen position
+    unchanged: x,y × (w − 0.05)/w, z += A_p·0.05, w −= 0.05); a receiver bulge
+    ≤ 5 cm no longer wins `less_equal`, occluders > 5 cm still win, non-decal
+    draws byte-identical. `tests/wave36_tests.blood`: 2/4 cm behind draws, 8/20
+    cm behind rejected, gate still rejects beyond ε, plain draw unchanged.
+    App: `SKY_DECAL_EPS` default 0.02 → **0.09** (5 cm push + 4 cm margin);
+    submodule pin plasma/gpu3d v0.36.0; CATALOG `6623261`.
+  - Evidence: Thicket Court 2026-06-21 11:36 LMT yaw 38 pitch 1 & yaw 91
+    pitch 1: paint continuous and clean (vision before/after, no bleeding over
+    kerbs/sidewalk), bright-paint px 83,851 → 84,550 (= lift-mode 84,606);
+    same-camera temporal diff road region 1.33 % → 0.67 % px > 10 DN; captures
+    manifest change-scoped regen (tags decals,markings,roads,kerbs: 133/171
+    rows) + repin; fresh `verify_fresh.sh` green; DMG 1.6.0 rebuilt (rebuild 3
+    — bytes/sha in `packaging/NOTES.md`).

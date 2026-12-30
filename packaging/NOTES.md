@@ -428,3 +428,40 @@
   (0.003 DN); copied-out runs from the mounted bundle: `qa_bundle_site`
   **41/41**, `qa_bundle_weather` **9/9**, `qa_about` **6/6**.
 - **Source commit:** KI-W16-28 fix on top of `6442088`.
+
+## 1.6.0 rebuild 3 — bugfix KI-W16-29 (2026-12-30, same version, in place)
+
+- **Bug fixed:** KI-W16-29 — v2 depth-equal decal paint fragmented / flickering
+  over the asphalt (broken zebra bars, triangular slivers and dark wedges;
+  `SKY_DECAL_MODE=lift` was clean). Receiver (coarse road/junction mesh over
+  the bilinear DEM heightfield) bulged 1–4 cm above the finer marking quads →
+  hardware `less_equal` dropped decal fragments along the triangle seams and
+  TAA jitter flipped them each frame. Fix: **gpu3d v0.36.0** (`94f0ef6`, tag
+  `v0.36.0`) — depth-equal decal draws push the decal vertex 5 cm toward the
+  camera along its view ray in the four lit vertex shaders (screen position
+  unchanged; occluders > 5 cm still win; non-decal draws byte-identical);
+  app `SKY_DECAL_EPS` default 0.02 → 0.09; plasma CATALOG `6623261`;
+  `tests/wave36_tests.blood`; app pin tests → gpu3d 0.36.0; w13p3b / w13p4b
+  frame-luma / road-median windows re-anchored (+1.0 / +1.7 DN complete road
+  paint; night road slab median 35.8 with the dim zebra now present).
+- **Capture regen (change-scoped, tags decals,markings,roads,kerbs):**
+  133/171 rows affected → 105 commands re-rendered (28 skipped: 15 null-command
+  sheet composites kept unchanged — same precedent as KI-W16-17 — and 13
+  duplicate commands such as the shared `SKY_QA_MATRIX=1` row); repin
+  (`--force --reason` for `phase10/qa_ground_night_plain.png`, same QA script
+  side-effect, 0.38 % px changed) → `captures.py check` OK 171 rows, guard
+  38/38 PASS.
+- **Build:** `scripts/package_dmg.sh 1.6.0` at the fix commit.
+  `dist/SkiesAbove-1.6.0.dmg` **147,357,485 B** (≤ 175 MB) sha256
+  `6d3a31c86f9a5902bdec2085e1935050c99bf6e8bda9185b772692f92187909b`;
+  `hdiutil verify` VALID; plist 1.6.0, `codesign --verify --deep --strict` ok,
+  binary **6,919,984 B** sha256 `c720c4b4399a90decf50ee1a619ce85e8fec343a86287f1450c998c22e694cc8`.
+- **Verification:** fresh `verify_fresh.sh` all green (385 tests, captures
+  check OK 171 rows, selftest 98×2, QA scripts, matrix 6/6); mounted-DMG
+  binary at Thicket Court (2026-06-21 11:36 LMT, OSM on) yaw 38 / 91 / 179 vs
+  repo-built binary: mean 0.003 / 0.000 / 0.000 DN, 0.00 % px > 8 DN; paint
+  continuous (vision before/after; no bleed over kerbs); same-camera temporal
+  diff road region 1.33 % → 0.67 % px > 10 DN; copied-out runs from the
+  mounted bundle: `qa_bundle_site` 41/41, `qa_bundle_weather` 9/9,
+  `qa_about` 6/6.
+- **Source commit:** KI-W16-29 fix on top of `43119c5`.
