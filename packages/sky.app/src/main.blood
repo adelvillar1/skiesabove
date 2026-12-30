@@ -508,6 +508,29 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => v != "off",
         .None => true
     }
+    // Wave 16 A.6 (R-GB): G-buffer deferred ambient (A1 arm) default on in v2;
+    // `SKY_GB_AMBIENT=off` falls back to the legacy SSAO `AoPass`; `SKY_AA=off`
+    // implies GB off. Strength guard: 0.6 at radius 2.0 (effective = strength).
+    app.sky_gpu.gb_ambient_on = match std.sys.Env.var_non_empty("SKY_GB_AMBIENT") {
+        .Some(v) => v != "off",
+        .None => true
+    }
+    app.sky_gpu.gb_ao_strength = parse_f64_or(env_or("SKY_GB_AO_STRENGTH", "0.6"), 0.6).to_f32()
+    app.sky_gpu.gb_ao_radius = parse_f64_or(env_or("SKY_GB_RADIUS", "2.0"), 2.0).to_f32()
+    app.sky_gpu.gb_ao_bias = parse_f64_or(env_or("SKY_GB_BIAS", "0.03"), 0.03).to_f32()
+    // Wave 16 A.10: opt-in tone / cascade hooks (defaults byte-identical).
+    app.sky_gpu.tone_agx = env_or("SKY_TONE", "aces") == "agx"
+    let tl = env_or("SKY_TONE_LOOK", "")
+    if tl.len() > 0u64 {
+        let parts = tl.split(",")
+        app.sky_gpu.tone_look_on = true
+        if parts.len() >= 1u64 { app.sky_gpu.tone_toe = parse_f64_or(parts[0u64], 0.0).to_f32() }
+        if parts.len() >= 2u64 { app.sky_gpu.tone_desat = parse_f64_or(parts[1u64], 0.0).to_f32() }
+        if parts.len() >= 3u64 { app.sky_gpu.tone_sat = parse_f64_or(parts[2u64], 1.0).to_f32() }
+    }
+    let casc_n = parse_u64_or(env_or("SKY_SHADOW_CASCADES", "1"), 1u64)
+    app.ground_gpu.shadow_cascades = if casc_n == 2u64 { 2u64 } else { 1u64 }
+    app.ground_gpu.shadow_cascade_split_m = parse_f64_or(env_or("SKY_CASCADE_SPLIT_M", "150"), 150.0)
     app.ground_gpu.shadows_off = match std.sys.Env.var_non_empty("SKY_SHADOWS") {
         .Some(v) => v == "off",
         .None => false

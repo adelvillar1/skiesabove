@@ -440,6 +440,21 @@ pub struct SkyGpu {
     /// since the last dirty-key reset; a static key still renders while
     /// `warmup_frame < aa_warmup` so TAA history converges).
     pub warmup_frame: u64,
+    /// Wave 16 A.6: G-buffer deferred ambient (A1 same-frame arm; v2 default,
+    /// `SKY_GB_AMBIENT=off` → SSAO fallback; `SKY_AA=off` ⇒ GB off).
+    pub gb_ambient_on: bool,
+    pub gb_target_on: bool,
+    pub gb_ao_ran: bool,
+    pub gb_ao_ms: f64,
+    pub gb_ao_strength: f32,
+    pub gb_ao_radius: f32,
+    pub gb_ao_bias: f32,
+    /// Wave 16 A.10: opt-in tone hooks (`SKY_TONE=agx`, `SKY_TONE_LOOK`).
+    pub tone_agx: bool,
+    pub tone_look_on: bool,
+    pub tone_toe: f32,
+    pub tone_desat: f32,
+    pub tone_sat: f32,
 }
 
 /// Wave 13 Phase A: the frame-budget bubble = wall − Σ per-pass GPU − measured
@@ -691,7 +706,19 @@ pub fn sky_gpu_new() -> SkyGpu {
         aa_ref_copy: .None,
         aa_ref_tex: .None,
         renderer_v2: true,
-        warmup_frame: 0u64
+        warmup_frame: 0u64,
+        gb_ambient_on: true,
+        gb_target_on: false,
+        gb_ao_ran: false,
+        gb_ao_ms: 0.0,
+        gb_ao_strength: 0.6f32,
+        gb_ao_radius: 2.0f32,
+        gb_ao_bias: 0.03f32,
+        tone_agx: false,
+        tone_look_on: false,
+        tone_toe: 0.0f32,
+        tone_desat: 0.0f32,
+        tone_sat: 1.0f32
     }
 }
 
@@ -1049,8 +1076,11 @@ pub fn sky_hdr_pump(
     ground.wind_on = g.wind_on
 
     // Targets + post chain sized to the viewport.
+    // Wave 16 A.6: `gb_want` = G-buffer deferred ambient arm (R-GB: v2 only,
+    // SKY_AA=off ⇒ GB off, SKY_GB_AMBIENT=off ⇒ SSAO fallback).
+    let gb_want = g.renderer_v2 && g.gb_ambient_on && aa_mode != 0u64 && g.ao_enabled
     let need_target = g.hdr is .None || g.out is .None || g.target_w != tw || g.target_h != th
-        || g.aa_target_mode != aa_mode || g.aa_target_scale != g.aa_scale
+        || g.aa_target_mode != aa_mode || g.aa_target_scale != g.aa_scale || g.gb_target_on != gb_want
     if need_target {
         if g.bound {
             gpu3d.unbind_window(mut window, sky_hdr_slot())
@@ -1100,7 +1130,7 @@ pub fn sky_hdr_pump(
                 depth_readable: true,
                 depth_only: false,
                 velocity: aa_mode == 1u64 || aa_mode == 2u64,
-                gbuffer: false
+                gbuffer: gb_want
             })?)
         } catch { _ => .None }
         let hdr_rt = match made_hdr {
@@ -1174,6 +1204,7 @@ pub fn sky_hdr_pump(
         g.target_h = th
         g.aa_target_mode = aa_mode
         g.aa_target_scale = g.aa_scale
+        g.gb_target_on = gb_want
         let _ = hdr_rt
     }
     let hdr = match g.hdr {
@@ -1608,8 +1639,11 @@ pub fn sky_hdr_pump(
     let mut_prepass_gpu_ms: f64 = 0.0
     let mut_ao_gpu_ms: f64 = 0.0
     let mut_ao_ran: bool = false
-    let ao_live = g.ao_enabled && render_sun_alt_deg > AO_MIN_SUN_ALT_DEG
-    if ao_live {
+    let gb_live = gb_want && render_sun_alt_deg > AO_MIN_SUN_ALT_DEG
+    let ao_live = g.ao_enabled && render_sun_alt_deg > AO_MIN_SUN_ALT_DEG && !gb_want
+    g.gb_ao_ran = false
+    g.gb_ao_ms = 0.0
+    if ao_live || gb_live {
         if g.ao_pass is .None {
             let made_ao: Option<gpu3d.AoPass> = try { .Some(ctx.ao_pass()?) } catch { _ => .None }
             match made_ao {
@@ -1621,6 +1655,8 @@ pub fn sky_hdr_pump(
                 }
             }
         }
+    }
+    if ao_live {
         batch_tag_quiet(mut_batch, gpu3d.PassKind.Prepass)
         if !ground_prepass(mut ground, hdr, view, terrain, osm_on, horizon_on) {
             batch_abort_quiet(ctx, mut_batch)
@@ -1661,7 +1697,7 @@ pub fn sky_hdr_pump(
         }
         mut_ao_gpu_ms = if mut_batch_inst { 0.0 } else { pass.gpu_ms_last(ctx) }
         mut_ao_ran = true
-    } else {
+    } else if !gb_live {
         if g.ao_pass is .Some(_) {
             let _ = try { hdr.set_ao(.None)?; true } catch { _ => false }
             match g.ao_pass {
@@ -2021,6 +2057,16 @@ pub fn sky_hdr_pump(
     // ---- post: UnrealBloom web defaults + exposure table + ACES + Look
     let post_ok = try {
         let ps = gpu3d.PostSettings.web_defaults()
+        // Wave 16 A.10: opt-in tone hooks (R-TONE: golden ships as ACES; AgX
+        // and the tone look are explicit experiments, defaults byte-identical).
+        g.tone_curve_code = 0u64
+        if g.tone_agx {
+            ps.tone_curve = .Agx
+            g.tone_curve_code = 1u64
+        }
+        if g.tone_look_on {
+            ps.tone_look = .Some(gpu3d.ToneLook { toe_lift: g.tone_toe, highlight_desat: g.tone_desat, saturation: g.tone_sat })
+        }
         if !g.bloom_enabled {
             ps.bloom_enabled = false
         }
@@ -2217,6 +2263,38 @@ pub fn sky_hdr_pump(
         g.pass_post_ms = post_gpu
         g.pass_wait_ms = 0.0
         g.pass_total_ms = 0.0
+    }
+
+    // ---- Wave 16 A.6: G-buffer deferred ambient (`AoPass.compute_gb`, A1 arm).
+    // The completed frame's G-buffer normal + depth drive the half-res AO
+    // record (tangent-plane rule baked in gpu3d v0.34, facade strength guard
+    // applied); it binds to `hdr` for the next frame's `MeshOpts.ao` draws.
+    // Captures warm 16 frames so the record equals the same-frame A1 result;
+    // history is off (no pan ghost). Ambient + hemisphere only.
+    if gb_live {
+        match g.ao_pass {
+            .Some(p) => {
+                let gb_ok = try {
+                    let ao_set = gpu3d.Ao.new()
+                    ao_set.radius_m = g.gb_ao_radius
+                    ao_set.strength = g.gb_ao_strength
+                    ao_set.bias_m = g.gb_ao_bias
+                    ao_set.samples = 12u64
+                    ao_set.edge_guard = true
+                    let gbo = gpu3d.GbAoOpts.default()
+                    gbo.radius_m = g.gb_ao_radius
+                    gbo.history = false
+                    gbo.ssgi = false
+                    p.compute_gb(hdr, cam, ao_set, gbo)?
+                    true
+                } catch { _ => false }
+                if gb_ok {
+                    g.gb_ao_ran = true
+                    g.gb_ao_ms = p.gpu_ms_last(ctx)
+                }
+            }
+            .None => ()
+        }
     }
 
     if !g.bound {

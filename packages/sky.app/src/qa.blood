@@ -468,6 +468,15 @@ pub enum QaExpect {
     MemRenderTargetsMib(f64, f64),
     ToneCurve(str),
     Cascades(u64),
+    RendererKind(str),
+    AaMode(u64),
+    AaWarmup(u64),
+    TaaResets(u64),
+    GbAmbientOn(bool),
+    AoKind(str),
+    GbAoMs(f64, f64),
+    DecalMode(str),
+    DecalPrepassPx(u64),
     RoadTactileTris(u64),
     StripDecals(u64),
     JunctionPaints(u64),
@@ -1873,6 +1882,32 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         match expect_num(ws, 2.0) { .Some((v, t)) => return .Some(QaExpect.MemRenderTargetsMib(v, t)), .None => return .None }
     }
     if f == "tone_curve" { return .Some(QaExpect.ToneCurve(expected.clone())) }
+    if f == "renderer_kind" { return .Some(QaExpect.RendererKind(expected.clone())) }
+    if f == "aa_mode" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.AaMode(v))
+    }
+    if f == "aa_warmup" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.AaWarmup(v))
+    }
+    if f == "taa_resets" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.TaaResets(v))
+    }
+    if f == "gb_ambient_on" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.GbAmbientOn(b))
+    }
+    if f == "ao_kind" { return .Some(QaExpect.AoKind(expected.clone())) }
+    if f == "gb_ao_ms" {
+        match expect_num(ws, 0.5) { .Some((v, t)) => return .Some(QaExpect.GbAoMs(v, t)), .None => return .None }
+    }
+    if f == "decal_mode" { return .Some(QaExpect.DecalMode(expected.clone())) }
+    if f == "decal_prepass_px" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.DecalPrepassPx(v))
+    }
     if f == "cascades" {
         let v = parse_u64(ws[2u64]) ?? return .None
         return .Some(QaExpect.Cascades(v))
@@ -2410,6 +2445,24 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
             text_result(line, "tone_curve", got, want)
         }
         .Cascades(v) => count_result(line, "cascades", r.app.ground_gpu.cascades, v),
+        .RendererKind(want) => {
+            let got = if r.app.sky_gpu.renderer_v2 { "v2".clone() } else { "legacy".clone() }
+            text_result(line, "renderer_kind", got, want)
+        }
+        .AaMode(v) => count_result(line, "aa_mode", r.app.sky_gpu.aa_mode, v),
+        .AaWarmup(v) => count_result(line, "aa_warmup", r.app.sky_gpu.aa_warmup, v),
+        .TaaResets(v) => count_result(line, "taa_resets", r.app.sky_gpu.aa_resets, v),
+        .GbAmbientOn(b) => bool_result(line, "gb_ambient_on", r.app.sky_gpu.gb_target_on, b),
+        .AoKind(want) => {
+            let got = if !r.app.sky_gpu.ao_enabled { "off".clone() } else if r.app.sky_gpu.gb_target_on { "gb".clone() } else { "ssao".clone() }
+            text_result(line, "ao_kind", got, want)
+        }
+        .GbAoMs(v, t) => num_result(line, "gb_ao_ms", r.app.sky_gpu.gb_ao_ms, v, t),
+        .DecalMode(want) => {
+            let got = if r.app.ground_gpu.decal_equal { "equal".clone() } else { "lift".clone() }
+            text_result(line, "decal_mode", got, want)
+        }
+        .DecalPrepassPx(v) => count_result(line, "decal_prepass_px", r.app.ground_gpu.decal_prepass_px, v),
         .RoadTactileTris(v) => count_result(line, "road_tactile_tris", r.app.ground_gpu.tactile_tris, v),
         .StripDecals(v) => count_result(line, "strip_decals", r.app.ground_gpu.strip_decals, v),
         .JunctionPaints(v) => count_result(line, "junction_paints", r.app.ground_gpu.junction_paints, v),
