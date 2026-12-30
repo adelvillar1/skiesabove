@@ -1,0 +1,693 @@
+/// Wave 16 A-IIa: planar glass plane enumeration, merging (2 deg / 0.5 m),
+/// per-frame projected-coverage ranking and glass screen-area stats.
+///
+/// Pure module (no GPU calls): `ground.blood` / `ground_gpu.blood` call these
+/// helpers at build time (`glass_planes_from_groups`, `glass_split_groups`,
+/// `glass_tri_soup`) and `sky_hdr.blood` calls `glass_plane_coverage` /
+/// `glass_active_planes` per observer frame.
+namespace sky.gpu
+
+/// A merged vertical glass wall plane (`n.x*x + n.z*z + d = 0`, metres in the
+/// scene local frame, normal unit in xz) plus the facade bbox the coverage
+/// probe projects: centre `(cx, cz)` on the plane, tangent `(tx, tz)` =
+/// `(n.z, -n.x)`, half-width along the tangent and y range.
+pub struct GlassPlane {
+    pub n: [f32; 2],
+    pub d: f32,
+    pub area_m2: f64,
+    pub bucket: u64,
+    pub cx: f32,
+    pub cz: f32,
+    pub tx: f32,
+    pub tz: f32,
+    pub half_w: f32,
+    pub y0: f32,
+    pub y1: f32
+}
+
+/// Minimum glass share of the frame for a plane to activate (`>= 5 %`).
+pub const GLASS_PLANE_MIN_COVERAGE: f64 = 0.05
+/// Max active planes per observer frame (`K <= 2`).
+pub const GLASS_PLANE_MAX_ACTIVE: u64 = 2u64
+/// Normal agreement for merging (`cos 2 deg`).
+pub const GLASS_PLANE_MERGE_DOT: f32 = 0.9993908
+/// Offset agreement for merging (metres).
+pub const GLASS_PLANE_MERGE_OFFSET_M: f32 = 0.5
+/// Plane equation for gpu3d `PlanarRefl.plane` (`[a, b, c, d]`, `n.y = 0`).
+pub fn glass_plane_equation(p: GlassPlane) -> [f32; 4] {
+    [p.n[0], 0.0f32, p.n[1], p.d]
+}
+
+/// True for the facade draw groups that are planar glass receivers
+/// (STYLE_GLASS upper walls, the near-band cut wall, and curtain-wall glass).
+pub fn is_glass_rx_kind(kind: u64) -> bool {
+    kind == OSM_GROUP_UPPER || kind == OSM_GROUP_UPPER_NEAR || kind == OSM_GROUP_CURTAIN_GLASS
+}
+
+priv fn tangent_of(nx: f32, nz: f32) -> (f32, f32) {
+    (nz, -nx)
+}
+
+/// Adds (or merges) one vertical face quad (centre, half width, y range,
+/// area) to the plane list. Merge rule: normal dot >= cos 2 deg and offset
+/// |d1 - d2| <= 0.5 m (area-weighted average normal/offset; extents union).
+pub fn glass_planes_add_face(
+    mut planes: Vec<GlassPlane>,
+    nx: f32, nz: f32, cx: f32, cz: f32, half_w: f32, y0: f32, y1: f32, area_m2: f64
+) -> () {
+    let l = std.f32.sqrt(nx * nx + nz * nz)
+    if !(l > 1e-5f32) { return }
+    let ux = nx / l
+    let uz = nz / l
+    let d = -(ux * cx + uz * cz)
+    let mut_hit = -1i64
+    for i in 0..planes.len() {
+        let p = planes[i]
+        let dot = ux * p.n[0] + uz * p.n[1]
+        let dd = d - p.d
+        let off = if dd < 0.0f32 { -dd } else { dd }
+        if dot >= GLASS_PLANE_MERGE_DOT && off <= GLASS_PLANE_MERGE_OFFSET_M {
+            mut_hit = i.to_i64()
+            break
+        }
+    }
+    if mut_hit < 0i64 {
+        let (tx, tz) = tangent_of(ux, uz)
+        planes.push(GlassPlane {
+            n: [ux, uz],
+            d: d,
+            area_m2: area_m2,
+            bucket: 0u64,
+            cx: cx,
+            cz: cz,
+            tx: tx,
+            tz: tz,
+            half_w: half_w,
+            y0: y0,
+            y1: y1
+        })
+    } else {
+        let i = mut_hit.to_u64()
+        let p = planes[i]
+        let w1 = p.area_m2
+        let w2 = area_m2
+        let wa = w1 + w2
+        let nx2 = (p.n[0].to_f64() * w1 + ux.to_f64() * w2) / wa
+        let nz2 = (p.n[1].to_f64() * w1 + uz.to_f64() * w2) / wa
+        let l2 = std.f64.sqrt(nx2 * nx2 + nz2 * nz2)
+        let mut_ux = (nx2 / l2).to_f32()
+        let mut_uz = (nz2 / l2).to_f32()
+        let mut_d = ((p.d.to_f64() * w1 + d.to_f64() * w2) / wa).to_f32()
+        let (tx, tz) = tangent_of(mut_ux, mut_uz)
+        // Project both face centres on the new tangent and union the spans.
+        let s1 = tx * p.cx + tz * p.cz
+        let s2 = tx * cx + tz * cz
+        let mut_smin = std.f32.min(s1 - p.half_w, s2 - half_w)
+        let mut_smax = std.f32.max(s1 + p.half_w, s2 + half_w)
+        let sc = (mut_smin + mut_smax) * 0.5f32
+        let mut_hw = (mut_smax - mut_smin) * 0.5f32
+        let mut_cy = p.y0
+        let mut_y1 = p.y1
+        if y0 < mut_cy { mut_cy = y0 }
+        if y1 > mut_y1 { mut_y1 = y1 }
+        // Point on the plane: t*sc + n*(-d).
+        let mut_cx = tx * sc - mut_ux * mut_d
+        let mut_cz = tz * sc - mut_uz * mut_d
+        planes[i] = GlassPlane {
+            n: [mut_ux, mut_uz],
+            d: mut_d,
+            area_m2: wa,
+            bucket: 0u64,
+            cx: mut_cx,
+            cz: mut_cz,
+            tx: tx,
+            tz: tz,
+            half_w: mut_hw,
+            y0: mut_cy,
+            y1: mut_y1
+        }
+    }
+}
+
+/// Adds the vertical wall faces of a footprint ring (all edges >= 1 m) with
+/// height `h_m` above base `y0`.
+pub fn glass_planes_add_ring(mut planes: Vec<GlassPlane>, ring: [f64], h_m: f64, y0: f32) -> () {
+    let n = ring.len() / 2u64
+    if n < 3u64 || h_m <= 0.0 { return }
+    // Centroid to orient normals outward.
+    let mut_sx = 0.0
+    let mut_sz = 0.0
+    for i in 0..n {
+        mut_sx += ring[i * 2u64]
+        mut_sz += ring[i * 2u64 + 1u64]
+    }
+    let cx0 = mut_sx / n.to_f64()
+    let cz0 = mut_sz / n.to_f64()
+    for i in 0..n {
+        let ax = ring[i * 2u64]
+        let az = ring[i * 2u64 + 1u64]
+        let j = (i + 1u64) % n
+        let bx = ring[j * 2u64]
+        let bz = ring[j * 2u64 + 1u64]
+        let dx = bx - ax
+        let dz = bz - az
+        let len = std.f64.sqrt(dx * dx + dz * dz)
+        if len < 1.0 { continue }
+        // perpendicular (dz, -dx); flip to point away from the centroid
+        let mut_nx = dz / len
+        let mut_nz = -dx / len
+        let mx = (ax + bx) * 0.5
+        let mz = (az + bz) * 0.5
+        if mut_nx * (mx - cx0) + mut_nz * (mz - cz0) < 0.0 {
+            mut_nx = -mut_nx
+            mut_nz = -mut_nz
+        }
+        glass_planes_add_face(
+            mut planes, mut_nx.to_f32(), mut_nz.to_f32(),
+            mx.to_f32(), mz.to_f32(), (len * 0.5).to_f32(),
+            y0, y0 + h_m.to_f32(), len * h_m
+        )
+    }
+}
+
+/// Adds the 4 faces of an OSM AABB building (`x, z` centre, `w, d` footprint,
+/// height `h`), same ±2 deg / 0.5 m merge as ring faces.
+pub fn glass_planes_add_aabb(mut planes: Vec<GlassPlane>, x: f64, z: f64, w: f64, d: f64, h: f64, y0: f32) -> () {
+    let ring = [x - w * 0.5, z - d * 0.5, x + w * 0.5, z - d * 0.5, x + w * 0.5, z + d * 0.5, x - w * 0.5, z + d * 0.5]
+    glass_planes_add_ring(mut planes, ring, h, y0)
+}
+
+/// Finalises planes: sort by area descending (stable by first-seen offset),
+/// assign `bucket` = rank index. Pure.
+pub fn glass_planes_finalize(planes: Vec<GlassPlane>) -> Vec<GlassPlane> {
+    let n = planes.len()
+    let used = Vec.with_capacity<bool>(n)
+    for i in 0..n { used.push(false) }
+    let out = Vec.with_capacity<GlassPlane>(n)
+    for _r in 0..n {
+        let mut_best = -1i64
+        let mut_best_a = -1.0f64
+        for i in 0..n {
+            if used[i] { continue }
+            if mut_best < 0i64 || planes[i].area_m2 > mut_best_a {
+                mut_best_a = planes[i].area_m2
+                mut_best = i.to_i64()
+            }
+        }
+        if mut_best < 0i64 { break }
+        let bi = mut_best.to_u64()
+        used[bi] = true
+        let p = planes[bi]
+        out.push(GlassPlane {
+            n: p.n, d: p.d, area_m2: p.area_m2, bucket: out.len(),
+            cx: p.cx, cz: p.cz, tx: p.tx, tz: p.tz, half_w: p.half_w, y0: p.y0, y1: p.y1
+        })
+    }
+    out
+}
+
+/// Enumerates planes from resolved loc specs (STYLE_GLASS rings) plus OSM AABB
+/// records whose height reaches the tall glass threshold (45 m). The
+/// snap/ring-primary rule: ring faces are added first so a wall that is
+/// duplicated by an AABB face merges onto the ring plane (preferring it).
+pub fn glass_planes_build(specs: [LocBldgSpec], recs: [OsmBuildingRec]) -> Vec<GlassPlane> {
+    let planes = Vec.new<GlassPlane>()
+    for s in specs {
+        if s.style == facade.STYLE_GLASS && s.height_m > 0.0 {
+            glass_planes_add_ring(mut planes, s.ring.view_of(), s.height_m, GROUND_Y.to_f32())
+        }
+    }
+    for r in recs {
+        if r.h >= OSM_TALL_GLASS_H_M && r.w > 2.0 && r.d > 2.0 {
+            glass_planes_add_aabb(mut planes, r.x, r.z, r.w, r.d, r.h, GROUND_Y.to_f32())
+        }
+    }
+    glass_planes_finalize(planes)
+}
+
+// ------------------------------------------------------------ group scanning
+
+/// Cluster all STYLE_GLASS receiver triangles in the CPU facade groups into
+/// merged planes. Reads `groups[k].mesh` (positions/normals/indices).
+pub fn glass_planes_from_groups(groups: [OsmFacadeGroup]) -> Vec<GlassPlane> {
+    let planes = Vec.new<GlassPlane>()
+    for gi in 0..groups.len() {
+        let grp = groups[gi].clone()
+        if grp.style != facade.STYLE_GLASS || !is_glass_rx_kind(grp.kind) { continue }
+        let mb = grp.mesh
+        let nv = mb.positions.len() / 3u64
+        let ni = mb.indices.len()
+        let mut_t = 0u64
+        while mut_t + 2u64 < ni {
+            let ia = mb.indices[mut_t].to_u64()
+            let ib = mb.indices[mut_t + 1u64].to_u64()
+            let ic = mb.indices[mut_t + 2u64].to_u64()
+            mut_t += 3u64
+            if ia >= nv || ib >= nv || ic >= nv { continue }
+            let ax = mb.positions[ia * 3u64].to_f64()
+            let ay = mb.positions[ia * 3u64 + 1u64].to_f64()
+            let az = mb.positions[ia * 3u64 + 2u64].to_f64()
+            let bx = mb.positions[ib * 3u64].to_f64()
+            let by = mb.positions[ib * 3u64 + 1u64].to_f64()
+            let bz = mb.positions[ib * 3u64 + 2u64].to_f64()
+            let cx = mb.positions[ic * 3u64].to_f64()
+            let cy = mb.positions[ic * 3u64 + 1u64].to_f64()
+            let cz = mb.positions[ic * 3u64 + 2u64].to_f64()
+            // face normal = average of vertex normals
+            let nax = mb.normals[ia * 3u64].to_f64()
+            let nay = mb.normals[ia * 3u64 + 1u64].to_f64()
+            let naz = mb.normals[ia * 3u64 + 2u64].to_f64()
+            let nbx = mb.normals[ib * 3u64].to_f64()
+            let nby = mb.normals[ib * 3u64 + 1u64].to_f64()
+            let nbz = mb.normals[ib * 3u64 + 2u64].to_f64()
+            let ncx = mb.normals[ic * 3u64].to_f64()
+            let ncy = mb.normals[ic * 3u64 + 1u64].to_f64()
+            let ncz = mb.normals[ic * 3u64 + 2u64].to_f64()
+            let nx = nax + nbx + ncx
+            let ny = nay + nby + ncy
+            let nz = naz + nbz + ncz
+            let nl = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+            if !(nl > 1e-6) { continue }
+            if (ny / nl > 0.4) || (ny / nl < -0.4) { continue }
+            let ux = (nx / nl).to_f32()
+            let uz = (nz / nl).to_f32()
+            // 3D triangle area
+            let e1x = bx - ax
+            let e1y = by - ay
+            let e1z = bz - az
+            let e2x = cx - ax
+            let e2y = cy - ay
+            let e2z = cz - az
+            let crx = e1y * e2z - e1z * e2y
+            let cry = e1z * e2x - e1x * e2z
+            let crz = e1x * e2y - e1y * e2x
+            let area = 0.5 * std.f64.sqrt(crx * crx + cry * cry + crz * crz)
+            if area < 1e-4 { continue }
+            let mx = (ax + bx + cx) / 3.0
+            let my = (ay + by + cy) / 3.0
+            let mz = (az + bz + cz) / 3.0
+            // tangent extent of the triangle (project the 3 vertices)
+            let tx = (uz).to_f64()
+            let tz = (-ux).to_f64()
+            let sa = tx * ax + tz * az
+            let sb = tx * bx + tz * bz
+            let sc = tx * cx + tz * cz
+            let mut_smin = std.f64.min(sa, std.f64.min(sb, sc))
+            let mut_smax = std.f64.max(sa, std.f64.max(sb, sc))
+            let mut_hw = ((mut_smax - mut_smin) * 0.5).to_f32()
+            let mut_y0 = std.f64.min(ay, std.f64.min(by, cy)).to_f32()
+            let mut_y1 = std.f64.max(ay, std.f64.max(by, cy)).to_f32()
+            glass_planes_add_face(
+                mut planes, ux, uz,
+                mx.to_f32(), mz.to_f32(),
+                mut_hw, mut_y0, mut_y1, area
+            )
+        }
+    }
+    glass_planes_finalize(planes)
+}
+
+/// Splits every STYLE_GLASS receiver group's triangles into `slot = bucket`
+/// groups (sentinel `65535` when no plane matches within tolerance), so the
+/// shader planar pass can bind one plane per bucket group. Non-glass groups
+/// pass through unchanged. Pure.
+pub fn glass_split_groups(groups: Vec<OsmFacadeGroup>, planes: [GlassPlane]) -> Vec<OsmFacadeGroup> {
+    let out = Vec.with_capacity<OsmFacadeGroup>(groups.len() + 8u64)
+    let np = planes.len()
+    for gi in 0..groups.len() {
+        let grp = groups[gi].clone()
+        if !(grp.style == facade.STYLE_GLASS && is_glass_rx_kind(grp.kind)) {
+            out.push(grp)
+            continue
+        }
+        let mb = grp.mesh
+        let nv = mb.positions.len() / 3u64
+        let ni = mb.indices.len()
+        // Buckets seen (small list of buckets → mesh)
+        let bks = Vec.with_capacity<u64>(8u64)
+        let meshes = Vec.with_capacity<MeshBuf>(8u64)
+        let mut_t = 0u64
+        while mut_t + 2u64 < ni {
+            let ia = mb.indices[mut_t].to_u64()
+            let ib = mb.indices[mut_t + 1u64].to_u64()
+            let ic = mb.indices[mut_t + 2u64].to_u64()
+            mut_t += 3u64
+            if ia >= nv || ib >= nv || ic >= nv { continue }
+            let ax = mb.positions[ia * 3u64].to_f64()
+            let ay = mb.positions[ia * 3u64 + 1u64].to_f64()
+            let az = mb.positions[ia * 3u64 + 2u64].to_f64()
+            let bx = mb.positions[ib * 3u64].to_f64()
+            let bz = mb.positions[ib * 3u64 + 2u64].to_f64()
+            let cx = mb.positions[ic * 3u64].to_f64()
+            let cz = mb.positions[ic * 3u64 + 2u64].to_f64()
+            let nax = mb.normals[ia * 3u64].to_f64()
+            let nay = mb.normals[ia * 3u64 + 1u64].to_f64()
+            let naz = mb.normals[ia * 3u64 + 2u64].to_f64()
+            let nbx = mb.normals[ib * 3u64].to_f64()
+            let nby = mb.normals[ib * 3u64 + 1u64].to_f64()
+            let nbz = mb.normals[ib * 3u64 + 2u64].to_f64()
+            let ncx = mb.normals[ic * 3u64].to_f64()
+            let ncy = mb.normals[ic * 3u64 + 1u64].to_f64()
+            let ncz = mb.normals[ic * 3u64 + 2u64].to_f64()
+            let nx = nax + nbx + ncx
+            let ny = nay + nby + ncy
+            let nz = naz + nbz + ncz
+            let nl = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+            let mut_b = 65535u64
+            if nl > 1e-6 && !(ny / nl > 0.4) && !(ny / nl < -0.4) {
+                let ux = nx / nl
+                let uz = nz / nl
+                let mx = (ax + bx + cx) / 3.0
+                let mz = (az + bz + cz) / 3.0
+                for pi in 0..np {
+                    let p = planes[pi]
+                    let dot = ux * p.n[0].to_f64() + uz * p.n[1].to_f64()
+                    let dist = p.n[0].to_f64() * mx + p.n[1].to_f64() * mz + p.d.to_f64()
+                    let ad = if dist < 0.0 { -dist } else { dist }
+                    if dot > 0.985 && ad < 0.85 {
+                        mut_b = p.bucket
+                        break
+                    }
+                }
+            }
+            // find or create bucket mesh
+            let mut_bi = -1i64
+            for bi in 0..bks.len() {
+                if bks[bi] == mut_b { mut_bi = bi.to_i64(); break }
+            }
+            if mut_bi < 0i64 {
+                bks.push(mut_b)
+                meshes.push(MeshBuf.new())
+                mut_bi = (bks.len() - 1u64).to_i64()
+            }
+            let bi = mut_bi.to_u64()
+            let dst = meshes[bi].clone()
+            let base_v = (dst.positions.len() / 3u64).to_u32()
+            for vidx in [ia, ib, ic] {
+                dst.positions.push(mb.positions[vidx * 3u64])
+                dst.positions.push(mb.positions[vidx * 3u64 + 1u64])
+                dst.positions.push(mb.positions[vidx * 3u64 + 2u64])
+                dst.normals.push(mb.normals[vidx * 3u64])
+                dst.normals.push(mb.normals[vidx * 3u64 + 1u64])
+                dst.normals.push(mb.normals[vidx * 3u64 + 2u64])
+                dst.uvs.push(mb.uvs[vidx * 2u64])
+                dst.uvs.push(mb.uvs[vidx * 2u64 + 1u64])
+            }
+            dst.indices.push(base_v)
+            dst.indices.push(base_v + 1u32)
+            dst.indices.push(base_v + 2u32)
+            meshes[bi] = dst
+        }
+        for bi in 0..bks.len() {
+            let m = meshes[bi].clone()
+            let tris = m.indices.len() / 3u64
+            if tris == 0u64 { continue }
+            out.push(OsmFacadeGroup {
+                kind: grp.kind,
+                style: grp.style,
+                variant: grp.variant,
+                slot: bks[bi],
+                tris: tris,
+                mesh: m
+            })
+        }
+    }
+    out
+}
+
+/// Collects the receiver triangles (positions 9 f32 per tri + bucket per tri)
+/// for CPU projected screen-area QA (`glass_px` / `planar_px`).
+pub fn glass_tri_soup(groups: [OsmFacadeGroup]) -> (Vec<f32>, Vec<u64>) {
+    let pos = Vec.with_capacity<f32>(4096u64)
+    let bks = Vec.with_capacity<u64>(1024u64)
+    for gi in 0..groups.len() {
+        let grp = groups[gi].clone()
+        if grp.style != facade.STYLE_GLASS || !is_glass_rx_kind(grp.kind) { continue }
+        let mb = grp.mesh
+        let nv = mb.positions.len() / 3u64
+        let ni = mb.indices.len()
+        let mut_t = 0u64
+        while mut_t + 2u64 < ni {
+            let ia = mb.indices[mut_t].to_u64()
+            let ib = mb.indices[mut_t + 1u64].to_u64()
+            let ic = mb.indices[mut_t + 2u64].to_u64()
+            mut_t += 3u64
+            if ia >= nv || ib >= nv || ic >= nv { continue }
+            for vidx in [ia, ib, ic] {
+                pos.push(mb.positions[vidx * 3u64])
+                pos.push(mb.positions[vidx * 3u64 + 1u64])
+                pos.push(mb.positions[vidx * 3u64 + 2u64])
+            }
+            bks.push(grp.slot)
+        }
+    }
+    (pos, bks)
+}
+
+// ------------------------------------------------------------ per-frame math
+
+/// Clips a 2D polygon (flat `[x, y]` pairs) against one viewport half-plane.
+/// `edge`: 0 x>=lo, 1 x<=hi, 2 y>=lo, 3 y<=hi.
+priv fn clip_edge(poly: Vec<[f32; 2]>, edge: u8, bound: f32) -> Vec<[f32; 2]> {
+    let out = Vec.with_capacity<[f32; 2]>(poly.len() + 4u64)
+    if poly.len() == 0u64 { return out }
+    for i in 0..poly.len() {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % poly.len()]
+        let fa = if edge == 0u8 { a[0] - bound } else if edge == 1u8 { bound - a[0] } else if edge == 2u8 { a[1] - bound } else { bound - a[1] }
+        let fb = if edge == 0u8 { b[0] - bound } else if edge == 1u8 { bound - b[0] } else if edge == 2u8 { b[1] - bound } else { bound - b[1] }
+        if fa >= 0.0f32 {
+            out.push(a)
+        }
+        if (fa >= 0.0f32) != (fb >= 0.0f32) {
+            let t = fa / (fa - fb)
+            out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+        }
+    }
+    out
+}
+
+/// Area of a 2D polygon (flat `[x, y]` pairs).
+priv fn poly_area(poly: [ [f32; 2] ]) -> f64 {
+    let n = poly.len()
+    if n < 3u64 { return 0.0 }
+    let mut_a = 0.0
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1u64) % n]
+        mut_a += a[0].to_f64() * b[1].to_f64() - b[0].to_f64() * a[1].to_f64()
+    }
+    let h = mut_a * 0.5
+    if h < 0.0 { -h } else { h }
+}
+
+/// Projected coverage (0..1) of a merged plane's facade bbox quad in a
+/// `w x h` viewport: the quad corners are projected with `cam.project` and the
+/// clipped polygon area is divided by `w*h`. Returns 0 when the plane faces
+/// away from the camera (eye on its negative side) or any corner is behind it.
+pub fn glass_plane_coverage(p: GlassPlane, cam: gpu3d.Camera, w: f32, h: f32) -> f64 {
+    if w <= 0.0f32 || h <= 0.0f32 { return 0.0 }
+    // Facing: the wall normal points outward; a visible wall has the eye on
+    // its +n side: n.(eye - face) > 0.
+    let ep = cam.eye.x.to_f32() - p.cx
+    let ez = cam.eye.z.to_f32() - p.cz
+    if p.n[0] * ep + p.n[1] * ez <= 0.0f32 { return 0.0 }
+    let aspect = w / h
+    let vp = cam.view_projection(aspect)
+    let c0 = [p.cx + p.tx * p.half_w, p.cz + p.tz * p.half_w]
+    let c1 = [p.cx - p.tx * p.half_w, p.cz - p.tz * p.half_w]
+    let pts = [
+        geom.Vec3.new(c0[0].to_f64(), p.y0.to_f64(), c0[1].to_f64()),
+        geom.Vec3.new(c1[0].to_f64(), p.y0.to_f64(), c1[1].to_f64()),
+        geom.Vec3.new(c1[0].to_f64(), p.y1.to_f64(), c1[1].to_f64()),
+        geom.Vec3.new(c0[0].to_f64(), p.y1.to_f64(), c0[1].to_f64())
+    ]
+    // Clip the wall quad against the near plane in homogeneous clip space
+    // (w >= W_MIN) so walls that straddle the camera plane still project.
+    let W_MIN = 0.05f32
+    let mut_clip: Vec<[f32; 4]> = Vec.with_capacity<[f32; 4]>(8u64)
+    for v in pts {
+        let c = geom.Mat4.transform_homogeneous(vp, [v.x.to_f32(), v.y.to_f32(), v.z.to_f32(), 1.0f32])
+        mut_clip.push(c)
+    }
+    let poly4 = Vec.with_capacity<[f32; 4]>(10u64)
+    for i in 0..mut_clip.len() {
+        let a = mut_clip[i]
+        let b = mut_clip[(i + 1u64) % mut_clip.len()]
+        let fa = a[3] - W_MIN
+        let fb = b[3] - W_MIN
+        if fa >= 0.0f32 { poly4.push(a) }
+        if (fa >= 0.0f32) != (fb >= 0.0f32) {
+            let t = fa / (fa - fb)
+            poly4.push([
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+                a[3] + (b[3] - a[3]) * t
+            ])
+        }
+    }
+    if poly4.len() < 3u64 { return 0.0 }
+    let mut_poly = Vec.with_capacity<[f32; 2]>(10u64)
+    for c in poly4 {
+        let iw = if c[3] > 1e-6f32 { 1.0f32 / c[3] } else { 0.0f32 }
+        let nx = c[0] * iw
+        let ny = c[1] * iw
+        mut_poly.push([(nx * 0.5f32 + 0.5f32) * w, (0.5f32 - ny * 0.5f32) * h])
+    }
+    let p1 = clip_edge(mut_poly, 0u8, 0.0f32)
+    let p2 = clip_edge(p1, 1u8, w)
+    let p3 = clip_edge(p2, 2u8, 0.0f32)
+    let p4 = clip_edge(p3, 3u8, h)
+    let a = poly_area(p4.view_of())
+    a / (w.to_f64() * h.to_f64())
+}
+
+/// Diagnostic text for QA / scratch proofs: plane count + the top `max_n`
+/// planes (normal, offset, bbox, area) with their current-frame coverage.
+pub fn glass_planes_diag(planes: [GlassPlane], cam: gpu3d.Camera, w: f32, h: f32, max_n: u64) -> str {
+    let s = "planes=${planes.len()}"
+    let n = std.num.min<u64>(planes.len(), max_n)
+    for i in 0..n {
+        let p = planes[i].clone()
+        let c = glass_plane_coverage(p.clone(), cam, w, h)
+        s = "${s} | #${i} b=${p.bucket} n=(${p.n[0]},${p.n[1]}) d=${p.d} c=(${p.cx},${p.cz}) hw=${p.half_w} y=${p.y0}..${p.y1} a=${p.area_m2} cov=${c}"
+    }
+    s
+}
+
+/// Per-bucket projected coverage from the CPU glass triangle soup (the
+/// accurate ranking 0G2 used: summed clipped screen px of the bucket's glass
+/// triangles / frame px). `planes[i].bucket` is the dense bucket index.
+pub fn glass_bucket_coverages(
+    planes: [GlassPlane], tris_pos: [f32], tri_bucket: [u64],
+    cam: gpu3d.Camera, w: f32, h: f32
+) -> Vec<f64> {
+    let n = planes.len()
+    let covs = Vec.with_capacity<f64>(n)
+    for _i in 0..n { covs.push(0.0) }
+    if w <= 0.0f32 || h <= 0.0f32 || n == 0u64 { return covs }
+    let total = w.to_f64() * h.to_f64()
+    let nt = tri_bucket.len()
+    for t in 0..nt {
+        let b = tri_bucket[t]
+        if b >= n || planes[b].bucket != b { continue }
+        let o = t * 9u64
+        if o + 8u64 >= tris_pos.len() { break }
+        let a = tri_px(cam, w, h, tris_pos[o], tris_pos[o + 1u64], tris_pos[o + 2u64], tris_pos[o + 3u64], tris_pos[o + 4u64], tris_pos[o + 5u64], tris_pos[o + 6u64], tris_pos[o + 7u64], tris_pos[o + 8u64])
+        covs[b] = covs[b] + a / total
+    }
+    covs
+}
+
+/// Active planes from the triangle-soup coverage: top `k` planes whose
+/// projected glass coverage is `>= min_cov`, in coverage order. Returns the
+/// plane indices (dense bucket == index).
+pub fn glass_active_planes_tris(
+    planes: [GlassPlane], tris_pos: [f32], tri_bucket: [u64],
+    cam: gpu3d.Camera, w: f32, h: f32, k: u64, min_cov: f64
+) -> Vec<u64> {
+    let covs = glass_bucket_coverages(planes, tris_pos, tri_bucket, cam, w, h)
+    let n = covs.len()
+    let used = Vec.with_capacity<bool>(n)
+    for _i in 0..n { used.push(false) }
+    let pick = Vec.with_capacity<u64>(k)
+    let kk = std.num.min<u64>(k, n)
+    for _r in 0..kk {
+        let mut_best = -1i64
+        let mut_best_c = min_cov - 1.0e-12
+        for i in 0..n {
+            if used[i] { continue }
+            if covs[i] >= min_cov && covs[i] > mut_best_c {
+                mut_best_c = covs[i]
+                mut_best = i.to_i64()
+            }
+        }
+        if mut_best < 0i64 { break }
+        let bi = mut_best.to_u64()
+        used[bi] = true
+        pick.push(bi)
+    }
+    pick
+}
+
+/// Active planes for one frame: planes ranked by projected coverage, keeping
+/// those with coverage >= `min_cov` (5 %), at most `k` (<= 2). Returns the
+/// plane indices in rank order; `covs` receives the coverage of every plane
+/// (same order as `planes`).
+pub fn glass_active_planes(planes: [GlassPlane], cam: gpu3d.Camera, w: f32, h: f32, k: u64, min_cov: f64) -> Vec<u64> {
+    let n = planes.len()
+    let covs = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        covs.push(glass_plane_coverage(planes[i], cam, w, h))
+    }
+    // pick top k by coverage (insertion order, ties by plane index)
+    let pick = Vec.with_capacity<u64>(k)
+    let used = Vec.with_capacity<bool>(n)
+    for i in 0..n { used.push(false) }
+    let kk = std.num.min<u64>(k, n)
+    for _r in 0..kk {
+        let mut_best = -1i64
+        let mut_best_c = min_cov
+        for i in 0..n {
+            if used[i] { continue }
+            if covs[i] >= mut_best_c {
+                if mut_best < 0i64 || covs[i] > mut_best_c {
+                    mut_best_c = covs[i]
+                    mut_best = i.to_i64()
+                }
+            }
+        }
+        if mut_best < 0i64 { break }
+        let bi = mut_best.to_u64()
+        if covs[bi] < min_cov { break }
+        used[bi] = true
+        pick.push(bi)
+    }
+    pick
+}
+
+/// Projected clipped triangle area (px) helper for the CPU glass stats.
+priv fn tri_px(cam: gpu3d.Camera, w: f32, h: f32, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, cx: f32, cy: f32, cz: f32) -> f64 {
+    let aspect = w / h
+    let pa = gpu3d.Camera.project(cam, aspect, w, h, geom.Vec3.new(ax.to_f64(), ay.to_f64(), az.to_f64()))
+    let pb = gpu3d.Camera.project(cam, aspect, w, h, geom.Vec3.new(bx.to_f64(), by.to_f64(), bz.to_f64()))
+    let pc = gpu3d.Camera.project(cam, aspect, w, h, geom.Vec3.new(cx.to_f64(), cy.to_f64(), cz.to_f64()))
+    if pa is .Some(ta) && pb is .Some(tb) && pc is .Some(tc) {
+        let poly = Vec.with_capacity<[f32; 2]>(6u64)
+        poly.push([ta.0, ta.1])
+        poly.push([tb.0, tb.1])
+        poly.push([tc.0, tc.1])
+        let p1 = clip_edge(poly, 0u8, 0.0f32)
+        let p2 = clip_edge(p1, 1u8, w)
+        let p3 = clip_edge(p2, 2u8, 0.0f32)
+        let p4 = clip_edge(p3, 3u8, h)
+        return poly_area(p4.view_of())
+    }
+    0.0
+}
+
+/// CPU screen stats: returns `[glass_px, planar_px]` — the summed clipped
+/// projected pixel area of all glass receiver triangles and of those whose
+/// bucket is in `active_planes` (plane list passed for bucket lookup).
+pub fn glass_screen_stats(
+    tris_pos: [f32], tri_bucket: [u64], active_buckets: [u64],
+    cam: gpu3d.Camera, w: f32, h: f32
+) -> [u64; 2] {
+    let nt = tri_bucket.len()
+    let mut_g = 0.0
+    let mut_p = 0.0
+    for t in 0..nt {
+        let o = t * 9u64
+        if o + 8u64 >= tris_pos.len() { break }
+        let a = tri_px(cam, w, h, tris_pos[o], tris_pos[o + 1u64], tris_pos[o + 2u64], tris_pos[o + 3u64], tris_pos[o + 4u64], tris_pos[o + 5u64], tris_pos[o + 6u64], tris_pos[o + 7u64], tris_pos[o + 8u64])
+        mut_g += a
+        for ab in active_buckets {
+            if ab == tri_bucket[t] && ab != 65535u64 {
+                mut_p += a
+                break
+            }
+        }
+    }
+    [mut_g.to_u64(), mut_p.to_u64()]
+}

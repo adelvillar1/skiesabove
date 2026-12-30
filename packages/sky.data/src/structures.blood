@@ -1,0 +1,298 @@
+/// Wave 16 A.16: parsers + loader for the committed structures-enrichment
+/// assets (`data/assets/osm_tags/<site>/osm_tags.json`,
+/// `data/assets/overture/<site>/attach.json`, `.../parts.geojson`).
+///
+/// Everything is deterministic pure parsing over the committed files; missing
+/// files come back as an empty `StructuresLoad` (`ok = false`), never a panic.
+namespace sky.data
+
+/// One OSM-tagged building from `osm_tags.json` (rings already in the site
+/// frame, matching the fixture `buildings.json`).
+pub struct OsmTagBldg {
+    pub osm_id: str
+    pub cx: f64
+    pub cz: f64
+    pub ring_n: u64
+    pub area_m2: f64
+    pub tags: Vec<Tag>
+}
+
+/// Parsed `osm_tags.json` for one site.
+pub struct OsmTagsBundle {
+    pub site: str
+    pub osm_base: str
+    pub buildings: Vec<OsmTagBldg>
+}
+
+/// One Overture building part (attach row + projected footprint ring when
+/// `parts.geojson` has it).
+pub struct BuildingPart {
+    pub id: str
+    pub class: str
+    pub top_m: f64
+    pub base_m: f64
+    pub height_m: f64
+    pub area_m2: f64
+    pub num_floors: f64
+    pub height_source: str
+    pub base_source: str
+    pub ring: Vec<LocPoint>
+}
+
+/// One attached Overture building row.
+pub struct AttachedBuilding {
+    pub id: str
+    pub osm_id: str
+    pub name: str
+    pub class: str
+    pub height_m: f64
+    pub num_floors: f64
+    pub typology: str
+    pub sign_word: str
+    pub roof_shape: str
+    pub parts: Vec<BuildingPart>
+}
+
+/// Parsed `attach.json`.
+pub struct PartsBundle {
+    pub release: str
+    pub buildings: Vec<AttachedBuilding>
+}
+
+/// Loaded enrichment inputs for one site (empty bundles when absent).
+pub struct StructuresLoad {
+    pub ok: bool
+    pub has_osm: bool
+    pub has_parts: bool
+    pub osm: OsmTagsBundle
+    pub parts: PartsBundle
+}
+
+pub fn s_opt(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    c.opt_str(key)?
+}
+
+pub fn s_f64(c: std.json.Cursor, key: str, dflt: f64) -> f64 fails { std.json.Bad } {
+    c.opt_f64(key)? ?? dflt
+}
+
+/// Parses `osm_tags.json`: `{ site, osm_base, buildings: [{ osm_id, cx, cz,
+/// ring_n, area_m2, tags: {k: v} }] }`. Tag values that are not strings are
+/// skipped (the committed asset carries strings only).
+pub fn parse_osm_tags_json(text: str) -> OsmTagsBundle fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let site = root.opt_str("site")? ?? "".clone()
+    let osm_base = root.opt_str("osm_base")? ?? "".clone()
+    let out = Vec.with_capacity<OsmTagBldg>(256u64)
+    let bopt = root.opt_field("buildings")?
+    if bopt is .Some(cur) {
+        let more = true
+        while more {
+            let nr = cur.next_elem()?
+            if nr is .Some(b) {
+                let tags = Vec.with_capacity<Tag>(8u64)
+                let topt = b.opt_field("tags")?
+                if topt is .Some(tc) {
+                    let tmore = true
+                    while tmore {
+                        let fo = tc.next_field()?
+                        if fo is .Some(f) {
+                            let k = f.key_str()?
+                            let vs = try { f.value.as_str()? } catch { _ => "".clone() }
+                            if vs.len() > 0u64 {
+                                tags.push(Tag { k: k, v: vs })
+                            }
+                        } else {
+                            tmore = false
+                        }
+                    }
+                }
+                out.push(OsmTagBldg {
+                    osm_id: b.opt_str("osm_id")? ?? "".clone(),
+                    cx: b.opt_f64("cx")? ?? 0.0,
+                    cz: b.opt_f64("cz")? ?? 0.0,
+                    ring_n: b.opt_u64("ring_n")? ?? 0u64,
+                    area_m2: b.opt_f64("area_m2")? ?? 0.0,
+                    tags: tags
+                })
+            } else {
+                more = false
+            }
+        }
+    }
+    OsmTagsBundle { site: site, osm_base: osm_base, buildings: out }
+}
+
+/// One GeoJSON part footprint (outer ring, projected).
+pub struct PartPoly {
+    pub id: str
+    pub ring: Vec<LocPoint>
+}
+
+/// Parses `parts.geojson`: outer rings projected to local metres with
+/// `lonlat_to_local(lat0, lon0)`. MultiPolygons contribute their first polygon.
+pub fn parse_parts_geojson(text: str, lat0: f64, lon0: f64) -> Vec<PartPoly> fails { std.json.Bad } {
+    let kx = 111320.0 * std.f64.cos(lat0 * std.f64.PI / 180.0)
+    let out = Vec.with_capacity<PartPoly>(64u64)
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let fopt = root.opt_field("features")?
+    if fopt is .Some(cur) {
+        let more = true
+        while more {
+            let nf = cur.next_elem()?
+            if nf is .Some(f) {
+                let popt = f.opt_field("properties")?
+                let id: str = if popt is .Some(p) {
+                    match s_opt(p, "id")? { .Some(s) => s, .None => "".clone() }
+                } else { "".clone() }
+                let gopt = f.opt_field("geometry")?
+                if gopt is .Some(g) && id.len() > 0u64 {
+                    let gtype = match s_opt(g, "type")? { .Some(t) => t, .None => "".clone() }
+                    let copt = g.opt_field("coordinates")?
+                    if copt is .Some(cs) {
+                        let ring_cur = if gtype == "MultiPolygon" {
+                            cs.index(0u64)?.index(0u64)?
+                        } else {
+                            cs.index(0u64)?
+                        }
+                        let ring = Vec.with_capacity<LocPoint>(32u64)
+                        let rmore = true
+                        while rmore {
+                            let np = ring_cur.next_elem()?
+                            if np is .Some(pt) {
+                                let lon = pt.index(0u64)?.as_f64()?
+                                let lat = pt.index(1u64)?.as_f64()?
+                                ring.push(LocPoint { x: (lon - lon0) * kx, z: (lat0 - lat) * 111320.0 })
+                            } else {
+                                rmore = false
+                            }
+                        }
+                        if ring.len() >= 3u64 {
+                            out.push(PartPoly { id: id, ring: ring })
+                        }
+                    }
+                }
+            } else {
+                more = false
+            }
+        }
+    }
+    out
+}
+
+/// Parses `attach.json`: `{ release, buildings: [{ id, osm_id, name, class,
+/// height_m, num_floors, typology, sign_word, roof_shape, parts: [...] }] }`.
+pub fn parse_attach_json(text: str) -> PartsBundle fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let release = match s_opt(root, "release")? { .Some(s) => s, .None => "".clone() }
+    let out = Vec.with_capacity<AttachedBuilding>(256u64)
+    let bopt = root.opt_field("buildings")?
+    if bopt is .Some(cur) {
+        let more = true
+        while more {
+            let nr = cur.next_elem()?
+            if nr is .Some(b) {
+                let parts = Vec.with_capacity<BuildingPart>(4u64)
+                let popt = b.opt_field("parts")?
+                if popt is .Some(pc) {
+                    let pmore = true
+                    while pmore {
+                        let np = pc.next_elem()?
+                        if np is .Some(p) {
+                            parts.push(BuildingPart {
+                                id: s_opt(p, "id")? ?? "".clone(),
+                                class: s_opt(p, "class")? ?? "part".clone(),
+                                top_m: s_f64(p, "top_m", 0.0)?,
+                                base_m: s_f64(p, "base_m", 0.0)?,
+                                height_m: s_f64(p, "height_m", 0.0)?,
+                                area_m2: s_f64(p, "area_m2", 0.0)?,
+                                num_floors: s_f64(p, "num_floors", 0.0)?,
+                                height_source: s_opt(p, "height_source")? ?? "".clone(),
+                                base_source: s_opt(p, "base_source")? ?? "".clone(),
+                                ring: Vec.new<LocPoint>()
+                            })
+                        } else {
+                            pmore = false
+                        }
+                    }
+                }
+                out.push(AttachedBuilding {
+                    id: s_opt(b, "id")? ?? "".clone(),
+                    osm_id: s_opt(b, "osm_id")? ?? "".clone(),
+                    name: s_opt(b, "name")? ?? "".clone(),
+                    class: s_opt(b, "class")? ?? "".clone(),
+                    height_m: s_f64(b, "height_m", 0.0)?,
+                    num_floors: s_f64(b, "num_floors", 0.0)?,
+                    typology: s_opt(b, "typology")? ?? "unknown".clone(),
+                    sign_word: s_opt(b, "sign_word")? ?? "".clone(),
+                    roof_shape: s_opt(b, "roof_shape")? ?? "".clone(),
+                    parts: parts
+                })
+            } else {
+                more = false
+            }
+        }
+    }
+    PartsBundle { release: release, buildings: out }
+}
+
+/// Loads the structures assets for one site. `lat0`/`lon0` must be the site
+/// bundle origin (so part rings land in the same local frame as the building
+/// rings). Missing files produce empty bundles and `ok = false`; malformed
+/// JSON is treated the same (the renderer falls back to the pre-enrichment
+/// look rather than failing).
+pub fn load_structures(assets_dir: str, asset_site: str, lat0: f64, lon0: f64) -> StructuresLoad needs { std.sys.Fs } {
+    let root = std.path.join(assets_dir.clone(), "osm_tags".clone())
+    let osm_dir = std.path.join(root, asset_site.clone())
+    let osm_path = std.path.join(osm_dir, "osm_tags.json".clone())
+    let ov_root = std.path.join(assets_dir.clone(), "overture".clone())
+    let ov_dir = std.path.join(ov_root, asset_site.clone())
+    let at_path = std.path.join(ov_dir.clone(), "attach.json".clone())
+    let pg_path = std.path.join(ov_dir.clone(), "parts.geojson".clone())
+
+    let mut_osm = OsmTagsBundle { site: asset_site.clone(), osm_base: "".clone(), buildings: Vec.new<OsmTagBldg>() }
+    let mut_parts = PartsBundle { release: "".clone(), buildings: Vec.new<AttachedBuilding>() }
+    let mut_has_osm = false
+    let mut_has_parts = false
+
+    if (std.sys.Fs.exists(osm_path.clone()) ?? false) && (std.sys.Fs.exists(at_path.clone()) ?? false) {
+        let ot = try { std.sys.Fs.read_text(osm_path.clone())? } catch { _ => "".clone() }
+        if ot.len() > 0u64 {
+            let parsed = try { parse_osm_tags_json(ot)? } catch { _ => OsmTagsBundle { site: asset_site.clone(), osm_base: "".clone(), buildings: Vec.new<OsmTagBldg>() } }
+            if parsed.buildings.len() > 0u64 {
+                mut_osm = parsed
+                mut_has_osm = true
+            }
+        }
+        let at = try { std.sys.Fs.read_text(at_path.clone())? } catch { _ => "".clone() }
+        if at.len() > 0u64 {
+            let parsed = try { parse_attach_json(at)? } catch { _ => PartsBundle { release: "".clone(), buildings: Vec.new<AttachedBuilding>() } }
+            if parsed.buildings.len() > 0u64 {
+                mut_parts = parsed
+                mut_has_parts = true
+            }
+        }
+        if mut_has_parts && (std.sys.Fs.exists(pg_path.clone()) ?? false) {
+            let pt = try { std.sys.Fs.read_text(pg_path.clone())? } catch { _ => "".clone() }
+            if pt.len() > 0u64 {
+                let polys = try { parse_parts_geojson(pt, lat0, lon0)? } catch { _ => Vec.new<PartPoly>() }
+                // Attach rings to parts by id (merge into mut_parts).
+                for bi in 0..mut_parts.buildings.len() {
+                    for pi in 0..mut_parts.buildings[bi].parts.len() {
+                        let pid = mut_parts.buildings[bi].parts[pi].id
+                        for q in 0..polys.len() {
+                            if polys[q].id == pid {
+                                mut_parts.buildings[bi].parts[pi].ring = polys[q].ring.clone()
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    StructuresLoad { ok: mut_has_osm || mut_has_parts, has_osm: mut_has_osm, has_parts: mut_has_parts, osm: mut_osm, parts: mut_parts }
+}

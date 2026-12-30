@@ -1,0 +1,312 @@
+// Wave 16 Phase A-IIa tests — planar glass + D18 glazing + curtain fill,
+// A.16 structures enrichment (OSM tags + Overture parts + real sign words),
+// A.8 RT glass opt-in wiring.
+//
+// Covers:
+//  * committed asset parse (`osm_tags.json`, `attach.json`, `parts.geojson`,
+//    `load_structures` ring attach) and tag policy (height precedence,
+//    roof-shape table, typology priority/classes, sign-word tokens);
+//  * enrich row conversion + escape gating (tags/parts/signs off zero the
+//    fields so the pre-enrichment bytes reproduce);
+//  * chicago fixture massing: 7 multi-part buildings, 106 tag heights,
+//    curtain-wall fill panes/tris, enrichment-off = 0 multi/tag heights;
+//  * pure glass planes: ring enumeration, ±2 deg / 0.5 m merge, snap rule,
+//    projected coverage, active plane selection (K<=2, >=5%), group
+//    clustering/splitting, screen stats, sign UV recell;
+//  * defaults/escapes (planar/tint ON, RT glass OFF) and RT wiring source
+//    pins (hi_res slice scene from PNG twins, receiver pass, rt_blend).
+
+namespace sky.tests
+
+priv fn w16a2a_approx(a: f64, b: f64, tol: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { -d <= tol } else { d <= tol }
+}
+
+test "w16a2a structures parse: OSM tags + Overture attach/parts + ring attach" {
+    provide { std.sys.Host } {
+        let osm_t = std.sys.Fs.read_text("../data/assets/osm_tags/chicago_loop/osm_tags.json")?
+        let osm = sky.data.parse_osm_tags_json(osm_t)?
+        assert osm.site == "chicago_loop" && osm.buildings.len() > 100u64
+        let at_t = std.sys.Fs.read_text("../data/assets/overture/chicago_loop/attach.json")?
+        let parts = sky.data.parse_attach_json(at_t)?
+        assert parts.buildings.len() == 897u64
+        let pg_t = std.sys.Fs.read_text("../data/assets/overture/chicago_loop/parts.geojson")?
+        let polys = sky.data.parse_parts_geojson(pg_t, 41.878181, -87.629799)?
+        assert polys.len() == 291u64
+        // load_structures attaches part rings by id (63 Loop buildings / 51 multi).
+        let ld = sky.data.load_structures("../data/assets", "chicago_loop", 41.878181, -87.629799)
+        assert ld.ok && ld.has_osm && ld.has_parts
+        let mut_multi = 0u64
+        let mut_ring = 0u64
+        for b in ld.parts.buildings.view_of() {
+            let mut_ok = 0u64
+            for p in b.parts.view_of() {
+                if p.ring.len() >= 3u64 { mut_ok += 1u64 }
+            }
+            if mut_ok > 0u64 { mut_ring += 1u64 }
+            if b.parts.len() >= 2u64 { mut_multi += 1u64 }
+        }
+        assert mut_multi == 51u64
+        assert mut_ring == 63u64
+        // A tagged OSM building carries its height tag.
+        let mut_h_found = false
+        for b in osm.buildings.view_of() {
+            if sky.data.tag_height(b.tags.view_of()) is .Some(_) { mut_h_found = true }
+        }
+        assert mut_h_found
+        // Missing site returns an empty load (never panics).
+        let none_ld = sky.data.load_structures("../data/assets", "nope_site", 0.0, 0.0)
+        assert !none_ld.ok
+    }
+}
+
+test "w16a2a tag policy: height precedence, roof table, typology classes, sign words" {
+    let th = [sky.data.Tag { k: "height".clone(), v: "88.5".clone() }, sky.data.Tag { k: "building:levels".clone(), v: "10".clone() }]
+    match sky.data.tag_height(th) { .Some(h) => assert w16a2a_approx(h, 88.5, 1e-6), .None => assert false }
+    let tv = [sky.data.Tag { k: "building:levels".clone(), v: "10".clone() }, sky.data.Tag { k: "roof:levels".clone(), v: "2".clone() }]
+    match sky.data.tag_height(tv) { .Some(h) => assert w16a2a_approx(h, 37.2, 1e-6), .None => assert false }
+    let tn = [sky.data.Tag { k: "height".clone(), v: "bad".clone() }]
+    assert sky.data.tag_height(tn) is .None
+    assert sky.data.tag_num(" 12.5 m".clone()) is .Some(_)
+    // Roof override table.
+    let r1 = [sky.data.Tag { k: "roof:shape".clone(), v: "gabled".clone() }]
+    let r2 = [sky.data.Tag { k: "roof:shape".clone(), v: "hipped".clone() }]
+    let r3 = [sky.data.Tag { k: "roof:shape".clone(), v: "dome".clone() }]
+    let r4 = [sky.data.Tag { k: "roof:shape".clone(), v: "flat".clone() }]
+    let r5 = [sky.data.Tag { k: "roof:shape".clone(), v: "mansard".clone() }]
+    assert sky.data.tag_roof_code(r1) == 1u64
+    assert sky.data.tag_roof_code(r2) == 2u64
+    assert sky.data.tag_roof_code(r3) == 2u64
+    assert sky.data.tag_roof_code(r4) == 0u64
+    assert sky.data.tag_roof_code(r5) == 4u64
+    assert sky.data.tag_roof_code(tn) == 99u64
+    // Typology classes (priority shop > building).
+    let c_shop = [sky.data.Tag { k: "building".clone(), v: "retail".clone() }, sky.data.Tag { k: "shop".clone(), v: "books".clone() }]
+    let c_office = [sky.data.Tag { k: "building".clone(), v: "office".clone() }]
+    let c_roof = [sky.data.Tag { k: "building".clone(), v: "roof".clone() }]
+    let c_res = [sky.data.Tag { k: "building".clone(), v: "apartments".clone() }]
+    let c_ind = [sky.data.Tag { k: "building".clone(), v: "industrial".clone() }]
+    let c_civ = [sky.data.Tag { k: "amenity".clone(), v: "theatre".clone() }]
+    let c_gar = [sky.data.Tag { k: "building".clone(), v: "garage".clone() }]
+    let c_hotel = [sky.data.Tag { k: "tourism".clone(), v: "hotel".clone() }]
+    let c_uni = [sky.data.Tag { k: "building".clone(), v: "university".clone() }]
+    assert sky.data.tag_class(c_shop) == 2u8
+    assert sky.data.tag_class(c_office) == 1u8
+    assert sky.data.tag_class(c_roof) == 9u8
+    assert sky.data.tag_class(c_res) == 3u8
+    assert sky.data.tag_class(c_ind) == 4u8
+    assert sky.data.tag_class(c_civ) == 5u8
+    assert sky.data.tag_class(c_gar) == 6u8
+    assert sky.data.tag_class(c_hotel) == 7u8
+    assert sky.data.tag_class(c_uni) == 8u8
+    // Sign words: generic tokens removed, commerce preferred, longest next,
+    // roof/shelter suppressed, commerce fallback.
+    let s1 = [sky.data.Tag { k: "name".clone(), v: "Willis Tower".clone() }]
+    let s2 = [sky.data.Tag { k: "name".clone(), v: "Harold Washington Library Center".clone() }]
+    let s3 = [sky.data.Tag { k: "name".clone(), v: "Bus Shelter".clone() }, sky.data.Tag { k: "building".clone(), v: "roof".clone() }]
+    let s4 = [sky.data.Tag { k: "shop".clone(), v: "cafe".clone() }]
+    let s5 = [sky.data.Tag { k: "name".clone(), v: "Bridgehouse Tavern".clone() }]
+    let s6 = [sky.data.Tag { k: "name".clone(), v: "The River Market".clone() }, sky.data.Tag { k: "shop".clone(), v: "convenience".clone() }]
+    match sky.data.tag_sign_word(s1) { .Some(w) => assert w == "WILLIS", .None => assert false }
+    match sky.data.tag_sign_word(s2) { .Some(w) => assert w == "WASHINGTON", .None => assert false }
+    match sky.data.tag_sign_word(s3) { .None => assert true, .Some(_) => assert false }
+    match sky.data.tag_sign_word(s4) { .Some(w) => assert w == "CAFE", .None => assert false }
+    match sky.data.tag_sign_word(s5) { .Some(w) => assert w == "BRIDGEHOUSE", .None => assert false }
+    match sky.data.tag_sign_word(s6) { .Some(w) => assert w == "MARKET", .None => assert false }
+    assert sky.data.tag_material_tint(s1) is .None
+    let mt = [sky.data.Tag { k: "building:colour".clone(), v: "#ff8000".clone() }]
+    match sky.data.tag_material_tint(mt) {
+        .Some(c) => assert w16a2a_approx(c[0].to_f64(), 1.0, 0.01) && w16a2a_approx(c[2].to_f64(), 0.0, 0.01),
+        .None => assert false
+    }
+    // Atlas cell mapping (v0.11 15-word atlas).
+    assert facade.sign_cell_for_word("BRIDGEHOUSE") == 3i64
+    assert facade.sign_cell_for_word("UNIVERSITY") == 11i64
+    assert facade.sign_cell_for_word("MILLENNIUM") == 12i64
+    assert facade.sign_cell_for_word("NOTAWORD") == -1i64
+}
+
+test "w16a2a enrich rows: escape gating and chicago fixture massing counters" {
+    provide { std.sys.Host } {
+        let ld = sky.data.load_structures("../data/assets", "chicago_loop", 41.878181, -87.629799)
+        assert ld.ok
+        let rows_on = sky.gpu.enrich_rows_from(ld, true, true, true)
+        assert rows_on.len() == 897u64
+        let mut_cells = 0u64
+        let mut_parts = 0u64
+        let mut_tags = 0u64
+        for r in rows_on.view_of() {
+            if r.e.sign_cell >= 0i64 { mut_cells += 1u64 }
+            if r.e.parts.len() > 0u64 { mut_parts += 1u64 }
+            if r.e.tag_height_m > 0.0 { mut_tags += 1u64 }
+        }
+        assert mut_cells > 40u64
+        assert mut_parts == 63u64
+        assert mut_tags > 50u64
+        // Escapes: with tags/parts/signs off every policy field is neutral.
+        let ld2 = sky.data.load_structures("../data/assets", "chicago_loop", 41.878181, -87.629799)
+        let rows_off = sky.gpu.enrich_rows_from(ld2, false, false, false)
+        let mut_any_tag = false
+        let mut_any_part = false
+        let mut_any_word = false
+        for r in rows_off.view_of() {
+            if r.e.tag_height_m > 0.0 || r.e.roof_code != 99u64 || r.e.tclass != 0u8 { mut_any_tag = true }
+            if r.e.parts.len() > 0u64 { mut_any_part = true }
+            if r.e.sign_word.len() > 0u64 || r.e.sign_cell >= 0i64 { mut_any_word = true }
+        }
+        assert !mut_any_tag
+        assert !mut_any_part
+        assert !mut_any_word
+
+        // Chicago fixture massing (overture parts + tags on).
+        let st_site = sky.data.parse_loc_site_json(std.sys.Fs.read_text("fixtures/loc/chicago/site.json")?)?
+        let bl = sky.data.parse_loc_buildings_json(std.sys.Fs.read_text("fixtures/loc/chicago/buildings.json")?)?
+        let bldgs = sky.gpu.loc_bldgs_from(bl.view_of())
+        let ld3 = sky.data.load_structures("../data/assets", "chicago_loop", st_site.lat, st_site.lon)
+        let rows3 = sky.gpu.enrich_rows_from(ld3, true, true, true)
+        let matched = sky.gpu.loc_apply_enrich(mut bldgs, rows3.view_of())
+        assert matched == 192u64
+        let roads = Vec.new<sky.gpu.OsmRoadPath>()
+        let (_og, st) = sky.gpu.build_loc_ground_kit(
+            bldgs.view_of(), "chicago".clone(), 0.0, 0.0, 130.0, 400.0, roads.view_of(), .None, true, true, true
+        )
+        assert st.multipart_bldgs == 7u64
+        assert st.tag_heights_used == 106u64
+        assert st.curtain_panes > 1000u64 && st.curtain_tris > 0u64
+        // SKY_GLASS_TINT=off: no curtain fill at all (pre-D18 geometry).
+        let (_og2, st2) = sky.gpu.build_loc_ground_kit(
+            bldgs.view_of(), "chicago".clone(), 0.0, 0.0, 130.0, 400.0, roads.view_of(), .None, true, true, false
+        )
+        assert st2.curtain_panes == 0u64 && st2.curtain_tris == 0u64
+        // Enrichment off => no multipart, no tag heights on the same fixture.
+        let bl2 = sky.data.parse_loc_buildings_json(std.sys.Fs.read_text("fixtures/loc/chicago/buildings.json")?)?
+        let bldgs2 = sky.gpu.loc_bldgs_from(bl2.view_of())
+        let (_og3, st3) = sky.gpu.build_loc_ground_kit(
+            bldgs2.view_of(), "chicago".clone(), 0.0, 0.0, 130.0, 400.0, roads.view_of(), .None, true, true, true
+        )
+        assert st3.multipart_bldgs == 0u64 && st3.tag_heights_used == 0u64
+    }
+}
+
+test "w16a2a glass planes: enumeration, merge, coverage, active selection, split, stats" {
+    // Ring enumeration: one box ring -> 4 vertical planes.
+    let ring: [f64; 8] = [0.0, 0.0, 20.0, 0.0, 20.0, 10.0, 0.0, 10.0]
+    let planes = Vec.new<sky.gpu.GlassPlane>()
+    sky.gpu.glass_planes_add_ring(mut planes, ring, 40.0, 0.0)
+    assert planes.len() == 4u64
+    let fin = sky.gpu.glass_planes_finalize(planes)
+    assert fin.len() == 4u64
+    assert fin[0].bucket == 0u64 && fin[3].bucket == 3u64
+    assert fin[0].area_m2 >= fin[3].area_m2
+    // Merge: parallel face within 0.5 m merges; 0.9 m offset does not; 3 deg does not.
+    let p1 = Vec.new<sky.gpu.GlassPlane>()
+    sky.gpu.glass_planes_add_face(mut p1, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 30.0f32, 300.0f64)
+    let p2 = Vec.new<sky.gpu.GlassPlane>()
+    sky.gpu.glass_planes_add_face(mut p2, 0.0f32, 1.0f32, 0.0f32, 0.30f32, 12.0f32, 0.0f32, 30.0f32, 360.0f64)
+    sky.gpu.glass_planes_add_face(mut p2, 0.0f32, 1.0f32, 0.0f32, 1.0f32, 12.0f32, 40.0f32, 46.0f32, 60.0f64)
+    assert p1.len() == 1u64 && p2.len() == 2u64
+    // snap rule: ring plane first then coincident AABB face of same plane merges onto it.
+    let p3 = Vec.new<sky.gpu.GlassPlane>()
+    let r2: [f64; 8] = [0.0, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0, 10.0]
+    sky.gpu.glass_planes_add_ring(mut p3, r2, 30.0, 0.0)
+    let before = p3.len()
+    sky.gpu.glass_planes_add_aabb(mut p3, 5.0, 5.0, 10.0, 10.0, 30.0, 0.0)
+    assert p3.len() == before
+    // 3 degrees off: no merge with the first face.
+    let p4 = Vec.new<sky.gpu.GlassPlane>()
+    let a = 3.0 * std.f64.PI / 180.0
+    sky.gpu.glass_planes_add_face(mut p4, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 30.0f32, 300.0f64)
+    sky.gpu.glass_planes_add_face(mut p4, std.f64.sin(a).to_f32(), std.f64.cos(a).to_f32(), 0.0f32, 0.0f32, 10.0f32, 0.0f32, 30.0f32, 300.0f64)
+    assert p4.len() == 2u64
+
+    // Coverage: wall z = 0 facing +z, cam 10 m in front.
+    let one = Vec.new<sky.gpu.GlassPlane>()
+    sky.gpu.glass_planes_add_face(mut one, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 10.0f32, 200.0f64)
+    let pl = one[0].clone()
+    let cam_front = gpu3d.Camera.new(geom.Vec3.new(0.0, 5.0, 15.0), geom.Vec3.new(0.0, 5.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 1.047f32, 0.1f32, 200.0f32)
+    let cov = sky.gpu.glass_plane_coverage(pl.clone(), cam_front, 640.0f32, 480.0f32)
+    assert cov > 0.05 && cov <= 1.0
+    let cam_back = gpu3d.Camera.new(geom.Vec3.new(0.0, 5.0, -15.0), geom.Vec3.new(0.0, 5.0, 0.0), geom.Vec3.new(0.0, 1.0, 0.0), 1.047f32, 0.1f32, 200.0f32)
+    assert sky.gpu.glass_plane_coverage(pl.clone(), cam_back, 640.0f32, 480.0f32) == 0.0
+    // Active selection: single big plane active, a far tiny plane excluded by 5 %.
+    let sel = Vec.new<sky.gpu.GlassPlane>()
+    sky.gpu.glass_planes_add_face(mut sel, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 10.0f32, 200.0f64)
+    sky.gpu.glass_planes_add_face(mut sel, 1.0f32, 0.0f32, 600.0f32, 0.0f32, 0.2f32, 0.0f32, 0.4f32, 0.16f64)
+    let fin2 = sky.gpu.glass_planes_finalize(sel)
+    let act = sky.gpu.glass_active_planes(fin2.view_of(), cam_front, 640.0f32, 480.0f32, 2u64, sky.gpu.GLASS_PLANE_MIN_COVERAGE)
+    assert act.len() == 1u64 && act[0] == 0u64
+    assert sky.gpu.glass_active_planes(fin2.view_of(), cam_front, 640.0f32, 480.0f32, 2u64, 0.95) .len() == 0u64
+
+    // Group clustering + splitting + tri soup + screen stats from one quad.
+    let fb = facade.mesh_new()
+    fb.positions.push(-5.0f32); fb.positions.push(0.0f32); fb.positions.push(5.0f32)
+    fb.positions.push(5.0f32); fb.positions.push(0.0f32); fb.positions.push(5.0f32)
+    fb.positions.push(5.0f32); fb.positions.push(10.0f32); fb.positions.push(5.0f32)
+    fb.positions.push(-5.0f32); fb.positions.push(10.0f32); fb.positions.push(5.0f32)
+    for _i in 0..4u64 { fb.normals.push(0.0f32); fb.normals.push(0.0f32); fb.normals.push(1.0f32); fb.uvs.push(0.5f32); fb.uvs.push(0.5f32) }
+    fb.indices.push(0u32); fb.indices.push(1u32); fb.indices.push(2u32); fb.indices.push(0u32); fb.indices.push(2u32); fb.indices.push(3u32)
+    let mb = sky.gpu.MeshBuf.new()
+    for v in fb.positions.view_of() { mb.positions.push(v) }
+    for v in fb.normals.view_of() { mb.normals.push(v) }
+    for v in fb.uvs.view_of() { mb.uvs.push(v) }
+    for v in fb.indices.view_of() { mb.indices.push(v) }
+    let gs = Vec.new<sky.gpu.OsmFacadeGroup>()
+    gs.push(sky.gpu.OsmFacadeGroup { kind: sky.gpu.OSM_GROUP_CURTAIN_GLASS, style: facade.STYLE_GLASS, variant: 0u64, slot: 0u64, tris: 2u64, mesh: mb })
+    let pls = sky.gpu.glass_planes_from_groups(gs.view_of())
+    assert pls.len() == 1u64
+    assert pls[0].n[1] > 0.99f32
+    assert w16a2a_approx(pls[0].d.to_f64(), -5.0, 0.01)
+    assert w16a2a_approx(pls[0].area_m2, 100.0, 0.01)
+    let split = sky.gpu.glass_split_groups(gs, pls.view_of())
+    assert split.len() == 1u64 && split[0].slot == pls[0].bucket
+    let (tp, tb) = sky.gpu.glass_tri_soup(split.view_of())
+    assert tp.len() == 18u64 && tb.len() == 2u64
+    let act_b = Vec.new<u64>()
+    act_b.push(pls[0].bucket)
+    let cam2 = gpu3d.Camera.new(geom.Vec3.new(0.0, 5.0, 16.0), geom.Vec3.new(0.0, 5.0, 5.0), geom.Vec3.new(0.0, 1.0, 0.0), 1.047f32, 0.1f32, 200.0f32)
+    let stt = sky.gpu.glass_screen_stats(tp.view_of(), tb.view_of(), act_b.view_of(), cam2, 640.0f32, 480.0f32)
+    assert stt[0] > 1000u64 && stt[1] == stt[0]
+
+    // Sign UV recell: old cell 0 (u 0..0.5, v 0..0.125) -> v0.11 cell 3
+    // (col 1, row 1 => u 0.5..1.0, v 0.125..0.25), local fractions preserved.
+    let sm = facade.mesh_new()
+    sm.positions.push(0.0f32); sm.normals.push(0.0f32); sm.uvs.push(0.0f32); sm.uvs.push(0.0f32)
+    sm.uvs.push(0.4f32); sm.uvs.push(0.1f32)
+    let _ = sky.gpu.recell_sign_uvs(mut sm, 3u64)
+    assert w16a2a_approx(sm.uvs[0].to_f64(), 0.5, 1e-5)
+    assert w16a2a_approx(sm.uvs[1].to_f64(), 0.125, 1e-5)
+    assert w16a2a_approx(sm.uvs[2].to_f64(), 0.9, 1e-5)
+    assert w16a2a_approx(sm.uvs[3].to_f64(), 0.225, 1e-5)
+}
+
+test "w16a2a defaults and RT glass opt-in wiring (default off)" {
+    provide { std.sys.Host } {
+        let g = sky.gpu.ground_gpu_new()
+        assert g.glass_planar_on && g.glass_tint_on
+        assert !g.glass_rt_on
+        assert g.planar_max == 2u64
+        assert g.planar_eps_m == 0.5f32
+        assert sky.gpu.OSM_GROUP_CURTAIN_GLASS == 16u64
+        assert sky.gpu.OSM_GROUP_CURTAIN_SPANDREL == 17u64 && sky.gpu.OSM_GROUP_CURTAIN_MULLION == 18u64
+        let hdr = std.sys.Fs.read_text("../packages/sky.gpu/src/sky_hdr.blood")?
+        assert std.text.contains(hdr, "rt_scene_hits_opts".clone())
+        assert std.text.contains(hdr, "RtMaterialOpts.hi_res()".clone())
+        assert std.text.contains(hdr, "rt_slice_source_from_png".clone())
+        assert std.text.contains(hdr, "rt_slice_texture".clone())
+        assert std.text.contains(hdr, "rt_refl_begin".clone())
+        assert std.text.contains(hdr, "rt_refl_stats".clone())
+        assert std.text.contains(hdr, "ctx.rt_blend".clone())
+        assert std.text.contains(hdr, "set_rt_reflect".clone())
+        let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
+        assert std.text.contains(gg, "o.rt_sample = true".clone())
+        assert std.text.contains(gg, "o.planar_reflect = true".clone())
+        let main = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(main, "SKY_GLASS_RT".clone())
+        assert std.text.contains(main, "SKY_PLANAR".clone())
+        assert std.text.contains(main, "SKY_GLASS_TINT".clone())
+        assert std.text.contains(main, "SKY_OSM_TAGS".clone())
+        assert std.text.contains(main, "SKY_OVERTURE_PARTS".clone())
+        assert std.text.contains(main, "SKY_SIGN_WORDS".clone())
+    }
+}

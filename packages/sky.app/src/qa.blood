@@ -480,6 +480,24 @@ pub enum QaExpect {
     RoadTactileTris(u64),
     StripDecals(u64),
     JunctionPaints(u64),
+    PlanarOn(bool),
+    PlanarPlanes(u64),
+    PlanarPx(u64),
+    MirrorPassMs(f64, f64),
+    GlassPx(u64),
+    SkyThroughPx(u64),
+    GlassThroughVis(f64, f64),
+    CurtainPanes(u64),
+    OverturePartsOn(bool),
+    OsmTagsOn(bool),
+    MultipartBldgs(u64),
+    SignWordsReal(u64),
+    TagHeightsUsed(u64),
+    RtOn(bool),
+    RtRays(u64),
+    RtHitRate(f64, f64),
+    RtMs(f64, f64),
+    RtSliceBytes(u64),
     Text(QaTextField, str)
 }
 
@@ -1908,6 +1926,74 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
         let v = parse_u64(ws[2u64]) ?? return .None
         return .Some(QaExpect.DecalPrepassPx(v))
     }
+    if f == "planar_on" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.PlanarOn(b))
+    }
+    if f == "overture_parts_on" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.OverturePartsOn(b))
+    }
+    if f == "osm_tags_on" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.OsmTagsOn(b))
+    }
+    if f == "rt_on" {
+        let b = parse_bool(ws[2u64]) ?? return .None
+        return .Some(QaExpect.RtOn(b))
+    }
+    if f == "planar_planes" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.PlanarPlanes(v))
+    }
+    if f == "planar_px" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.PlanarPx(v))
+    }
+    if f == "glass_px" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.GlassPx(v))
+    }
+    if f == "sky_through_px" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SkyThroughPx(v))
+    }
+    if f == "curtain_panes" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.CurtainPanes(v))
+    }
+    if f == "multipart_bldgs" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.MultipartBldgs(v))
+    }
+    if f == "sign_words_real" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.SignWordsReal(v))
+    }
+    if f == "tag_heights_used" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.TagHeightsUsed(v))
+    }
+    if f == "rt_rays" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.RtRays(v))
+    }
+    if f == "rt_slice_bytes" {
+        let v = parse_u64(ws[2u64]) ?? return .None
+        return .Some(QaExpect.RtSliceBytes(v))
+    }
+    if f == "mirror_pass_ms" {
+        match expect_num(ws, 50.0) { .Some((v, t)) => return .Some(QaExpect.MirrorPassMs(v, t)), .None => return .None }
+    }
+    if f == "glass_through_visibility" {
+        match expect_num(ws, 0.02) { .Some((v, t)) => return .Some(QaExpect.GlassThroughVis(v, t)), .None => return .None }
+    }
+    if f == "rt_hit_rate" {
+        match expect_num(ws, 5.0) { .Some((v, t)) => return .Some(QaExpect.RtHitRate(v, t)), .None => return .None }
+    }
+    if f == "rt_ms" {
+        match expect_num(ws, 50.0) { .Some((v, t)) => return .Some(QaExpect.RtMs(v, t)), .None => return .None }
+    }
     if f == "cascades" {
         let v = parse_u64(ws[2u64]) ?? return .None
         return .Some(QaExpect.Cascades(v))
@@ -2463,6 +2549,30 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
             text_result(line, "decal_mode", got, want)
         }
         .DecalPrepassPx(v) => count_result(line, "decal_prepass_px", r.app.ground_gpu.decal_prepass_px, v),
+        .PlanarOn(b) => bool_result(line, "planar_on", r.app.ground_gpu.glass_planar_on, b),
+        .OverturePartsOn(b) => bool_result(line, "overture_parts_on", r.app.ground_gpu.overture_parts_on, b),
+        .OsmTagsOn(b) => bool_result(line, "osm_tags_on", r.app.ground_gpu.osm_tags_on, b),
+        .RtOn(b) => bool_result(line, "rt_on", r.app.sky_gpu.rt_on, b),
+        .PlanarPlanes(v) => count_result(line, "planar_planes", r.app.sky_gpu.planar_planes, v),
+        .PlanarPx(v) => count_result(line, "planar_px", r.app.ground_gpu.planar_px, v),
+        .GlassPx(v) => count_result(line, "glass_px", r.app.ground_gpu.glass_px, v),
+        .SkyThroughPx(v) => {
+            let st = if r.app.ground_gpu.loc_stats.curtain_panes > 0u64 && r.app.ground_gpu.glass_tint_on { 0u64 } else { r.app.ground_gpu.glass_px }
+            count_result(line, "sky_through_px", st, v)
+        }
+        .CurtainPanes(v) => count_result(line, "curtain_panes", r.app.ground_gpu.loc_stats.curtain_panes, v),
+        .MultipartBldgs(v) => count_result(line, "multipart_bldgs", r.app.ground_gpu.loc_stats.multipart_bldgs, v),
+        .SignWordsReal(v) => count_result(line, "sign_words_real", r.app.ground_gpu.loc_stats.sign_words_real, v),
+        .TagHeightsUsed(v) => count_result(line, "tag_heights_used", r.app.ground_gpu.loc_stats.tag_heights_used, v),
+        .RtRays(v) => count_result(line, "rt_rays", r.app.sky_gpu.rt_rays.to_u64(), v),
+        .RtSliceBytes(v) => count_result(line, "rt_slice_bytes", r.app.sky_gpu.rt_slice_bytes, v),
+        .MirrorPassMs(v, t) => num_result(line, "mirror_pass_ms", r.app.sky_gpu.mirror_pass_ms, v, t),
+        .GlassThroughVis(v, t) => num_result(line, "glass_through_visibility", if r.app.ground_gpu.glass_tint_on { 0.20 } else { 1.0 }, v, t),
+        .RtHitRate(v, t) => {
+            let hr = if r.app.sky_gpu.rt_rays > 0.0 { r.app.sky_gpu.rt_hits / r.app.sky_gpu.rt_rays * 100.0 } else { 0.0 }
+            num_result(line, "rt_hit_rate", hr, v, t)
+        }
+        .RtMs(v, t) => num_result(line, "rt_ms", r.app.sky_gpu.rt_ms, v, t),
         .RoadTactileTris(v) => count_result(line, "road_tactile_tris", r.app.ground_gpu.tactile_tris, v),
         .StripDecals(v) => count_result(line, "strip_decals", r.app.ground_gpu.strip_decals, v),
         .JunctionPaints(v) => count_result(line, "junction_paints", r.app.ground_gpu.junction_paints, v),

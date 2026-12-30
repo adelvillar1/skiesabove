@@ -791,7 +791,36 @@ pub struct GroundGpu {
     pub far_hires_bytes: u64,
     pub kerb_chamfers: u64,
     pub road_junction_clusters: u64,
-    pub road_junction_members: u64
+    pub road_junction_members: u64,
+    /// Wave 16 A-IIa / D18: planar glass + tinted glazing state.
+    pub glass_planar_on: bool,
+    pub glass_tint_on: bool,
+    pub planar_max: u64,
+    pub planar_strength: f32,
+    pub planar_eps_m: f32,
+    pub glass_planes: Vec<GlassPlane>,
+    pub glass_tri_pos: Vec<f32>,
+    pub glass_tri_bucket: Vec<u64>,
+    /// Per-frame planar bindings written by `sky_hdr` before the main draw
+    /// (mirror colour textures are the full-res `rt_blend` upsamples).
+    pub planar_bind_count: u64,
+    pub planar_bind_plane: Vec<[f32; 4]>,
+    pub planar_bind_vp: Vec<geom.Mat4>,
+    pub planar_bind_tex: Vec<gpu3d.Texture>,
+    pub planar_bind_bucket: Vec<u64>,
+    /// Per-frame planar stats: active planes, mirror ms, projected px.
+    pub planar_active: u64,
+    pub mirror_ms: f64,
+    pub glass_px: u64,
+    pub planar_px: u64,
+    /// Wave 16 A.16 structures enrichment state.
+    pub osm_tags_on: bool,
+    pub overture_parts_on: bool,
+    pub sign_words_on: bool,
+    pub loc_enrich: Vec<EnrichRow>,
+    pub enrich_loaded: bool,
+    /// Wave 16 A.8: RT glass opt-in (`SKY_GLASS_RT=on`, default OFF).
+    pub glass_rt_on: bool
 }
 
 /// Vec of `n` empty texture slots (flora atlas/bark lazy-upload tables).
@@ -1237,7 +1266,30 @@ pub fn ground_gpu_new() -> GroundGpu {
         far_hires_bytes: 0u64,
         kerb_chamfers: 0u64,
         road_junction_clusters: 0u64,
-        road_junction_members: 0u64
+        road_junction_members: 0u64,
+        glass_planar_on: true,
+        glass_tint_on: true,
+        planar_max: 2u64,
+        planar_strength: 1.0f32,
+        planar_eps_m: 0.5f32,
+        glass_planes: Vec.new<GlassPlane>(),
+        glass_tri_pos: Vec.new<f32>(),
+        glass_tri_bucket: Vec.new<u64>(),
+        planar_bind_count: 0u64,
+        planar_bind_plane: Vec.new<[f32; 4]>(),
+        planar_bind_vp: Vec.new<geom.Mat4>(),
+        planar_bind_tex: Vec.new<gpu3d.Texture>(),
+        planar_bind_bucket: Vec.new<u64>(),
+        planar_active: 0u64,
+        mirror_ms: 0.0,
+        glass_px: 0u64,
+        planar_px: 0u64,
+        osm_tags_on: false,
+        overture_parts_on: false,
+        sign_words_on: false,
+        loc_enrich: Vec.new<EnrichRow>(),
+        enrich_loaded: false,
+        glass_rt_on: false
     }
 }
 
@@ -3954,9 +4006,9 @@ priv fn ensure_osm(
     let use_loc = g.loc_on && g.loc_bldgs.len() > 0u64
     if use_loc {
         let t0 = std.perf.now_ns()
-        let (og, lst) = build_loc_ground_kit(
+        let (og0, lst) = build_loc_ground_kit(
             g.loc_bldgs.view_of(), loc_region(g.loc_site.clone()),
-            0.0, 0.0, g.loc_near_m, g.loc_mid_m, road_paths, hf_opt, g.kit_on, g.sign_spill_on
+            0.0, 0.0, g.loc_near_m, g.loc_mid_m, road_paths, hf_opt, g.kit_on, g.sign_spill_on, g.glass_tint_on
         )
         g.loc_stats = lst
         g.kit_tris = lst.kit_tris
@@ -3969,7 +4021,22 @@ priv fn ensure_osm(
         g.kit_recess_tris = lst.kit_recess_tris
         g.kit_spill_tris = lst.kit_spill_quads
         g.kit_spill_built = lst.kit_spill_quads
-        if !apply_osm_ground(mut g, ctx, move og, road_paths, hf_opt) {
+        let mut_og = og0
+        // Wave 16 A-IIa: cluster STYLE_GLASS receiver triangles into merged
+        // planes, split the groups into plane buckets, keep the CPU tri soup
+        // for the projected `glass_px` / `planar_px` QA counter.
+        g.glass_planes = Vec.new<GlassPlane>()
+        g.glass_tri_pos = Vec.new<f32>()
+        g.glass_tri_bucket = Vec.new<u64>()
+        if lst.curtain_panes > 0u64 {
+            let planes = glass_planes_from_groups(mut_og.groups.view_of())
+            mut_og.groups = glass_split_groups(mut_og.groups, planes.view_of())
+            let (tp, tb) = glass_tri_soup(mut_og.groups.view_of())
+            g.glass_planes = planes
+            g.glass_tri_pos = tp
+            g.glass_tri_bucket = tb
+        }
+        if !apply_osm_ground(mut g, ctx, move mut_og, road_paths, hf_opt) {
             return false
         }
         g.osm_build_ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
@@ -5222,7 +5289,14 @@ priv fn draw_facade_groups(
     mask: u8,
     glass_scale: f32,
     sheen_on: bool,
-    kit: KitTextures
+    kit: KitTextures,
+    glass_sel: i64 = -2i64,
+    planar_ok: bool = false,
+    bucket_a: i64 = -1i64,
+    bucket_b: i64 = -1i64,
+    tint_on: bool = false,
+    rt_on: bool = false,
+    rt_sample: bool = false
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     let tris = 0u64
     let fill = facade_fill_for(light.day_amt)
@@ -5230,7 +5304,18 @@ priv fn draw_facade_groups(
         let is_extra = grp.kind == OSM_GROUP_EXTRA
         // phase 0 = all groups (original order); 1 = extras/plinth only;
         // 2 = every non-extras group (draw spill pools between the two).
-        let take = phase == 0u64 || (phase == 1u64 && is_extra) || (phase == 2u64 && !is_extra)
+        let is_pg = grp.style == facade.STYLE_GLASS && is_glass_rx_kind(grp.kind)
+        let mut_take = phase == 0u64 || (phase == 1u64 && is_extra) || (phase == 2u64 && !is_extra)
+        if glass_sel == -1i64 && is_pg { mut_take = false }
+        if glass_sel >= 0i64 {
+            let sl = grp.slot.to_i64()
+            if !is_pg || sl != glass_sel { mut_take = false }
+        }
+        if glass_sel == -3i64 {
+            let sl = grp.slot.to_i64()
+            if !is_pg || sl == bucket_a || sl == bucket_b { mut_take = false }
+        }
+        let take = mut_take
         if take {
         if grp.kind == OSM_GROUP_EXTRA {
             if mask == 0u8 {
@@ -5371,6 +5456,39 @@ priv fn draw_facade_groups(
                     .None => ()
                 }
             }
+        } else if grp.kind == OSM_GROUP_CURTAIN_SPANDREL || grp.kind == OSM_GROUP_CURTAIN_MULLION {
+            // Wave 16 A-IIa: curtain-wall fill spandrel / mullion strips —
+            // opaque tint-only bands over the glass fill. Counted in the
+            // glass masks (1/2) so sky-through probes sample the full upper
+            // facade coverage.
+            if mask == 0u8 || mask == 1u8 || mask == 2u8 {
+                let o = gpu3d.MeshOpts.default()
+                let is_sp = grp.kind == OSM_GROUP_CURTAIN_SPANDREL
+                if mask == 0u8 {
+                    if is_sp { o.tint = [0.10f32, 0.11f32, 0.12f32] } else { o.tint = [0.030f32, 0.035f32, 0.040f32] }
+                    o.roughness = if is_sp { 0.50f32 } else { 0.35f32 }
+                    o.specular = if is_sp { 0.5f32 } else { 1.0f32 }
+                    o.env_reflect = if is_sp { 0.15f32 } else { 0.25f32 }
+                    o.metallic = if is_sp { 0.0f32 } else { 0.8f32 }
+                } else {
+                    o.tint = [1.0f32, 0.0f32, 1.0f32]
+                    o.roughness = 1.0f32
+                    o.specular = 0.0f32
+                    o.env_reflect = 0.0f32
+                    o.metallic = 0.0f32
+                }
+                o.cast_shadow = false
+                o.sun_dir = sun_dir
+                o.sun_color = light.sun_color
+                o.ambient = add_rgb(light.ambient, fill)
+                o.hemi = .Some(hemi)
+                o.fog = .Some(fog)
+                o.cull_back = false
+                o.ao = ao
+                if mask != 0u8 { o.fog = .None; o.ao = false }
+                rt.draw_mesh(grp.mesh, cam, o)?
+                tris += grp.tris
+            }
         } else {
             let found = -1i64
             let i = 0u64
@@ -5381,8 +5499,9 @@ priv fn draw_facade_groups(
             if found >= 0i64 {
                 let st = styles[found.to_u64()]
                 let o = gpu3d.MeshOpts.default()
+                let is_curtain_g = grp.kind == OSM_GROUP_CURTAIN_GLASS
                 let drawable = true
-                let is_upper = grp.kind == OSM_GROUP_UPPER || grp.kind == OSM_GROUP_UPPER_NEAR
+                let is_upper = grp.kind == OSM_GROUP_UPPER || grp.kind == OSM_GROUP_UPPER_NEAR || is_curtain_g
                 if is_upper {
                     match st.wall { .Some(t) => o.albedo = .Some(t), .None => drawable = false }
                     match st.wall_lights {
@@ -5455,7 +5574,7 @@ priv fn draw_facade_groups(
                 } else {
                     drawable = false
                 }
-                let is_upper_rx = is_upper && grp.style == facade.STYLE_GLASS
+                let is_upper_rx = (is_upper || is_curtain_g) && grp.style == facade.STYLE_GLASS
                 let is_front_rx = grp.kind == OSM_GROUP_FRONT
                 let is_receiver = is_upper_rx || is_front_rx
                 let mask_take = mask == 0u8 || (mask == 1u8 && is_receiver)
@@ -5479,6 +5598,30 @@ priv fn draw_facade_groups(
                         o.env_reflect = o.env_reflect * glass_scale
                     }
                     o.metallic = mp.metallic
+                    // Wave 16 D18/AC18: STYLE_GLASS upper glazing is tinted
+                    // reflective office glass — F0 0.08-0.12 (specular 2.5 =>
+                    // F0 = 0.10), low roughness, strong grazing env/planar
+                    // reflection, dark blue-grey/olive solar-control tint
+                    // (attenuated transmittance <= 0.25). `tint_on=false`
+                    // (SKY_GLASS_TINT=off) restores the pre-D18 material.
+                    if tint_on && is_upper && grp.style == facade.STYLE_GLASS {
+                        // Drop the painted masonry-style wall tile: curtain-wall
+                        // glass is a smooth tinted reflective surface whose grid
+                        // comes from the curtain-fill mullion/spandrel geometry
+                        // (near band) and the dim wall_lights emissive (dusk/night)
+                        // rather than a painted window grid.
+                        o.albedo = .None
+                        o.tint = [0.20f32, 0.26f32, 0.24f32]
+                        o.roughness = 0.06f32
+                        // gpu3d validates specular in [0, 1] (F0 = 0.04 * specular
+                        // => 0.04 max); the D18 F0 0.08-0.12 office-glass target
+                        // is therefore carried by the reflection gain:
+                        // specular 1.0 * env_reflect 2.8 => effective F0 ~0.112
+                        // at normal incidence (Fresnel still rises to 1 grazing).
+                        o.specular = 1.0f32
+                        o.env_reflect = 2.8f32
+                        o.metallic = 0.0f32
+                    }
                     if mp.normal && normal_on {
                         match st.wall_normal {
                             .Some(t) => {
@@ -5528,6 +5671,18 @@ priv fn draw_facade_groups(
                     if ssr_on && is_receiver {
                         o.ssr = true
                     }
+                    // Wave 16 A-IIa / A.8: planar mirror on the bound plane
+                    // bucket; RT receiver sample on non-planar glass when
+                    // SKY_GLASS_RT=on (default OFF → untouched bytes).
+                    let pg = grp.style == facade.STYLE_GLASS && is_glass_rx_kind(grp.kind)
+                    if planar_ok && pg {
+                        o.planar_reflect = true
+                        o.ssr = false
+                    } else if rt_on && rt_sample && is_receiver {
+                        o.rt_sample = true
+                        o.env_reflect = 0.0f32
+                        o.ssr = false
+                    }
                     if mask != 0u8 {
                         o.albedo = .None
                         o.emissive_map = .None
@@ -5543,6 +5698,8 @@ priv fn draw_facade_groups(
                         o.metallic = 0.0f32
                         o.ssr = false
                         o.pane_sheen = false
+                        o.planar_reflect = false
+                        o.rt_sample = false
                         o.ao = false
                         o.fog = .None
                         o.emissive_strength = 0.0f32
@@ -8178,17 +8335,52 @@ pub fn ground_draw_prepared(
             mut_fc0 = std.perf.now_ns()
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
+                let kt = KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain }
+                let eu = HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT
+                let ef = HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT
+                let gs = glass_env_effective(g, render_sun_alt_deg)
+                let mut_phase = 0u64
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
-                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain })?
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, eu, ef, ao, 1u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, gs, g.sheen_on, kt, -2i64, false, -1i64, -1i64, g.glass_tint_on, false, false)?
                     tris += ft0
                     let _ = draw_spills(rt, cam, view, g.spills.view_of(), g.spill_tex, sp, g.terrain_hf)?
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 2u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain })?
+                    mut_phase = 2u64
+                }
+                // Wave 16 A-IIa: planar-aware facade draw. With active mirror
+                // planes: non-planar groups first, then one pass per active
+                // bucket with the gated planar binding, then the remaining
+                // glass (env on SKY_PLANAR=off, RT sample when SKY_GLASS_RT=on).
+                let nb = g.planar_bind_count
+                if nb == 0u64 {
+                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, eu, ef, ao, mut_phase, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, gs, g.sheen_on, kt, -2i64, false, -1i64, -1i64, g.glass_tint_on, g.glass_rt_on, g.glass_rt_on)?
                     tris += ft
                 } else {
-                    let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, ao, 0u64, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, glass_env_effective(g, render_sun_alt_deg), g.sheen_on, KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain })?
-                    tris += ft
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, eu, ef, ao, mut_phase, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, gs, g.sheen_on, kt, -1i64, false, -1i64, -1i64, g.glass_tint_on, g.glass_rt_on, g.glass_rt_on)?
+                    tris += ft0
+                    for bi in 0..nb {
+                        let refl = gpu3d.PlanarRefl { vp_mirror: g.planar_bind_vp[bi], tex: g.planar_bind_tex[bi], strength: g.planar_strength, plane: .Some(g.planar_bind_plane[bi]), epsilon_m: g.planar_eps_m }
+                        ctx.set_planar(.Some(refl))?
+                        let ftp = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, eu, ef, ao, mut_phase, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, gs, g.sheen_on, kt, g.planar_bind_bucket[bi].to_i64(), true, -1i64, -1i64, g.glass_tint_on, g.glass_rt_on, false)?
+                        tris += ftp
+                    }
+                    ctx.clear_planar()
+                    let ba = g.planar_bind_bucket[0u64].to_i64()
+                    let bb = if nb > 1u64 { g.planar_bind_bucket[1u64].to_i64() } else { -1i64 }
+                    let ftr = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, eu, ef, ao, mut_phase, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, gs, g.sheen_on, kt, -3i64, false, ba, bb, g.glass_tint_on, g.glass_rt_on, g.glass_rt_on)?
+                    tris += ftr
                 }
             }
+        }
+        // Wave 16 A-IIa: projected-glass CPU stats (glass_px / planar_px).
+        if g.glass_tri_bucket.len() > 0u64 {
+            let ab = Vec.with_capacity<u64>(g.planar_bind_count)
+            for bi in 0..g.planar_bind_count { ab.push(g.planar_bind_bucket[bi]) }
+            let st = glass_screen_stats(g.glass_tri_pos.view_of(), g.glass_tri_bucket.view_of(), ab.view_of(), cam, rt.w.to_f32(), rt.h.to_f32())
+            g.glass_px = st[0]
+            g.planar_px = st[1]
+        } else {
+            g.glass_px = 0u64
+            g.planar_px = 0u64
         }
         if osm_on {
             g.cpu_facade_ms = g.cpu_facade_ms + (std.perf.now_ns() - mut_fc0).to_f64() / 1_000_000.0
@@ -8610,4 +8802,50 @@ priv fn draw_road_markings(
         }
         .None => 0u64
     }
+}
+
+/// Wave 16 A-IIa: half-res planar mirror pass — dome + terrain + roads +
+/// kerbs/sidewalks/pavement + facade groups (non-planar env path only; no
+/// flora, decals, shadows, AO or glass planar recursion). Draws into `rt`
+/// (the half-res mirror target) with the plane-mirrored camera `mcam`.
+pub fn ground_draw_mirror(
+    g: GroundGpu,
+    rt: gpu3d.RenderTarget,
+    mcam: gpu3d.Camera,
+    dome_sh: gpu3d.CustomShader,
+    dome_u: [f32],
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    clear_col: [f32; 4],
+    osm_on: bool,
+    glass_scale: f32
+) -> bool needs { gpu3d.GpuMetal } {
+    let aerial = gpu3d.Aerial.new(
+        [0.55f32, 0.60f32, 0.68f32], 0.0f32,
+        TERRAIN_AERIAL_DENSITY, 900.0f32, GROUND_Y.to_f32(), TERRAIN_AERIAL_SUN_HINT
+    )
+    let ok = try {
+        rt.begin_frame(clear_col, 1.0)?
+        rt.draw_custom_fullscreen(dome_sh, dome_u)?
+        let _ = draw_terrain(rt, mcam, g.terrain_chunks.view_of(), if g.detail_on { g.terrain_detail } else { .None }, if g.detail_on { g.ground_detail_normal } else { .None }, aerial, light, hemi, fog, sun_dir, false, false)?
+        if osm_on {
+            let _ = draw_roads(rt, mcam, g.roads_mesh, g.road_lane_albedo, g.road_lane_orm, g.road_tris, ROAD_V2_ROUGHNESS, light, hemi, fog, sun_dir, false, false)?
+            let j_albedo: Option<gpu3d.Texture> = match g.road_apron_albedo { .Some(t) => .Some(t), .None => g.road_lane_albedo }
+            let j_orm: Option<gpu3d.Texture> = match g.road_apron_orm { .Some(t) => .Some(t), .None => g.road_lane_orm }
+            let _ = draw_roads(rt, mcam, g.junction_mesh, j_albedo, j_orm, g.junction_tris, ROAD_V2_ROUGHNESS, light, hemi, fog, sun_dir, false, false)?
+            let _ = draw_roads(rt, mcam, g.tactile_mesh, g.road_tactile_albedo, g.road_tactile_orm, g.tactile_tris, ROAD_TACTILE_ROUGHNESS, light, hemi, fog, sun_dir, false, false)?
+            let ktex: Option<gpu3d.Texture> = match g.road_kerb_albedo { .Some(t) => .Some(t), .None => g.kerb_tex }
+            let _ = draw_kerb_sidewalk(rt, mcam, g.kerb_mesh, ktex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, false, false)?
+            let _ = draw_pavement(rt, mcam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, false, false)?
+            if g.facade_styles.len() > 0u64 {
+                let kt = KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain }
+                let _ = draw_facade_groups(rt, mcam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_scale, false, kt, -2i64, false, -1i64, -1i64, g.glass_tint_on, false, false)?
+            }
+        }
+        rt.end_frame()?
+        true
+    } catch { _ => false }
+    ok
 }

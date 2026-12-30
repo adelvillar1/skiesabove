@@ -24,7 +24,10 @@ pub struct LocBldg {
     pub roof_shape: Option<str>,
     pub landuse: Option<str>,
     pub has_parts: bool,
-    pub min_height_m: Option<f64>
+    pub min_height_m: Option<f64>,
+    /// Wave 16 A.16: structures enrichment (OSM tags + Overture attach/parts);
+    /// `.None` when escapes are off or the building has no attach row.
+    pub enrich: Option<LocEnrich>
 }
 
 /// Converts a loaded `sky.data.LocBuilding` into the flat-ring `LocBldg`.
@@ -75,7 +78,8 @@ pub fn loc_bldg_from(b: sky.data.LocBuilding) -> LocBldg {
         roof_shape: roof,
         landuse: b.landuse.clone(),
         has_parts: b.has_parts,
-        min_height_m: b.min_height_m
+        min_height_m: b.min_height_m,
+        enrich: .None
     }
 }
 
@@ -99,6 +103,21 @@ pub fn loc_shift_bldgs(mut bldgs: Vec<LocBldg>, vx: f64, vz: f64) -> () {
             b.ring[i * 2u64] = b.ring[i * 2u64] - vx
             b.ring[i * 2u64 + 1u64] = b.ring[i * 2u64 + 1u64] - vz
             i += 1u64
+        }
+    }
+    for bi in 0..bldgs.len() {
+        let opt = bldgs[bi].enrich
+        if opt is .Some(e) {
+            let ee = e.clone()
+            for pi in 0..ee.parts.len() {
+                let j = 0u64
+                while j < ee.parts[pi].ring.len() / 2u64 {
+                    ee.parts[pi].ring[j * 2u64] = ee.parts[pi].ring[j * 2u64] - vx
+                    ee.parts[pi].ring[j * 2u64 + 1u64] = ee.parts[pi].ring[j * 2u64 + 1u64] - vz
+                    j += 1u64
+                }
+            }
+            bldgs[bi].enrich = .Some(ee)
         }
     }
 }
@@ -129,7 +148,17 @@ pub struct LocBldgSpec {
     pub d: f64,
     pub area: f64,
     pub fill: f64,
-    pub dist_m: f64
+    pub dist_m: f64,
+    /// Wave 16 A.16 enrichment fields carried into the builder.
+    pub e_has: bool,
+    pub e_class: u8,
+    pub e_sign_cell: i64,
+    pub e_tag_height: bool,
+    pub e_parts: Vec<EnrichPart>,
+    /// Part base offset (m) above terrain for multi-part massing (0 = ground).
+    pub base_extra_m: f64,
+    /// Podium/ground-touching part flag (plinth + spill emission).
+    pub ground_touch: bool
 }
 
 /// Aggregate QA statistics for one built location city.
@@ -178,7 +207,14 @@ pub struct LocCityStats {
     pub kit_reject_no_wall: u64,
     pub kit_reject_margin: u64,
     pub kit_reject_bay: u64,
-    pub kit_spill_quads: u64
+    pub kit_spill_quads: u64,
+    /// Wave 16 A.16 structures enrichment tallies.
+    pub multipart_bldgs: u64,
+    pub sign_words_real: u64,
+    pub tag_heights_used: u64,
+    /// Wave 16 A-IIa curtain-wall fill (facade v0.11) tallies.
+    pub curtain_panes: u64,
+    pub curtain_tris: u64
 }
 
 pub fn loc_city_stats_new() -> LocCityStats {
@@ -214,7 +250,12 @@ pub fn loc_city_stats_new() -> LocCityStats {
         kit_reject_no_wall: 0u64,
         kit_reject_margin: 0u64,
         kit_reject_bay: 0u64,
-        kit_spill_quads: 0u64
+        kit_spill_quads: 0u64,
+        multipart_bldgs: 0u64,
+        sign_words_real: 0u64,
+        tag_heights_used: 0u64,
+        curtain_panes: 0u64,
+        curtain_tris: 0u64
     }
 }
 
@@ -267,18 +308,62 @@ pub fn loc_resolve_all(
         if n < 3u64 {
             continue
         }
+        // Wave 16 A.16: height precedence tags (`height` > `building:levels`
+        // > attach height > fixture > prior) and typology/roof overrides.
         let inp = loc_typology_input(lb.clone(), region_name.clone())
+        let mut_inp = inp.clone()
+        let mut_h_src = 0u8
+        let mut_tclass = 0u8
+        let mut_roof_code = 99u64
+        let mut_sign_cell = -1i64
+        let mut_e_parts = Vec.new<EnrichPart>()
+        let mut_e_has = false
+        if lb.enrich is .Some(e) {
+            let ee = e.clone()
+            mut_e_has = true
+            mut_tclass = ee.tclass
+            mut_roof_code = ee.roof_code
+            mut_sign_cell = ee.sign_cell
+            mut_e_parts = ee.parts.clone()
+            if ee.tag_height_m > 0.0 {
+                mut_inp.height_m = .Some(ee.tag_height_m)
+                mut_h_src = 1u8
+                if ee.tag_height_src == 2u8 {
+                    let lv = (ee.tag_height_m / 3.1).to_u32()
+                    if lv > 0u32 {
+                        mut_inp.levels = .Some(lv)
+                        mut_inp.num_floors = .Some(lv)
+                    }
+                }
+            } else if ee.attach_height_m > 0.0 {
+                mut_inp.height_m = .Some(ee.attach_height_m)
+            }
+        }
         let area = inp.footprint_area
         let fill = inp.obb_fill
-        let spec = typology.resolve(inp.clone())
-        let style = typology.style_index(spec.style)
+        let spec = typology.resolve(mut_inp.clone())
+        let style0 = typology.style_index(spec.style)
+        let arch0 = typology.archetype_index(spec.archetype)
+        let ov = if mut_e_has && mut_tclass != 0u8 {
+            enrich_style_override(mut_tclass, spec.height_m, style0, arch0)
+        } else {
+            [style0, arch0]
+        }
+        let style = ov[0]
         let su = if style < facade.STYLE_COUNT { style } else { facade.STYLE_BRICK }
         let idx = ordinals[su]
         ordinals[su] = idx + 1u64
         let seed = typology.hash_str(lb.id.clone())
         let variant = facade_building_variant(su, seed, idx)
-        let roof_raw = typology.roof_index(spec.roof_form)
-        let arch = typology.archetype_index(spec.archetype)
+        let roof_raw0 = typology.roof_index(spec.roof_form)
+        let roof_raw = if su == facade.STYLE_GLASS {
+            0u64
+        } else if mut_e_has && mut_roof_code < 6u64 && mut_e_parts.len() == 0u64 {
+            mut_roof_code
+        } else {
+            roof_raw0
+        }
+        let arch = ov[1]
         let house = arch == 0u64 || arch == 1u64
         // Wave 11 Phase 5.1: OBB gable/hip/mansard roofs are only exact on a
         // near-rectangular footprint; above the lib's fill 0.90 fallback cut
@@ -338,7 +423,14 @@ pub fn loc_resolve_all(
             d: std.f64.max(mut_max_z - mut_min_z, 1.0),
             area: area,
             fill: fill,
-            dist_m: dist
+            dist_m: dist,
+            e_has: mut_e_has,
+            e_class: mut_tclass,
+            e_sign_cell: mut_sign_cell,
+            e_tag_height: mut_h_src == 1u8,
+            e_parts: mut_e_parts,
+            base_extra_m: 0.0,
+            ground_touch: true
         })
     }
     out
@@ -618,6 +710,10 @@ pub fn loc_build_one_kit_s(mut cm: facade.CityMesh, s: LocBldgSpec, kit_on: bool
             // no spill geometry, byte-identical to v0.9 draws on that axis).
             ku.spill_on = spill_on
             mut_kst = facade.add_building_polygon_kit(mut cm, rings.view_of(), spec.clone(), ku)
+            // Wave 16 A.16: real sign word from the v0.11 15-word atlas.
+            if mut_kst.signs > 0u64 && s.e_sign_cell >= 0i64 && cm.kit_sign.uvs.len() > 0u64 {
+                let _ = recell_sign_uvs(mut cm.kit_sign, s.e_sign_cell.to_u64())
+            }
         }
     }
     // Wave 12 Phase 4: facade v0.7.0 anchors extras to the footprint ring
@@ -663,11 +759,13 @@ pub fn build_loc_ground(
     road_paths: [OsmRoadPath],
     hf_opt: Option<terrain.Heightfield>
 ) -> (OsmGround, LocCityStats) {
-    build_loc_ground_kit(bldgs, region_name, obs_x, obs_z, lod_near, lod_mid, road_paths, hf_opt, true, true)
+    build_loc_ground_kit(bldgs, region_name, obs_x, obs_z, lod_near, lod_mid, road_paths, hf_opt, true, true, true)
 }
 
 /// Wave 14B A2.4: `build_loc_ground` with the facade kit-unit switch threaded
 /// to `loc_build_one_kit` (`SKY_KIT=off` → false, procedural fallback).
+/// Wave 16 A-IIa: `curtain_on` gates the facade v0.11 curtain-wall pane fill
+/// for STYLE_GLASS towers (`SKY_GLASS_TINT=off` → false, pre-D18 bytes).
 pub fn build_loc_ground_kit(
     bldgs: [LocBldg],
     region_name: str,
@@ -678,7 +776,8 @@ pub fn build_loc_ground_kit(
     road_paths: [OsmRoadPath],
     hf_opt: Option<terrain.Heightfield>,
     kit_on: bool,
-    spill_on: bool
+    spill_on: bool,
+    curtain_on: bool
 ) -> (OsmGround, LocCityStats) {
     let resolved = loc_resolve_all(bldgs, region_name, obs_x, obs_z, lod_near, lod_mid)
     let hf = match hf_opt {
@@ -690,14 +789,35 @@ pub fn build_loc_ground_kit(
     let groups = Vec.with_capacity<OsmFacadeGroup>(64u64)
     let spills = Vec.with_capacity<OsmSpill>(resolved.len())
     let recs = Vec.with_capacity<OsmBuildingRec>(resolved.len())
-    for s in resolved.view_of() {
+    // Wave 16 A.16: expand multipart (Overture parts) buildings into podium /
+    // tower / wing prisms, skip canopy-tagged massing, count tag heights.
+    let build_specs = Vec.with_capacity<LocBldgSpec>(resolved.len() + 64u64)
+    for s0 in resolved.view_of() {
+        let s = s0.clone()
+        if s.e_has && s.e_class == 9u8 {
+            continue
+        }
+        if s.e_tag_height { mut_stats.tag_heights_used += 1u64 }
+        let parts = loc_part_specs(s.clone())
+        if parts.len() >= 2u64 {
+            mut_stats.multipart_bldgs += 1u64
+            for ps in parts.view_of() {
+                build_specs.push(ps.clone())
+            }
+        } else {
+            build_specs.push(s)
+        }
+    }
+    for s in build_specs.view_of() {
+        let ss = s.clone()
         let cm = facade.city_mesh_new()
-        let (st, _spec, kst) = loc_build_one_kit_s(mut cm, s.clone(), kit_on, spill_on)
+        let (st, _spec, kst) = loc_build_one_kit_s(mut cm, ss.clone(), kit_on, spill_on)
         if st.total_tris == 0u64 {
             continue
         }
-        let (base, fill) = terrain_building_base(hf, s.cx, s.cz, s.w, s.d)
-        let ra = loc_roof_audit_one(cm, s.clone(), st)
+        let (base, fill) = terrain_building_base(hf, ss.cx, ss.cz, ss.w, ss.d)
+        let y_b = (GROUND_Y + base + ss.base_extra_m).to_f32()
+        let ra = loc_roof_audit_one(cm, ss.clone(), st)
         mut_stats.roof_checked += ra.flat_checked
         mut_stats.roof_ok += ra.flat_ok
         mut_stats.relief_tris += cm.relief_tris
@@ -716,32 +836,46 @@ pub fn build_loc_ground_kit(
         mut_stats.kit_reject_bay += kst.reject_bay
         mut_stats.kit_spill_quads += kst.spill_quads
         if cm.kit_tris > 0u64 { mut_stats.kit_buildings += 1u64 }
-        let near_b = s.lod == facade.LOD_NEAR && s.dist_m <= facade.RELIEF_NEAR_ONLY_M
-        for bg0 in city_mesh_groups_shifted_near(mut cm, s.variant, (GROUND_Y + base).to_f32(), near_b) {
+        if ss.e_sign_cell >= 0i64 && cm.kit_sign.indices.len() > 0u64 {
+            mut_stats.sign_words_real += 1u64
+        }
+        let near_b = ss.lod == facade.LOD_NEAR && ss.dist_m <= facade.RELIEF_NEAR_ONLY_M
+        for bg0 in city_mesh_groups_shifted_near(mut cm, ss.variant, y_b, near_b) {
             // Wave 15 A.2: the sign spill group samples the building's
             // storefront lights tile (spill pool UVs), so carry style+variant.
             let bg = bg0
             if bg.kind == OSM_GROUP_KIT_SPILL {
-                bg.style = s.style
-                bg.variant = s.variant
+                bg.style = ss.style
+                bg.variant = ss.variant
             }
             append_osm_group(mut groups, bg)
         }
-        add_plinth_skirt(mut groups, s.cx, s.cz, s.w, s.d, base, fill)
-        facade_set_tally_add_poly(mut mut_tally, s.style, s.variant, st)
-        spills.push(OsmSpill {
-            x: s.cx,
-            z_front: s.cz + s.d * 0.5,
-            half_w: s.w * 0.5 + SPILL_HALF_W_MARGIN_M,
-            depth: SPILL_DEPTH_M
-        })
-        recs.push(OsmBuildingRec { id: 0i64, x: s.cx, z: s.cz, w: s.w, d: s.d, h: s.height_m, seed: s.seed })
+        // Wave 16 A-IIa: curtain-wall pane fill for STYLE_GLASS towers (D18).
+        if curtain_on && ss.style == facade.STYLE_GLASS && ss.height_m >= 8.0 {
+            let (cgs, panes, ctris) = curtain_fill_groups(ss.clone(), y_b, ss.variant)
+            mut_stats.curtain_panes += panes
+            mut_stats.curtain_tris += ctris
+            for cg in cgs.view_of() {
+                append_osm_group(mut groups, cg.clone())
+            }
+        }
+        if ss.ground_touch {
+            add_plinth_skirt(mut groups, ss.cx, ss.cz, ss.w, ss.d, base, fill)
+            spills.push(OsmSpill {
+                x: ss.cx,
+                z_front: ss.cz + ss.d * 0.5,
+                half_w: ss.w * 0.5 + SPILL_HALF_W_MARGIN_M,
+                depth: SPILL_DEPTH_M
+            })
+            recs.push(OsmBuildingRec { id: 0i64, x: ss.cx, z: ss.cz, w: ss.w, d: ss.d, h: ss.height_m, seed: ss.seed })
+        }
+        facade_set_tally_add_poly(mut mut_tally, ss.style, ss.variant, st)
         mut_stats.buildings += 1u64
-        if s.from_data { mut_stats.from_data += 1u64 }
-        if s.archetype < 10u64 { mut_stats.archetype_hist[s.archetype] += 1u64 }
-        if s.roof < 6u64 { mut_stats.roof_hist[s.roof] += 1u64 }
-        if s.style < 7u64 { mut_stats.style_hist[s.style] += 1u64 }
-        if s.lod < 3u64 { mut_stats.lod_hist[s.lod] += 1u64 }
+        if ss.from_data { mut_stats.from_data += 1u64 }
+        if ss.archetype < 10u64 { mut_stats.archetype_hist[ss.archetype] += 1u64 }
+        if ss.roof < 6u64 { mut_stats.roof_hist[ss.roof] += 1u64 }
+        if ss.style < 7u64 { mut_stats.style_hist[ss.style] += 1u64 }
+        if ss.lod < 3u64 { mut_stats.lod_hist[ss.lod] += 1u64 }
         if st.fallback { mut_stats.fallback += 1u64 }
         if st.roof_used < 6u64 { mut_stats.roof_used_hist[st.roof_used] += 1u64 }
         mut_stats.tris += st.total_tris
@@ -880,4 +1014,241 @@ pub fn loc_roofs_text(s: LocCityStats) -> str {
 /// QA text: LOD band histogram (`near … far`).
 pub fn loc_lod_text(s: LocCityStats) -> str {
     "near ${s.lod_hist[0]}, mid ${s.lod_hist[1]}, far ${s.lod_hist[2]}"
+}
+
+// ---------------------------------------------------------------- Wave 16 A.16 / A-IIa helpers
+
+/// Ring bbox centre/bounds/area: returns `(cx, cz, w, d, area)`.
+pub fn loc_ring_metrics(ring: [f64]) -> (f64, f64, f64, f64, f64) {
+    let n = ring.len() / 2u64
+    if n < 3u64 { return (0.0, 0.0, 1.0, 1.0, 0.0) }
+    let mut_sx = 0.0
+    let mut_sz = 0.0
+    let mut_minx = ring[0u64]
+    let mut_maxx = ring[0u64]
+    let mut_minz = ring[1u64]
+    let mut_maxz = ring[1u64]
+    let mut_area2 = 0.0
+    for i in 0..n {
+        let x = ring[i * 2u64]
+        let z = ring[i * 2u64 + 1u64]
+        let j = (i + 1u64) % n
+        let x2 = ring[j * 2u64]
+        let z2 = ring[j * 2u64 + 1u64]
+        mut_sx += x
+        mut_sz += z
+        mut_area2 += x * z2 - x2 * z
+        if x < mut_minx { mut_minx = x }
+        if x > mut_maxx { mut_maxx = x }
+        if z < mut_minz { mut_minz = z }
+        if z > mut_maxz { mut_maxz = z }
+    }
+    let a = mut_area2 * 0.5
+    let area = if a < 0.0 { -a } else { a }
+    (mut_sx / n.to_f64(), mut_sz / n.to_f64(), std.f64.max(mut_maxx - mut_minx, 1.0), std.f64.max(mut_maxz - mut_minz, 1.0), area)
+}
+
+/// Wave 16 A.16: expands the active Overture parts of one resolved building
+/// into per-part `LocBldgSpec` prisms (podium commercial kit bays, tower
+/// curtain-wall glass, wing parent style). Returns an empty list when fewer
+/// than 2 usable parts survive (single-mass fallback). Each part keeps the
+/// parent's sign cell (podium/wing) and carries `base_extra_m` = part base.
+pub fn loc_part_specs(s: LocBldgSpec) -> Vec<LocBldgSpec> {
+    let out = Vec.new<LocBldgSpec>()
+    if !s.e_has || s.e_parts.len() < 2u64 { return out }
+    let a_bld = if s.area > 1.0 { s.area } else { 1.0 }
+    // First pass: count usable parts.
+    let mut_usable = 0u64
+    for pi in 0..s.e_parts.len() {
+        let p = s.e_parts[pi]
+        let share = p.area_m2 / a_bld
+        let h = p.top_m - p.base_m
+        if p.class != 3u8 && share >= 0.02 && h >= 2.5 && p.ring.len() >= 6u64 {
+            mut_usable += 1u64
+        }
+    }
+    if mut_usable < 2u64 { return out }
+    for pi in 0..s.e_parts.len() {
+        let p = s.e_parts[pi]
+        let share = p.area_m2 / a_bld
+        let h = p.top_m - p.base_m
+        if p.class == 3u8 || share < 0.02 || h < 2.5 || p.ring.len() < 6u64 { continue }
+        let (cx, cz, w, d, area) = loc_ring_metrics(p.ring.view_of())
+        let ps = enrich_part_style(p.class, s.style, h)
+        let pstyle = ps[0]
+        let parch = ps[1]
+        let pseed = s.seed + (pi + 1u64) * 7919u64
+        let pvariant = facade_building_variant(pstyle, pseed, pi)
+        let gnd = p.base_m <= 0.6
+        let mut_ps = s.clone()
+        mut_ps.id = "${s.id}#part${pi}"
+        mut_ps.ring = p.ring.clone()
+        mut_ps.style = pstyle
+        mut_ps.variant = pvariant
+        mut_ps.seed = pseed
+        mut_ps.roof = 0u64
+        mut_ps.house = parch == 0u64 || parch == 1u64
+        mut_ps.height_m = h
+        mut_ps.archetype = parch
+        mut_ps.cx = cx
+        mut_ps.cz = cz
+        mut_ps.w = w
+        mut_ps.d = d
+        mut_ps.area = area
+        mut_ps.e_has = false
+        mut_ps.e_class = 0u8
+        mut_ps.e_sign_cell = if pclass_kit(p.class) { s.e_sign_cell } else { -1i64 }
+        mut_ps.e_tag_height = false
+        mut_ps.e_parts = Vec.new<EnrichPart>()
+        mut_ps.base_extra_m = p.base_m
+        mut_ps.ground_touch = gnd
+        out.push(mut_ps)
+    }
+    out
+}
+
+/// Podiums and wings carry kit units (commercial frontage); towers (glass)
+/// do not.
+pub fn pclass_kit(pclass: u8) -> bool {
+    pclass != 1u8
+}
+
+/// Wave 16 A.16: re-maps the kit sign mesh UVs from the procedural fallback
+/// cell to the v0.11 15-word atlas cell `cell` (all cells are on the uniform
+/// 2 x 8 grid of 0.5 x 0.125 UV cells). Pure; returns the vertex count.
+pub fn recell_sign_uvs(mut mb: facade.MeshBuf, cell: u64) -> u64 {
+    let nv = mb.uvs.len() / 2u64
+    let c = if cell > 14u64 { 0u64 } else { cell }
+    let col_t = (c % 2u64).to_f32()
+    let row_t = (c / 2u64).to_f32()
+    for i in 0..nv {
+        let u = mb.uvs[i * 2u64]
+        let v = mb.uvs[i * 2u64 + 1u64]
+        let cu = u * 2.0f32
+        let cv = v * 8.0f32
+        let ci = std.f32.floor(cu)
+        let cj = std.f32.floor(cv)
+        let ci2 = if ci >= 2.0f32 { 1.0f32 } else if ci < 0.0f32 { 0.0f32 } else { ci }
+        let cj2 = if cj >= 8.0f32 { 7.0f32 } else if cj < 0.0f32 { 0.0f32 } else { cj }
+        let fu = cu - ci2
+        let fv = cv - cj2
+        mb.uvs[i * 2u64] = (col_t + fu) * 0.5f32
+        mb.uvs[i * 2u64 + 1u64] = (row_t + fv) * 0.125f32
+    }
+    nv
+}
+
+/// Wave 16 A-IIa: curtain-wall pane fill for one STYLE_GLASS spec (facade
+/// v0.11 `curtain_wall_fill_face` per ring edge). Returns `(groups, panes,
+/// tris)`: glass quads keep the wall style/variant with wall-fit upper UVs
+/// (so the fill continues the wall texture behind cut near-band openings);
+/// spandrel/mullion groups are tint-only (style 0 / variant 0). All groups
+/// have `slot = 0` (the plane splitter assigns buckets later).
+pub fn curtain_fill_groups(s: LocBldgSpec, y_base: f32, variant: u64) -> (Vec<OsmFacadeGroup>, u64, u64) {
+    let out = Vec.with_capacity<OsmFacadeGroup>(6u64)
+    let n = s.ring.len() / 2u64
+    let mut_panes = 0u64
+    let mut_tris = 0u64
+    if n < 3u64 || s.height_m <= 0.0 { return (out, 0u64, 0u64) }
+    let (cx0, cz0, _w, _d, _a) = loc_ring_metrics(s.ring.view_of())
+    let opts = facade.curtain_wall_opts()
+    // One merged mesh per material for the whole building (Edges accumulate).
+    let mg = MeshBuf.new()
+    let ms = MeshBuf.new()
+    let mm = MeshBuf.new()
+    let mut_any_glass = false
+    for i in 0..n {
+        let ax = s.ring[i * 2u64]
+        let az = s.ring[i * 2u64 + 1u64]
+        let j = (i + 1u64) % n
+        let bx = s.ring[j * 2u64]
+        let bz = s.ring[j * 2u64 + 1u64]
+        let dx = bx - ax
+        let dz = bz - az
+        let len = std.f64.sqrt(dx * dx + dz * dz)
+        if len < 1.5 { continue }
+        let mut_nx = dz / len
+        let mut_nz = -dx / len
+        let mx = (ax + bx) * 0.5
+        let mz = (az + bz) * 0.5
+        if mut_nx * (mx - cx0) + mut_nz * (mz - cz0) < 0.0 {
+            mut_nx = -mut_nx
+            mut_nz = -mut_nz
+        }
+        // tangent so that t = (n.z, -n.x) (face local +x) and outward = +z.
+        let tx = mut_nz
+        let tz = -mut_nx
+        let fill = facade.curtain_wall_fill_face(len, s.height_m, variant, opts)
+        mut_panes += fill.panes
+        mut_tris += fill.tris
+        let fit = facade.wall_fit_style_variant(len, s.height_m, facade.STYLE_GLASS, variant)
+        // glass (uv -> wall-fit upper UVs)
+        let fb = fill.glass
+        append_curtain_mesh(mut mg, fb, ax, az, tx, tz, mut_nx, mut_nz, y_base, true, len, fit)
+        let sb = fill.spandrel
+        append_curtain_mesh(mut ms, sb, ax, az, tx, tz, mut_nx, mut_nz, y_base, false, len, fit)
+        let mb2 = fill.mullions
+        append_curtain_mesh(mut mm, mb2, ax, az, tx, tz, mut_nx, mut_nz, y_base, false, len, fit)
+        if fb.indices.len() > 0u64 { mut_any_glass = true }
+    }
+    if mut_any_glass {
+        out.push(OsmFacadeGroup {
+            kind: OSM_GROUP_CURTAIN_GLASS, style: facade.STYLE_GLASS, variant: variant, slot: 0u64,
+            tris: mg.indices.len() / 3u64, mesh: mg
+        })
+    }
+    if ms.indices.len() > 0u64 {
+        out.push(OsmFacadeGroup {
+            kind: OSM_GROUP_CURTAIN_SPANDREL, style: 0u64, variant: 0u64, slot: 0u64,
+            tris: ms.indices.len() / 3u64, mesh: ms
+        })
+    }
+    if mm.indices.len() > 0u64 {
+        out.push(OsmFacadeGroup {
+            kind: OSM_GROUP_CURTAIN_MULLION, style: 0u64, variant: 0u64, slot: 0u64,
+            tris: mm.indices.len() / 3u64, mesh: mm
+        })
+    }
+    (out, mut_panes, mut_tris)
+}
+
+/// Transforms one facade curtain mesh (local face space: x along the edge,
+/// y up, z outward) into scene metres at `(ax, az)` + `y_base`, writing into
+/// `dst` (`sky.gpu.MeshBuf`). Glass UVs are remapped through the wall fit so
+/// the fill samples the same wall tile as the wall; other materials keep
+/// their metre UVs (they render tint-only).
+priv fn append_curtain_mesh(
+    mut dst: MeshBuf, src: facade.MeshBuf, ax: f64, az: f64, tx: f64, tz: f64, nx: f64, nz: f64,
+    y_base: f32, remap_uv: bool, wall_len: f64, fit: facade.WallFit
+) -> () {
+    let base_v = (dst.positions.len() / 3u64).to_u32()
+    let nv = src.positions.len() / 3u64
+    for i in 0..nv {
+        let px = src.positions[i * 3u64]
+        let py = src.positions[i * 3u64 + 1u64]
+        let pz = src.positions[i * 3u64 + 2u64]
+        dst.positions.push((ax + tx * px.to_f64() + nx * pz.to_f64()).to_f32())
+        dst.positions.push(y_base + py)
+        dst.positions.push((az + tz * px.to_f64() + nz * pz.to_f64()).to_f32())
+        let lnx = src.normals[i * 3u64]
+        let lny = src.normals[i * 3u64 + 1u64]
+        let lnz = src.normals[i * 3u64 + 2u64]
+        dst.normals.push((tx * lnx.to_f64() + nx * lnz.to_f64()).to_f32())
+        dst.normals.push(lny)
+        dst.normals.push((tz * lnx.to_f64() + nz * lnz.to_f64()).to_f32())
+        let u = src.uvs[i * 2u64]
+        let v = src.uvs[i * 2u64 + 1u64]
+        if remap_uv {
+            let uv = facade.upper_uv(wall_len, fit, u.to_f64(), v.to_f64())
+            dst.uvs.push(uv[0])
+            dst.uvs.push(uv[1])
+        } else {
+            dst.uvs.push(u)
+            dst.uvs.push(v)
+        }
+    }
+    let ni = src.indices.len()
+    for i in 0..ni {
+        dst.indices.push(base_v + src.indices[i])
+    }
 }

@@ -455,6 +455,37 @@ pub struct SkyGpu {
     pub tone_toe: f32,
     pub tone_desat: f32,
     pub tone_sat: f32,
+    /// Wave 16 A-IIa: planar mirror targets (half-res render + full-res
+    /// `rt_blend` upsample per active plane slot, max K=2).
+    pub planar_half: Vec<gpu3d.RenderTarget>,
+    pub planar_full: Vec<gpu3d.RenderTarget>,
+    pub planar_w: u64,
+    pub planar_h: u64,
+    pub planar_ran: bool,
+    pub planar_planes: u64,
+    pub planar_ms: f64,
+    pub mirror_pass_ms: f64,
+    /// Wave 16 A.8: RT glass opt-in state (`SKY_GLASS_RT=on`; default OFF).
+    pub rt_on: bool,
+    pub rt_scene: Option<gpu3d.RtScene>,
+    pub rt_scene_site_rev: u64,
+    pub rt_scene_ctx_gen: u64,
+    pub rt_tris: u64,
+    pub rt_parts: u64,
+    pub rt_bytes: u64,
+    pub rt_build_ms: f64,
+    pub rt_builds: u64,
+    pub rt_slice_bytes: u64,
+    pub rt_refl: Option<gpu3d.RenderTarget>,
+    pub rt_full: Option<gpu3d.RenderTarget>,
+    pub rt_w: u64,
+    pub rt_h: u64,
+    pub rt_rays: f64,
+    pub rt_hits: f64,
+    pub rt_draws: f64,
+    pub rt_ms: f64,
+    pub rt_slices: Vec<Option<gpu3d.Texture>>,
+    pub rt_bound: bool
 }
 
 /// Wave 13 Phase A: the frame-budget bubble = wall − Σ per-pass GPU − measured
@@ -718,7 +749,35 @@ pub fn sky_gpu_new() -> SkyGpu {
         tone_look_on: false,
         tone_toe: 0.0f32,
         tone_desat: 0.0f32,
-        tone_sat: 1.0f32
+        tone_sat: 1.0f32,
+        planar_half: Vec.new<gpu3d.RenderTarget>(),
+        planar_full: Vec.new<gpu3d.RenderTarget>(),
+        planar_w: 0u64,
+        planar_h: 0u64,
+        planar_ran: false,
+        planar_planes: 0u64,
+        planar_ms: 0.0,
+        mirror_pass_ms: 0.0,
+        rt_on: false,
+        rt_scene: .None,
+        rt_scene_site_rev: 0u64,
+        rt_scene_ctx_gen: 0u64,
+        rt_tris: 0u64,
+        rt_parts: 0u64,
+        rt_bytes: 0u64,
+        rt_build_ms: 0.0,
+        rt_builds: 0u64,
+        rt_slice_bytes: 0u64,
+        rt_refl: .None,
+        rt_full: .None,
+        rt_w: 0u64,
+        rt_h: 0u64,
+        rt_rays: 0.0,
+        rt_hits: 0.0,
+        rt_draws: 0.0,
+        rt_ms: 0.0,
+        rt_slices: Vec.new<Option<gpu3d.Texture>>(),
+        rt_bound: false
     }
 }
 
@@ -1567,6 +1626,24 @@ pub fn sky_hdr_pump(
         return false
     }
 
+    // ---- Wave 16 A-IIa: planar mirror passes + bindings (separate frames,
+    // before the main HDR frame opens; the mirror targets are upsampled with
+    // `rt_blend` so the planar shader samples main-target sized textures).
+    let _ = planar_frame(
+        mut g, mut ground, ctx, cam, dome_sh, dome_u.view_of(),
+        render_sun_alt_deg, sun_az_deg, coverage, osm_on, rw, rh
+    )
+    // ---- Wave 16 A.8: RT glass opt-in (SKY_GLASS_RT=on; default OFF).
+    g.rt_on = ground.glass_rt_on
+    g.rt_bound = false
+    if g.rt_on && ground.glass_tint_on {
+        let tiles = ground.facade_tiles_dir.clone()
+        let _ = rt_reflection_frame(
+            mut g, ctx, ground, cam, render_sun_alt_deg, sun_az_deg, coverage,
+            rw, rh, tiles
+        )
+    }
+
     // ---- Wave 13 Phase 3: FrameBatch (gpu3d v0.16.0, default ON; `SKY_BATCH=off`
     // A/B). One MTLCommandBuffer carries the AO depth pre-pass, AO compute,
     // main scene frame, SSR and post chain; a single commit + wait happens at
@@ -2010,6 +2087,10 @@ pub fn sky_hdr_pump(
     } catch { _ => false }
     let w1 = std.perf.now_ns()
 
+    if g.rt_bound {
+        let _ = try { ctx.set_rt_reflect(.None)?; true } catch { _ => false }
+        g.rt_bound = false
+    }
     if !frame_ok {
         batch_abort_quiet(ctx, mut_batch)
         g.failed = true
@@ -2402,4 +2483,395 @@ pub fn sky_hdr_pump(
     g.image_ready = true
     g.failed = false
     true
+}
+
+// ---------------------------------------------------------------------------
+// Wave 16 A-IIa / A.8: planar glass mirrors + RT glass reflection pass.
+
+/// Copies the dome uniform block with the mirrored camera basis and the
+/// mirror target's viewport size (U[1] w/h/tan/aspect, U[2] right, U[3] up,
+/// U[4] forward) so the mirror pass renders a reflected dome sky.
+priv fn dome_u_for_mirror(u: [f32], mcam: gpu3d.Camera, mw: u64, mh: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(u.len())
+    for i in 0..u.len() {
+        out.push(u[i])
+    }
+    if u.len() < 24u64 { return out }
+    out[4] = mw.to_f32()
+    out[5] = mh.to_f32()
+    out[7] = mw.to_f32() / mh.to_f32()
+    let v = mcam.view()
+    out[8] = v.m[0]
+    out[9] = v.m[4]
+    out[10] = v.m[8]
+    out[12] = v.m[1]
+    out[13] = v.m[5]
+    out[14] = v.m[9]
+    out[16] = -v.m[2]
+    out[17] = -v.m[6]
+    out[18] = -v.m[10]
+    out
+}
+
+/// Wave 16 A-IIa: per-frame planar mirror setup. Selects up to K active
+/// glass planes (coverage >= 5 %), renders each half-res mirror pass,
+/// upsamples it to a full-res target with `rt_blend` (required: the v0.34
+/// shader samples the planar texture at main-target pixel coordinates /
+/// texture size, so the bound texture must be main-target sized), and fills
+/// the `ground.planar_bind_*` tables consumed by `ground_draw_prepared`.
+priv fn planar_frame(
+    mut g: SkyGpu,
+    mut ground: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    cam: gpu3d.Camera,
+    dome_sh: gpu3d.CustomShader,
+    dome_u: [f32],
+    render_sun_alt_deg: f64,
+    sun_az_deg: f64,
+    coverage: f64,
+    osm_on: bool,
+    rw: u64,
+    rh: u64
+) -> () needs { gpu3d.GpuMetal } {
+    let light = rig_light(ground, render_sun_alt_deg, sun_az_deg, coverage)
+    let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
+    let sun_dir = sun_dir_world(render_sun_alt_deg, sun_az_deg)
+    let fog = if ground.loc_haze {
+        let lf = light.fog_colour
+        let lfc: [f32; 3] = [lf[0] * 0.90f32, lf[1] * 0.90f32, lf[2] * 0.90f32]
+        gpu3d.Fog.new_pre_light(lfc, LOC_FOG_NEAR_M, LOC_FOG_FAR_M)
+    } else {
+        gpu3d.Fog.new_pre_light(light.fog_colour, FOG_NEAR_M, FOG_FAR_M)
+    }
+    ground.planar_bind_count = 0u64
+    ground.planar_bind_plane = Vec.new<[f32; 4]>()
+    ground.planar_bind_vp = Vec.new<geom.Mat4>()
+    ground.planar_bind_tex = Vec.new<gpu3d.Texture>()
+    ground.planar_bind_bucket = Vec.new<u64>()
+    ground.planar_active = 0u64
+    ground.mirror_ms = 0.0
+    g.planar_ran = false
+    g.planar_planes = 0u64
+    g.planar_ms = 0.0
+    g.mirror_pass_ms = 0.0
+    if !ground.glass_planar_on || rw < 8u64 || rh < 8u64 || ground.glass_planes.len() == 0u64 {
+        return
+    }
+    let act = glass_active_planes_tris(
+        ground.glass_planes.view_of(), ground.glass_tri_pos.view_of(), ground.glass_tri_bucket.view_of(),
+        cam, rw.to_f32(), rh.to_f32(), ground.planar_max, GLASS_PLANE_MIN_COVERAGE
+    )
+    g.planar_ran = true
+    let k = act.len()
+    g.planar_planes = k
+    if k == 0u64 { return }
+    let mw = std.num.max<u64>(rw / 2u64, 4u64)
+    let mh = std.num.max<u64>(rh / 2u64, 4u64)
+    if g.planar_w != mw || g.planar_h != mh || g.planar_half.len() < 2u64 || g.planar_full.len() < 2u64 {
+        for t in g.planar_half.view_of() { let _ = try { t.release()?; true } catch { _ => false } }
+        for t in g.planar_full.view_of() { let _ = try { t.release()?; true } catch { _ => false } }
+        g.planar_half = Vec.new<gpu3d.RenderTarget>()
+        g.planar_full = Vec.new<gpu3d.RenderTarget>()
+        for _i in 0..2u64 {
+            let made_h: Option<gpu3d.RenderTarget> = try {
+                .Some(ctx.target_opts(gpu3d.TargetOpts { w: mw, h: mh, format: .Rgba16f, samples: gpu3d.TARGET_SAMPLES_1X, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?)
+            } catch { _ => .None }
+            let made_f: Option<gpu3d.RenderTarget> = try {
+                .Some(ctx.target_opts(gpu3d.TargetOpts { w: rw, h: rh, format: .Rgba16f, samples: gpu3d.TARGET_SAMPLES_1X, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?)
+            } catch { _ => .None }
+            match made_h { .Some(t) => g.planar_half.push(t), .None => return }
+            match made_f { .Some(t) => g.planar_full.push(t), .None => return }
+        }
+        g.planar_w = mw
+        g.planar_h = mh
+    }
+    let hz = sky_horizon_f32(render_sun_alt_deg, coverage)
+    let clear: [f32; 4] = [hz[0] * 0.60f32, hz[1] * 0.60f32, hz[2] * 0.65f32, 1.0f32]
+    let gs = glass_env_effective(ground, render_sun_alt_deg)
+    let t0 = std.perf.now_ns()
+    let mut_ok = 0u64
+    for bi in 0..k {
+        let pi = act[bi]
+        let pl = ground.glass_planes[pi].clone()
+        let half = g.planar_half[bi]
+        let full = g.planar_full[bi]
+        let mut_mcam = cam
+        mut_mcam.mirror = .Some(glass_plane_equation(pl.clone()))
+        let du = dome_u_for_mirror(dome_u, mut_mcam, mw, mh)
+        let r1 = try { ctx.set_reflect_pass(true)?; true } catch { _ => false }
+        let mut_pass_ok = false
+        let mut_blend_ok = false
+        if r1 {
+            if ground_draw_mirror(ground, half, mut_mcam, dome_sh, du.view_of(), light, hemi, fog, sun_dir, clear, osm_on, gs) {
+                mut_pass_ok = true
+            }
+            let _ = try { ctx.set_reflect_pass(false)?; true } catch { _ => false }
+        }
+        if mut_pass_ok {
+            match (try { ctx.rt_blend(full, half, half, 1.0f32, true)?; true } catch { _ => false }) {
+                true => mut_blend_ok = true,
+                false => {
+                    // Fallback: render the mirror at full resolution directly
+                    // into `full` so the planar texture is main-target sized.
+                    let r2 = try { ctx.set_reflect_pass(true)?; true } catch { _ => false }
+                    if r2 {
+                        if ground_draw_mirror(ground, full, mut_mcam, dome_sh, du.view_of(), light, hemi, fog, sun_dir, clear, osm_on, gs) {
+                            mut_blend_ok = true
+                        }
+                        let _ = try { ctx.set_reflect_pass(false)?; true } catch { _ => false }
+                    }
+                }
+            }
+        }
+        let _ = mut_blend_ok
+        if !mut_pass_ok { break }
+        let mode = pl.bucket
+        let tex_opt: Option<gpu3d.Texture> = try { .Some(full.color_texture()?) } catch { _ => .None }
+        match tex_opt {
+            .Some(tex) => {
+                ground.planar_bind_plane.push(glass_plane_equation(pl))
+                ground.planar_bind_vp.push(mut_mcam.view_projection(rw.to_f32() / rh.to_f32()))
+                ground.planar_bind_tex.push(tex)
+                ground.planar_bind_bucket.push(mode)
+                mut_ok += 1u64
+            }
+            .None => break
+        }
+    }
+    let ms = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0
+    g.mirror_pass_ms = ms
+    g.planar_ms = ms
+    ground.planar_bind_count = mut_ok
+    ground.planar_active = mut_ok
+    ground.mirror_ms = ms
+}
+
+// ------------------------------------------------------------------ A.8 RT glass
+
+/// RT receiver: STYLE_GLASS upper walls (mid + near) + curtain fill glass +
+/// storefront strips.
+priv fn rt_is_receiver(grp: FacadeGroupGpu) -> bool {
+    grp.style == facade.STYLE_GLASS && (grp.kind == OSM_GROUP_UPPER || grp.kind == OSM_GROUP_UPPER_NEAR || grp.kind == OSM_GROUP_CURTAIN_GLASS || grp.kind == OSM_GROUP_FRONT)
+}
+
+/// Builds the static-opaque RT scene (v0.34 `rt_scene_hits_opts` with
+/// `hi_res()` 512² slices, <= 64 slices): facade wall groups textured from the
+/// committed PNG twins (`rt_slice_source_from_png` + `rt_slice_texture`),
+/// terrain rings 0–1 + roads/kerbs/sidewalks/pavement flat, storefront walls
+/// textured. Falls back to an all-flat scene if the textured build fails.
+priv fn rt_scene_build(
+    mut g: SkyGpu,
+    ctx: gpu3d.GpuContext,
+    ground: GroundGpu,
+    tiles_dir: str
+) -> bool needs { gpu3d.GpuMetal, std.sys.Fs } {
+    match g.rt_scene {
+        .Some(old) => { let _ = try { old.release(ctx)?; true } catch { _ => false } }
+        .None => ()
+    }
+    g.rt_scene = .None
+    let _ = try { ctx.set_rt_scene(.None)?; true } catch { _ => false }
+    for t in g.rt_slices.view_of() {
+        match t {
+            .Some(tex) => { let _ = try { tex.release(ctx)?; true } catch { _ => false } }
+            .None => ()
+        }
+    }
+    g.rt_slices = Vec.new<Option<gpu3d.Texture>>()
+    let parts = Vec.with_capacity<gpu3d.RtPart>(ground.terrain_chunks.len() + ground.facade_groups.len() + 8u64)
+    let flats = Vec.with_capacity<gpu3d.RtPart>(ground.terrain_chunks.len() + ground.facade_groups.len() + 8u64)
+    let keys = Vec.with_capacity<u64>(16u64)
+    let ktex = Vec.with_capacity<Option<gpu3d.Texture>>(16u64)
+    let mut_tex_n = 0u64
+    // Facade walls: PNG twin -> 512² RGBA8 slice via rt_slice_source_from_png.
+    // At most 60 textured parts (rt_scene_hits_opts caps at 64 slices); extra
+    // wall groups stay flat so the build never exceeds the slice budget.
+    for grp in ground.facade_groups.view_of() {
+        let wall = grp.kind == OSM_GROUP_UPPER || grp.kind == OSM_GROUP_UPPER_NEAR || grp.kind == OSM_GROUP_CURTAIN_GLASS || grp.kind == OSM_GROUP_FRONT
+        if !wall || grp.style >= facade.STYLE_COUNT { continue }
+        let key = grp.style * 16u64 + (grp.variant % 16u64)
+        let mut_ki = -1i64
+        for ki in 0..keys.len() {
+            if keys[ki] == key { mut_ki = ki.to_i64(); break }
+        }
+        if mut_ki < 0i64 {
+            let name = facade.style_name(grp.style)
+            let path = std.path.join(tiles_dir.clone(), "${name}_v${grp.variant}_wall.png".clone())
+            let tex_opt: Option<gpu3d.Texture> = try {
+                let bytes = std.sys.Fs.read(path.clone())?
+                let src = gpu3d.rt_slice_source_from_png(bytes.view_of())?
+                let t = ctx.rt_slice_texture(src)?
+                .Some(t)
+            } catch { _ => .None }
+            keys.push(key)
+            ktex.push(tex_opt)
+            match tex_opt {
+                .Some(t) => g.rt_slices.push(.Some(t)),
+                .None => g.rt_slices.push(.None)
+            }
+            mut_ki = (keys.len() - 1u64).to_i64()
+        }
+        let mut_tex: Option<gpu3d.Texture> = ktex[mut_ki.to_u64()]
+        let mat = match mut_tex {
+            .Some(t) => {
+                if mut_tex_n < 60u64 {
+                    mut_tex_n += 1u64
+                    let m = gpu3d.RtMaterial.mesh_uv(t, 0.70f32)
+                    let m2 = m
+                    m2.facade_grid = true
+                    if grp.style == facade.STYLE_GLASS { m2.roughness = 0.35f32 } else { () }
+                    m2
+                } else {
+                    gpu3d.RtMaterial.flat()
+                }
+            }
+            .None => gpu3d.RtMaterial.flat()
+        }
+        parts.push(gpu3d.rt_part_material(grp.mesh, mat))
+        flats.push(gpu3d.rt_part(grp.mesh))
+    }
+    for ch in ground.terrain_chunks.view_of() {
+        if ch.ring_id <= 1u64 {
+            parts.push(gpu3d.rt_part_material(ch.mesh, gpu3d.RtMaterial.flat()))
+            flats.push(gpu3d.rt_part(ch.mesh))
+        }
+    }
+    match ground.roads_mesh { .Some(m) => { parts.push(gpu3d.rt_part(m)); flats.push(gpu3d.rt_part(m)) }, .None => () }
+    match ground.junction_mesh { .Some(m) => { parts.push(gpu3d.rt_part(m)); flats.push(gpu3d.rt_part(m)) }, .None => () }
+    match ground.tactile_mesh { .Some(m) => { parts.push(gpu3d.rt_part(m)); flats.push(gpu3d.rt_part(m)) }, .None => () }
+    match ground.kerb_mesh { .Some(m) => { parts.push(gpu3d.rt_part(m)); flats.push(gpu3d.rt_part(m)) }, .None => () }
+    match ground.sidewalk_mesh { .Some(m) => { parts.push(gpu3d.rt_part(m)); flats.push(gpu3d.rt_part(m)) }, .None => () }
+    match ground.pavement_mesh { .Some(m) => { parts.push(gpu3d.rt_part(m)); flats.push(gpu3d.rt_part(m)) }, .None => () }
+    if parts.len() == 0u64 { return false }
+    let mut_scene: Option<gpu3d.RtScene> = try { .Some(ctx.rt_scene_hits_opts(parts.view_of(), gpu3d.RtMaterialOpts.hi_res())?) } catch { _ => .None }
+    let scene = match mut_scene {
+        .Some(sc) => sc,
+        .None => {
+            let made2: Option<gpu3d.RtScene> = try { .Some(ctx.rt_scene_hits_opts(flats.view_of(), gpu3d.RtMaterialOpts.hi_res())?) } catch { _ => .None }
+            match made2 {
+                .Some(sc) => sc,
+                .None => return false
+            }
+        }
+    }
+    g.rt_tris = scene.tris
+    g.rt_parts = scene.parts
+    g.rt_bytes = scene.bytes
+    g.rt_build_ms = scene.build_ms
+    g.rt_slice_bytes = scene.material_bytes
+    g.rt_builds += 1u64
+    g.rt_scene_site_rev = ground.site_rev
+    g.rt_scene_ctx_gen = g.ctx_gen
+    g.rt_scene = .Some(scene)
+    let _ = try { ctx.set_rt_scene(.Some(scene))?; true } catch { _ => false }
+    true
+}
+
+/// Wave 16 A.8: renders the half-res glass reflection target (depth pass of
+/// the receivers, then `rt_reflect = true` lit draws into the same target
+/// with `DepthFunc.Always`), collects `rt_refl_stats`, upsamples with
+/// `rt_blend` to a full-res target, and binds it via `set_rt_reflect`.
+priv fn rt_reflection_frame(
+    mut g: SkyGpu,
+    ctx: gpu3d.GpuContext,
+    ground: GroundGpu,
+    cam: gpu3d.Camera,
+    render_sun_alt_deg: f64,
+    sun_az_deg: f64,
+    coverage: f64,
+    rw: u64,
+    rh: u64,
+    tiles_dir: str
+) -> bool needs { gpu3d.GpuMetal, std.sys.Fs } {
+    if rw < 8u64 || rh < 8u64 { return false }
+    let mw = std.num.max<u64>(rw / 2u64, 4u64)
+    let mh = std.num.max<u64>(rh / 2u64, 4u64)
+    if g.rt_scene is .None || g.rt_scene_ctx_gen != g.ctx_gen || g.rt_scene_site_rev != ground.site_rev {
+        if !rt_scene_build(mut g, ctx, ground, tiles_dir) { return false }
+    }
+    let need = g.rt_refl is .None || g.rt_full is .None || g.rt_w != mw || g.rt_h != mh
+    if need {
+        match g.rt_refl { .Some(t) => { let _ = try { t.release()?; true } catch { _ => false } }, .None => () }
+        match g.rt_full { .Some(t) => { let _ = try { t.release()?; true } catch { _ => false } }, .None => () }
+        g.rt_refl = .None
+        g.rt_full = .None
+        let made_r: Option<gpu3d.RenderTarget> = try {
+            .Some(ctx.target_opts(gpu3d.TargetOpts { w: mw, h: mh, format: .Rgba16f, samples: gpu3d.TARGET_SAMPLES_1X, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?)
+        } catch { _ => .None }
+        let made_f: Option<gpu3d.RenderTarget> = try {
+            .Some(ctx.target_opts(gpu3d.TargetOpts { w: rw, h: rh, format: .Rgba16f, samples: gpu3d.TARGET_SAMPLES_1X, depth_readable: false, depth_only: false, velocity: false, gbuffer: false })?)
+        } catch { _ => .None }
+        match made_r { .Some(t) => g.rt_refl = .Some(t), .None => return false }
+        match made_f { .Some(t) => g.rt_full = .Some(t), .None => return false }
+        g.rt_w = mw
+        g.rt_h = mh
+    }
+    let refl_rt = match g.rt_refl { .Some(t) => t, .None => return false }
+    let full = match g.rt_full { .Some(t) => t, .None => return false }
+    let scene = match g.rt_scene { .Some(s) => s, .None => return false }
+    let light = rig_light(ground, render_sun_alt_deg, sun_az_deg, coverage)
+    let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
+    let sun_dir = sun_dir_world(render_sun_alt_deg, sun_az_deg)
+    let begun = try { ctx.rt_refl_begin(0.03f32, 0.0f32, 450.0f32)?; true } catch { _ => false }
+    if !begun { return false }
+    let _ = try { ctx.set_rt_scene(.Some(scene))?; true } catch { _ => false }
+    let b_ok = try { refl_rt.begin_frame([0.0f32, 0.0f32, 0.0f32, 1.0f32], 1.0)?; true } catch { _ => false }
+    if !b_ok { return false }
+    let po = gpu3d.MeshOpts.default()
+    po.cull_back = false
+    po.depth_test = true
+    for grp in ground.facade_groups.view_of() {
+        if rt_is_receiver(grp.clone()) {
+            let _ = try { refl_rt.draw_mesh_depth(grp.mesh, cam, po)?; true } catch { _ => false }
+        }
+    }
+    // Receiver colour draws: rt_reflect = true traces one reflection ray per
+    // front-most glass fragment (depth test against the prepass above).
+    let o = gpu3d.MeshOpts.default()
+    o.cull_back = false
+    o.depth_test = true
+    o.depth_write = false
+    o.rt_reflect = true
+    o.ssr = false
+    o.probes = false
+    o.ao = false
+    o.fog = .None
+    o.sun_dir = sun_dir
+    o.sun_color = light.sun_color
+    o.ambient = light.ambient
+    o.hemi = .Some(hemi)
+    o.roughness = 0.35f32
+    o.env_reflect = 0.0f32
+    let mut_cn = 0u64
+    for grp in ground.facade_groups.view_of() {
+        if rt_is_receiver(grp.clone()) {
+            let c_ok = try { refl_rt.draw_mesh(grp.mesh, cam, o)?; true } catch { _ => false }
+            if c_ok { mut_cn += 1u64 }
+        }
+    }
+    if mut_cn == 0u64 {
+        let _ = try { refl_rt.end_frame()?; true } catch { _ => false }
+        return false
+    }
+    let e_ok = try { refl_rt.end_frame()?; true } catch { _ => false }
+    if !e_ok { return false }
+    g.rt_ms = refl_rt.gpu_ms_last()
+    let st = ctx.rt_refl_stats()
+    if st.len() >= 3u64 {
+        g.rt_rays = st[0].to_f64()
+        g.rt_hits = st[1].to_f64()
+        g.rt_draws = st[2].to_f64()
+    }
+    let mut_up_ok = false
+    let _ = try { ctx.rt_blend(full, refl_rt, refl_rt, 1.0f32, true)?; mut_up_ok = true } catch { _ => () }
+    if !mut_up_ok { return false }
+    let tex_opt: Option<gpu3d.Texture> = try { .Some(full.color_texture()?) } catch { _ => .None }
+    match tex_opt {
+        .Some(tex) => {
+            let sb = try { ctx.set_rt_reflect(.Some(gpu3d.RtReflect { tex: tex, strength: 0.85f32 }))?; true } catch { _ => false }
+            g.rt_bound = sb
+            sb
+        }
+        .None => false
+    }
 }

@@ -1,0 +1,361 @@
+/// Wave 16 A.16: pure OSM tag -> structure policy (structures enrichment).
+///
+/// Port of the Phase D constants (`notes/osm_coverage.md` §2 and
+/// `tools/overture_fetch/overture_attach.py`): height precedence (height ->
+/// building:levels * 3.1 + roof:levels * 3.1), roof-shape override table,
+/// typology priority (shop > amenity > tourism > office > leisure > craft >
+/// building), sign-word token rule (3-11 letters, generic tokens removed,
+/// roof/shelter/garage/parking suppressed) and the building-material/colour
+/// tint parse. Every function is pure (no GPU, no I/O, no network).
+namespace sky.data
+
+/// One OSM tag key/value pair (asset values are strings).
+@derive(Eq)
+pub struct Tag {
+    pub k: str
+    pub v: str
+}
+
+/// Floor height used by the tag height policy (`FLOOR_M` 3.1 m).
+pub const FLOOR_M: f64 = 3.1
+
+/// Returns the first tag whose key matches `key` (empty values ignored).
+pub fn tag_get(tags: [Tag], key: str) -> Option<str> {
+    for t in tags {
+        if t.k == key && t.v.len() > 0u64 {
+            return .Some(t.v.clone())
+        }
+    }
+    .None
+}
+
+/// Parses a leading numeric value from an ASCII tag string (`65.5`, `184`,
+/// ` 12 `). Returns `.None` when no digit is found. Accepts an optional sign
+/// and one decimal point; trailing unit text (e.g. `m`) is ignored.
+pub fn tag_num(s: str) -> Option<f64> {
+    let n = s.len()
+    let i = 0u64
+    let acc: f64 = 0.0
+    let frac: f64 = 0.1
+    let seen_dot = false
+    let neg = false
+    while i < n {
+        let c = s.byte(i)
+        if c == 45u8 && i == 0u64 {
+            neg = true
+        } else if c == 32u8 || c == 9u8 {
+            if acc > 0.0f64 { break }
+        } else if c >= 48u8 && c <= 57u8 {
+            let d: f64 = (c - 48u8).to_f64()
+            if !seen_dot {
+                acc = acc * 10.0f64 + d
+            } else {
+                acc = acc + d * frac
+                frac = frac * 0.1f64
+            }
+        } else if c == 46u8 && !seen_dot {
+            seen_dot = true
+        } else {
+            if acc > 0.0f64 { break }
+        }
+        i += 1u64
+    }
+    if acc > 0.0f64 {
+        if neg { .Some(-acc) } else { .Some(acc) }
+    } else {
+        .None
+    }
+}
+
+/// Tag height policy: `height` when > 0, else `building:levels` * 3.1 plus
+/// `roof:levels` * 3.1; `.None` when neither parses positive.
+pub fn tag_height(tags: [Tag]) -> Option<f64> {
+    match tag_get(tags, "height") {
+        .Some(hs) => {
+            match tag_num(hs) {
+                .Some(h) => if h > 0.0 { return .Some(h) } else { () },
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    match tag_get(tags, "building:levels") {
+        .Some(ls) => {
+            match tag_num(ls) {
+                .Some(lv) => {
+                    if lv > 0.0 {
+                        let rl = 0.0
+                        match tag_get(tags, "roof:levels") {
+                            .Some(rs) => {
+                                match tag_num(rs) {
+                                    .Some(r) => if r > 0.0 { rl = r } else { () },
+                                    .None => ()
+                                }
+                            }
+                            .None => ()
+                        }
+                        return .Some((lv + rl) * FLOOR_M)
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    .None
+}
+
+/// Tag roof-shape policy: returns the facade roof-form index
+/// (`0 flat, 1 gable, 2 hip, 3 saw, 4 mansard, 5 df_hip`, 99 = none) for an
+/// OSM `roof:shape` value. `round` / `dome` / `cone` map to hip; `gambrel`
+/// maps to gable; `skillion` maps to flat.
+pub fn tag_roof_code(tags: [Tag]) -> u64 {
+    match tag_get(tags, "roof:shape") {
+        .Some(s) => {
+            if s == "flat" || s == "flat_roof" || s == "skillion" { return 0u64 }
+            if s == "gabled" || s == "gable" || s == "gambrel" || s == "saltbox" { return 1u64 }
+            if s == "hipped" || s == "hip" || s == "pyramidal" || s == "half-hipped" { return 2u64 }
+            if s == "sawtooth" || s == "saw_tooth" || s == "saw-tooth" { return 3u64 }
+            if s == "mansard" || s == "side_hipped" { return 4u64 }
+            if s == "round" || s == "dome" || s == "cone" { return 2u64 }
+            99u64
+        }
+        .None => 99u64
+    }
+}
+
+/// Tag typology class (`building` + POI tags). Priority:
+/// shop > amenity > tourism > office > leisure > craft > building.
+/// Returns the raw `key=value` string (matching `overture_attach.typology`).
+pub fn tag_typology(tags: [Tag]) -> str {
+    for k in ["shop", "amenity", "tourism", "office", "leisure", "craft", "building"] {
+        match tag_get(tags, k) {
+            .Some(v) => return "${k}=${v}",
+            .None => ()
+        }
+    }
+    "unknown".clone()
+}
+
+/// Typology policy class used by the massing override table:
+/// 0 none/unknown, 1 office tower, 2 commercial/retail, 3 residential,
+/// 4 industrial/warehouse, 5 civic, 6 parking, 7 hotel, 8 campus,
+/// 9 canopy (roof/shelter: no massing, no sign).
+pub fn tag_class(tags: [Tag]) -> u8 {
+    let b = match tag_get(tags, "building") { .Some(v) => v, .None => "".clone() }
+    let shop = match tag_get(tags, "shop") { .Some(v) => v, .None => "".clone() }
+    let amen = match tag_get(tags, "amenity") { .Some(v) => v, .None => "".clone() }
+    let tour = match tag_get(tags, "tourism") { .Some(v) => v, .None => "".clone() }
+    let office = match tag_get(tags, "office") { .Some(v) => v, .None => "".clone() }
+    if b == "roof" || b == "shelter" { return 9u8 }
+    if b == "garage" || b == "parking" || amen == "parking" { return 6u8 }
+    if shop.len() > 0u64 || b == "commercial" || b == "retail" || b == "kiosk" { return 2u8 }
+    if b == "apartments" || b == "residential" || b == "house" || b == "detached" || b == "dormitory" { return 3u8 }
+    if b == "industrial" || b == "warehouse" || b == "service" || b == "manufacture" || b == "hangar" { return 4u8 }
+    if b == "office" || office.len() > 0u64 { return 1u8 }
+    if b == "university" || b == "college" || b == "school" || b == "kindergarten" { return 8u8 }
+    if b == "civic" || b == "government" || b == "public" || b == "hospital" || b == "church" || b == "chapel" || b == "cathedral"
+        || amen == "theatre" || amen == "library" || amen == "place_of_worship" || amen == "courthouse" || amen == "townhall"
+        || amen == "community_centre" || amen == "arts_centre" || amen == "cinema" || amen == "museum" { return 5u8 }
+    if tour == "hotel" || tour == "hostel" || tour == "motel" || b == "hotel" { return 7u8 }
+    if b == "tower" || b == "highrise" { return 1u8 }
+    0u8
+}
+
+/// True for the generic name tokens removed from sign-word candidates
+/// (ported from `overture_attach.GENERIC_WORDS`).
+pub fn sign_generic(w: str) -> bool {
+    for g in [
+        "THE", "OF", "AND", "AT", "ON", "IN", "BUILDING", "BLDG", "CENTER", "CENTRE",
+        "TOWER", "PLAZA", "HOTEL", "APARTMENTS", "APARTMENT", "CONDOMINIUM", "CONDO",
+        "CHICAGO", "NORTH", "SOUTH", "EAST", "WEST", "STREET", "AVENUE", "ST", "AVE",
+        "INN", "SUITES", "OFFICE", "OFFICES", "COMPANY", "GROUP", "HOUSE", "PARK",
+        "PLACE", "COURT", "ONE", "TWO", "THREE", "FOUR", "FIVE", "FIRST", "SECOND",
+        "FOR", "TO", "A", "AN"
+    ] {
+        if w == g { return true }
+    }
+    false
+}
+
+/// True for the commerce words preferred by the sign-word rule.
+pub fn sign_commerce(w: str) -> bool {
+    for g in ["CAFE", "DELI", "MARKET", "HOTEL", "BANK", "BOOKS", "BAKERY", "SHOP", "GRILL", "PIZZA", "DINER", "BAR", "CLUB", "THEATRE"] {
+        if w == g { return true }
+    }
+    false
+}
+
+/// Strips leading/trailing punctuation from an ASCII token and uppercases it;
+/// returns "" when a non-letter remains or the length is outside 3..11.
+pub fn clean_token(raw: str) -> str {
+    let n = raw.len()
+    let lo = 0u64
+    let hi = n
+    while lo < hi {
+        let c = raw.byte(lo)
+        let p = c == 46u8 || c == 44u8 || c == 39u8 || c == 38u8 || c == 40u8 || c == 41u8 || c == 34u8 || c == 45u8 || c == 33u8 || c == 63u8
+        if p { lo += 1u64 } else { break }
+    }
+    while hi > lo {
+        let c = raw.byte(hi - 1u64)
+        let p = c == 46u8 || c == 44u8 || c == 39u8 || c == 38u8 || c == 40u8 || c == 41u8 || c == 34u8 || c == 45u8 || c == 33u8 || c == 63u8
+        if p { hi -= 1u64 } else { break }
+    }
+    let ln = hi - lo
+    if ln < 3u64 || ln > 11u64 { return "".clone() }
+    let out = Vec.with_capacity<u8>(ln)
+    let i = lo
+    while i < hi {
+        let c = raw.byte(i)
+        if c >= 97u8 && c <= 122u8 {
+            out.push(c - 32u8)
+        } else if c >= 65u8 && c <= 90u8 {
+            out.push(c)
+        } else {
+            return "".clone()
+        }
+        i += 1u64
+    }
+    let tok = try { std.text.from_utf8_slice(out.view_of())? } catch { _ => return "".clone() }
+    tok
+}
+
+/// Sign-word policy (`notes/osm_coverage.md` §2.4): returns one uppercase
+/// token 3-11 letters from `name`/`brand` (generic tokens removed; commerce
+/// word preferred, else the longest distinct token), else a commerce word from
+/// `shop`/`amenity`/`tourism`/class, else `.None`. Suppressed for
+/// `building=roof|shelter|garage|parking`.
+pub fn tag_sign_word(tags: [Tag]) -> Option<str> {
+    match tag_get(tags, "building") {
+        .Some(b) => {
+            if b == "roof" || b == "shelter" || b == "garage" || b == "parking" { return .None }
+        }
+        .None => ()
+    }
+    let name: str = match tag_get(tags, "name") {
+        .Some(n) => n,
+        .None => match tag_get(tags, "brand") { .Some(n) => n, .None => "".clone() }
+    }
+    if name.len() > 0u64 {
+        let mut_pref: Option<str> = .None
+        let mut_longest: Option<str> = .None
+        let mut_long_len = 0u64
+        for raw in name.split(" ") {
+            let tok = clean_token(raw)
+            if tok.len() >= 3u64 {
+                if !sign_generic(tok) {
+                    if sign_commerce(tok) && mut_pref is .None {
+                        mut_pref = .Some(tok.clone())
+                    }
+                    if tok.len() > mut_long_len {
+                        mut_long_len = tok.len()
+                        mut_longest = .Some(tok.clone())
+                    }
+                }
+            }
+        }
+        if mut_pref is .Some(w) { return .Some(w) }
+        if mut_longest is .Some(w) { return .Some(w) }
+    }
+    for k in ["shop", "amenity", "tourism", "office", "leisure", "craft"] {
+        match tag_get(tags, k) {
+            .Some(v) => {
+                if v == "cafe" { return .Some("CAFE".clone()) }
+                if v == "restaurant" { return .Some("DINING".clone()) }
+                if v == "fast_food" { return .Some("DELI".clone()) }
+                if v == "bank" { return .Some("BANK".clone()) }
+                if v == "theatre" { return .Some("THEATRE".clone()) }
+                if v == "place_of_worship" || v == "church" { return .Some("CHAPEL".clone()) }
+                if v == "university" || v == "college" || v == "school" { return .Some("CAMPUS".clone()) }
+                if v == "library" { return .Some("LIBRARY".clone()) }
+                if v == "hotel" || v == "hostel" { return .Some("HOTEL".clone()) }
+                if v == "department_store" || v == "mall" || v == "supermarket" || v == "convenience" { return .Some("MARKET".clone()) }
+                if v == "clothes" { return .Some("FASHION".clone()) }
+                if v == "bicycle" { return .Some("CYCLES".clone()) }
+                if v == "art" { return .Some("GALLERY".clone()) }
+                if v == "gym" { return .Some("FITNESS".clone()) }
+                if v == "cinema" { return .Some("CINEMA".clone()) }
+            }
+            .None => ()
+        }
+    }
+    match tag_get(tags, "building") {
+        .Some(b) => {
+            if b == "office" { return .Some("OFFICE".clone()) }
+            if b == "commercial" { return .Some("MARKET".clone()) }
+            if b == "retail" { return .Some("SHOP".clone()) }
+            if b == "industrial" { return .Some("WORKS".clone()) }
+            if b == "warehouse" { return .Some("DEPOT".clone()) }
+            if b == "university" || b == "school" { return .Some("CAMPUS".clone()) }
+            if b == "apartments" || b == "residential" { return .Some("HOMES".clone()) }
+        }
+        .None => ()
+    }
+    .None
+}
+
+/// Hex digit value of ASCII byte `c` (0..15) or `.None`.
+pub fn hex_val(c: u8) -> Option<u64> {
+    if c >= 48u8 && c <= 57u8 { return .Some((c - 48u8).to_u64()) }
+    if c >= 65u8 && c <= 70u8 { return .Some((c - 55u8).to_u64()) }
+    if c >= 97u8 && c <= 102u8 { return .Some((c - 87u8).to_u64()) }
+    .None
+}
+
+/// Two-digit hex byte from a 2-char string.
+pub fn hex2(s: str) -> Option<u64> {
+    if s.len() != 2u64 { return .None }
+    match (hex_val(s.byte(0u64)), hex_val(s.byte(1u64))) {
+        (.Some(a), .Some(b)) => .Some(a * 16u64 + b),
+        _ => .None
+    }
+}
+
+/// Building material/colour tint hint (sRGB 0..1 multiplier). Ported named
+/// colour/material table (`notes/osm_coverage.md` §2.2); `.None` when neither
+/// tag is recognised. Hex `#rrggbb` colours decode to sRGB bytes.
+pub fn tag_material_tint(tags: [Tag]) -> Option<[f32; 3]> {
+    match tag_get(tags, "building:colour") {
+        .Some(c) => {
+            let mut_named: Option<[f32; 3]> = .None
+            if c.len() == 7u64 && c.byte(0u64) == 35u8 {
+                let r = hex2(c[1u64..3u64])
+                let g = hex2(c[3u64..5u64])
+                let b = hex2(c[5u64..7u64])
+                if r is .Some(rr) && g is .Some(gg) && b is .Some(bb) {
+                    return .Some([(rr.to_f32() / 255.0f32), (gg.to_f32() / 255.0f32), (bb.to_f32() / 255.0f32)])
+                }
+            }
+            if c == "brown" { mut_named = .Some([0.44f32, 0.32f32, 0.24f32]) }
+            else if c == "tan" { mut_named = .Some([0.72f32, 0.62f32, 0.48f32]) }
+            else if c == "grey" || c == "gray" { mut_named = .Some([0.56f32, 0.56f32, 0.56f32]) }
+            else if c == "white" { mut_named = .Some([0.90f32, 0.90f32, 0.88f32]) }
+            else if c == "black" { mut_named = .Some([0.12f32, 0.12f32, 0.13f32]) }
+            else if c == "red" { mut_named = .Some([0.62f32, 0.26f32, 0.22f32]) }
+            else if c == "beige" { mut_named = .Some([0.76f32, 0.70f32, 0.58f32]) }
+            else if c == "yellow" { mut_named = .Some([0.78f32, 0.70f32, 0.36f32]) }
+            else if c == "cream" { mut_named = .Some([0.86f32, 0.82f32, 0.70f32]) }
+            else if c == "green" { mut_named = .Some([0.42f32, 0.52f32, 0.40f32]) }
+            else if c == "blue" { mut_named = .Some([0.42f32, 0.50f32, 0.62f32]) }
+            else if c == "maroon" { mut_named = .Some([0.42f32, 0.22f32, 0.22f32]) }
+            else if c == "brick" { mut_named = .Some([0.60f32, 0.34f32, 0.26f32]) }
+            if mut_named is .Some(v) { return .Some(v) }
+        }
+        .None => ()
+    }
+    match tag_get(tags, "building:material") {
+        .Some(m) => {
+            if m == "glass" { return .Some([0.62f32, 0.72f32, 0.76f32]) }
+            if m == "brick" { return .Some([0.58f32, 0.34f32, 0.28f32]) }
+            if m == "limestone" || m == "stone" { return .Some([0.80f32, 0.77f32, 0.70f32]) }
+            if m == "steel" || m == "metal" { return .Some([0.62f32, 0.65f32, 0.68f32]) }
+            if m == "concrete" { return .Some([0.68f32, 0.66f32, 0.62f32]) }
+            if m == "marble" { return .Some([0.88f32, 0.86f32, 0.82f32]) }
+            if m == "wood" || m == "timber" { return .Some([0.60f32, 0.46f32, 0.32f32]) }
+            if m == "copper" { return .Some([0.55f32, 0.62f32, 0.52f32]) }
+        }
+        .None => ()
+    }
+    .None
+}

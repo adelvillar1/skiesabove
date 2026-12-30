@@ -624,6 +624,13 @@ pub fn load_osm_data(mut app: AppState, cfg: DataConfig) -> () needs { std.sys.F
 /// `from_data` fraction + archetype/roof histograms). `synthetic` (or unset)
 /// keeps the existing phase13 path untouched; `off` leaves the seeded fallback
 /// with the `no location data (seeded fallback)` status line. Never panics.
+pub fn env_flag_on(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name) {
+        .Some(v) => v != "off" && v != "0" && v != "false" && v != "no",
+        .None => true
+    }
+}
+
 pub fn apply_loc_site(
     mut app: AppState,
     cfg: DataConfig,
@@ -681,6 +688,22 @@ pub fn apply_loc_site(
                     app.state.look.yaw_deg = st.view_yaw_deg
                 }
                 app.state.look.pitch_deg = 3.0
+            }
+            // Wave 16 A.16: structures enrichment (OSM tags + Overture parts +
+            // real sign words) from the committed assets; escapes are honoured
+            // in `enrich_rows_from` so off reproduces the pre-enrichment bytes.
+            let asset_site = if loc_site == "chicago" { "chicago_loop".clone() } else { loc_site.clone() }
+            let sload = sky.data.load_structures(assets_dir(), asset_site, st.lat, st.lon)
+            if sload.ok {
+                let tags_on = env_flag_on("SKY_OSM_TAGS")
+                let parts_on = env_flag_on("SKY_OVERTURE_PARTS")
+                let sign_on = env_flag_on("SKY_SIGN_WORDS")
+                let rows = sky.gpu.enrich_rows_from(sload, tags_on, parts_on, sign_on)
+                if rows.len() > 0u64 {
+                    let matched = sky.gpu.loc_apply_enrich(mut bldgs, rows.view_of())
+                    app.ground_gpu.loc_enrich = rows
+                    app.ground_gpu.enrich_loaded = matched > 0u64
+                }
             }
             // Wave 12 Phase 5a: soft tree-gating density table (landuse prior
             // from the bundle buildings, restored to the bundle grid frame by
@@ -1210,6 +1233,19 @@ pub fn rebuild_ground_for_site(mut app: AppState, cfg: DataConfig) -> bool needs
                     let sz = oz + vz
                     let bldgs = sky.gpu.loc_bldgs_from(bundle.buildings.view_of())
                     sky.gpu.loc_shift_bldgs(mut bldgs, sx, sz)
+                    let bsite = if site == "chicago" { "chicago_loop".clone() } else { site.clone() }
+                    let sload = sky.data.load_structures(assets_dir(), bsite, st.lat, st.lon)
+                    if sload.ok {
+                        let tags_on = env_flag_on("SKY_OSM_TAGS")
+                        let parts_on = env_flag_on("SKY_OVERTURE_PARTS")
+                        let sign_on = env_flag_on("SKY_SIGN_WORDS")
+                        let rows = sky.gpu.enrich_rows_from(sload, tags_on, parts_on, sign_on)
+                        if rows.len() > 0u64 {
+                            let matched = sky.gpu.loc_apply_enrich(mut bldgs, rows.view_of())
+                            app.ground_gpu.loc_enrich = rows
+                            app.ground_gpu.enrich_loaded = matched > 0u64
+                        }
+                    }
                     let n = bldgs.len()
                     let region_nm = sky.gpu.loc_region(site.clone())
                     let summary = sky.gpu.loc_summary_text(bldgs.view_of(), region_nm)

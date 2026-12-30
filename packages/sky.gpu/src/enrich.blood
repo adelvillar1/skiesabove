@@ -1,0 +1,210 @@
+/// Wave 16 A.16: structures enrichment attachment + policy helpers.
+///
+/// Converts the parsed `sky.data.StructuresLoad` (OSM tags + Overture
+/// attach/parts) into per-building `LocEnrich` records keyed by Overture id,
+/// applies the typology/height/roof/sign policy and exposes the pure helpers
+/// `loc_resolve_all` and the massing builder consume. Escapes are honoured at
+/// conversion time: `tags_on = false` zeroes every tag field (pre-enrichment
+/// bytes), `parts_on = false` empties part lists, `sign_on = false` clears the
+/// sign word.
+namespace sky.gpu
+
+/// One Overture part footprint (projected ring, heights from attach).
+pub struct EnrichPart {
+    pub ring: Vec<f64>,
+    /// 0 podium, 1 tower, 2 wing, 3 part (ignored by the massing builder).
+    pub class: u8,
+    pub base_m: f64,
+    pub top_m: f64,
+    pub area_m2: f64
+}
+
+/// Enrichment record for one building (matched to `LocBldg` by id).
+pub struct LocEnrich {
+    /// Effective tag height (0 when no tag height/levels).
+    pub tag_height_m: f64,
+    /// 1 when `tag_height_m` came from `height`, 2 from `building:levels`.
+    pub tag_height_src: u8,
+    /// Attach/Overture height (0 when absent).
+    pub attach_height_m: f64,
+    /// Facade roof-form code (0..5) from `roof:shape`; 99 = no override.
+    pub roof_code: u64,
+    /// Typology policy class (`tag_class`: 0 none, 1 office, 2 commercial,
+    /// 3 residential, 4 industrial, 5 civic, 6 parking, 7 hotel, 8 campus,
+    /// 9 canopy).
+    pub tclass: u8,
+    /// Real sign word (attach `sign_word`, else tag policy); "" = none.
+    pub sign_word: str,
+    /// v0.11 sign atlas cell (0..14) or -1.
+    pub sign_cell: i64,
+    /// Parts (empty when no parts or `SKY_OVERTURE_PARTS=off`).
+    pub parts: Vec<EnrichPart>
+}
+
+/// One enrich row keyed by building id.
+pub struct EnrichRow {
+    pub id: str,
+    pub e: LocEnrich
+}
+
+/// Maps a python part class string to the numeric class.
+pub fn part_class_code(c: str) -> u8 {
+    if c == "podium" { return 0u8 }
+    if c == "tower" { return 1u8 }
+    if c == "wing" { return 2u8 }
+    3u8
+}
+
+/// Converts a loaded structures bundle into enrich rows (all attach
+/// buildings, matched to OSM tags by `osm_id`). Flags gate tag / parts /
+/// sign usage so escapes reproduce the pre-enrichment bytes exactly.
+pub fn enrich_rows_from(load: sky.data.StructuresLoad, tags_on: bool, parts_on: bool, sign_on: bool) -> Vec<EnrichRow> {
+    let out = Vec.with_capacity<EnrichRow>(load.parts.buildings.len())
+    for b in load.parts.buildings.view_of() {
+        let bb = b.clone()
+        // Find OSM tags for this building (by osm_id).
+        let mut_tags = Vec.new<sky.data.Tag>()
+        if tags_on && load.has_osm && bb.osm_id.len() > 0u64 {
+            for ob in load.osm.buildings.view_of() {
+                if ob.osm_id == bb.osm_id {
+                    mut_tags = ob.tags.clone()
+                    break
+                }
+            }
+        }
+        let tag_h: f64 = 0.0
+        let tag_src: u8 = 0u8
+        if tags_on && mut_tags.len() > 0u64 {
+            if std.f64.max(bb.height_m, 0.0) >= 0.0 {
+                // Explicit height first, then levels (both via tag_height).
+                let th = sky.data.tag_height(mut_tags.view_of())
+                if th is .Some(h) && h > 0.0 {
+                    tag_h = h
+                    // 1 = height key, 2 = levels key
+                    let has_h = sky.data.tag_get(mut_tags.view_of(), "height")
+                    if has_h is .Some(_hs) {
+                        match has_h {
+                            .Some(hs) => {
+                                let hv = sky.data.tag_num(hs)
+                                if hv is .Some(x) && x > 0.0 { tag_src = 1u8 } else { tag_src = 2u8 }
+                            }
+                            .None => tag_src = 2u8
+                        }
+                    } else {
+                        tag_src = 2u8
+                    }
+                }
+            }
+        }
+        let mut_roof = 99u64
+        let mut_tclass = 0u8
+        if tags_on && mut_tags.len() > 0u64 {
+            mut_roof = sky.data.tag_roof_code(mut_tags.view_of())
+            mut_tclass = sky.data.tag_class(mut_tags.view_of())
+        }
+        let mut_word = ""
+        if sign_on {
+            if bb.sign_word.len() > 0u64 {
+                mut_word = bb.sign_word.clone()
+            } else if tags_on && mut_tags.len() > 0u64 {
+                match sky.data.tag_sign_word(mut_tags.view_of()) {
+                    .Some(w) => mut_word = w,
+                    .None => ()
+                }
+            }
+        }
+        let mut_cell = -1i64
+        if mut_word.len() > 0u64 {
+            mut_cell = facade.sign_cell_for_word(mut_word)
+        }
+        let mut_parts = Vec.new<EnrichPart>()
+        if parts_on && bb.parts.len() > 0u64 {
+            for p in bb.parts.view_of() {
+                let pp = p.clone()
+                if pp.ring.len() >= 3u64 && pp.area_m2 > 0.5 && pp.top_m > pp.base_m + 0.5 {
+                    let ring = Vec.with_capacity<f64>(pp.ring.len() * 2u64)
+                    for pt in pp.ring.view_of() {
+                        ring.push(pt.x)
+                        ring.push(pt.z)
+                    }
+                    mut_parts.push(EnrichPart {
+                        ring: ring,
+                        class: part_class_code(pp.class),
+                        base_m: pp.base_m,
+                        top_m: pp.top_m,
+                        area_m2: pp.area_m2
+                    })
+                }
+            }
+        }
+        out.push(EnrichRow {
+            id: bb.id,
+            e: LocEnrich {
+                tag_height_m: tag_h,
+                tag_height_src: tag_src,
+                attach_height_m: bb.height_m,
+                roof_code: mut_roof,
+                tclass: mut_tclass,
+                sign_word: mut_word,
+                sign_cell: mut_cell,
+                parts: mut_parts
+            }
+        })
+    }
+    out
+}
+
+/// Attaches enrich rows to the scene buildings by id; returns how many rows
+/// matched. Unmatched rows are ignored (other sites / outside the disc).
+pub fn loc_apply_enrich(mut bldgs: Vec<LocBldg>, rows: [EnrichRow]) -> u64 {
+    let matched = 0u64
+    for b in mut bldgs {
+        for r in rows {
+            if r.id == b.id {
+                b.enrich = .Some(r.e.clone())
+                matched += 1u64
+                break
+            }
+        }
+    }
+    matched
+}
+
+/// Typology style/arch override from the OSM tag class. Returns
+/// `[style, arch]` (facade style index, typology archetype index). Only
+/// transforms recognised classes; tclass 0 returns the inputs.
+pub fn enrich_style_override(tclass: u8, h_m: f64, style: u64, arch: u64) -> [u64; 2] {
+    if tclass == 1u8 {
+        if h_m >= 45.0 { return [facade.STYLE_GLASS, 4u64] }
+    } else if tclass == 2u8 {
+        if h_m < 45.0 { return [facade.STYLE_GRID, 3u64] }
+        return [facade.STYLE_GLASS, 4u64]
+    } else if tclass == 4u8 {
+        return [facade.STYLE_WAREHOUSE, 5u64]
+    } else if tclass == 5u8 || tclass == 8u8 {
+        return [facade.STYLE_CIVIC, 6u64]
+    } else if tclass == 6u8 {
+        return [facade.STYLE_RENDER, 8u64]
+    } else if tclass == 7u8 {
+        return [facade.STYLE_GRID, 3u64]
+    }
+    [style, arch]
+}
+
+/// Style for a part of an Overture multipart building:
+/// class 0 podium → commercial kit bays (GRID), 1 tower → curtain-wall GLASS,
+/// 2 wing → parent style. Returns `[style, arch]`.
+pub fn enrich_part_style(pclass: u8, parent_style: u64, h_part_m: f64) -> [u64; 2] {
+    if pclass == 1u8 { return [facade.STYLE_GLASS, 4u64] }
+    if pclass == 0u8 { return [facade.STYLE_GRID, 3u64] }
+    let arch = if parent_style == facade.STYLE_GLASS && h_part_m >= 40.0 {
+        if h_part_m >= 60.0 { 4u64 } else { 3u64 }
+    } else if parent_style == facade.STYLE_CIVIC { 6u64 } else if parent_style == facade.STYLE_WAREHOUSE { 5u64 } else { 3u64 }
+    [parent_style, arch]
+}
+
+/// True when the enrich record suppresses the building's massing
+/// (`building=roof|shelter`, tag class 9).
+pub fn enrich_is_canopy(e: LocEnrich) -> bool {
+    e.tclass == 9u8
+}
