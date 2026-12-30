@@ -1077,3 +1077,58 @@ items are **not implemented yet** (tracked here so nothing is implied done).
   rows two chips, aligned, no clipping, selection follows state); HUD captures
   unchanged (pill hidden in captures). Fresh verify green (385 tests, 171 rows,
   matrix 6/6, QA incl. Settings 11/11 + HQ AA 6/6); DMG 1.6.0 rebuild 7.
+
+- **KI-W16-34 — Blood 0.0.19 → 0.0.28 toolchain upgrade (owner: "yes, go ahead
+  and do the upgrade now", 2026-12-30).** Installed 0.0.28 as the default
+  toolchain (`~/.blood/toolchains/v0.0.28`, `blood toolchain default 0.0.28`;
+  `v0.0.19` kept for rollback). `blood pkg update` in the app workspace and
+  `~/Projects/plasma`: lock pins ui/abi/ui.* v0.0.19 → v0.0.28
+  (`c3b7430d145e`), new packages `color`, `gpu`, `motion`. `blood rewrite --to
+  0.0.28 --from 0.0.19`: 0 files changed, 6 notes (`std.sys.IoKind.NotPermitted`
+  in plasma/store wildcard/`is .Denied` sites — reviewed, pass-through `kind`,
+  no edit needed). Compile fixes: (a) `undeclared_dep` 167 defs / 22
+  package→dep pairs — added direct deps in sky.app (ui.tokens, weather, png,
+  terrain, gauge, maptile, net), sky.gpu (geodesy, ui, sky.data, astro, png),
+  sky.hud (ui.tokens), sky.tests (geom, facade, flora, ui.tokens, astro,
+  starcat, gauge), gpu3d (ui.tokens), maptile (net); (b) new root
+  `package.blood` (name sky, `entry: "sky.app.main"`, dep sky.app
+  `allow_ffi: true`, `ffi: .Some { value: Ffi { symbols: ["plasma_decode_*",
+  "gpu3d_*", "blood_ui_*", "blood_mac_*"] } }`) + `allow_ffi: true` on every
+  sky.app dep — 0.0.28 refuses `provide { std.Unsafe, ui.WindowHost,
+  ui.MacUnsafeHost, gpu3d.GpuMetal, imaging.ImageIO }` without it; (c) the
+  `.Ffi` capability is granted only when every `Dep` edge that leads to a
+  package with `ffi` carries `allow_ffi: true` — plasma `_smoke` listed
+  imaging/gpu3d/ui3d/golden/viewcard without it, which broke imaging's
+  `provide { imaging.ImageIO }` in tests; (d) plasma library example mains no
+  longer `provide { std.sys.Host }` (roots-only in 0.0.28) — they take
+  `needs { std.sys.Host }` (streetscape, terrain) or explicit host needs;
+  gpu3d/imaging examples take their extern service via `needs` too; (e)
+  `cannot_mutate_immutable_borrow` 15 sites (`if x is .Some(cur)` cursor
+  bindings are copies → renamed to `cur0` + `let cur = cur0`): sky.data
+  loc.blood ×4, osm.blood ×1, structures.blood ×5, sky.scene
+  constellations.blood, tests/p1_scene_tests.blood, tools/structures_fetch,
+  plasma/typology, plasma/terrain tests; (f) `view_escapes` sky.hud.plan_gauge
+  (`p.pts.clone()` out of the for-loop view); (g) `[lower] BIR ownership rule
+  LenderKilled` in plasma/astro/tests/astro_tests.blood planet loop (copied
+  fields into locals, JSON fields first); (h) `ui.Input.Wheel` gains
+  `notch`/`page` — `.Wheel { dx: _, dy, precise: _, .. }` at 3 sites
+  (picker_draw, views_draw, main). Visual delta: `pkg/ui` 0.0.28 text
+  rasterization coverage + Unicode-punctuation word splitting moved every
+  ui-text capture (HUD panels/chips, sky labels, footer status line) a few DN
+  on glyph edges (sky/ground/3D pixels unchanged): full re-render of all 171
+  manifest rows (108 changed, 63 byte-identical), `captures.py repin --force`
+  (350 sha256 + 225 bytes pins across 39 files), matrix baselines regenerated
+  (self-compare 6/6 PASS byte-identical, report.json unchanged `fa9081d8…`),
+  captures check OK (171 rows). Test runner: heaviest GPU tests cross the 30 s
+  default per-test timeout under parallel-suite contention under 0.0.28 →
+  `verify_fresh.sh` runs the suite with `BLOOD_TEST_TIMEOUT_MS=60000` (suite
+  385/385, ~38 s wall). Plasma: 15 lib repos committed (14 app submodules
+  bumped + streetscape), plasma meta lock commit; `blood check .` ok in both
+  workspaces; plasma test sweeps green (gpu3d 233, facade 137, flora 84,
+  terrain 95, png 69, maptile 21, texbake 18/19 — one pre-existing stale test
+  counting terrain_tiles PNGs 68 vs 44, data drift not 0.0.28, store 15,
+  astro 16, cache 15, golden 18, imaging 12, typology 9, starcat 9,
+  streetscape 16). Fresh verify green (385 tests, 171 rows, matrix 6/6, QA
+  scripts incl. Settings 11/11 + HQ AA 6/6); DMG 1.6.0 rebuild 8. Benefits:
+  pkg/ui 0.0.28 smooth discrete wheel scrolling, std.f32.pow f64 fast path;
+  binary 6,822,272 B (≈98 KB smaller).

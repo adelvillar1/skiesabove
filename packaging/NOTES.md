@@ -578,3 +578,35 @@
   6/6, matrix 6/6); mounted-DMG `qa_settings` 11/11, `qa_hq_aa` 6/6,
   copied-out `qa_bundle_site` 41/41.
 - **Source commit:** KI-W16-33 on top of `21d549f`.
+
+## 1.6.0 rebuild 8 — Blood 0.0.28 toolchain upgrade KI-W16-34 (2026-12-30, same version, in place)
+
+- **Toolchain:** Blood 0.0.19 → **0.0.28** (`#43475fb3`, store vintage
+  `#b6a0044a`); `~/.blood/toolchains/v0.0.28` + `blood toolchain default
+  0.0.28` (v0.0.19 kept for rollback). `blood pkg update` (app + plasma):
+  ui/abi/ui.* → `c3b7430d145e` (v0.0.28), new packages color/gpu/motion.
+  `blood rewrite --to 0.0.28 --from 0.0.19`: 0 files changed, 6 notes.
+- **Source changes:** root `package.blood` (program root + ffi symbols);
+  `allow_ffi: true` on every dep chain (sky.app + plasma `_smoke`); 22
+  package→dep manifest additions; plasma example mains use `needs` instead of
+  roots-only `provide { std.sys.Host }`; 15 JSON-cursor explicit local copies;
+  sky.hud plan_gauge view fix; astro test LenderKilled restructure; 3
+  `.Wheel { .. }` patterns. Captures: 102 re-rendered + re-pinned (ui 0.0.28
+  text rasterization + punctuation word split), matrix baselines regenerated
+  (6/6 PASS byte-identical, report.json unchanged `fa9081d8…`); `captures.py
+  check` OK 171 rows. `verify_fresh.sh` sets `BLOOD_TEST_TIMEOUT_MS=60000`
+  (heaviest GPU tests cross 30 s under parallel contention).
+- **Build:** `scripts/package_dmg.sh 1.6.0`. `dist/SkiesAbove-1.6.0.dmg`
+  **147,359,387 B** (≤ 175 MB) sha256
+  `e8532ea37fdaab04c6e0e1f6f3ede56d0c52fcad9f719af1f796dc35582c995b`;
+  `hdiutil verify` VALID; plist 1.6.0, `codesign --verify --deep --strict` ok,
+  binary **6,822,272 B** sha256 `c73e90ffe2ba69736d9d782b82deb1b7524666fd63d005414027653b404e4d75`.
+- **Verification:** fresh `verify_fresh.sh` exit 0 (385 tests, captures check
+  OK 171 rows, selftest 98×2, matrix 6/6, all QA scripts incl. Settings 11/11
+  + HQ AA 6/6); mounted-DMG `qa_settings` 11/11, `qa_hq_aa` 6/6, copied-out
+  `qa_bundle_site` 41/41, codesign ok, plist 1.6.0. Plasma: `blood check .` ok
+  (plasma meta), per-lib test sweeps green (gpu3d 233, facade 137, flora 84,
+  terrain 95, png 69, maptile 21, store 15, astro 16, cache 15, golden 18,
+  imaging 12, typology 9, starcat 9, streetscape 16; texbake 18/19 one
+  pre-existing stale terrain-tile count test).
+- **Source commit:** KI-W16-34 on top of `e058f5d`.
