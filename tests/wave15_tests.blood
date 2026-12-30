@@ -23,15 +23,17 @@ namespace sky.tests
 test "w15 pins: gpu3d 0.32.0, facade 0.10.0, terrain 0.9.0, flora 1.1.0, texbake 0.1.0" {
     provide { std.sys.Host } {
         let g3 = std.sys.Fs.read_text("../plasma/gpu3d/package.blood")?
-        assert std.text.contains(g3, "version: \"0.32.0\"".clone())
+        assert std.text.contains(g3, "version: \"0.34.0\"".clone())
         let fa = std.sys.Fs.read_text("../plasma/facade/package.blood")?
-        assert std.text.contains(fa, "version: \"0.10.0\"".clone())
+        assert std.text.contains(fa, "version: \"0.11.0\"".clone())
         let te = std.sys.Fs.read_text("../plasma/terrain/package.blood")?
-        assert std.text.contains(te, "version: \"0.9.0\"".clone())
+        assert std.text.contains(te, "version: \"0.9.1\"".clone())
         let fl = std.sys.Fs.read_text("../plasma/flora/package.blood")?
         assert std.text.contains(fl, "version: \"1.1.0\"".clone())
         let tb = std.sys.Fs.read_text("../plasma/texbake/package.blood")?
         assert std.text.contains(tb, "version: \"0.1.0\"".clone())
+        let we = std.sys.Fs.read_text("../plasma/weather/package.blood")?
+        assert std.text.contains(we, "version: \"0.2.0\"".clone())
         let ws = std.sys.Fs.read_text("../workspace.blood")?
         assert std.text.contains(ws, "tools/bcn_bake".clone())
         let gm = std.sys.Fs.read_text("../.gitmodules")?
@@ -69,9 +71,12 @@ test "w15 A.1 bcn manifest: 310 files, 112 ship BCn, gate failures keep PNG" {
         assert std.text.contains(mut_head, "normal_mean".clone())
         assert std.text.contains(mut_head, "ship".clone())
         assert mut_total == 310u64
-        assert mut_ship == 112u64
-        assert mut_png == 198u64
-        assert mut_kit_ship == 7u64
+        // Wave 16 (facade v0.11.0): the 2048x4096 sign_normal now fails the
+        // flat normal gate (p99 8.1° > 8°) and ships PNG → 111 BCn / 199 PNG
+        // (was 112 / 198 at Wave 15).
+        assert mut_ship == 111u64
+        assert mut_png == 199u64
+        assert mut_kit_ship == 6u64
         assert mut_lane_ship >= 12u64
         // Shipped families present as .bcn next to the PNG twins.
         assert std.sys.Fs.exists("../data/assets/facade_kits/kit_albedo.bcn".clone()) ?? false
@@ -102,11 +107,11 @@ test "w15 A.1 bcn_parse: kit_albedo.bcn is BC7 sRGB 2048² with a full mip chain
         assert img.levels.len() == 12u64
         assert img.levels[0u64].w == 2048u64 && img.levels[0u64].h == 2048u64
         assert img.levels[0u64].size == 2048u64 * 2048u64
-        // Sign atlas BCn: 2048×1024.
+        // Sign atlas BCn: 2048×4096 (facade v0.11.0 15-word atlas).
         let sbytes = std.sys.Fs.read("../data/assets/facade_kits/sign_albedo.bcn")?
         let simg_opt: Option<gpu3d.BcnImage> = try { .Some(gpu3d.bcn_parse(sbytes.view_of())?) } catch { _ => .None }
         let .Some(simg) = simg_opt else { assert false; return }
-        assert simg.w == 2048u64 && simg.h == 1024u64
+        assert simg.w == 2048u64 && simg.h == 4096u64
         // Linear ORM is not sRGB.
         let obytes = std.sys.Fs.read("../data/assets/facade_kits/kit_orm.bcn")?
         let oimg_opt: Option<gpu3d.BcnImage> = try { .Some(gpu3d.bcn_parse(obytes.view_of())?) } catch { _ => .None }
@@ -135,11 +140,13 @@ test "w15 A.1 loader choke point: upload_tex_any prefers .bcn, SKY_BCN=off escap
 }
 
 test "w15 A.2 facade v0.10: sign atlas constants, spill opt-in, R-DOOR rule" {
-    assert facade.SIGN_ATLAS_W == 2048u64 && facade.SIGN_ATLAS_H == 1024u64
-    assert facade.SIGN_ATLAS_NORMAL_W == 1024u64 && facade.SIGN_ATLAS_NORMAL_H == 512u64
-    assert facade.KIT_SIGN_COUNT == 3u64
+    // facade v0.11.0 (Wave 16): 15-word sign atlas 2048x4096 albedo.
+    assert facade.SIGN_ATLAS_W == 2048u64 && facade.SIGN_ATLAS_H == 4096u64
+    assert facade.SIGN_ATLAS_NORMAL_W == 1024u64 && facade.SIGN_ATLAS_NORMAL_H == 2048u64
+    assert facade.SIGN_ATLAS_EMISSIVE_W == 1024u64 && facade.SIGN_ATLAS_EMISSIVE_H == 2048u64
+    assert facade.KIT_SIGN_COUNT == 15u64
     assert facade.KIT_ATLAS_DECODED_BYTES == 41943040u64
-    assert facade.SIGN_ATLAS_DECODED_BYTES == 18874368u64
+    assert facade.SIGN_ATLAS_DECODED_BYTES == 50331648u64
     assert sky.gpu.KIT_TEX_BYTES == facade.KIT_ATLAS_DECODED_BYTES
     let ku = facade.KitUnits.default()
     assert !ku.spill_on
