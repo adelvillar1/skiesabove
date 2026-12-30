@@ -465,3 +465,32 @@
   mounted bundle: `qa_bundle_site` 41/41, `qa_bundle_weather` 9/9,
   `qa_about` 6/6.
 - **Source commit:** KI-W16-29 fix on top of `43119c5`.
+
+## 1.6.0 rebuild 4 — owner change KI-W16-30, zebra stripes removed (2026-12-30, same version, in place)
+
+- **Change (owner request):** crosswalk (zebra) stripes removed — still
+  distracting/flickering under TAA and low value. `build_road_net` no longer
+  requests zebra approaches (`marking_opts_add_zebra` loop removed; `zebra_bars`
+  / `zebra_approaches` = 0); dropped-kerb ramp zones, stop bars, centre dashes
+  and edge lines unchanged. chicago_res marking tris 18,660 → 18,646;
+  `ground_zebra_count` 0; QA `strip_decals` 9,323 / `junction_paints` 212;
+  tests/pins updated (wave11p52, wave11p5, phase17 qa_loc, phase21
+  qa_content_c); w13p3b frame-luma windows re-anchored (res_goldenhour 111.1,
+  res_day 119.9); w13p4b night road slab median back to ≤ 20 (1.9).
+- **Capture regen (tags decals,markings,roads,kerbs):** 133 affected, 104
+  commands ok + `qa_content_day.png` re-rendered after pin update; 28 skipped
+  (15 null-command sheet composites, 13 duplicate commands); repin 23 changed
+  rows; check OK 171 rows; guard PASS.
+- **Build:** `scripts/package_dmg.sh 1.6.0` at the fix commit.
+  `dist/SkiesAbove-1.6.0.dmg` **147,381,456 B** (≤ 175 MB) sha256
+  `fe7fa5d4644167aef84db47afbefd2ad4fb067c7ce67a807ab12b62d21bbd2d4`;
+  `hdiutil verify` VALID; plist 1.6.0, `codesign --verify --deep --strict` ok,
+  binary **6,919,984 B** sha256 `ca8d3e146ed70ce0671a93c6169f06bfbff56593ecd1ccb40b48b74a9606b033`.
+- **Verification:** fresh `verify_fresh.sh` all green (385 tests, captures
+  check OK 171 rows, selftest 98×2, QA scripts, matrix 6/6); mounted-DMG
+  binary at Thicket Court (2026-06-21 11:36 LMT, OSM on) yaw 38 / 91 / 179 vs
+  repo-built binary: mean 0.003 / 0.000 / 0.000 DN (0.00 % px > 8 DN); vision:
+  no zebra bars or leftover fragments, stop line + kerbs/sidewalks intact;
+  same-camera road-region temporal diff 0.67 % → 0.46 % px > 10 DN;
+  copied-out `qa_bundle_site` 41/41, `qa_bundle_weather` 9/9, `qa_about` 6/6.
+- **Source commit:** KI-W16-30 on top of `5211ffb`.

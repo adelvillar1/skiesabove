@@ -993,3 +993,14 @@ items are **not implemented yet** (tracked here so nothing is implied done).
     manifest change-scoped regen (tags decals,markings,roads,kerbs: 133/171
     rows) + repin; fresh `verify_fresh.sh` green; DMG 1.6.0 rebuilt (rebuild 3
     — bytes/sha in `packaging/NOTES.md`).
+
+- **KI-W16-30 — zebra (crosswalk) stripes REMOVED (owner request,
+  2026-12-30):** the crosswalk bars were still distracting/flickering under
+  TAA and add little to the experience. `build_road_net` no longer requests
+  zebra approaches (`marking_opts_add_zebra` loop removed; `zebra_bars` /
+  `zebra_approaches` = 0); the **dropped-kerb ramp zones stay** (kerb
+  cutouts), stop bars / centre dashes / edge lines unaffected. chicago_res
+  marking tris 18,660 → **18,646** (7 bars × 2 tris gone), synthetic X 8 bars
+  gone, dropped kerbs still 4; `ground_zebra_count` 0; `phase17/qa_loc.script`,
+  `wave11p52_tests` / `wave11p5_tests` pins updated; captures regen (same
+  change tags) + repin; fresh verify green; DMG 1.6.0 rebuild 4.
