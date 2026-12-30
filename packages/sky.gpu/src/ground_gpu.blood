@@ -681,6 +681,13 @@ pub struct GroundGpu {
     pub decals_on: bool,
     pub decal_on: bool,
     pub decal_px: u64,
+    /// Wave 16 A.5: depth-equal decal mode (v2, lift 0): 1x depth-only prepass
+    /// target of the road receivers, bound through `set_decal_depth` (ε 0.02).
+    pub decal_equal: bool,
+    pub decal_prepass: Option<gpu3d.RenderTarget>,
+    pub decal_prepass_px: u64,
+    pub decal_prepass_runs: u64,
+    pub decal_eps_m: f32,
     /// Wave 15 A.3 diagnostics: `decal_draw_*` (last markings decal draw tris /
     /// call count) and the ground draw target size (decal depth mismatch debug).
     pub decal_draw_tris: u64,
@@ -1133,6 +1140,11 @@ pub fn ground_gpu_new() -> GroundGpu {
         decals_on: true,
         decal_on: false,
         decal_px: 0u64,
+        decal_equal: false,
+        decal_prepass: .None,
+        decal_prepass_px: 0u64,
+        decal_prepass_runs: 0u64,
+        decal_eps_m: 0.02f32,
         decal_draw_tris: 0u64,
         decal_draw_n: 0u64,
         rt_w: 0u64,
@@ -7442,7 +7454,7 @@ pub fn ground_pump(
             tris += g.road_tris + g.junction_tris + g.tactile_tris
             g.decal_on = g.decals_on && g.road_marking_tris > 0u64
             if g.decal_on {
-                let dtr = draw_road_markings(rt, cam, g.road_markings_mesh, g.paint_tex, g.road_marking_tris, light, hemi, fog, sun_dir, shadows_on, false, true)?
+                let dtr = draw_road_markings(rt, cam, g.road_markings_mesh, g.paint_tex, g.road_marking_tris, light, hemi, fog, sun_dir, shadows_on, false, true, false)?
                 g.decal_draw_tris = dtr
                 g.decal_draw_n += 1u64
                 tris += dtr
@@ -7815,6 +7827,69 @@ pub fn ground_prepass(
     ok
 }
 
+/// Wave 16 A.5 (R-DECAL, KI-W15-2 closed): 1× depth-only prepass of the road
+/// receivers for the v2 depth-equal decal gate. Draws roads, junction apron,
+/// kerb, sidewalk and tactile meshes depth-only into a dedicated depth target
+/// with the frame's (jittered) camera; the main pass then binds it through
+/// `set_decal_depth(Some(tex), DECAL_GATE_EPS_M)` and draws the markings at
+/// lift 0 with `MeshOpts.decal_depth_equal = true` (ε 0.02 m, no depth write,
+/// velocity flag off). Legacy path keeps the 12 mm lift and no prepass.
+pub const DECAL_GATE_EPS_M: f32 = 0.02
+
+pub fn ground_decal_prepass(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    view: sky.scene.View,
+    w: u64,
+    h: u64,
+    osm_on: bool
+) -> bool needs { gpu3d.GpuMetal } {
+    g.decal_prepass_px = 0u64
+    if !g.decal_equal || !g.decals_on || !osm_on || g.road_marking_tris == 0u64 || w == 0u64 || h == 0u64 {
+        return true
+    }
+    let mut_need = g.decal_prepass is .None
+    match g.decal_prepass {
+        .Some(t) => { if t.w != w || t.h != h { mut_need = true } }
+        .None => ()
+    }
+    if mut_need {
+        match g.decal_prepass {
+            .Some(t) => {
+                let _ = try { t.release()?; true } catch { _ => false }
+                g.decal_prepass = .None
+            }
+            .None => ()
+        }
+        let made: Option<gpu3d.RenderTarget> = try { .Some(ctx.depth_target(w, h)?) } catch { _ => .None }
+        match made {
+            .Some(t) => g.decal_prepass = .Some(t),
+            .None => return false
+        }
+    }
+    let dt = match g.decal_prepass { .Some(t) => t, .None => return false }
+    let cam = camera_for_view(view)
+    let o = gpu3d.MeshOpts.default()
+    o.cull_back = false
+    o.depth_test = true
+    let ok = try {
+        dt.begin_frame([0.0, 0.0, 0.0, 1.0], 1.0)?
+        match g.roads_mesh { .Some(m) => { dt.draw_mesh_depth(m, cam, o)?; () }, .None => () }
+        match g.junction_mesh { .Some(m) => { dt.draw_mesh_depth(m, cam, o)?; () }, .None => () }
+        match g.kerb_mesh { .Some(m) => { dt.draw_mesh_depth(m, cam, o)?; () }, .None => () }
+        match g.sidewalk_mesh { .Some(m) => { dt.draw_mesh_depth(m, cam, o)?; () }, .None => () }
+        match g.tactile_mesh { .Some(m) => { dt.draw_mesh_depth(m, cam, o)?; () }, .None => () }
+        dt.end_frame()?
+        true
+    } catch { _ => false }
+    if ok {
+        g.decal_prepass_px = decal_screen_px(g, cam, view)
+        g.decal_prepass_runs += 1u64
+    }
+    let _ = ctx
+    ok
+}
+
 /// Wave 7 Phase 5 HDR-only window-light emissive gain (Phase 3 used 3.5,
 /// Phase 4/3.1 used 2.4): the web emissive strength
 /// (`clamp((1 − dayAmt)·1.5, 0, 1)·0.55`, ≤0.55) keeps lit-window linear values
@@ -8059,7 +8134,27 @@ pub fn ground_draw_prepared(
             tris += g.road_tris + g.junction_tris + g.tactile_tris
             g.decal_on = g.decals_on && g.road_marking_tris > 0u64
             if g.decal_on {
-                let dtr = draw_road_markings(rt, cam, g.road_markings_mesh, g.paint_tex, g.road_marking_tris, light, hemi, fog, sun_dir, shadows_on, ao, true)?
+                // Wave 16 A.5: depth-equal decals against the 1x receiver prepass.
+                let mut_deq = false
+                if g.decal_equal {
+                    match g.decal_prepass {
+                        .Some(dt) => {
+                            let dtx: Option<gpu3d.Texture> = try { .Some(dt.depth_texture()?) } catch { _ => .None }
+                            match dtx {
+                                .Some(tex) => {
+                                    let setd = try { ctx.set_decal_depth(.Some(tex), g.decal_eps_m)?; true } catch { _ => false }
+                                    mut_deq = setd
+                                }
+                                .None => ()
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                let dtr = draw_road_markings(rt, cam, g.road_markings_mesh, g.paint_tex, g.road_marking_tris, light, hemi, fog, sun_dir, shadows_on, ao, true, mut_deq)?
+                if mut_deq {
+                    let _ = try { ctx.clear_decal_depth()?; true } catch { _ => false }
+                }
                 g.decal_draw_tris = dtr
                 g.decal_draw_n += 1u64
                 tris += dtr
@@ -8328,12 +8423,27 @@ priv fn upload_road_parts(
         }
     }
     if markings_mb.tris() > 0u64 {
-        match upload_mesh(ctx, markings_mb.clone()) {
+        // Wave 16 A.5 (R-DECAL): v2 depth-equal decals sit exactly on the road
+        // surface — strip the legacy 12 mm `ROAD_DECAL_BIAS_M` lift that
+        // `build_road_net` applies for the legacy path.
+        let mut_up = markings_mb.clone()
+        if g.decal_equal {
+            let mp = Vec.with_capacity<f32>(mut_up.positions.len())
+            let mi = 0u64
+            while mi + 2u64 < mut_up.positions.len() {
+                mp.push(mut_up.positions[mi])
+                mp.push(mut_up.positions[mi + 1u64] - 0.012f32)
+                mp.push(mut_up.positions[mi + 2u64])
+                mi += 3u64
+            }
+            mut_up.positions = mp
+        }
+        match upload_mesh(ctx, mut_up.clone()) {
             .Some(m) => g.road_markings_mesh = .Some(m),
             .None => return false
         }
-        g.markings_pos = markings_mb.positions.clone()
-        g.markings_idx = markings_mb.indices.clone()
+        g.markings_pos = mut_up.positions.clone()
+        g.markings_idx = mut_up.indices.clone()
     }
     if g.road_kerb_albedo is .None {
         let kt_tex = build_kerb_texture()
@@ -8441,7 +8551,8 @@ priv fn draw_road_markings(
     sun_dir: geom.Vec3,
     shadows_on: bool,
     ao: bool,
-    decal: bool
+    decal: bool,
+    depth_equal: bool
 ) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
     match mesh_opt {
         .Some(m) => match paint_tex_opt {
@@ -8465,6 +8576,14 @@ priv fn draw_road_markings(
                 if decal {
                     o.depth_test = true
                     o.depth_write = false
+                }
+                if depth_equal {
+                    // Wave 16 A.5: depth-equal decal gate (gpu3d v0.33
+                    // decal_view_z fix; ε bound by set_decal_depth; velocity
+                    // flag off -> colour only).
+                    o.depth_test = true
+                    o.depth_write = false
+                    o.decal_depth_equal = true
                 }
                 o.sun_dir = sun_dir
                 o.sun_color = light.sun_color
