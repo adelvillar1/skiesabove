@@ -478,3 +478,140 @@ rows, decoded mip chain avoided − `.bcn` bytes):
 Only the site's used subset loads at runtime (`bcn_mib_saved` above). Disk is
 neutral (KI-W15-6); `package_dmg.sh` ships the `.bcn` and drops the PNG twin
 for every `ship=bcn` row.
+
+## Wave 16 Phase A — app 1.6.0 (gpu3d v0.35.0, facade v0.11.0, terrain v0.9.1, weather v0.2.0)
+
+Measured 2026-12-30 on `~/Projects/skiesabove-blood` (release binary of the
+1.6.0 tree; `SKY_HDR_BENCH=1 SKY_BENCH_ITERS=41 SKY_BENCH_FRAMES=30
+SKY_OFFLINE=1 SKY_LAYERS=osm,horizon SKY_SITE=<site>`), 1280×880 1× and
+`SKY_BENCH_SCALE=2x` 2560×1760. **ABBA** per site × scale: v2, legacy, legacy,
+v2 (legacy arm = `SKY_INTERNAL_TEST=1 SKY_RENDERER=legacy`). The harness now
+warms 16 frames (capture protocol v2: TAA history, probe bake, env faces)
+before the 30 measured frames and reports min/median/p95 for wall and GPU
+(`pct_f64_ms`, nearest-rank). Raw: `~/.hermes/cache/scratch/wave16-a2d/
+out/bench16.jsonl` (`scripts/bench16.py`).
+
+**Host:** load1 **2.88–4.57** for the whole window (host StorageManagement
+70–87 % CPU throughout; the 2× legacy runs themselves pushed load1 to 4.5) —
+**NOT a quiet window by the load1 < 3 rule; rows are annotated, not waived.**
+Each cell = min/med/max over the two ABBA runs.
+
+| site | scale | arm | day min/med/p95 wall | day p95 GPU | dusk p95 wall | night p95 wall | load1 |
+| --- | --- | --- | --- | ---: | ---: | ---: | --- |
+| chicago | 1x | v2 | 15.1/15.3/15.3 / 15.8/16.0/16.0 / 16.9/17.2/17.2 | 4.6 | 14.9/15.0/15.0 | 15.7/16.0/16.0 | 3.13-3.17 |
+| chicago | 1x | legacy | 14.5/14.5/14.5 / 14.8/14.9/14.9 / 22.5/26.4/26.4 | 3.8 | 20.7/21.4/21.4 | 22.4/22.6/22.6 | 3.14-3.24 |
+| chicago_res | 1x | v2 | 9.2/9.3/9.3 / 9.7/9.8/9.8 / 10.6/10.8/10.8 | 5.0 | 9.5/9.5/9.5 | 10.0/10.5/10.5 | 4.29-4.44 |
+| chicago_res | 1x | legacy | 6.9/7.0/7.0 / 7.1/7.2/7.2 / 18.7/19.0/19.0 | 4.2 | 16.8/17.0/17.0 | 17.2/17.6/17.6 | 4.29-4.40 |
+| chicago_ind | 1x | v2 | 5.7/5.7/5.7 / 6.0/6.1/6.1 / 7.1/7.1/7.1 | 4.2 | 6.1/6.3/6.3 | 6.9/6.9/6.9 | 3.78-3.91 |
+| chicago_ind | 1x | legacy | 4.3/4.5/4.5 / 4.6/4.6/4.6 / 10.4/10.9/10.9 | 2.9 | 9.5/10.2/10.2 | 11.1/11.2/11.2 | 3.76-3.76 |
+| golden | 1x | v2 | 8.7/9.0/9.0 / 9.5/9.6/9.6 / 10.5/10.5/10.5 | 5.5 | 10.6/10.9/10.9 | 8.9/9.2/9.2 | 3.73-3.76 |
+| golden | 1x | legacy | 6.8/6.9/6.9 / 7.1/7.1/7.1 / 14.7/14.8/14.8 | 4.0 | 15.2/15.4/15.4 | 13.3/13.7/13.7 | 3.62-3.73 |
+| synthetic | 1x | v2 | 4.5/4.6/4.6 / 4.7/4.7/4.7 / 5.7/6.1/6.1 | 3.8 | 5.2/5.4/5.4 | 6.3/6.5/6.5 | 3.61-3.64 |
+| synthetic | 1x | legacy | 3.5/3.5/3.5 / 3.8/3.8/3.8 / 9.0/9.6/9.6 | 2.1 | 10.4/12.1/12.1 | 11.2/11.4/11.4 | 3.61-3.61 |
+| chicago | 2x | v2 | 27.7/28.0/28.0 / 29.0/29.4/29.4 / 29.6/29.7/29.7 | 13.1 | 24.7/24.8/24.8 | 25.7/26.9/26.9 | 2.96-4.53 |
+| chicago | 2x | legacy | 25.6/25.7/25.7 / 26.7/26.7/26.7 / 33.5/33.9/33.9 | 7.9 | 28.2/28.3/28.3 | 30.0/30.0/30.0 | 2.88-4.57 |
+| chicago_res | 2x | v2 | 17.8/18.0/18.0 / 18.3/18.4/18.4 / 19.4/19.4/19.4 | 12.4 | 15.8/15.8/15.8 | 16.5/16.5/16.5 | 4.08-4.11 |
+| chicago_res | 2x | legacy | 13.0/13.1/13.1 / 13.3/13.4/13.4 / 22.7/26.1/26.1 | 8.4 | 20.9/21.0/21.0 | 21.9/22.3/22.3 | 4.10-4.17 |
+| chicago_ind | 2x | v2 | 13.8/14.1/14.1 / 14.6/14.7/14.7 / 15.7/15.7/15.7 | 11.0 | 11.3/12.0/12.0 | 12.8/12.8/12.8 | 3.66-3.78 |
+| chicago_ind | 2x | legacy | 10.4/10.5/10.5 / 10.8/10.8/10.8 / 16.7/16.8/16.8 | 6.8 | 12.9/13.8/13.8 | 14.4/14.8/14.8 | 3.66-3.71 |
+| golden | 2x | v2 | 17.9/17.9/17.9 / 18.6/18.7/18.7 / 19.4/19.7/19.7 | 13.0 | 19.4/19.7/19.7 | 15.4/15.6/15.6 | 3.53-3.67 |
+| golden | 2x | legacy | 13.0/13.0/13.0 / 13.3/13.4/13.4 / 21.6/21.9/21.9 | 7.8 | 20.6/21.5/21.5 | 17.9/18.5/18.5 | 3.49-3.49 |
+| synthetic | 2x | v2 | 12.8/12.9/12.9 / 12.9/13.0/13.0 / 13.9/14.0/14.0 | 10.9 | 11.6/11.7/11.7 | 12.6/12.7/12.7 | 3.64-3.70 |
+| synthetic | 2x | legacy | 9.9/9.9/9.9 / 10.0/10.2/10.2 / 15.4/15.7/15.7 | 6.7 | 14.8/15.0/15.0 | 15.4/16.1/16.1 | 3.59-3.59 |
+
+**Gate verdict (v2, `SKY_AA=taa` default):**
+- **1× p95 ≤ 16.7 ms:** PASS on 4 of 5 sites (`chicago_res` 10.6–10.8,
+  `chicago_ind` 7.1, `golden` 10.5, `synthetic` 5.7–6.1; dusk/night all
+  lower) and **MISS on `chicago` day: 16.9–17.2 ms (+0.2–0.5 ms over)**;
+  `chicago` dusk 14.9–15.0 and night 15.7–16.0 pass. The chicago loop view
+  is the only one with an active planar mirror pass (`planes=1`, `mirror_ms`
+  1.5–1.7, `glass_tris` 33,518).
+- **2× p95 ≤ 33 ms:** PASS on all 5 sites, max 29.7 ms (`chicago` day);
+  `chicago_res` 19.4, `golden` 19.7, `chicago_ind` 15.7, `synthetic` 14.0.
+  → **R-2X: native TAA at 2× stays** (no MSAA fallback).
+- Legacy arm (internal-only comparator): medians 3.8–14.9 ms at 1× and
+  10.0–26.7 at 2×, but p95 9–34 ms — the legacy MSAA/SSR frame path has
+  periodic hitches; it is not the shipped path.
+- **A-IId planar coverage cache (KI-W16-24):** the per-frame projected
+  coverage of every glass triangle (33.5k tris on the loop) cost 3.0 ms CPU
+  per frame. `glass_bucket_coverages` is now cached in `SkyGpu` and reused
+  while yaw/pitch move ≤ `GLASS_COV_CACHE_DEG` 0.35° and FOV ≤ 0.5°
+  (same site/planes/size/context), recomputed exactly otherwise; the 16-frame
+  warm-up absorbs the recompute. Before: chicago 1× median 18.9–19.0 / p95
+  20.0 (dusk 17.1/18.2, night 18.0/19.1). After: 15.8–16.0 / 16.9–17.2 (dusk
+  13.9/14.9–15.0, night 14.8/15.7–16.0). All 171 captures byte-identical
+  (coverage is exact on the first frame of every pose).
+
+### Startup gate — `scripts/first_frame.sh <site> 10` (A.11 / AC13)
+
+Cold process launches from the first line of `main` to the first completed
+frame (`sky.app: first_frame_ms`), offline, OSM layer, one store per site:
+one warm-up launch builds `<store>/shaders.archive` (Wave 16 A.11 pipeline
+archive, 521,904–845,392 B depending on the site's pipeline set), then 10
+cold launches with the archive present. Archive-cold = a separate launch on
+an empty store (reported, not gated). Raw: `out/first_frame.log`.
+
+| site | p50 ms | p95 ms | max ms | load1 start→end | archive B | archive-cold ms |
+| --- | ---: | ---: | ---: | --- | ---: | ---: |
+| chicago | 887.0 | 912.2 | 912.2 | 2.82→2.94 | 845,392 | 966.4 |
+| chicago_res | 994.9 | 1016.0 | 1016.0 | 2.94→3.02 | 710,336 | 1076.0 |
+| chicago_ind | 570.0 | 577.5 | 577.5 | 3.02→2.93 | 710,336 | 627.7 |
+| golden | 1030.1 | 1091.3 | 1091.3 | 2.93→3.25 | 710,336 | 1086.1 |
+| synthetic (phase3 fixture) | 434.8 | 444.2 | 444.2 | 3.25→3.47 | 521,904 | 488.7 |
+
+All five p95 ≤ 1200 ms (worst `golden` 1091.3). load1 was 2.82–3.47 during
+the run (golden end and synthetic started/ended above 3 — annotated, not
+waived). Archive A/B: `arch_a/b/c.png` byte-identical sha `a8494b7caccd…`
+(archive present / archive present second launch / `SKY_ARCHIVE=off`).
+Archive warm-up vs archive-cold saves 18–76 ms on this host (chicago 966.4 →
+887.0 p50, res 1076.0 → 994.9, golden 1086.1 → 1030.1).
+
+### Memory (`mem_texture_base_mib` / `mem_render_targets_mib`, QA verbs)
+
+| site / camera | base MiB (`mem_texture_base_mib`) |
+| --- | ---: |
+| chicago loop (qa_content_c view) | 213.02 |
+| chicago_res (qa_p4, doors camera) | 185.86 |
+| golden (qa_p4) | 167.69 |
+| chicago_ind (probe, OSM) | 149.90 |
+| phase3 fixture (qa_hero_lod FOV 36) | 178.44 |
+
+Base range **149.90–217.02 MiB** (probe `chicago_res` 217.02 / `golden`
+214.02 at layer bake before OSM draw; the QA-script values above are the
+pinned post-OSM rows) — target ≤ 230, ceiling ≤ 500 PASS. Includes the
+facade v0.11 15-word sign atlas (2048×4096 albedo + emissive, 1024×2048
+normal; BCn uploads `sign_albedo.bcn` 11.19 MB + `sign_emissive.bcn` 2.80 MB
++ normal PNG; the plan's +30 MiB decoded RGBA8 contract cost).
+
+`mem_render_targets_mib` (v2 default frame graph: HDR 1× `Rgba16f` 8 B/px +
+`Depth32f` 4 + `RG16f` velocity 4 + G-buffer MRT 5 × `Rgba16f` 40 = 56 B/px;
+`out` RGBA8 4 + TAA-sharpen scratch `out_s` RGBA8 4 → 64 B/px; + 3 MiB env
+face pair + 64² probe atlas):
+
+| render size | `mem_render_targets_mib` | composition |
+| --- | ---: | --- |
+| 1280×880 (1×) | 71.78 | 60.16 HDR (GB+velocity) + 8.59 out/out_s + 3.00 env + 0.03 probes |
+| 2560×1760 (2×) | 278.03 | 240.63 + 34.38 + 3.00 + 0.03 |
+
+Not in the verb (reported separately): shadow map 64 MiB; AoPass internals —
+GB record full-res `Rgba16f` 8.59 MiB at 1× (34.38 at 2×) + SSAO fallback
+half-res raw/blur; planar mirror targets (`planar_half` ×2 + `planar_full` ×2
+`Rgba16f` = 21.46 MiB at 1×); RT opt-in targets below.
+
+**RT opt-in structures (`SKY_GLASS_RT=on`, chicago loop, 1280×880):**
+`rt_bytes` (acceleration structures) 19,869,568 B = **18.95 MiB** +
+`rt_slice_bytes` **60.00 MiB** (60 × 512² slices) + `rt_hit_bytes`
+11,255,272 B = **10.73 MiB** → **89.68 MiB ≤ 100 MiB PASS**; plus RT
+reflection targets half `Rgba16f` + full `Rgba16f` 10.74 MiB; `rt_build_ms`
+25.4, `rt_ms` 2.69, 909,346 rays / 837,641 hits. Default is still
+`SKY_GLASS_RT=off` (KI-W16-21).
+
+### AC7 TAA rows after the KI-W16-20 sharpen shoulder
+
+chicago_res fixture (JD 2461213.333333, yaw 127.9, pitch 6, FOV 62), new
+display-only sharpen (`SHARPEN_SOFT_MSL`, knee 0.93 / ceiling 0.976 sRGB):
+1× TAA ref_diff **3.147** (baseline 3.161 ≤ 3.661), sharpness **0.954**
+(floor 0.950, gt_sharp 0.970), temporal **−80.9 %**, ghost **0.044 %**,
+determinism ×2 identical; SSAA2 control ref 2.602 / sharp 1.005. 2× TAA ref
+**3.653** (+0.038 ≤ +0.5), sharpness **0.974**, temporal 82.6 %. Unchanged
+within noise from A-IIc2 (3.147 vs 3.145, 0.954, 80.9 %, 0.044 %).

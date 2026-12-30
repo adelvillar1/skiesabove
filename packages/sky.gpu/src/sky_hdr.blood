@@ -257,6 +257,10 @@ pub struct SkyGpu {
     pub bloom: bool
     pub moon_visible: bool
     pub frame_wall_ms: f64
+    /// Wave 16 A-IId: wall ms spent in `pump_ground` before `sky_hdr_pump`
+    /// is called (scene cache, weather, cloud-deck bake step) — diagnostic
+    /// for the A.14 bench ledger.
+    pub pump_pre_ms: f64
     pub sky_gpu_ms: f64
     pub post_gpu_ms: f64
     pub ground_wall_ms: f64
@@ -431,6 +435,17 @@ pub struct SkyGpu {
     pub aa_ref_pending: bool,
     pub aa_ref_copy: Option<gpu3d.CustomShader>,
     pub aa_ref_tex: Option<gpu3d.Texture>,
+    /// Wave 16 A-IId (KI-W16-20): sharpen-with-soft-shoulder CustomShader
+    /// (compiled once per context; replaces gpu3d `process_sharpen`'s hard
+    /// saturate() so the 0.22 sharpen cannot clip night highlights).
+    pub sharp_shader: Option<gpu3d.CustomShader>,
+    /// Wave 16 A.11: shader pipeline archive path (`<store>/shaders.archive`,
+    /// set by the app from the store dir; empty = off). Loaded at context
+    /// creation, saved once after the first completed frame.
+    pub archive_path: str,
+    pub archive_on: bool,
+    pub archive_saved: bool,
+    pub archive_entries: u64,
     /// Wave 16 A.2: renderer v2 is the default path (single-sample + TAA v3,
     /// G-buffer ambient, planar glass, depth-equal decals, no SSR/sheen). The
     /// legacy 1.5.0 frame graph stays in-tree but is reachable only through
@@ -467,6 +482,24 @@ pub struct SkyGpu {
     pub planar_ran: bool,
     pub planar_planes: u64,
     pub planar_ms: f64,
+    /// Wave 16 A-IId: cached per-bucket glass triangle coverage (the 33.5k
+    /// tri soup projection cost ~3 ms CPU per frame on chicago). Reused while
+    /// the camera stays within GLASS_COV_CACHE_DEG (yaw/pitch) and
+    /// GLASS_COV_CACHE_FOV_DEG (FOV) of the cached pose, same size/planes/
+    /// site/context; recomputed exactly otherwise (captures are unaffected:
+    /// the first frame at a camera pose always computes). `glass_cov_ms` is
+    /// the last recompute cost.
+    pub glass_cov: Vec<f64>,
+    pub glass_cov_valid: bool,
+    pub glass_cov_ctx_gen: u64,
+    pub glass_cov_site_rev: u64,
+    pub glass_cov_n: u64,
+    pub glass_cov_w: u64,
+    pub glass_cov_h: u64,
+    pub glass_cov_yaw: f32,
+    pub glass_cov_pitch: f32,
+    pub glass_cov_fov: f32,
+    pub glass_cov_ms: f64,
     pub mirror_pass_ms: f64,
     /// Wave 16 A-IIc: mirror cost breakdown (render pass vs rt_blend upsample).
     pub mirror_render_ms: f64,
@@ -482,6 +515,9 @@ pub struct SkyGpu {
     pub rt_build_ms: f64,
     pub rt_builds: u64,
     pub rt_slice_bytes: u64,
+    /// Wave 16 A-IId: ray-hit side-buffer bytes (flat pos/normal/uv copy,
+    /// flat index copy, per-geometry record table) of the RT scene.
+    pub rt_hit_bytes: u64,
     pub rt_refl: Option<gpu3d.RenderTarget>,
     pub rt_full: Option<gpu3d.RenderTarget>,
     pub rt_w: u64,
@@ -627,6 +663,7 @@ pub fn sky_gpu_new() -> SkyGpu {
         bloom: true,
         moon_visible: false,
         frame_wall_ms: 0.0,
+        pump_pre_ms: 0.0,
         sky_gpu_ms: 0.0,
         post_gpu_ms: 0.0,
         ground_wall_ms: 0.0,
@@ -742,6 +779,11 @@ pub fn sky_gpu_new() -> SkyGpu {
         aa_ref_pending: false,
         aa_ref_copy: .None,
         aa_ref_tex: .None,
+        sharp_shader: .None,
+        archive_path: "".clone(),
+        archive_on: false,
+        archive_saved: false,
+        archive_entries: 0u64,
         renderer_v2: true,
         warmup_frame: 0u64,
         gb_ambient_on: true,
@@ -764,6 +806,17 @@ pub fn sky_gpu_new() -> SkyGpu {
         planar_ran: false,
         planar_planes: 0u64,
         planar_ms: 0.0,
+        glass_cov: Vec.new<f64>(),
+        glass_cov_valid: false,
+        glass_cov_ctx_gen: 0u64,
+        glass_cov_site_rev: 0u64,
+        glass_cov_n: 0u64,
+        glass_cov_w: 0u64,
+        glass_cov_h: 0u64,
+        glass_cov_yaw: 0.0f32,
+        glass_cov_pitch: 0.0f32,
+        glass_cov_fov: 0.0f32,
+        glass_cov_ms: 0.0,
         mirror_pass_ms: 0.0,
         mirror_render_ms: 0.0,
         mirror_blend_ms: 0.0,
@@ -777,6 +830,7 @@ pub fn sky_gpu_new() -> SkyGpu {
         rt_build_ms: 0.0,
         rt_builds: 0u64,
         rt_slice_bytes: 0u64,
+        rt_hit_bytes: 0u64,
         rt_refl: .None,
         rt_full: .None,
         rt_w: 0u64,
@@ -887,6 +941,11 @@ pub fn sky_hdr_release(
                 .None => ()
             }
             g.dome = .None
+            match g.sharp_shader {
+                .Some(sh) => { let _ = try { sh.release(c)?; true } catch { _ => false } }
+                .None => ()
+            }
+            g.sharp_shader = .None
             match g.ao_pass {
                 .Some(p) => { let _ = try { p.release(c)?; true } catch { _ => false } }
                 .None => ()
@@ -1038,6 +1097,7 @@ pub fn sky_hdr_pump(
 ) -> bool needs {
     gpu3d.GpuMetal, ui.WindowHost, ui.MacUnsafeHost, std.sys.Fs, imaging.ImageIO
 } {
+    let g_frame_t0 = std.perf.now_ns()
     ground.frames_pumped += 1u64
     let tw = view.width.to_u64()
     let th = view.height.to_u64()
@@ -1125,6 +1185,16 @@ pub fn sky_hdr_pump(
                 .Some(c0) => {
                     g.ctx = .Some(c0)
                     g.ctx_gen += 1u64
+                    // Wave 16 A.11: shader pipeline archive (loads an existing
+                    // archive; missing/corrupt falls back to compiling).
+                    if g.archive_path.len() > 0u64 {
+                        let ok = try { c0.archive_enable(g.archive_path.clone())?; true } catch { _ => false }
+                        if ok {
+                            let ai = c0.archive_info()
+                            g.archive_on = ai.enabled
+                            g.archive_entries = ai.entries
+                        }
+                    }
                 }
                 .None => {
                     g.failed = true
@@ -1670,7 +1740,8 @@ pub fn sky_hdr_pump(
     // draws that bind the mirror textures).
     let _ = planar_frame(
         mut g, mut ground, ctx, cam, dome_sh, dome_u.view_of(),
-        render_sun_alt_deg, sun_az_deg, coverage, osm_on, rw, rh
+        render_sun_alt_deg, sun_az_deg, coverage, osm_on, rw, rh,
+        view.yaw_deg, view.pitch_deg, view.fov_y_deg
     )
 
     // ---- Wave 7 Phase 4: SSAO depth pre-pass + compute (v0.8.0)
@@ -1723,6 +1794,7 @@ pub fn sky_hdr_pump(
     // ambient + hemisphere only. `ao_enabled = false` (`SKY_AO=off`) skips all
     // of this and reproduces the Phase 3 path byte-for-byte.
     let frame_t0 = std.perf.now_ns()
+    g.pump_pre_ms = (frame_t0 - g_frame_t0).to_f64() / 1_000_000.0
     let mut_prepass_gpu_ms: f64 = 0.0
     let mut_ao_gpu_ms: f64 = 0.0
     let mut_ao_ran: bool = false
@@ -2227,7 +2299,51 @@ pub fn sky_hdr_pump(
             chain.process_taa(hdr, hdr, out_rt, ps, taa, tc)?
             if g.aa_sharpen > 0.0 {
                 match g.out_s {
-                    .Some(sr) => { chain.process_sharpen(out_rt, sr, g.aa_sharpen)? }
+                    .Some(sr) => {
+                        // Wave 16 A-IId (KI-W16-20): display-only unsharp with
+                        // the app soft-shoulder shader (same taps as gpu3d
+                        // process_sharpen, no hard saturate); fall back to
+                        // gpu3d's pass if the shader is unavailable.
+                        let mut_done = false
+                        match g.sharp_shader {
+                            .Some(_) => ()
+                            .None => {
+                                let made_sh: Option<gpu3d.CustomShader> = try {
+                                    .Some(ctx.custom_shader(SHARPEN_SOFT_MSL, 8u64)?)
+                                } catch { _ => .None }
+                                match made_sh {
+                                    .Some(sh) => g.sharp_shader = .Some(sh),
+                                    .None => ()
+                                }
+                            }
+                        }
+                        match g.sharp_shader {
+                            .Some(sh) => {
+                                let drew: bool = try {
+                                    let stex = out_rt.color_texture()?
+                                    sh.set_texture(ctx, 0u64, .Some(stex), gpu3d.SamplerKind.Clamp)?
+                                    let su = Vec.with_capacity<f32>(8u64)
+                                    su.push(g.aa_sharpen)
+                                    su.push(1.0f32 / out_rt.w.to_f32())
+                                    su.push(1.0f32 / out_rt.h.to_f32())
+                                    su.push(SHARPEN_KNEE_SRGB)
+                                    su.push(SHARPEN_CEIL_SRGB)
+                                    su.push(0.0f32)
+                                    su.push(0.0f32)
+                                    su.push(0.0f32)
+                                    sr.begin_frame([0.0f32, 0.0f32, 0.0f32, 1.0f32], 1.0)?
+                                    sr.draw_custom_fullscreen(sh, su.view_of())?
+                                    sr.end_frame()?
+                                    true
+                                } catch { _ => false }
+                                mut_done = drew
+                            }
+                            .None => ()
+                        }
+                        if !mut_done {
+                            chain.process_sharpen(out_rt, sr, g.aa_sharpen)?
+                        }
+                    }
                     .None => ()
                 }
             }
@@ -2396,6 +2512,16 @@ pub fn sky_hdr_pump(
     }
     let w2 = std.perf.now_ns()
 
+    // Wave 16 A.11: persist the shader pipeline archive once after the first
+    // completed frame (steady-state launches load it at context creation).
+    if g.archive_on && !g.archive_saved {
+        g.archive_saved = true
+        let saved = try { ctx.archive_save()?; true } catch { _ => false }
+        if saved {
+            g.archive_entries = ctx.archive_info().entries
+        }
+    }
+
     // ---- Wave 14 hotfix: deferred release drain. Reaching here means the
     // frame that replaced the retired handles has been encoded, its command
     // buffer completed (`batch_end` waits / per-pass waits) and it is
@@ -2541,7 +2667,10 @@ priv fn planar_frame(
     coverage: f64,
     osm_on: bool,
     rw: u64,
-    rh: u64
+    rh: u64,
+    view_yaw_deg: f64,
+    view_pitch_deg: f64,
+    view_fov_deg: f64
 ) -> () needs { gpu3d.GpuMetal } {
     let light = rig_light(ground, render_sun_alt_deg, sun_az_deg, coverage)
     let hemi = gpu3d.Hemi.new(light.hemi_sky, light.hemi_ground)
@@ -2570,9 +2699,34 @@ priv fn planar_frame(
     if !ground.glass_planar_on || rw < 8u64 || rh < 8u64 || ground.glass_planes.len() == 0u64 {
         return
     }
-    let act = glass_active_planes_tris(
-        ground.glass_planes.view_of(), ground.glass_tri_pos.view_of(), ground.glass_tri_bucket.view_of(),
-        cam, rw.to_f32(), rh.to_f32(), ground.planar_max, GLASS_PLANE_MIN_COVERAGE
+    // Wave 16 A-IId: reuse the triangle-soup coverage while the camera moves
+    // less than GLASS_COV_CACHE_DEG (yaw/pitch) / GLASS_COV_CACHE_FOV_DEG.
+    let cov_ok = g.glass_cov_valid && g.glass_cov_ctx_gen == g.ctx_gen
+        && g.glass_cov_site_rev == ground.site_rev
+        && g.glass_cov_n == ground.glass_planes.len() && g.glass_cov_w == rw && g.glass_cov_h == rh
+        && std.f32.abs(view_yaw_deg.to_f32() - g.glass_cov_yaw) <= GLASS_COV_CACHE_DEG
+        && std.f32.abs(view_pitch_deg.to_f32() - g.glass_cov_pitch) <= GLASS_COV_CACHE_DEG
+        && std.f32.abs(view_fov_deg.to_f32() - g.glass_cov_fov) <= GLASS_COV_CACHE_FOV_DEG
+    let cov_t0 = std.perf.now_ns()
+    if !cov_ok {
+        g.glass_cov = glass_bucket_coverages(
+            ground.glass_planes.view_of(), ground.glass_tri_pos.view_of(), ground.glass_tri_bucket.view_of(),
+            cam, rw.to_f32(), rh.to_f32()
+        )
+        g.glass_cov_valid = true
+        g.glass_cov_ctx_gen = g.ctx_gen
+        g.glass_cov_site_rev = ground.site_rev
+        g.glass_cov_n = ground.glass_planes.len()
+        g.glass_cov_w = rw
+        g.glass_cov_h = rh
+        g.glass_cov_yaw = view_yaw_deg.to_f32()
+        g.glass_cov_pitch = view_pitch_deg.to_f32()
+        g.glass_cov_fov = view_fov_deg.to_f32()
+    }
+    g.glass_cov_ms = (std.perf.now_ns() - cov_t0).to_f64() / 1_000_000.0
+    let act = glass_active_planes_from_covs(
+        ground.glass_planes.view_of(), g.glass_cov.view_of(),
+        ground.planar_max, GLASS_PLANE_MIN_COVERAGE
     )
     g.planar_ran = true
     let k = act.len()
@@ -2777,6 +2931,7 @@ priv fn rt_scene_build(
     g.rt_bytes = scene.bytes
     g.rt_build_ms = scene.build_ms
     g.rt_slice_bytes = scene.material_bytes
+    g.rt_hit_bytes = scene.hit_bytes
     g.rt_builds += 1u64
     g.rt_scene_site_rev = ground.site_rev
     g.rt_scene_ctx_gen = g.ctx_gen

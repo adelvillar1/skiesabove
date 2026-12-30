@@ -796,6 +796,73 @@ fragment float4 fragment_main(VOut in [[stage_in]], constant float4 *U [[buffer(
 }
 "#
 
+/// Wave 16 A-IId (KI-W16-20): display-only TAA sharpen with a soft shoulder.
+/// Same 5-tap linear-space unsharp as gpu3d `g3d_sharpen_fs`
+/// (`o = c + amount * (c - 0.25 * (N+S+E+W))`, linear light because the
+/// source is an sRGB target sampled to linear), then a display-referred
+/// exponential shoulder above `u[3]` (knee, sRGB-encoded) toward `u[4]`
+/// (ceiling < 1): identity below the knee, never reaches the ceiling.
+/// Fixes the night highlight clipping of the hard `saturate()` at sharpen
+/// 0.22 (city_night 26 px >= 250, hdr_night_osm 45 px >= 250; pre-sharpen
+/// baseline 0 px) while leaving the sub-knee image (and the sharpness /
+/// ref-diff / temporal / ghost metrics) untouched. Uniforms (8 floats):
+/// u[0] amount, u[1] 1/w, u[2] 1/h, u[3] knee, u[4] ceiling, u[5..7] pad.
+pub const SHARPEN_SOFT_MSL: str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct SharpIn { float4 pos [[position]]; float2 uv; };
+
+vertex SharpIn vertex_main(uint vid [[vertex_id]]) {
+    float2 p = float2((vid == 1u) ? 3.0 : -1.0, (vid == 2u) ? 3.0 : -1.0);
+    SharpIn o;
+    o.pos = float4(p, 0.0, 1.0);
+    o.uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return o;
+}
+
+static inline float3 sharp_lin_to_srgb(float3 c) {
+    c = clamp(c, 0.0, 1.0);
+    float3 lo = 12.92 * c;
+    float3 hi = 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    return mix(lo, hi, step(float3(0.0031308), c));
+}
+
+static inline float3 sharp_srgb_to_lin(float3 c) {
+    c = clamp(c, 0.0, 1.0);
+    float3 lo = c / 12.92;
+    float3 hi = pow((c + 0.055) / 1.055, 2.4);
+    return mix(lo, hi, step(float3(0.04045), c));
+}
+
+fragment float4 fragment_main(SharpIn in [[stage_in]],
+                              constant float *u [[buffer(0)]],
+                              texture2d<float> src [[texture(0)]],
+                              sampler s [[sampler(0)]]) {
+    float4 c = src.sample(s, in.uv);
+    float2 t = float2(u[1], u[2]);
+    float3 n = src.sample(s, in.uv + float2(t.x, 0.0)).rgb
+             + src.sample(s, in.uv - float2(t.x, 0.0)).rgb
+             + src.sample(s, in.uv + float2(0.0, t.y)).rgb
+             + src.sample(s, in.uv - float2(0.0, t.y)).rgb;
+    float3 o = c.rgb + u[0] * (c.rgb - n * 0.25);
+    o = max(o, 0.0);
+    float3 d = sharp_lin_to_srgb(o);
+    float knee = u[3];
+    float ceil_ = u[4];
+    float3 over = max(d - knee, 0.0);
+    float3 sh = knee + (ceil_ - knee) * (1.0 - exp(-over / (ceil_ - knee)));
+    float3 y = min(d, sh);
+    return float4(sharp_srgb_to_lin(y), c.a);
+}
+"#
+
+/// Sharpen shoulder knee / ceiling in sRGB-encoded display space
+/// (knee 0.93 = 237 DN: below it the sharpen is identical to gpu3d's;
+/// ceiling 0.976 = 249 DN max so no pixel reaches 250 DN).
+pub const SHARPEN_KNEE_SRGB: f32 = 0.93
+pub const SHARPEN_CEIL_SRGB: f32 = 0.976
+
 /// Packs the 24 dome uniform floats (6 × float4) for a frame. `sun_alt_deg` /
 /// `sun_az_deg` are the true topocentric Sun position (Sun direction);
 /// `render_sun_alt_deg` is the web `renderSunAlt` (-18° when DAYLIGHT is off,

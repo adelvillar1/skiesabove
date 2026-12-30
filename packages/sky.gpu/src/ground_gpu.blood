@@ -650,6 +650,9 @@ pub struct GroundGpu {
     pub sign_box_y0: u64,
     pub sign_box_x1: u64,
     pub sign_box_y1: u64,
+    /// Wave 16 A-IId: projected sign triangles in screen px (6 floats per
+    /// triangle: x0,y0,x1,y1,x2,y2) — the exact sign-face probe ROI mask.
+    pub sign_tri: Vec<f32>,
     pub sign_gain: f32,
     pub sign_spill_on: bool,
     pub sign_spill_gain: f32,
@@ -1159,6 +1162,7 @@ pub fn ground_gpu_new() -> GroundGpu {
         sign_box_y0: 0u64,
         sign_box_x1: 0u64,
         sign_box_y1: 0u64,
+        sign_tri: Vec.new<f32>(),
         sign_gain: KIT_SIGN_EMISSIVE_GAIN,
         sign_spill_on: true,
         sign_spill_gain: 0.90f32,
@@ -1439,19 +1443,24 @@ pub fn mem_texture_base_mib(g: GroundGpu) -> f64 {
     mem_texture_base_bytes(g).to_f64() / 1_048_576.0
 }
 
-/// Wave 15 Phase A.9: render-target footprint at `w × h` (the reported
-/// `mem_render_targets_mib` row): HDR 4× MSAA colour + resolve + MSAA depth +
-/// resolved depth, ground RGBA8 target, 1× decal depth target, env face pair
-/// and the probe atlas. Excludes the shadow map (4096² Depth32Float = 64 MiB,
-/// reported separately in the memory table).
+/// Wave 16 A-IId: render-target footprint at `w × h` for the v2 default
+/// frame graph (the reported `mem_render_targets_mib` row): HDR scene target
+/// 1× `Rgba16f` color (8 B/px) + `Depth32f` (4) + `RG16f` velocity (4) +
+/// G-buffer MRT 5 × `Rgba16f` (40) = 56 B/px, display target `out` RGBA8 (4)
+/// and the TAA-sharpen scratch `out_s` RGBA8 (4) → 64 B/px; plus the 3 MiB
+/// analytic env face pair and the 64² probe atlas. 1× 1280×880 = 71.78 MiB
+/// (same total as the old 4× MSAA formula: 32+8+16 / 4×64), 2× 2560×1760 =
+/// 278.03 MiB. Excludes the shadow map (64 MiB), the AoPass internals (GB
+/// record full-res Rgba16f 8 B/px + SSAO half-res raw/blur) and the glass
+/// planar / RT targets (reported in BENCH.md §Wave 16).
 pub fn mem_render_targets_mib(w: u64, h: u64) -> f64 {
     let px = w * h
     let hdr = px * 56u64
-    let ground = px * 4u64
-    let decal = px * 4u64
+    let out = px * 4u64
+    let out_s = px * 4u64
     let env = 3u64 * 1024u64 * 1024u64
     let probes = 64u64 * 64u64 * 8u64
-    (hdr + ground + decal + env + probes).to_f64() / 1_048_576.0
+    (hdr + out + out_s + env + probes).to_f64() / 1_048_576.0
 }
 
 /// Releases every GPU handle held by the ground pass and resets the context
@@ -4368,12 +4377,21 @@ priv fn apply_osm_ground(
             .None => return false
         }
     }
+    // Wave 15 A.2/A.7 / Wave 16 A-IId: keep the sign mesh CPU copy for the
+    // projected sign-face probe — all KIT_SIGN groups concatenated (signs of
+    // different facade styles live in separate groups; a single clone kept
+    // only the last group).
+    g.sign_pos = Vec.new<f32>()
+    g.sign_idx = Vec.new<u32>()
     for grp in group_list {
         if grp.kind == OSM_GROUP_KIT_SIGN && grp.tris > 0u64 {
-            // Wave 15 A.2/A.7: keep the sign mesh CPU copy for the projected
-            // sign-face probe box.
-            g.sign_pos = grp.mesh.positions.clone()
-            g.sign_idx = grp.mesh.indices.clone()
+            let base = g.sign_pos.len() / 3u64
+            for pv in grp.mesh.positions.view_of() {
+                g.sign_pos.push(pv)
+            }
+            for iv in grp.mesh.indices.view_of() {
+                g.sign_idx.push((iv.to_u64() + base).to_u32())
+            }
         }
         match upload_mesh(ctx, grp.mesh) {
             .Some(m) => {
@@ -8542,13 +8560,16 @@ pub fn ground_draw_prepared(
 
 // ---------------------------------------------------------------- Wave 11 Phase 5.2 road network parts
 
-/// Wave 15 A.7: projected pixel bounding box of the kit sign meshes for the
-/// sign-face probes (0..0 when no sign vertex projects inside the viewport).
+/// Wave 15 A.7 / Wave 16 A-IId: projected pixel bounding box of the kit sign
+/// meshes for the sign-face probes (0..0 when no sign vertex projects inside
+/// the viewport) plus the projected sign triangles (`sign_tri`, 6 floats per
+/// triangle) that give `update_capture_probes` the exact sign-face ROI mask.
 priv fn update_sign_box(mut g: GroundGpu, cam: gpu3d.Camera, view: sky.scene.View) {
     g.sign_box_x0 = 0u64
     g.sign_box_y0 = 0u64
     g.sign_box_x1 = 0u64
     g.sign_box_y1 = 0u64
+    g.sign_tri = Vec.new<f32>()
     if g.sign_pos.len() < 3u64 { return }
     let w = view.width.to_f32()
     let h = view.height.to_f32()
@@ -8559,22 +8580,48 @@ priv fn update_sign_box(mut g: GroundGpu, cam: gpu3d.Camera, view: sky.scene.Vie
     let mut_min_y = h
     let mut_max_x = -1.0f32
     let mut_max_y = -1.0f32
+    let px = Vec.with_capacity<f32>(np)
+    let py = Vec.with_capacity<f32>(np)
+    let ok = Vec.with_capacity<u8>(np)
     let i = 0u64
     while i < np {
         let p = cam.project(aspect, w, h, geom.Vec3.new(
             g.sign_pos[i * 3u64].to_f64(), g.sign_pos[i * 3u64 + 1u64].to_f64(), g.sign_pos[i * 3u64 + 2u64].to_f64()))
         match p {
-            .Some(px) => {
-                if px.0 >= 0.0 && px.0 <= w && px.1 >= 0.0 && px.1 <= h {
-                    if px.0 < mut_min_x { mut_min_x = px.0 }
-                    if px.0 > mut_max_x { mut_max_x = px.0 }
-                    if px.1 < mut_min_y { mut_min_y = px.1 }
-                    if px.1 > mut_max_y { mut_max_y = px.1 }
+            .Some(pt) => {
+                px.push(pt.0)
+                py.push(pt.1)
+                ok.push(1u8)
+                if pt.0 >= 0.0 && pt.0 <= w && pt.1 >= 0.0 && pt.1 <= h {
+                    if pt.0 < mut_min_x { mut_min_x = pt.0 }
+                    if pt.0 > mut_max_x { mut_max_x = pt.0 }
+                    if pt.1 < mut_min_y { mut_min_y = pt.1 }
+                    if pt.1 > mut_max_y { mut_max_y = pt.1 }
                 }
             }
-            .None => ()
+            .None => {
+                px.push(0.0f32)
+                py.push(0.0f32)
+                ok.push(0u8)
+            }
         }
         i += 1u64
+    }
+    let ni = g.sign_idx.len()
+    let ti = 0u64
+    while ti + 2u64 < ni {
+        let i0 = g.sign_idx[ti].to_u64()
+        let i1 = g.sign_idx[ti + 1u64].to_u64()
+        let i2 = g.sign_idx[ti + 2u64].to_u64()
+        if i0 < np && i1 < np && i2 < np && ok[i0] == 1u8 && ok[i1] == 1u8 && ok[i2] == 1u8 {
+            g.sign_tri.push(px[i0])
+            g.sign_tri.push(py[i0])
+            g.sign_tri.push(px[i1])
+            g.sign_tri.push(py[i1])
+            g.sign_tri.push(px[i2])
+            g.sign_tri.push(py[i2])
+        }
+        ti += 3u64
     }
     if mut_max_x >= mut_min_x && mut_max_y >= mut_min_y {
         let x0 = if mut_min_x < 0.0 { 0u64 } else { mut_min_x.to_u64() }

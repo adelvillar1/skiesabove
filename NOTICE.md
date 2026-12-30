@@ -184,6 +184,25 @@ and terrain from local data and committed fixtures:
   `atlas_manifest.tsv`; raw generations stay in `plasma/facade/tests/fixtures/kit/raw/`
   and are not shipped. Courtesy record only: per Wave 14 plan decision D8 the
   app is the owner's personal, non-commercial testbed.
+- **Sign word boards — facade v0.11.0 15-word atlas (Wave 16 app 1.6.0).**
+  The 2048×4096 sign albedo/emissive + 1024×2048 normal atlas
+  (`data/assets/facade_kits/sign_{albedo,emissive,normal}.png`, BCn twins
+  `sign_albedo.bcn` / `sign_emissive.bcn`) for the 15 words (BAKERY, COFFEE,
+  BOOKS, BRIDGEHOUSE, BANK, MONROE, LASALLE, WACKER, COLLEGE, GOLDEN, WELLS,
+  UNIVERSITY, MILLENNIUM, EXCHANGE, FRANKLIN) is rendered procedurally by
+  facade v0.11.0 (`plasma/facade`, author's own library) — original work, not
+  third-party art; provenance in `data/assets/facade_kits/SOURCES.md`
+  §v0.11.0.
+- **OSM tag enrichment and Overture `building_part` extracts (Wave 16 app
+  1.6.0, Phase D).** `data/assets/osm_tags/<site>/osm_tags.json` (raw
+  Overpass API responses, sha256 in `.sha256`) is OpenStreetMap data ©
+  OpenStreetMap contributors, **ODbL 1.0**; `data/assets/overture/<site>/
+  {buildings,parts}.geojson` + `attach.json` are **Overture Maps Foundation**
+  `theme=buildings` release **2026-12-16.0** (`building` + `building_part`
+  rows), **ODbL 1.0** ("Contains data from Overture Maps Foundation,
+  Buildings theme, release 2026-12-16.0 (ODbL-1.0). © Overture Maps
+  Foundation, 2025."); per-site provenance in `tests/fixtures/loc/<site>/
+  SOURCES.md`.
 - **Weather — NOAA/NWS AWC METAR (public domain), Open-Meteo (CC BY 4.0).**
   The data-driven cloud layer (Wave 12 Phase 5b/6) draws real observed
   conditions when available: METAR reports from the **NOAA/NWS Aviation Weather Center** data API

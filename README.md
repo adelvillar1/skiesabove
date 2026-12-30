@@ -1,5 +1,140 @@
-# Skies Above — Blood app (Wave 15 Phase A — version **1.5.0**, DMG `dist/SkiesAbove-1.5.0.dmg` **145,773,235 B** sha256 `98e34c2a…`; engine pins: gpu3d **v0.32.0** `30760df`, terrain **v0.9.0** `6fff134`, facade **v0.10.0** `d0182bf`, flora **v1.1.0** `4421a67`, texbake **v0.1.0** `575f0b6`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; **363 tests**, selftest 98, 24 QA invocations, matrix 6/6, **146 manifest rows** (128 captures + 18 sheets); bench NOT QUALIFIED (loaded host))
+# Skies Above — Blood app (Wave 16 Phase A — version **1.6.0**, DMG `dist/SkiesAbove-1.6.0.dmg` **147,377,846 B** sha256 `4ffe104d5473008806ef5e94a3a81bead36b35a734d8b75f4fb15c404ba5bf51`; engine pins: gpu3d **v0.35.0** `dff07f1`, terrain **v0.9.1**, facade **v0.11.0**, flora **v1.1.0**, texbake **v0.1.0**, weather **v0.2.0**; **383 tests**, selftest 98, 24 QA scripts + phase22, matrix 6/6 byte-identical, **171 manifest rows** (captures + sheets); bench rows recorded on a load1 2.88–4.57 host — NOT a quiet window, annotated)
 
+
+## Wave 16 Phase A — renderer v2 switch and 1.6.0 (2026-12-30)
+
+**App 1.6.0.** Pins: gpu3d v0.35.0, facade v0.11.0, terrain v0.9.1, weather
+v0.2.0, flora v1.1.0, texbake v0.1.0. 383 tests (381 + 2 A-IId), selftest
+98/98, QA scripts 24 + phase22 (all green), manifest **171 rows** (`captures.py
+check` OK; guard PASS), matrix 6/6 re-seeded then byte-identical.
+
+- **Renderer v2 default** — single-sample TAA v3 at 1× (`SKY_AA=taa`,
+  `SKY_AA_SHARPEN=0.22`, 16-frame capture protocol warm-up; `SKY_AA=off` =
+  MSAA 4× inside v2, `SKY_AA=ssaa` stills/GT); SSR and pane sheen off in v2;
+  legacy 1.5.0 frame graph kept in-tree but internal-only
+  (`SKY_INTERNAL_TEST=1 SKY_RENDERER=legacy`; `qa_legacy_c` 9/9, 10-row legacy
+  sha table in `phase22/NOTES.md`, `scripts/legacy_guard.py`).
+- **KI-W16-20 fixed — sharpen soft shoulder.** The display-only TAA sharpen
+  (5-tap unsharp in linear light, same taps as gpu3d `process_sharpen`) now
+  runs the app shader `SHARPEN_SOFT_MSL` with an exponential shoulder above
+  the sRGB knee 0.93 (237 DN) toward ceiling 0.976 (249 DN): identity below
+  the knee, no pixel reaches 250 DN. Night bright-pixel overshoot gone:
+  `city_night`/`city_dusk`/`city_day`/`city_closeup` max RGB (249, 250, 252)
+  with **0 scene px ≥ 250** (was scene px day 0 / closeup 1 / dusk 3 / night 18;
+  `city_night` 26 px ≥ 250 any channel, `hdr_night_osm` 45 px, R max 255) and
+  `hdr_night_osm` R max 249, 0 px ≥ 250. AC7 unchanged:
+  1× TAA ref_diff 3.147 (baseline 3.161), sharpness 0.954 (floor 0.950),
+  temporal −80.9 %, ghost 0.044 %; 2× TAA sharpness 0.974, temporal 82.6 %.
+  Tests re-tightened: `phase3a1` R ≤ 250, `ph7` `mut_clip250 == 0` /
+  `maxr ≤ 250`, `ground` `gt_sat_count_scene == 0` all four + ≤ 8 UI px,
+  `phase5` glint core (246,245,244).
+- **KI-W16-19 fixed — near-band door-capable variant.** New
+  `sky.gpu.loc_kit_door_variant(style, variant, seed, h_m, ring, kit_near)`:
+  a near-band (≤ 80 m) STYLE_GRID building whose variant 1 (2.1 m bays) fails
+  the library R-DOOR 0.6 m kit-door margin resolves to the door-capable
+  variant 2 (4.6 m bays) before walls/kit/relief are built. `kit_door_invalid`
+  **4 → 0** at the phase21 protocol camera (qa_protocol_b 22/22:
+  kit_door_invalid 0, kit_reject_no_wall/margin/bay 0, kit_doors 7); also 0
+  on all sites. Side effects re-pinned: `qa_p4` relief/unit/AC
+  chicago_res 7380/738/27 → 3900/390/15, golden 30200/3020/125 →
+  16160/1616/65 (variant 2 has fewer relief windows); in-scene kit signs on
+  the Loop near band render with real word cells (`sign_pos` now concatenates
+  every KIT_SIGN group, `sign_tri` projected-triangle mask ROI).
+- **Planar glass + D18/AC18 tinted reflective glazing + facade v0.11
+  curtain-wall fill.** `glass_planes.blood` per-frame projected-coverage
+  plane selection (K=1 default; K=2 when the second plane clears 15 %),
+  half-res mirror pass (`mirror_ms` 1.52–1.66 ms K=1, 3.06–3.38 ms K=2) +
+  rt_blend, analytic `EnvSky` env for glass (`SKY_GLASS_ENV=face` pre-fix),
+  `curtain_panes`/`curtain_tris` curtain fill (`SKY_GLASS_FILL=off`,
+  `SKY_GLASS_TINT=off` escapes), `SKY_PLANAR=off` escape.
+- **G-buffer deferred ambient** — `AoPass.compute_gb` (tangent-plane rule,
+  strength 0.6 @ 2.0 m, 16 samples, history off; `SKY_GB_AMBIENT=off`/`SKY_AO`
+  escape). `gb_ao_ms` ≈ 0.3 ms.
+- **Depth-equal decals live** — 1× depth-only road-receiver prepass, lift 0,
+  eps 0.02 (`SKY_DECAL_MODE=lift` escape).
+- **RT glass opt-in (`SKY_GLASS_RT=on`, default off)** — `rt_scene_build`
+  (hi_res 512² slices ≤ 64), half-res trace + rt_blend upsample; chicago loop:
+  18.95 MiB AS + 60.00 MiB slices + 10.73 MiB hit buffers = **89.68 MiB**,
+  909,346 rays / 837,641 hits, `rt_ms` 2.69, `rt_build_ms` 25.4.
+- **Structures enrichment (Phase D)** — OSM tags (`data/assets/osm_tags/`),
+  Overture `building_part` (`data/assets/overture/`), real sign words from the
+  15-word atlas on kit signs; escapes `SKY_OSM_TAGS=off`,
+  `SKY_OVERTURE_PARTS=off`, `SKY_SIGN_WORDS=off`. Loop fixture:
+  `multipart_bldgs` 7, `tag_heights_used` 106, `curtain_panes` 100,701.
+- **Weather v0.2.0 spread bake** — `bake_deck_band` one band per frame, status
+  `clouds: baking n/N`, 32 bands; QA scripts pump 36 `msg tick`.
+- **Startup gate (A.11/AC13).** `first_frame_ms` printed; shader pipeline
+  archive `<store>/shaders.archive` (`archive_enable` + `archive_save` after
+  the first completed frame, `SKY_ARCHIVE=off` escape; A/B byte-identical).
+  `scripts/first_frame.sh <site> 10` (steady-state with archive; archive-cold
+  separate): p95 chicago 912.2, chicago_res 1016.0, chicago_ind 577.5, golden
+  1091.3, synthetic 444.2 ms — all ≤ 1200 ms (load1 2.82–3.47 annotated);
+  archive-cold 966.4/1076.0/627.7/1086.1/488.7 ms.
+- **Bench (`BENCH.md §Wave 16`).** ABBA v2 vs legacy at 1×/2× on 5 sites,
+  min/median/p95 wall+GPU, load1 annotated (host 2.88–4.57, StorageManagement
+  70–87 % — NOT a quiet window). v2 1× p95: chicago_res 10.6–10.8, ind 7.1,
+  golden 10.5, synthetic 5.7–6.1 PASS; **chicago day 16.9–17.2 MISS (gate
+  16.7 by 0.2–0.5 ms)** (dusk 14.9–15.0, night 15.7–16.0 pass). v2 2× p95
+  all ≤ 29.7 (gate 33) PASS → R-2X native TAA stays. A-IId planar coverage
+  cache (KI-W16-24): coverage recomputed only when the camera moves > 0.35° /
+  FOV > 0.5° (before: chicago 1× median 18.9–19.0, p95 20.0; after 15.8–16.0,
+  16.9–17.2). All 171 captures byte-identical.
+- **Memory.** `mem_texture_base_mib` 149.90–217.02 MiB across the five
+  site/views (≤ 500 ceiling, ≤ 230 target) incl. the v0.11 sign atlas
+  (+30 MiB decoded contract); `mem_render_targets_mib` 71.78 (1×) / 278.03
+  (2×) with GB + velocity; RT opt-in structures 89.68 MiB ≤ 100.
+- **Global capture regen + matrix.** 171 manifest rows: 140 changed rows
+  re-pinned (`captures.py repin --change-tags aa,look,glass,facade,about
+  --force --reason …`), 22 unaffected rows byte-identical guards; matrix 6/6
+  re-seeded from an empty dir, second run byte-identical; 11 new phase22
+  captures + 11 sheets (KI-W16-17: 18 null-command legacy sheets kept).
+- **Docs.** `docs/capture-protocol-v2.md`, `docs/known-issues.md`
+  (KI-W16-1..25),  `BENCH.md §Wave 16`, `NOTICE.md` (sign atlas, OSM/Overture
+  enrichment), `packaging/NOTES.md` §1.6.0, skill
+  `references/wave16-{l,s,a}.md`.
+- **DMG 1.6.0.** `dist/SkiesAbove-1.6.0.dmg` **147,377,846 B** sha256
+  `4ffe104d…` (≤ 175 MB); `hdiutil verify` VALID; mounted `-nobrowse
+  -readonly`: plist 1.6.0 both keys, adhoc codesign ok, AppIcon.icns
+  1,481,130 B, binary 6,903,488 B `79f60731…`, 94 `.bcn` in the bundle (111
+  manifest ship=bcn rows minus 17 build-time terrain_materials), 0 PNG twins
+  of bcn rows (kit 5 bcn / sign 2 bcn + sign_normal.png), NOTICE bundled;
+  copied-out bundle runs: `qa_bundle_site` 41/41, `qa_bundle_weather` 9/9,
+  `qa_about` 6/6 (bundle capture 994,103 B `f7e5079a…`), auto day capture
+  1,054,800 B `607fd7f6…`.
+
+### Remaining limits (measured, Wave 16 / 1.6.0)
+
+- **Q7 reflection realism — KI-W16-14 (not gated).** Glass samples the
+  analytic `EnvSky` (env face set retained for other materials) + half-res
+  mirror; single-session leads only: `loop_tower_street` Q7 2–4 (median 3),
+  `glass_closeup` 3, `loop_glazing_day` 2–2.5, `loop_street` 4; Q8 3–5.
+  Two independent vision sessions were not achieved (single-session
+  INSUFFICIENT). K=1 default drops the second tower face's reflection
+  (`loop_tower_street` 4 → 2; K=2 restores it at 3.06–3.38 ms).
+- **Planar share miss (AC10).** K=1 default area share: `loop_glazing_day`
+  **15.5 %**, `loop_tower_street` **14.7 %** vs the ≥ 20 % target;
+  `glass_closeup` 22.6 %, goldenhour/street 25.1 %. Mirror cost K=1
+  1.52–1.66 ms (≤ +2.0 met), K=2 (2-plane mirror) 3.06–3.38 ms (> +2.0).
+- **GB AO temporal noise — KI-W16-16.** 16 samples 0.3507 DN vs SSAO 0.2798
+  (res_street_closeup 16-frame stack, changed px); 12 samples 0.3559;
+  24 rejected (gpu3d `AO_SAMPLES_MAX` 16).
+- **57 tall Loop buildings (≥ 100 m) have no upstream `building_part` rows**
+  — 94 tall Loop buildings: 35 with parts, 32 multi-part, 57 single-mass
+  fallback (Overture attach coverage: golden 5 rows, res/ind 0).
+- **Sign atlas long words — KI-W16-6.** 15-word atlas glyph height
+  126–140 px on long words (width-limited, fused strokes); short words read
+  cleanly in-scene, long-word lettering was not cleanly legible in the
+  library contact sheet; short real names are the fallback set (v0.11.1).
+- **SSR opt-in only — KI-W16-21.** `ssr_ran off` in the v2 default; screen
+  space reflections are not used with the analytic env; legacy keeps SSR.
+- **18 legacy null-command sheets — KI-W16-17.** phase20/21 contact sheets
+  kept as historical (cannot be rebuilt from the manifest); 11 new phase22
+  sheets are live.
+- **1× chicago day p95 16.9–17.2 ms** (gate 16.7) on a non-quiet host
+  (load1 2.88–4.57); 2× all ≤ 33 ms; startup p95 all ≤ 1.2 s with load1
+  2.82–3.47. Quiet-window re-run owed for the chicago 1× day row.
+- **RT glass default off (`SKY_GLASS_RT=on` opt-in)**; RT structures 89.68
+  MiB; 0G3 vision inconclusive (sheets UNSTABLE), env glass retained.
 
 ## Wave 16 Phase A — partial increment (2026-12-30; app stays **1.5.0**)
 

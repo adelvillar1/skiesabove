@@ -2,7 +2,7 @@
 # Package Skies Above (Blood native macOS app) as SkiesAbove.app + SkiesAbove-<ver>.dmg
 #
 # Usage: scripts/package_dmg.sh [version]
-#   version defaults to 1.5.0
+#   version defaults to 1.6.0
 #
 # Wave 12 Phase 6 (D15): bundles the real data under Contents/Resources/data:
 #   data/sites/{chicago,chicago_res,chicago_ind,golden}/ (site.json,
@@ -17,7 +17,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-1.5.0}"
+VERSION="${1:-1.6.0}"
 BUILD="$ROOT/build/package"
 APP="$BUILD/SkiesAbove.app"
 DIST="$ROOT/dist"

@@ -338,3 +338,37 @@
   roads_net wiring, 55 capture rows changed + 11 sheets, docs). `verify_fresh.sh`
   all green (363 tests, selftest 98×2, QA scripts, matrix 6/6).
 
+## Release artifact — 1.6.0 (Wave 16 Phase A closeout, 2026-12-30)
+
+- **DMG:** `dist/SkiesAbove-1.6.0.dmg` **147,377,846 B** sha256
+  `4ffe104d5473008806ef5e94a3a81bead36b35a734d8b75f4fb15c404ba5bf51`
+  (≤ 175 MB; previous 1.5.0 145,773,235 B). `hdiutil verify`: `verified CRC32
+  $3F4454D9` + `checksum … is VALID` ("dmg verify ok"). Mounted `-nobrowse
+  -readonly`: plist `CFBundleIdentifier com.alejandrodelvillar.skiesabove`,
+  `CFBundleShortVersionString`/`CFBundleVersion` = `1.6.0`, `CFBundleIconFile`
+  `AppIcon`; adhoc codesign (`Signature=adhoc`, `codesign --verify --deep
+  --strict` ok); icon `AppIcon.icns` 1,481,130 B; binary
+  `Contents/MacOS/SkiesAbove-bin` 6,903,488 B sha256
+  `79f607314b5eac228bbb2ca210698d8d847d5208a6973ff9eeb6d92e3ea639f0`;
+  NOTICE.md bundled (15,645 B, incl. Wave 16 sign-atlas / OSM-tags / Overture
+  bullets); detach clean.
+- **BCn packaging:** 94 `.bcn` in the bundle (111 manifest `ship=bcn` rows
+  minus the 17 build-time-only `terrain_materials/`; 1.5.0 shipped 95 — the
+  A.1 facade v0.11 re-bake ships `sign_normal.png` as `ship=png`, the other
+  two sign maps stay bc7). Families in the bundle: facade_kits 6 bcn (4 kit
+  + `sign_albedo.bcn` 11.19 MB + `sign_emissive.bcn` 2.80 MB; `sign_normal.png`
+  present as the ship=png row; 0 PNG twins for any bcn row), facade_tiles 17,
+  flora_tiles 9, terrain_tiles 62. Manifest covers the new sign atlas:
+  `facade_kits/sign_albedo.png` bc7 bcn, `sign_emissive.png` bc7 bcn,
+  `sign_normal.png` bc7 png.
+- **Copied-out runs** (bundle copied out of the mounted DMG to scratch,
+  `Contents/Resources` cwd, `SKY_OFFLINE=1`): `qa_bundle_site` **41/41**,
+  `qa_bundle_weather` **9/9** (fixture:sct_kmdw_281153Z; script gained the
+  weather v0.2.0 36×`msg tick` bake block — KI-W16-22), `qa_about` **6/6**
+  (bundle capture 994,103 B `f7e5079a…`), default auto day capture 1,054,800 B
+  `607fd7f6…` (1280×880, first_frame_ms 1509.9 archive-cold).
+- **Source commit:** Wave 16 Phase A-IId on top of `011aeeb` (KI-W16-19/20
+  fixes, planar coverage cache, shader archive, bench harness, closeout docs).
+  `verify_fresh.sh` fresh copy all green (383 tests, selftest 98×2, QA
+  scripts, matrix 6/6, captures 171 rows).
+

@@ -27,6 +27,10 @@ pub struct GlassPlane {
 
 /// Minimum glass share of the frame for a plane to activate (`>= 5 %`).
 pub const GLASS_PLANE_MIN_COVERAGE: f64 = 0.05
+/// Wave 16 A-IId: camera-motion epsilon (degrees, yaw/pitch) and FOV epsilon
+/// under which the per-bucket glass coverage is reused across frames.
+pub const GLASS_COV_CACHE_DEG: f32 = 0.35
+pub const GLASS_COV_CACHE_FOV_DEG: f32 = 0.5
 /// Wave 16 A-IIc: the second plane activates only when its projected glass
 /// coverage is `>= 15 %` of the frame (K=1 default otherwise — one mirror pass
 /// per frame; a thin sliver plane is not worth ~1–2 ms).
@@ -584,15 +588,12 @@ pub fn glass_bucket_coverages(
     covs
 }
 
-/// Active planes from the triangle-soup coverage: top `k` planes whose
-/// projected glass coverage is `>= min_cov`, in coverage order. Returns the
-/// plane indices (dense bucket == index).
-pub fn glass_active_planes_tris(
-    planes: [GlassPlane], tris_pos: [f32], tri_bucket: [u64],
-    cam: gpu3d.Camera, w: f32, h: f32, k: u64, min_cov: f64
-) -> Vec<u64> {
-    let covs = glass_bucket_coverages(planes, tris_pos, tri_bucket, cam, w, h)
-    let n = covs.len()
+/// Wave 16 A-IId: pick the top-k active planes from precomputed bucket
+/// coverages (same ranking and K=1/K=2 gates as `glass_active_planes_tris`,
+/// split out so the per-frame caller can cache the triangle-soup coverage
+/// across frames whose camera move is below the cache epsilon).
+pub fn glass_active_planes_from_covs(planes: [GlassPlane], covs: [f64], k: u64, min_cov: f64) -> Vec<u64> {
+    let n = std.num.min<u64>(covs.len(), planes.len())
     let used = Vec.with_capacity<bool>(n)
     for _i in 0..n { used.push(false) }
     let pick = Vec.with_capacity<u64>(k)
@@ -615,6 +616,17 @@ pub fn glass_active_planes_tris(
         pick.push(bi)
     }
     pick
+}
+
+/// Active planes from the triangle-soup coverage: top `k` planes whose
+/// projected glass coverage is `>= min_cov`, in coverage order. Returns the
+/// plane indices (dense bucket == index).
+pub fn glass_active_planes_tris(
+    planes: [GlassPlane], tris_pos: [f32], tri_bucket: [u64],
+    cam: gpu3d.Camera, w: f32, h: f32, k: u64, min_cov: f64
+) -> Vec<u64> {
+    let covs = glass_bucket_coverages(planes, tris_pos, tri_bucket, cam, w, h)
+    glass_active_planes_from_covs(planes, covs.view_of(), k, min_cov)
 }
 
 /// Active planes for one frame: planes ranked by projected coverage, keeping

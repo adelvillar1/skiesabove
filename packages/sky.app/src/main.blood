@@ -481,6 +481,11 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     app.art_dir = art_dir()
     app.gpu_dir = gpu_dir()
     app.assets_dir = assets_dir()
+    // Wave 16 A.11: shader pipeline archive at <store>/shaders.archive
+    // (steady-state launch cache; `SKY_ARCHIVE=off` disables for A/B).
+    if app.cfg.store_dir.len() > 0u64 && env_flag_on("SKY_ARCHIVE") {
+        app.sky_gpu.archive_path = std.path.join(app.cfg.store_dir.clone(), "shaders.archive".clone())
+    }
     // ---- Wave 16 A.2: renderer v2 is the default frame graph. The legacy
     // 1.5.0 path (MSAA 4x, SSR, env face-set, pane sheen, 12 mm lifted
     // decals) stays in-tree but is disabled as a user-facing switch: it is
@@ -1226,7 +1231,7 @@ priv fn capture_once(path: str, mut app: AppState) -> u8 needs {
     print_out("sky.app: captured ${path} (${app.width.to_u32()}x${app.height.to_u32()} px, headless)\n")
     print_out("sky.app: gb_ao_ran=${app.sky_gpu.gb_ao_ran} gb_ao_ms=${app.sky_gpu.gb_ao_ms} ao_on=${app.sky_gpu.ao_enabled} gb_on=${app.sky_gpu.gb_ambient_on}\n")
     print_out("sky.app: mirror_sub_ms=dome ${app.ground_gpu.mirror_sub_ms[0]} terrain ${app.ground_gpu.mirror_sub_ms[1]} roads ${app.ground_gpu.mirror_sub_ms[2]} facade ${app.ground_gpu.mirror_sub_ms[3]} end_frame ${app.ground_gpu.mirror_sub_ms[4]}\n")
-    print_out("sky.app: glass planar_on=${app.ground_gpu.glass_planar_on} planar_ran=${app.sky_gpu.planar_ran} planar_planes=${app.sky_gpu.planar_planes} planar_px=${app.ground_gpu.planar_px} glass_px=${app.ground_gpu.glass_px} mirror_ms=${app.sky_gpu.mirror_pass_ms} mirror_render_ms=${app.sky_gpu.mirror_render_ms} mirror_blend_ms=${app.sky_gpu.mirror_blend_ms} curtain_panes=${app.ground_gpu.loc_stats.curtain_panes} curtain_tris=${app.ground_gpu.loc_stats.curtain_tris} multipart=${app.ground_gpu.loc_stats.multipart_bldgs} sign_words_real=${app.ground_gpu.loc_stats.sign_words_real} tag_heights_used=${app.ground_gpu.loc_stats.tag_heights_used} rt_on=${app.sky_gpu.rt_on} rt_rays=${app.sky_gpu.rt_rays.to_u64()} rt_hits=${app.sky_gpu.rt_hits.to_u64()} rt_draws=${app.sky_gpu.rt_draws.to_u64()} rt_ms=${app.sky_gpu.rt_ms} rt_slice_bytes=${app.sky_gpu.rt_slice_bytes} rt_build_ms=${app.sky_gpu.rt_build_ms}\n")
+    print_out("sky.app: glass planar_on=${app.ground_gpu.glass_planar_on} planar_ran=${app.sky_gpu.planar_ran} planar_planes=${app.sky_gpu.planar_planes} planar_px=${app.ground_gpu.planar_px} glass_px=${app.ground_gpu.glass_px} mirror_ms=${app.sky_gpu.mirror_pass_ms} mirror_render_ms=${app.sky_gpu.mirror_render_ms} mirror_blend_ms=${app.sky_gpu.mirror_blend_ms} curtain_panes=${app.ground_gpu.loc_stats.curtain_panes} curtain_tris=${app.ground_gpu.loc_stats.curtain_tris} multipart=${app.ground_gpu.loc_stats.multipart_bldgs} sign_words_real=${app.ground_gpu.loc_stats.sign_words_real} tag_heights_used=${app.ground_gpu.loc_stats.tag_heights_used} rt_on=${app.sky_gpu.rt_on} rt_rays=${app.sky_gpu.rt_rays.to_u64()} rt_hits=${app.sky_gpu.rt_hits.to_u64()} rt_draws=${app.sky_gpu.rt_draws.to_u64()} rt_ms=${app.sky_gpu.rt_ms} rt_slice_bytes=${app.sky_gpu.rt_slice_bytes} rt_bytes=${app.sky_gpu.rt_bytes} rt_hit_bytes=${app.sky_gpu.rt_hit_bytes} rt_build_ms=${app.sky_gpu.rt_build_ms}\n")
     // Debug hook: SKY_DUMP_MIRROR=<prefix> writes the planar mirror targets
     // (full-res upsample + half-res) as PNGs for Q7 diagnostics.
     match std.sys.Env.var_non_empty("SKY_DUMP_MIRROR") {
@@ -1299,6 +1304,68 @@ priv fn update_capture_probes(mut app: AppState, path: str) needs { std.sys.Fs, 
     let sy0 = if by0 > img.h - 1u64 { img.h - 1u64 } else { by0 }
     let sx1 = if bx1 > img.w { img.w } else { if bx1 <= sx0 { sx0 + 1u64 } else { bx1 } }
     let sy1 = if by1 > img.h { img.h } else { if by1 <= sy0 { sy0 + 1u64 } else { by1 } }
+    // Wave 16 A-IId: exact sign-face ROI = pixels covered by the projected
+    // kit-sign triangles (`g.sign_tri`); falls back to the union box / whole
+    // frame when no sign triangle projects. The union box diluted the p99 to
+    // 3 DN once the Loop near band carried 7 signs (KI-W16-19 fix).
+    let mask = Vec.with_capacity<u8>(n)
+    let mz = 0u64
+    while mz < n {
+        mask.push(0u8)
+        mz += 1u64
+    }
+    let mut_mask_n = 0u64
+    let tri = g.sign_tri
+    let nt = tri.len() / 6u64
+    let wf = img.w.to_f32()
+    let hf = img.h.to_f32()
+    let t = 0u64
+    while t < nt {
+        let ax = tri[t * 6u64]
+        let ay = tri[t * 6u64 + 1u64]
+        let bx = tri[t * 6u64 + 2u64]
+        let by = tri[t * 6u64 + 3u64]
+        let cx = tri[t * 6u64 + 4u64]
+        let cy = tri[t * 6u64 + 5u64]
+        let area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+        if area != 0.0f32 {
+            let mnx = std.f32.min(ax, std.f32.min(bx, cx))
+            let mxx = std.f32.max(ax, std.f32.max(bx, cx))
+            let mny = std.f32.min(ay, std.f32.min(by, cy))
+            let mxy = std.f32.max(ay, std.f32.max(by, cy))
+            let tx0 = if mnx < 0.0f32 { 0u64 } else { mnx.to_u64() }
+            let ty0 = if mny < 0.0f32 { 0u64 } else { mny.to_u64() }
+            let tx1 = if mxx + 1.0f32 > wf { img.w } else { (mxx + 1.0f32).to_u64() }
+            let ty1 = if mxy + 1.0f32 > hf { img.h } else { (mxy + 1.0f32).to_u64() }
+            let yy = ty0
+            while yy < ty1 {
+                let ppy = yy.to_f32() + 0.5f32
+                let xx = tx0
+                while xx < tx1 {
+                    let ppx = xx.to_f32() + 0.5f32
+                    let e0 = (bx - ax) * (ppy - ay) - (by - ay) * (ppx - ax)
+                    let e1 = (cx - bx) * (ppy - by) - (cy - by) * (ppx - bx)
+                    let e2 = (ax - cx) * (ppy - cy) - (ay - cy) * (ppx - cx)
+                    let hit = if area > 0.0f32 {
+                        e0 >= 0.0f32 && e1 >= 0.0f32 && e2 >= 0.0f32
+                    } else {
+                        e0 <= 0.0f32 && e1 <= 0.0f32 && e2 <= 0.0f32
+                    }
+                    if hit {
+                        let mi = yy * img.w + xx
+                        if mask[mi] == 0u8 {
+                            mask[mi] = 1u8
+                            mut_mask_n += 1u64
+                        }
+                    }
+                    xx += 1u64
+                }
+                yy += 1u64
+            }
+        }
+        t += 1u64
+    }
+    let use_mask = mut_mask_n > 0u64
     let hist = Vec.with_capacity<u64>(256u64)
     let z = 0u64
     while z < 256u64 {
@@ -1317,7 +1384,7 @@ priv fn update_capture_probes(mut app: AppState, path: str) needs { std.sys.Fs, 
         lum.push(li.to_u8())
         let px = i % img.w
         let py = i / img.w
-        if px >= sx0 && px < sx1 && py >= sy0 && py < sy1 {
+        if (use_mask && mask[i] != 0u8) || (!use_mask && px >= sx0 && px < sx1 && py >= sy0 && py < sy1) {
             hist[li] += 1u64
             mut_roi_n += 1u64
         }
@@ -1510,6 +1577,20 @@ priv fn median_f64_ms(xs: Vec<u64>) -> f64 {
     median_ns(mut v) / 1_000_000.0
 }
 
+/// Wave 16 A-IId A.14: steady-frame distribution (min / p50 / p95) in ms over
+/// a sample vector of ns values — nearest-rank percentile `pct` (0 = min,
+/// 50 = median, 95 = p95), sorted ascending.
+priv fn pct_f64_ms(xs: Vec<u64>, pct: u64) -> f64 {
+    let v = xs.clone()
+    let n = v.len()
+    if n == 0u64 { return 0.0 }
+    v.sort()
+    if pct == 0u64 { return v[0u64].to_f64() / 1_000_000.0 }
+    let idx = (n * pct + 99u64) / 100u64
+    let idx = if idx < 1u64 { 1u64 } else if idx > n { n } else { idx }
+    v[idx - 1u64].to_f64() / 1_000_000.0
+}
+
 // ---------------------------------------------------------------- ground bench (Wave 6b)
 
 /// `SKY_GROUND_BENCH=1`: measure the Wave 6b gpu3d ground pass at 1280×880
@@ -1676,6 +1757,15 @@ priv fn run_hdr_bench(assets: sky.data.Assets, cfg: DataConfig) -> u8 needs {
         }
         print_out("hdr bench ${label} first: total_ms=${sky.gpu.fixed1((t1 - t0).to_f64() / 1_000_000.0)} tex_ms=${sky.gpu.fixed1(app.sky_gpu.tex_ms)} ground_build_ms=${sky.gpu.fixed1(app.ground_gpu.build_ms)} shadow_ms=${sky.gpu.fixed1(app.ground_gpu.shadow_gpu_ms)} prepass_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_prepass_gpu_ms)} ao_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_gpu_ms)} scene_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.sky_gpu_ms)} post_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.post_gpu_ms)} points=${app.sky_gpu.last_points} lines=${app.sky_gpu.last_lines} glare=${sky.gpu.fixed1(app.sky_gpu.last_glare)} tris=${app.ground_gpu.tris_last} ssr=${if app.sky_gpu.ssr_ran { "on" } else { "off" }} ssr_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ssr_gpu_ms)} env_capt=${app.ground_gpu.env_faces_captures} shadow=${if app.ground_gpu.shadow_enabled { "on" } else { "off" }} ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}\n")
         let n = frames_n
+        // Wave 16 A-IId A.14: steady-state = after the capture-protocol v2
+        // warm-up (TAA history converged, probe atlas baked, env faces done);
+        // warm-up frames are not measured.
+        let warm_goal = if app.sky_gpu.renderer_v2 { app.sky_gpu.aa_warmup } else { 1u64 }
+        let mut_wf = 0u64
+        while mut_wf < warm_goal {
+            let _ = pump_ground(mut app, mut mut_sh)
+            mut_wf += 1u64
+        }
         let walls = Vec.with_capacity<u64>(n)
         let gpus = Vec.with_capacity<u64>(n)
         let scenes = Vec.with_capacity<u64>(n)
@@ -1727,8 +1817,8 @@ priv fn run_hdr_bench(assets: sky.data.Assets, cfg: DataConfig) -> u8 needs {
         let cpu_ms = median_f64_ms(cpus)
         let bubble_ms = median_f64_ms(bubbles)
         let fps = if wall_ms > 0.0 { 1000.0 / wall_ms } else { 0.0 }
-        print_out("hdr bench ${label} steady: frames=${walls.len()} median_wall_ms=${sky.gpu.fixed1(wall_ms)} median_gpu_ms=${sky.gpu.fixed1(gpu_ms)} scene_gpu_ms=${sky.gpu.fixed1(scene_ms)} post_gpu_ms=${sky.gpu.fixed1(post_ms)} ao_gpu_ms=${sky.gpu.fixed1(ao_ms)} prepass_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_prepass_gpu_ms)} ground_wall_ms=${sky.gpu.fixed1(ground_ms)} build_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.build_cpu_ms)} scene_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.scene_cpu_ms)} fps=${sky.gpu.fixed1(fps)} points=${app.sky_gpu.last_points} lines=${app.sky_gpu.last_lines} tris=${app.ground_gpu.tris_last} ssr=${if app.sky_gpu.ssr_ran { "on" } else { "off" }} ssr_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ssr_gpu_ms)} env_capt=${app.ground_gpu.env_faces_captures} env_ms=${sky.gpu.fixed1(app.ground_gpu.env_faces_ms)} sum_passes_gpu_ms=${sky.gpu.fixed1(sum_gpu_ms)} cpu_total_ms=${sky.gpu.fixed1(cpu_ms)} bubble_ms=${sky.gpu.fixed1(bubble_ms)} wait_ms=${sky.gpu.fixed1(app.sky_gpu.pass_wait_ms)} pass_total_ms=${sky.gpu.fixed1(app.sky_gpu.pass_total_ms)} batch=${if app.sky_gpu.batch_on { "on" } else { "off" }} batch_spans=${app.sky_gpu.batch_spans} ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}\n")
-        print_out("hdr bench ${label} ledger: size=${mut_bw.to_u64()}x${mut_bh.to_u64()} sum_passes_gpu_ms=${sky.gpu.fixed1(sum_gpu_ms)} cpu_total_ms=${sky.gpu.fixed1(cpu_ms)} bubble_ms=${sky.gpu.fixed1(bubble_ms)} bubble_last_ms=${sky.gpu.fixed1(app.sky_gpu.bubble_ms)} wait_ms=${sky.gpu.fixed1(app.sky_gpu.pass_wait_ms)} pass_total_ms=${sky.gpu.fixed1(app.sky_gpu.pass_total_ms)} pass_shadow_ms=${sky.gpu.fixed1(app.sky_gpu.pass_shadow_ms)} pass_prepass_ms=${sky.gpu.fixed1(app.sky_gpu.pass_prepass_ms)} pass_ao_ms=${sky.gpu.fixed1(app.sky_gpu.pass_ao_ms)} pass_scene_ms=${sky.gpu.fixed1(app.sky_gpu.pass_scene_ms)} pass_ssr_ms=${sky.gpu.fixed1(app.sky_gpu.pass_ssr_ms)} pass_post_ms=${sky.gpu.fixed1(app.sky_gpu.pass_post_ms)} cpu_sky_ms=${sky.gpu.fixed1(app.sky_gpu.sky_encode_cpu_ms)} cpu_terrain_ms=${sky.gpu.fixed1(app.ground_gpu.cpu_terrain_ms)} cpu_flora_ms=${sky.gpu.fixed1(app.ground_gpu.cpu_flora_ms)} cpu_facade_ms=${sky.gpu.fixed1(app.ground_gpu.cpu_facade_ms)} cpu_roads_ms=${sky.gpu.fixed1(app.ground_gpu.cpu_roads_ms)} cpu_post_ms=${sky.gpu.fixed1(app.sky_gpu.post_cpu_ms)} shadow_ran=${if app.ground_gpu.shadow_ran_last { "yes" } else { "cached" }} batch=${if app.sky_gpu.batch_on { "on" } else { "off" }} batch_counters_ok=${if app.sky_gpu.batch_counters_ok { "on" } else { "off" }}\n")
+        print_out("hdr bench ${label} steady: frames=${walls.len()} median_wall_ms=${sky.gpu.fixed1(wall_ms)} min_wall_ms=${sky.gpu.fixed1(pct_f64_ms(walls.clone(), 0u64))} p95_wall_ms=${sky.gpu.fixed1(pct_f64_ms(walls.clone(), 95u64))} median_gpu_ms=${sky.gpu.fixed1(gpu_ms)} min_gpu_ms=${sky.gpu.fixed1(pct_f64_ms(gpus.clone(), 0u64))} p95_gpu_ms=${sky.gpu.fixed1(pct_f64_ms(gpus.clone(), 95u64))} scene_gpu_ms=${sky.gpu.fixed1(scene_ms)} post_gpu_ms=${sky.gpu.fixed1(post_ms)} ao_gpu_ms=${sky.gpu.fixed1(ao_ms)} prepass_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ao_prepass_gpu_ms)} ground_wall_ms=${sky.gpu.fixed1(ground_ms)} build_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.build_cpu_ms)} scene_cpu_ms=${sky.gpu.fixed1(app.sky_gpu.scene_cpu_ms)} fps=${sky.gpu.fixed1(fps)} points=${app.sky_gpu.last_points} lines=${app.sky_gpu.last_lines} tris=${app.ground_gpu.tris_last} ssr=${if app.sky_gpu.ssr_ran { "on" } else { "off" }} ssr_gpu_ms=${sky.gpu.fixed1(app.sky_gpu.ssr_gpu_ms)} env_capt=${app.ground_gpu.env_faces_captures} env_ms=${sky.gpu.fixed1(app.ground_gpu.env_faces_ms)} sum_passes_gpu_ms=${sky.gpu.fixed1(sum_gpu_ms)} cpu_total_ms=${sky.gpu.fixed1(cpu_ms)} bubble_ms=${sky.gpu.fixed1(bubble_ms)} wait_ms=${sky.gpu.fixed1(app.sky_gpu.pass_wait_ms)} pass_total_ms=${sky.gpu.fixed1(app.sky_gpu.pass_total_ms)} batch=${if app.sky_gpu.batch_on { "on" } else { "off" }} batch_spans=${app.sky_gpu.batch_spans} ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}\n")
+        print_out("hdr bench ${label} ledger: size=${mut_bw.to_u64()}x${mut_bh.to_u64()} frame_wall_ms=${sky.gpu.fixed1(app.sky_gpu.frame_wall_ms)} pre_ms=${sky.gpu.fixed1(app.sky_gpu.pump_pre_ms)} mirror_ms=${sky.gpu.fixed1(app.sky_gpu.mirror_pass_ms)} planar_ms=${sky.gpu.fixed1(app.sky_gpu.planar_ms)} cov_ms=${sky.gpu.fixed1(app.sky_gpu.glass_cov_ms)} planes=${app.sky_gpu.planar_planes} glass_tris=${app.ground_gpu.glass_tri_pos.len() / 9u64} sum_passes_gpu_ms=${sky.gpu.fixed1(sum_gpu_ms)} cpu_total_ms=${sky.gpu.fixed1(cpu_ms)} bubble_ms=${sky.gpu.fixed1(bubble_ms)} bubble_last_ms=${sky.gpu.fixed1(app.sky_gpu.bubble_ms)} wait_ms=${sky.gpu.fixed1(app.sky_gpu.pass_wait_ms)} pass_total_ms=${sky.gpu.fixed1(app.sky_gpu.pass_total_ms)} pass_shadow_ms=${sky.gpu.fixed1(app.sky_gpu.pass_shadow_ms)} pass_prepass_ms=${sky.gpu.fixed1(app.sky_gpu.pass_prepass_ms)} pass_ao_ms=${sky.gpu.fixed1(app.sky_gpu.pass_ao_ms)} pass_scene_ms=${sky.gpu.fixed1(app.sky_gpu.pass_scene_ms)} pass_ssr_ms=${sky.gpu.fixed1(app.sky_gpu.pass_ssr_ms)} pass_post_ms=${sky.gpu.fixed1(app.sky_gpu.pass_post_ms)} cpu_sky_ms=${sky.gpu.fixed1(app.sky_gpu.sky_encode_cpu_ms)} cpu_terrain_ms=${sky.gpu.fixed1(app.ground_gpu.cpu_terrain_ms)} cpu_flora_ms=${sky.gpu.fixed1(app.ground_gpu.cpu_flora_ms)} cpu_facade_ms=${sky.gpu.fixed1(app.ground_gpu.cpu_facade_ms)} cpu_roads_ms=${sky.gpu.fixed1(app.ground_gpu.cpu_roads_ms)} cpu_post_ms=${sky.gpu.fixed1(app.sky_gpu.post_cpu_ms)} shadow_ran=${if app.ground_gpu.shadow_ran_last { "yes" } else { "cached" }} batch=${if app.sky_gpu.batch_on { "on" } else { "off" }} batch_counters_ok=${if app.sky_gpu.batch_counters_ok { "on" } else { "off" }}\n")
         ci += 1u64
     }
     0u8

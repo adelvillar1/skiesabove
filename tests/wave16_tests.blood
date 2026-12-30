@@ -163,5 +163,62 @@ test "w16 docs and phase22 QA scripts present" {
         let main2 = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
         assert std.text.contains(main2, "sky.app: first_frame_ms=".clone())
         assert std.text.contains(main2, "if v == \"ssao\" { app.sky_gpu.gb_ambient_on = false }".clone())
+        // Wave 16 A-IId: KI-W16-19 near-band door-capable variant + KI-W16-20
+        // sharpen soft-shoulder shader wired.
+        let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
+        let hdr = std.sys.Fs.read_text("../packages/sky.gpu/src/sky_hdr.blood")?
+        let lc = std.sys.Fs.read_text("../packages/sky.gpu/src/loc_city.blood")?
+        assert std.text.contains(lc, "pub fn loc_kit_door_variant(".clone())
+        assert std.text.contains(lc, "variant = loc_kit_door_variant(su, variant, seed, spec.height_m".clone())
+        assert std.text.contains(lc, "let pvariant = loc_kit_door_variant(pstyle, pvariant0".clone())
+        // Sign-face probe: all KIT_SIGN groups concatenated + projected
+        // triangle ROI (the union box of the last style group diluted p99).
+        assert std.text.contains(gg, "g.sign_pos = Vec.new<f32>()".clone())
+        assert std.text.contains(gg, "g.sign_tri.push(px[i0])".clone())
+        assert std.text.contains(main2, "let use_mask = mut_mask_n > 0u64".clone())
+        assert std.text.contains(hdr, "ctx.custom_shader(SHARPEN_SOFT_MSL, 8u64)".clone())
+        assert std.text.contains(hdr, "sr.draw_custom_fullscreen(sh, su.view_of())".clone())
+        assert std.text.contains(hdr, "let stex = out_rt.color_texture()".clone())
+        let sg = std.sys.Fs.read_text("../packages/sky.gpu/src/sky_gpu.blood")?
+        assert std.text.contains(sg, "pub const SHARPEN_SOFT_MSL: str".clone())
+        assert std.text.contains(sg, "float3 sh = knee + (ceil_ - knee) * (1.0 - exp(-over / (ceil_ - knee)))".clone())
     }
+}
+
+test "w16 A-IId KI-W16-19 near-band door-capable variant (R-DOOR invariant)" {
+    // 22.014 m frontage (one of the Loop near-band GRID frontages): GRID
+    // variant 1 (bay 2.1 m, door bay 0) fails the R-DOOR 0.6 m margin
+    // (bayw 2.2014 -> centre 1.1007 - 0.525 = 0.5757 < 0.60); variant 2
+    // (bay 4.6 m) hosts the door. The helper swaps only the rejected case.
+    let ring22: [f64; 8] = [0.0, 0.0, 22.014, 0.0, 22.014, 3.0, 0.0, 3.0]
+    assert facade.STYLE_GRID == 3u64
+    assert sky.gpu.loc_kit_door_rejected(facade.STYLE_GRID, 1u64, 42u64, 15.5, ring22)
+    assert !sky.gpu.loc_kit_door_rejected(facade.STYLE_GRID, 2u64, 42u64, 15.5, ring22)
+    assert sky.gpu.loc_kit_door_variant(facade.STYLE_GRID, 1u64, 42u64, 15.5, ring22, true) == 2u64
+    // Far/mid buildings (no near-band kit) keep their variant.
+    assert sky.gpu.loc_kit_door_variant(facade.STYLE_GRID, 1u64, 42u64, 15.5, ring22, false) == 1u64
+    // A 4.5 m GRID v1 frontage fits (2 bays x 2.25 m: 1.125 - 0.525 = 0.60
+    // exactly at the margin, seed 42 -> single door) — no swap.
+    let ring45: [f64; 8] = [0.0, 0.0, 4.5, 0.0, 4.5, 3.0, 0.0, 3.0]
+    assert !sky.gpu.loc_kit_door_rejected(facade.STYLE_GRID, 1u64, 42u64, 15.5, ring45)
+    assert sky.gpu.loc_kit_door_variant(facade.STYLE_GRID, 1u64, 42u64, 15.5, ring45, true) == 1u64
+    // The invariant on the committed qa_protocol_b script pins 0 rejected
+    // (and all three reason counters 0) with 7 near-band doors.
+    provide { std.sys.Host } {
+        let s = std.sys.Fs.read_text("../tests/fixtures/phase21/qa_protocol_b.script")?
+        assert std.text.contains(s, "expect kit_door_invalid 0".clone())
+        assert std.text.contains(s, "expect kit_reject_no_wall 0".clone())
+        assert std.text.contains(s, "expect kit_reject_margin 0".clone())
+        assert std.text.contains(s, "expect kit_reject_bay 0".clone())
+        assert std.text.contains(s, "expect kit_doors 7".clone())
+    }
+}
+
+test "w16 A-IId KI-W16-20 sharpen soft shoulder constants" {
+    assert sky.gpu.SHARPEN_KNEE_SRGB == 0.93f32
+    assert sky.gpu.SHARPEN_CEIL_SRGB == 0.976f32
+    // Ceiling in DN stays below 250 (0.976 * 255 = 248.88).
+    assert sky.gpu.SHARPEN_CEIL_SRGB * 255.0f32 < 250.0f32
+    assert sky.gpu.SHARPEN_KNEE_SRGB * 255.0f32 > 230.0f32
+    assert sky.gpu.SHARPEN_KNEE_SRGB * 255.0f32 < 240.0f32
 }

@@ -1,10 +1,10 @@
-# Skies Above — app known issues (Wave 15 closeout, v1.5.0)
+# Skies Above — app known issues (Wave 16 closeout, v1.6.0)
 
-The authoritative per-wave record is `README.md` (Wave 15 Phase A section),
-`tests/fixtures/phase21/NOTES.md` and the plan's residual list; library KIs
-live in `plasma/<lib>/docs/known-issues.md`. Wave 15 Phase A is COMPLETE
-(app 1.5.0: gpu3d v0.32.0, facade v0.10.0, terrain v0.9.0, flora v1.1.0,
-texbake v0.1.0). Open / accepted items below.
+The authoritative per-wave record is `README.md` (Wave 16 Phase A section),
+`tests/fixtures/phase22/NOTES.md`, `BENCH.md` §Wave 16 and the plan's residual
+list; library KIs live in `plasma/<lib>/docs/known-issues.md`. Wave 16 Phase A
+is COMPLETE (app 1.6.0: gpu3d v0.35.0, facade v0.11.0, terrain v0.9.1, weather
+v0.2.0, flora v1.1.0, texbake v0.1.0). Open / accepted items below.
 
 ## Wave 15 Phase A — accepted deviations and residuals (v1.5.0)
 
@@ -795,3 +795,103 @@ items are **not implemented yet** (tracked here so nothing is implied done).
 
 - **Not run in A-IIc2:** quiet bench, memory table, startup gate, 1.6.0
   closeout/DMG (A-IId); two-session vision (single-session leads logged).
+
+## Wave 16 Phase A-IId — closeout 1.6.0 (2026-12-30)
+
+- **KI-W16-19 CLOSED — near-band door-capable variant.** Cause: the A.16 OSM-tag
+  heights (GRID walls) and Overture parts changed which Loop near-band
+  buildings are STYLE_GRID; their variant 1 (2.1 m bays) places the painted
+  door bay at the frontage edge, and `loc_build_one_kit_s`'s 0.60 m R-DOOR
+  margin check rejected the kit door (`kit_door_invalid` 4: 2 in the Loop
+  near band at the protocol camera + 2 others; `kit_doors` 3, rejected
+  buildings at margins r=0/0/0 after the info guard fix). Fix: new
+  `sky.gpu.loc_kit_door_variant(style, variant, seed, h_m, ring, kit_near)`
+  in `loc_city.blood`, applied in `loc_resolve_all` (near-band buildings) and
+  per part in `loc_part_specs`: if `kit_near` and the building's kit style
+  supports a door and `loc_kit_door_rejected` holds for `variant`, the wall
+  resolves to the next variant (`variant + 1`) before geometry is built. The
+  wall, kit bay, kit door, sign and relief all read the same variant (no
+  post-hoc door move). `kit_door_invalid` **4 → 0** (qa_protocol_b 22/22,
+  kit_reject_no_wall/margin/bay 0, kit_doors 7; 0 on chicago, chicago_res,
+  chicago_ind, golden). Side effect: variant 2's 4.6 m bays have a coarser
+  relief window grid — `qa_p4` relief/unit/AC re-pinned (chicago_res
+  7380/738/27 → 3900/390/15; golden 30200/3020/125 → 16160/1616/65); the
+  kit signs now actually render on those buildings (`sign_pos` concatenates
+  every KIT_SIGN group — the loop near band carries 7 signs in 3 style
+  groups — and the `sign_face_p99` probe now measures the projected
+  `sign_tri` triangle mask, not the union box). Tests: `wave16_tests` "w16
+  A-IId KI-W16-19 near-band door-capable variant (R-DOOR invariant)" (pure
+  ring cases + script pins). Captures re-pinned (golden/chicago_res relief
+  and kit/door/sign rows; loop kit rows).
+- **KI-W16-20 CLOSED — sharpen soft shoulder.** Cause: the display-only TAA
+  sharpen (gpu3d `process_sharpen` 5-tap unsharp, `saturate` to [0,1]) at the
+  AC7 default 0.22 over-shoots night highlights: `phase13/city_night` 26 px
+  ≥ 250 (R max 255, was 249), `phase11/hdr_night_osm` 45 px (R 255),
+  `city_dusk` 11 px; scene ≥ 250 px day 0 / closeup 1 / dusk 3 / night 18.
+  Fix: app shader `SHARPEN_SOFT_MSL` (`sky_gpu.blood`) — identical 5-tap
+  linear-light unsharp then a display-referred exponential shoulder
+  `knee + (ceil - knee)·(1 - exp(-(d - knee)/(ceil - knee)))` with
+  `SHARPEN_KNEE_SRGB = 0.93` (237 DN, identity below), `SHARPEN_CEIL_SRGB =
+  0.976` (max 249 DN) — compiled once per context and run in `sky_hdr_pump`
+  over `out_s` → `out` only when `aa_mode == 1 && aa_sharpen > 0`
+  (`sky_hdr.blood`; falls back to gpu3d `process_sharpen` if unavailable).
+  Measured after: city_day/dusk/night/closeup max RGB (249, 250, 252),
+  **scene px ≥ 250 = 0 on all four**, footer glyphs ≤ 8 px (B 252);
+  `hdr_night_osm` R max 249, 0 px ≥ 250. AC7 unchanged: 1× TAA ref_diff 3.147
+  (baseline 3.161), sharpness 0.954 (floor 0.950, gt_sharp 0.970), temporal
+  −80.9 %, ghost 0.044 %; 2× ref 3.653, sharpness 0.974, temporal 82.6 %;
+  determinism ×2. Test bounds re-tightened (no invariant update needed — the
+  pre-sharpen baseline holds again): `phase3a1` dmax/nmax R ≤ 250;
+  `ph7_sky` `mut_clip250 == 0`, `maxr ≤ 250`; `ground_tests`
+  `gt_sat_count_scene == 0` (four captures) and `gt_sat_count ≤ 8`;
+  `phase5` star-glint core (246,245,244). Tests: `wave16_tests` "w16 A-IId
+  KI-W16-20 sharpen soft shoulder constants".
+- **KI-W16-7 updated — startup gate PASS (annotated).** Shader pipeline
+  archive implemented: `archive_path` = `<store>/shaders.archive`, enabled at
+  context creation, saved once after the first completed frame
+  (`archive_on/entries/saved`), `SKY_ARCHIVE=off` escape; A/B byte-identical
+  (`arch_a/b/c` sha `a8494b7caccd…`). `scripts/first_frame.sh <site> 10` now
+  warms the archive store then measures 10 cold launches; archive-cold (empty
+  store) reported separately. p50/p95: chicago 887.0/912.2 (cold 966.4),
+  chicago_res 994.9/1016.0 (1076.0), chicago_ind 570.0/577.5 (627.7), golden
+  1030.1/1091.3 (1086.1), synthetic 434.8/444.2 (488.7) — all p95 ≤ 1200 ms;
+  load1 2.82–3.47 (golden end 3.25, synthetic 3.25→3.47) — annotated.
+- **KI-W16-24 NEW — planar coverage cached (perf fix, A.14).** The per-frame
+  triangle-soup glass coverage (33,518 tris on chicago) cost 3.0 ms CPU. Now
+  `SkyGpu.glass_cov` caches the per-bucket coverage and
+  `glass_active_planes_from_covs` picks planes; recompute only when yaw/pitch
+  move > `GLASS_COV_CACHE_DEG` 0.35° or FOV > `GLASS_COV_CACHE_FOV_DEG` 0.5°
+  (or site/planes/size/context change). Captures byte-identical (coverage is
+  computed exactly on the first frame of every pose; QA scripts re-passed
+  unchanged). chicago 1× v2 day median wall 18.9–19.0 → 15.8–16.0 ms
+  (dusk 17.1→13.9, night 18.0→14.8); p95 20.0 → 16.9–17.2.
+- **KI-W16-25 NEW — 1× chicago day p95 16.9–17.2 ms > 16.7 gate (open,
+  margin miss).** Quiet-window bench NOT QUALIFIED as quiet: host load1
+  2.88–4.57 (StorageManagement 70–87 % CPU throughout; 2× legacy runs pushed
+  load1 to 4.5). v2 ABBA rows: 1× p95 PASS on chicago_res 10.6–10.8,
+  chicago_ind 7.1, golden 10.5, synthetic 5.7–6.1; chicago dusk 14.9–15.0
+  and night 15.7–16.0 PASS; chicago day 16.9–17.2 MISS by 0.2–0.5 ms
+  (median 15.8–16.0). 2× p95 all ≤ 29.7 (gate 33) PASS → R-2X native TAA at
+  2× stays. Legacy arm (internal) medians 3.8–14.9 / 10.0–26.7 at 1× / 2×,
+  p95 9–34 (MSAA/SSR periodic hitches). Owed: quiet re-run of the chicago 1×
+  day row (host load1 < 3 without background indexing).
+- **KI-W16-26 NEW — bench harness warm-up.** `run_hdr_bench` now pumps the
+  capture-protocol warm-up (`aa_warmup` 16 for v2, 1 for legacy) before the
+  measured frames and prints min/p95 (`pct_f64_ms`) plus the A.14 ledger
+  extras (`pre_ms`, `mirror_ms`, `planar_ms`, `cov_ms`, `glass_tris`,
+  `frame_wall_ms`). Harness-only change; steady numbers now post-warm-up.
+- **Restated residuals (unchanged):** KI-W16-16 GB AO noise 0.3507 vs SSAO
+  0.2798; KI-W16-14 Q7 glazing realism single-session leads only (Q7 2–4,
+  Q8 3–5), planar share 15.5 % (loop_glazing_day) / 14.7 % (loop_tower_street)
+  below the ≥ 20 % target; K=2 mirror 3.06–3.38 ms (> +2.0), K=1 1.52–1.66 ms
+  (≤ +2.0); 57 tall Loop buildings (≥ 100 m) with no upstream
+  `building_part` rows; KI-W16-6 long-word sign lettering (126–140 px glyph
+  height, not cleanly legible; short fallback words); KI-W16-21 SSR off in
+  v2 (opt-in only); KI-W16-17 18 null-command legacy sheets; KI-W16-2 GB AO
+  1-frame lag; KI-W16-4 bake state copy; KI-W16-1 Phase A scope now complete
+  (A.1–A.16; A.9 skipped by owner decision — env face set retained).
+- **Closeout evidence:** 383 tests (381 + 2), selftest 98/98, 24 + phase22 QA
+  scripts green, captures manifest 171 rows (`captures.py check` OK; guard
+  22/22 PASS), matrix 6/6 re-seeded + byte-identical, DMG 1.6.0 147,377,846 B
+  sha256 `4ffe104d…` (see `packaging/NOTES.md` §1.6.0), `verify_fresh.sh`
+  fresh copy green.

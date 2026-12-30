@@ -404,6 +404,9 @@ pub fn loc_resolve_all(
         let cz = mut_sz / n.to_f64()
         let dist = std.f64.sqrt((cx - obs_x) * (cx - obs_x) + (cz - obs_z) * (cz - obs_z))
         let lod = facade.lod_band_for(dist, lod_near, lod_mid)
+        // Wave 16 A-IId (KI-W16-19): near-band kit frontages must use a
+        // door-capable variant (R-DOOR); see `loc_kit_door_variant`.
+        variant = loc_kit_door_variant(su, variant, seed, spec.height_m, lb.ring.view_of(), lod == facade.LOD_NEAR && dist <= facade.RELIEF_NEAR_ONLY_M)
         out.push(LocBldgSpec {
             id: lb.id.clone(),
             ring: lb.ring.clone(),
@@ -1048,6 +1051,73 @@ pub fn loc_ring_metrics(ring: [f64]) -> (f64, f64, f64, f64, f64) {
     (mut_sx / n.to_f64(), mut_sz / n.to_f64(), std.f64.max(mut_maxx - mut_minx, 1.0), std.f64.max(mut_maxz - mut_minz, 1.0), area)
 }
 
+/// Wave 16 A-IId (KI-W16-19): true when a near-band kit door of `style` /
+/// `variant` would be rejected by the facade R-DOOR frontage invariant
+/// (`facade.kit_door_check` — margin or bay). Mirrors the frontage/bay math
+/// of `facade.add_building_polygon_kit` exactly (clean_ring, longest edge,
+/// `metric_fit` bays, `door_bay_variant` bay centre, `door_unit_for` width).
+pub fn loc_kit_door_rejected(style: u64, variant: u64, seed: u64, h_m: f64, ring: [f64]) -> bool {
+    let n = ring.len() / 2u64
+    if n < 3u64 { return false }
+    let pts = Vec.with_capacity<facade.P2>(n)
+    let i = 0u64
+    while i < n {
+        pts.push(facade.P2.new(ring[i * 2u64], ring[i * 2u64 + 1u64]))
+        i += 1u64
+    }
+    let (rv, cst) = facade.clean_ring(pts.view_of(), 0.10, 0.02)
+    if !cst.ok { return false }
+    let rv_view = rv.view_of()
+    let rn = rv_view.len()
+    if rn < 3u64 { return false }
+    let mut_len = 0.0
+    let mut_ei = 0u64
+    while mut_ei < rn {
+        let a = rv_view[mut_ei]
+        let b = rv_view[(mut_ei + 1u64) % rn]
+        let l = facade.p2_dist(a, b)
+        if l > mut_len { mut_len = l }
+        mut_ei += 1u64
+    }
+    if mut_len < facade.KIT_MIN_EDGE_M { return false }
+    let mf = facade.metric_fit(style, variant, h_m)
+    let bays_f = std.f64.floor(mut_len / mf.bay_m)
+    let bays = if bays_f < 1.0 { 1u64 } else { bays_f.to_u64() }
+    let bayw = mut_len / (if bays_f < 1.0 { 1.0 } else { bays_f })
+    let db = facade.door_bay_variant(style, variant) % bays
+    let center = (db.to_f64() + 0.5) * bayw
+    match facade.door_unit_for(style, 0u64, variant, seed) {
+        .Some(u) => {
+            let reason = facade.kit_door_check(mut_len, center, u.w, true)
+            reason != facade.KIT_REJECT_NONE
+        }
+        .None => false
+    }
+}
+
+/// Wave 16 A-IId (KI-W16-19): door-capable variant for a **near-band**
+/// kit-eligible building. GRID's shipped pair is (variant 1 bay 2.1 m,
+/// variant 2 bay 4.6 m); variant 1's painted door bay is bay 0 (`door_bay 3
+/// + variant 1 mod 4 = 0`) and a 2.1–2.25 m bay cannot host a door with the
+/// R-DOOR 0.6 m end margins (2.25 m single / 3.05 m double), so any near-band
+/// GRID building on variant 1 whose frontage lands in that band was
+/// rejected by the invariant (`kit_door_invalid 4` on the chicago Loop
+/// protocol camera after A.16 enrichment moved the GRID ordinal parity +
+/// added two GRID buildings). The app-side fix keeps the variant for every
+/// non-kit / fitting case and swaps to the style's other shipped variant
+/// when — and only when — the current variant's door would be rejected and
+/// the alternate's would not. Pure.
+pub fn loc_kit_door_variant(style: u64, variant: u64, seed: u64, h_m: f64, ring: [f64], kit_near: bool) -> u64 {
+    if !kit_near { return variant }
+    if facade.kit_style_class(style) == facade.KIT_CLASS_NONE { return variant }
+    if !loc_kit_door_rejected(style, variant, seed, h_m, ring) { return variant }
+    let pair = facade_variant_pair(style)
+    let alt = if variant == pair.0 { pair.1 } else if variant == pair.1 { pair.0 } else { return variant }
+    if alt == variant { return variant }
+    if loc_kit_door_rejected(style, alt, seed, h_m, ring) { return variant }
+    alt
+}
+
 /// Wave 16 A.16: expands the active Overture parts of one resolved building
 /// into per-part `LocBldgSpec` prisms (podium commercial kit bays, tower
 /// curtain-wall glass, wing parent style). Returns an empty list when fewer
@@ -1078,7 +1148,8 @@ pub fn loc_part_specs(s: LocBldgSpec) -> Vec<LocBldgSpec> {
         let pstyle = ps[0]
         let parch = ps[1]
         let pseed = s.seed + (pi + 1u64) * 7919u64
-        let pvariant = facade_building_variant(pstyle, pseed, pi)
+        let pvariant0 = facade_building_variant(pstyle, pseed, pi)
+        let pvariant = loc_kit_door_variant(pstyle, pvariant0, pseed, h, p.ring.view_of(), s.lod == facade.LOD_NEAR && s.dist_m <= facade.RELIEF_NEAR_ONLY_M)
         let gnd = p.base_m <= 0.6
         let mut_ps = s.clone()
         mut_ps.id = "${s.id}#part${pi}"

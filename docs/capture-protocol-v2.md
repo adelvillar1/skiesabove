@@ -61,11 +61,21 @@ phase22 rows and the legacy internal guard set).
 |---|---|
 | `SKY_AA=taa\|off\|ssaa` | AA arm (default `taa` in v2; `off` = MSAA 4× inside v2, `ssaa` = stills/GT, 1× only) |
 | `SKY_AA_SCALE=2\|4` | SSAA / reference scale |
-| `SKY_AA_SHARPEN` (0.2), `SKY_AA_BLEND_MIN` (0.1), `SKY_AA_BLEND_MAX` (0.9), `SKY_AA_GAMMA` (1.0), `SKY_AA_LOD` (0), `SKY_AA_FILTER=nearest`, `SKY_AA_TAPS=5` | TAA v3 config |
+| `SKY_AA_SHARPEN` (0.22), `SKY_AA_BLEND_MIN` (0.1), `SKY_AA_BLEND_MAX` (0.9), `SKY_AA_GAMMA` (1.0), `SKY_AA_LOD` (0), `SKY_AA_FILTER=nearest`, `SKY_AA_TAPS=5` | TAA v3 config; the sharpen runs the display-only soft-shoulder shader `SHARPEN_SOFT_MSL` (knee 0.93 / ceiling 0.976 sRGB — KI-W16-20) |
 | `SKY_AA_WARMUP` (16) | capture/bench warm-up frames |
 | `SKY_AA_SEQ[_DIR]` | temporal stability stack |
 | `SKY_AA_REF[_SCALE]` | 16-spp reference capture |
+| `SKY_GB_AO_SAMPLES` (16, clamp 4–16) | GB AO sample count |
 | `SKY_DECAL_MODE=equal\|lift`, `SKY_DECAL_EPS` (0.02) | v2 depth-equal decals (lift 0) vs legacy 12 mm lift |
-| `SKY_GB_AMBIENT=on\|off` | G-buffer ambient AO (`compute_gb`) vs SSAO fallback |
-| `SKY_GLASS_RT=on\|off` | opt-in RT glass (default off; not wired in this increment) |
+| `SKY_GB_AMBIENT=on\|off`, `SKY_AO=gb\|ssao\|off` | G-buffer ambient AO (`compute_gb`) vs SSAO fallback vs off |
+| `SKY_GLASS_RT=on\|off` | opt-in RT glass (default off); `SKY_GLASS_RT=on` builds the RT scene (≤ 89.68 MiB structures) and traces the half-res reflection |
+| `SKY_PLANAR=off`, `SKY_GLASS_PLANES=1\|2`, `SKY_PLANAR_SCALE=1\|2\|4` | planar mirror passes (K=1 default; K=2 opts the 15 % second plane) |
+| `SKY_GLASS_TINT=off`, `SKY_GLASS_FILL=off`, `SKY_GLASS_ENV=face` | D18 glazing material / curtain-wall fill / analytic-env escapes |
+| `SKY_OSM_TAGS=off`, `SKY_OVERTURE_PARTS=off`, `SKY_SIGN_WORDS=off` | structures enrichment escapes |
+| `SKY_ARCHIVE=off` | shader pipeline archive `<store>/shaders.archive` (byte-neutral launch cache) |
 | `SKY_INTERNAL_TEST=1 SKY_RENDERER=legacy` | internal test-only legacy 1.5.0 frame-graph gate (not user-facing) |
+
+The HDR bench (`SKY_HDR_BENCH=1`) uses the same 16-frame warm-up (`aa_warmup`)
+before its measured steady frames and prints min/median/p95 wall + GPU
+(`pct_f64_ms`) with the A.14 ledger extras (`pre_ms`, `mirror_ms`, `planar_ms`,
+`cov_ms`, `glass_tris`, `frame_wall_ms`).
