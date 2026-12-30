@@ -527,6 +527,9 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     app.sky_gpu.gb_ao_strength = parse_f64_or(env_or("SKY_GB_AO_STRENGTH", "0.6"), 0.6).to_f32()
     app.sky_gpu.gb_ao_radius = parse_f64_or(env_or("SKY_GB_RADIUS", "2.0"), 2.0).to_f32()
     app.sky_gpu.gb_ao_bias = parse_f64_or(env_or("SKY_GB_BIAS", "0.03"), 0.03).to_f32()
+    // Wave 16 A-IIc2: G-buffer AO sample count (decision: 16/24 tested for
+    // temporal noise within <= +0.2 ms; default stays 12 unless one is taken).
+    app.sky_gpu.gb_ao_samples = std.num.max<u64>(std.num.min<u64>(parse_u64_or(env_or("SKY_GB_AO_SAMPLES", "16"), 16u64), 16u64), 4u64)
     // Wave 16 A.10: opt-in tone / cascade hooks (defaults byte-identical).
     app.sky_gpu.tone_agx = env_or("SKY_TONE", "aces") == "agx"
     let tl = env_or("SKY_TONE_LOOK", "")
@@ -796,8 +799,15 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     // Wave 16 A-IIc: independent curtain-wall fill escape (`SKY_GLASS_FILL=off`)
     // and mirror-cost knobs (`SKY_GLASS_PLANES=1|2`, `SKY_PLANAR_SCALE=1|2|4`).
     app.ground_gpu.glass_fill_on = env_flag_on("SKY_GLASS_FILL")
-    app.ground_gpu.planar_max = std.num.max<u64>(std.num.min<u64>(parse_u64_or(env_or("SKY_GLASS_PLANES", "2"), 2u64), 2u64), 1u64)
-    app.ground_gpu.planar_scale = std.num.max<u64>(std.num.min<u64>(parse_u64_or(env_or("SKY_PLANAR_SCALE", "2"), 2u64), 4u64), 1u64)
+    // Wave 16 A-IIc2: D18 curtain glass samples the analytic EnvSky (R-ENV
+    // else-branch: glass never samples the captured face set). `SKY_GLASS_ENV=face`
+    // restores the face set on glass (A/B).
+    app.ground_gpu.glass_env_analytic = match std.sys.Env.var_non_empty("SKY_GLASS_ENV") {
+        .Some(v) => v != "face",
+        .None => true
+    }
+    app.ground_gpu.planar_max = std.num.max<u64>(std.num.min<u64>(parse_u64_or(env_or("SKY_GLASS_PLANES", "1"), 1u64), 2u64), 1u64)
+    app.ground_gpu.planar_scale = std.num.max<u64>(std.num.min<u64>(parse_u64_or(env_or("SKY_PLANAR_SCALE", "1"), 1u64), 4u64), 1u64)
     app.ground_gpu.mirror_lod = std.num.max<u64>(std.num.min<u64>(parse_u64_or(env_or("SKY_MIRROR_LOD", "1"), 1u64), 2u64), 0u64)
     app.ground_gpu.osm_tags_on = env_flag_on("SKY_OSM_TAGS")
     app.ground_gpu.overture_parts_on = env_flag_on("SKY_OVERTURE_PARTS")
@@ -869,7 +879,9 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     }
     // ---- Wave 16 A.3: AA switch. `SKY_AA=off|taa|ssaa` (default taa in v2;
     // legacy internal guard path stays MSAA 4x). `SKY_AA_SCALE` = ssaa 2|4
-    // (stills/16-spp GT); `SKY_AA_SHARPEN` 0.2 display-only.
+    // (stills/16-spp GT); `SKY_AA_SHARPEN` display-only (Wave 16 A-IIc2: 0.22
+    // — the smallest sweep value (0.20 0.947 / 0.22 0.954 / 0.24 0.961 /
+    // 0.30 0.983) clearing the 0.950 sharpness floor at 1x).
     let aa_def_name = if renderer_v2 { "taa" } else { "off" }
     let aa_name = env_or("SKY_AA", aa_def_name)
     let aa_parsed = if aa_name == "taa" { 1u64 } else if aa_name == "ssaa" { 3u64 } else { 0u64 }
@@ -880,7 +892,7 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     if app.sky_gpu.aa_scale <= 0.0 {
         app.sky_gpu.aa_scale = aa_def_scale
     }
-    let aa_def_sharpen = if aa_mode == 1u64 { "0.2" } else { "0.0" }
+    let aa_def_sharpen = if aa_mode == 1u64 { "0.22" } else { "0.0" }
     app.sky_gpu.aa_sharpen = parse_f64_or(env_or("SKY_AA_SHARPEN", aa_def_sharpen), 0.0).to_f32()
     app.sky_gpu.aa_blend_min = parse_f64_or(env_or("SKY_AA_BLEND_MIN", "0.1"), 0.1).to_f32()
     app.sky_gpu.aa_blend_max = parse_f64_or(env_or("SKY_AA_BLEND_MAX", "0.9"), 0.9).to_f32()

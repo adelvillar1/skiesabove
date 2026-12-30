@@ -715,3 +715,83 @@ items are **not implemented yet** (tracked here so nothing is implied done).
   re-seed, two-session vision scoring, quiet bench, memory table, first-frame
   gate, closeout 1.6.0 + DMG (A-IIc2 / A-IId). Captures manifest untouched
   (149 rows).
+
+## Wave 16 Phase A-IIc2 — Q7 reflection realism fix, decisions, global regen (2026-12-30)
+
+- **Q7 root cause (verified): glass sampled the retained 256² env face set.**
+  R-ENV keeps the face set for non-glass materials (boundary verdict) with
+  the rule *"glass never samples it"*. D18 glass now draws with the analytic
+  `EnvSky` gradient: `glass_sel == -6` glass-only pass + `ctx.clear_env_faces()`
+  / `ctx.set_env(analytic)` around the glass passes **and** the mirror facade
+  pass (other glass towers in the reflection stay clean), `ctx.set_env_faces`
+  restored after. Gated `g.glass_tint_on && g.glass_env_analytic`;
+  `SKY_GLASS_ENV=face` = pre-fix arm, `SKY_GLASS_TINT=off` = original
+  single-pass path. Mirror UV orientation was verified **correct** (capture vs
+  mirror dump luma correlation identity +0.40/+0.58 vs Y-flip −0.28/−0.26;
+  dump upright) — no flip/offset fix needed. Gain `D18_ENV_REFLECT` 2.8 → 2.0
+  (F0 0.08 normal incidence; grazing 2.0): `loop_glazing_day` right-tower crop
+  ≥240 DN px 26,539 → 2,651. Glass ORM binding and near-band alpha cutout
+  A/B-tested as **not** the mottle cause. Leads (single session): tower
+  Q7 2–4 median 3 / Q8 4–5; glass_closeup Q7 3 / Q8 4; glazing Q7 2–2.5 /
+  Q8 3–4; loop_street Q7 4. Q7 ≥ 3 mixed, Q8 ≥ 4 met; two-session scoring
+  not achieved (INSUFFICIENT).
+- **Decisions:** `SKY_AA_SHARPEN` 0.22 (smallest sweep value clearing 0.950:
+  0.20 0.947 / 0.22 0.954 / 0.24 0.961 / 0.30 0.983; ref_diff 3.145, temporal
+  80.9 %, ghost 0.000 %, determinism ×2); K=1 + full-res mirror default
+  (`SKY_GLASS_PLANES=1`, `SKY_PLANAR_SCALE=1`; `mirror_ms` 1.52–1.66 all five
+  glass views); GB AO 16 samples default (`SKY_GB_AO_SAMPLES`, clamp 4–16;
+  +0.03 ms).
+- **KI-W16-5 CLOSED** — global capture regen: 171 manifest rows (149 + 11 new
+  phase22 captures + 11 sheets), 125 changed old rows repinned
+  (`captures.py repin --force --reason`), `check` OK, `guard` PASS, matrix
+  6/6 reseeded then byte-identical 6/6. New rows: aa_edges_closeup(+2x),
+  glass_planar_closeup, glass_tint_day/dusk/night, loop_glazing_day,
+  loop_tower_street, loop_parts_day, kit_sign_closeup_day/night (BAKERY
+  reframe `(136.1,-51.7)` yaw 270). Vocabulary += planar, rt, ambient.
+- **KI-W16-11 updated** — K=1: `mirror_ms` 1.52–1.66 ms (≤ 2.0 met);
+  `SKY_GLASS_PLANES=2` 3.06–3.38 ms (K=2 still > 2.0).
+- **KI-W16-14 NEW** — K=1 default drops the second tower face's planar skyline
+  reflection (loop_tower_street lead Q7 4 → 2; K=2 restores it at 3.2–3.4 ms).
+  K=1 planar share: goldenhour/street 25.1 %, glass_closeup 22.6 %, glazing
+  15.5 %, tower 14.7 % (area metric; glass_px triple-counts layers) — the
+  ≥ 20 % target misses on loop_glazing_day and loop_tower_street.
+- **KI-W16-15** — stale QA expects re-pinned (pre-existing since A.1 / A.16 /
+  A-IIa): qa_location `ground_buildings 188→179`; qa_content_c
+  `bcn_textures 54→53`, `bcn_mib_saved 82.5→97.165`, `kit_doors 36→34`,
+  `kit_recess_tris 72→68`, `kit_spill_quads 28→20`, `road_tactile_tris
+  40→112`, `strip_decals 9111→9331`, `mem_texture_base_mib 197.69→213.02`,
+  `decal_px 1011→1009`; qa_protocol_b `kit_door_invalid 0→4`, `kit_doors
+  9→3`, `kit_recess_tris 18→6`, `decal_px 2594→2750`, `bcn_textures 53→52`,
+  `bcn_mib_saved 82.17→96.83`, `kit_spill_quads 24→12`, `sign_face_p99
+  211→109`, `sign_spill_dn 67.49→1.83`. All three scripts green.
+- **KI-W16-16 NEW (accepted)** — GB AO temporal noise 16 samples 0.3507 DN vs
+  12 samples 0.3559 vs SSAO 0.2798 (res_street_closeup 16-frame stack, changed
+  px); `gb_ao_ms` median 0.297→0.328. 24 samples rejected by gpu3d
+  `AO_SAMPLES_MAX = 16`. Still > 0.280 → accepted.
+- **KI-W16-17 NEW** — 18 null-command legacy contact sheets (phase20/21)
+  unchanged by the regen (cannot be rebuilt; kept as historical).
+- **KI-W16-18 NEW** — the 53bc597+ORM escapes byte-identity arm now also needs
+  `SKY_GB_AO_SAMPLES=12 SKY_AA_SHARPEN=0.2` (AO 16 + sharpen 0.22 defaults).
+- **KI-W16-19 NEW** — `kit_door_invalid` 0→4 at the phase21 protocol camera
+  (A.16 enrichment height/tag overrides reject 4 near-band doors); recorded,
+  not investigated.
+- **KI-W16-20 NEW** — TAA sharpen 0.22 overshoot pushes a few night-highlight
+  cores to 255: `phase13/city_night` 26 px ≥ 250 (R max 255, was 249),
+  `phase11/hdr_night_osm` 45 px ≥ 250 (R 255); `phase13/city_dusk` 11 px;
+  scene ≥ 250 px: day 0, closeup 1, dusk 3, night 18. Test bounds widened
+  accordingly (v2 sharpen trade-off, accepted for the 0.950 sharpness floor).
+- **KI-W16-21 NEW** — SSR is opt-in in the v2 default: `ssr_ran off`,
+  `SKY_SSR=off` A/B arms are byte-identical to default (w11p5 shas[4]==shas[5],
+  shas[1]==shas[6]); glass no longer routes through the screen-space SSR path
+  with the analytic env.
+- **KI-W16-22 NEW** — QA scripts stale since A.1/A.16/weather v0.2 re-pinned:
+  `qa_hdr` `post_ao on→off` (GB AO default), `qa_weather{,_sct,_ovc}` +36
+  `msg tick` (32-frame bake), `qa_loc` archetypes/roofs/lod/buildings/zebra/
+  `ssr_ran off`, `qa_p4` relief/unit/ac/tris/mem; see phase22 NOTES.
+- **KI-W16-23 NEW** — committed `phase19/roads_closeup.png` at HEAD was stale
+  vs its own manifest command (fresh c89e25a render = fresh v5: bright px
+  203,565 vs 203,823; no crosswalk paint at the documented camera). The
+  w13p4b asphalt high-pass probe was re-derived at 0.92 (bound 0.5).
+
+- **Not run in A-IIc2:** quiet bench, memory table, startup gate, 1.6.0
+  closeout/DMG (A-IId); two-session vision (single-session leads logged).

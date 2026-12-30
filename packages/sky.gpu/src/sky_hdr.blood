@@ -449,6 +449,9 @@ pub struct SkyGpu {
     pub gb_ao_strength: f32,
     pub gb_ao_radius: f32,
     pub gb_ao_bias: f32,
+    /// Wave 16 A-IIc2: G-buffer AO hemisphere sample count (`SKY_GB_AO_SAMPLES`,
+    /// default 12; 16/24 tested for temporal noise at <= +0.2 ms).
+    pub gb_ao_samples: u64,
     /// Wave 16 A.10: opt-in tone hooks (`SKY_TONE=agx`, `SKY_TONE_LOOK`).
     pub tone_agx: bool,
     pub tone_look_on: bool,
@@ -748,6 +751,7 @@ pub fn sky_gpu_new() -> SkyGpu {
         gb_ao_strength: 0.6f32,
         gb_ao_radius: 2.0f32,
         gb_ao_bias: 0.03f32,
+        gb_ao_samples: 16u64,
         tone_agx: false,
         tone_look_on: false,
         tone_toe: 0.0f32,
@@ -2366,7 +2370,7 @@ pub fn sky_hdr_pump(
                     ao_set.radius_m = g.gb_ao_radius
                     ao_set.strength = g.gb_ao_strength
                     ao_set.bias_m = g.gb_ao_bias
-                    ao_set.samples = 12u64
+                    ao_set.samples = std.num.max<u64>(std.num.min<u64>(g.gb_ao_samples, 16u64), 4u64)
                     ao_set.edge_guard = true
                     let gbo = gpu3d.GbAoOpts.default()
                     gbo.radius_m = g.gb_ao_radius
@@ -2613,7 +2617,7 @@ priv fn planar_frame(
         let mut_blend_ok = false
         let tr0 = std.perf.now_ns()
         if r1 {
-            if ground_draw_mirror(mut ground, half, mut_mcam, dome_sh, du.view_of(), light, hemi, fog, sun_dir, clear, osm_on, gs, pl.bucket.to_i64()) {
+            if ground_draw_mirror(mut ground, ctx, half, mut_mcam, dome_sh, du.view_of(), light, hemi, fog, sun_dir, clear, osm_on, gs, pl.bucket.to_i64(), render_sun_alt_deg, coverage) {
                 mut_pass_ok = true
             }
             let _ = try { ctx.set_reflect_pass(false)?; true } catch { _ => false }
@@ -2628,7 +2632,7 @@ priv fn planar_frame(
                     // into `full` so the planar texture is main-target sized.
                     let r2 = try { ctx.set_reflect_pass(true)?; true } catch { _ => false }
                     if r2 {
-                        if ground_draw_mirror(mut ground, full, mut_mcam, dome_sh, du.view_of(), light, hemi, fog, sun_dir, clear, osm_on, gs, pl.bucket.to_i64()) {
+                        if ground_draw_mirror(mut ground, ctx, full, mut_mcam, dome_sh, du.view_of(), light, hemi, fog, sun_dir, clear, osm_on, gs, pl.bucket.to_i64(), render_sun_alt_deg, coverage) {
                             mut_blend_ok = true
                         }
                         let _ = try { ctx.set_reflect_pass(false)?; true } catch { _ => false }

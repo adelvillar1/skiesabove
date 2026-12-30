@@ -40,7 +40,7 @@ VOCAB = [
     "weather", "clouds", "night-sky", "glass", "sheen", "facade", "kit", "doors", "signage",
     "terrain", "flora", "trees", "sward", "shrubs", "roads", "kerbs", "materials", "tone",
     "markings", "decals", "bcn", "dem", "sites", "hud", "panels", "chips", "about", "toggles",
-    "sheets", "envelope", "matrix", "golden", "sunface",
+    "sheets", "envelope", "matrix", "golden", "sunface", "planar", "rt", "ambient",
 ]
 
 # Data PNGs under tests/fixtures/ that are runtime fixture tiles, not captures.
@@ -327,6 +327,34 @@ put(["phase22/qa_aa_day.png"],
 put(["phase22/qa_glass_day.png"],
     SITE_DAY + W16_AA + W15_BCN + W15_DEC)
 
+# --- Wave 16 Phase A-IIc2: renderer v2 global regen (phase22 new rows) ------
+# New captures for the v2 look: TAA edge/mullion closeup (1x + 2x), planar
+# glass closeup, D18 tinted glazing day/dusk/night, loop glazing + tower
+# street reframes, structures parts, BAKERY reframe (AC3 day + night).
+W16_P = ["planar"]
+put(["phase22/aa_edges_closeup.png", "phase22/aa_edges_closeup_2x.png"],
+    SITE_DAY + W16_AA + W15_BCN + W15_DEC + W16_P)
+put(["phase22/glass_planar_closeup.png"], GLASS_CLOSEUP + W16_AA + W16_P)
+put(["phase22/glass_tint_day.png"], SITE_DAY + W16_AA + W16_P)
+put(["phase22/glass_tint_dusk.png"], SITE_GH + W16_AA + W16_P + ["sky-radiance", "aerial", "frame-graph"])
+put(["phase22/glass_tint_night.png"], SITE_NIGHT + W16_AA + W16_P)
+put(["phase22/loop_glazing_day.png", "phase22/loop_tower_street.png", "phase22/loop_parts_day.png"],
+    SITE_DAY + W16_AA + W16_P)
+put(["phase22/kit_sign_closeup_day.png"], SITE_DAY + ["kit", "signage"] + W16_P)
+put(["phase22/kit_sign_closeup_night.png"], SITE_NIGHT + ["kit", "signage"] + W16_P)
+# Contact sheets (PIL composites, see phase22 NOTES; no single capture command).
+put(["phase22/sheets/aa_off_taa_ssaa.png"], ["sheets", "aa", "light-rig", "exposure", "facade", "terrain", "roads", "sites"])
+put(["phase22/sheets/glass_planar_rt_4way.png"], ["sheets", "glass", "planar", "rt", "ssr", "facade", "sites"])
+put(["phase22/sheets/glass_tint_vs_head.png"], ["sheets", "glass", "planar", "facade", "sites"])
+put(["phase22/sheets/loop_glazing_vs_head.png"], ["sheets", "glass", "planar", "facade", "sites"])
+put(["phase22/sheets/ao_gb_vs_ssao.png"], ["sheets", "ambient", "light-rig", "exposure", "facade", "terrain", "sites"])
+put(["phase22/sheets/kerb_v091_vs_v090.png"], ["sheets", "kerbs", "roads", "terrain", "materials", "sites"])
+put(["phase22/sheets/sign_words_v11.png"], ["sheets", "kit", "signage", "facade", "sites"])
+put(["phase22/sheets/overture_parts_vs_head.png"], ["sheets", "facade", "sites"])
+put(["phase22/sheets/osm_tags_vs_head.png"], ["sheets", "facade", "sites"])
+put(["phase22/sheets/bcn_on_off.png"], SITE_DAY + ["materials", "tone", "bcn", "sheets"])
+put(["phase22/sheets/env_face_kept.png"], ["sheets", "env-face", "look", "exposure", "sites"])
+
 # --- Wave 13 Phase 4: content closeups (phase19) ---------------------------
 PHASE19 = SITE_DAY + ["materials", "tone"]
 put(["phase19/res_street_closeup.png", "phase19/res_tree_closeup.png",
@@ -416,6 +444,12 @@ def p18(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
 P19_BASE = P18_BASE.replace("phase18/", "phase19/")
 P20_BASE = P18_BASE.replace("phase18/", "phase20/")
 P21_BASE = P18_BASE.replace("phase18/", "phase21/")
+P22_BASE = P18_BASE.replace("phase18/", "phase22/")
+
+
+def p22(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
+    status = "SKY_STATUS=off " if status_off else ""
+    return P22_BASE % (site, status, vx, vz, yaw, pitch, fov, eye, jd, extra, png)
 
 
 def p21(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
@@ -752,6 +786,44 @@ COMMANDS = {
         "SKY_QA_HUD=off SKY_OFFLINE=1 SKY_SITE=chicago SKY_LAYERS=osm SKY_STATUS=off "
         "SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=40 SKY_CAPTURE_VIEW_Z=-9 "
         "SKY_QA_FOV=40 SKY_QA_EYE_Y=8.0 "),
+    # Wave 16 Phase A-IIc2: phase22 new rows (v2 global regen).
+    "phase22/aa_edges_closeup.png": cap(
+        "tests/fixtures/phase22/aa_edges_closeup.png", "2461213.333333",
+        P3_OSM + "SKY_SITE=chicago_res SKY_CAPTURE_YAW=127.9 SKY_CAPTURE_PITCH=6 "
+        "SKY_CAPTURE_FOV=62 SKY_CAPTURE_SIZE=1280x880 SKY_WIND_T=0 "),
+    "phase22/aa_edges_closeup_2x.png": cap(
+        "tests/fixtures/phase22/aa_edges_closeup_2x.png", "2461213.333333",
+        P3_OSM + "SKY_SITE=chicago_res SKY_CAPTURE_YAW=127.9 SKY_CAPTURE_PITCH=6 "
+        "SKY_CAPTURE_FOV=62 SKY_CAPTURE_SIZE=2560x1760 SKY_WIND_T=0 "),
+    "phase22/glass_planar_closeup.png": p22(
+        "glass_planar_closeup.png", "chicago", "40", "-9", "145", "25", "40", "8.0", "2461213.333333"),
+    "phase22/glass_tint_day.png": p22(
+        "glass_tint_day.png", "chicago", "40", "-9", "160", "18", "52", "8.0", "2461213.333333"),
+    "phase22/glass_tint_dusk.png": p22(
+        "glass_tint_dusk.png", "chicago", "40", "-9", "302", "32", "60", "1.7", "2461213.576388889"),
+    "phase22/glass_tint_night.png": p22(
+        "glass_tint_night.png", "chicago", "40", "-9", "302", "32", "60", "1.7", "2461216.667"),
+    "phase22/loop_glazing_day.png": p22(
+        "loop_glazing_day.png", "chicago", "40", "-9", "155", "20", "55", "8.0", "2461213.333333"),
+    "phase22/loop_tower_street.png": p22(
+        "loop_tower_street.png", "chicago", "40", "-9", "302", "32", "60", "1.7", "2461213.333333"),
+    "phase22/loop_parts_day.png": p22(
+        "loop_parts_day.png", "chicago", "40", "-9", "118", "12", "70", "8.0", "2461213.333333"),
+    "phase22/kit_sign_closeup_day.png": p22(
+        "kit_sign_closeup_day.png", "chicago", "136.1", "-51.7", "270", "0", "42", "1.8", "2461213.333333"),
+    "phase22/kit_sign_closeup_night.png": p22(
+        "kit_sign_closeup_night.png", "chicago", "136.1", "-51.7", "270", "0", "42", "1.8", "2461213.60"),
+    "phase22/sheets/aa_off_taa_ssaa.png": None,
+    "phase22/sheets/glass_planar_rt_4way.png": None,
+    "phase22/sheets/glass_tint_vs_head.png": None,
+    "phase22/sheets/loop_glazing_vs_head.png": None,
+    "phase22/sheets/ao_gb_vs_ssao.png": None,
+    "phase22/sheets/kerb_v091_vs_v090.png": None,
+    "phase22/sheets/sign_words_v11.png": None,
+    "phase22/sheets/overture_parts_vs_head.png": None,
+    "phase22/sheets/osm_tags_vs_head.png": None,
+    "phase22/sheets/bcn_on_off.png": None,
+    "phase22/sheets/env_face_kept.png": None,
 }
 
 # Matrix baselines are produced by the golden matrix run (all six at once).

@@ -1,0 +1,43 @@
+// Wave 16 Phase A-IIc2 tests — D18 glass reflection realism fixes:
+// (1) glass samples the ANALYTIC EnvSky, never the 256² captured face set
+//     (R-ENV else-branch "glass never samples it"): glass_sel -6 glass-only
+//     pass, env switch clear_env_faces/set_env around the glass + mirror
+//     facade pass; `SKY_GLASS_ENV=face` A/B and `SKY_GLASS_TINT=off` escape.
+// (2) D18 reflection gain 2.8 -> 2.0 (effective F0 0.08 at normal incidence,
+//     grazing 2.0 instead of 2.8 -> grazing white-out removed).
+// (3) K=1 mirror plane default + full-res mirror default (mirror_ms <= 2.0 on
+//     all five glass views; half/full res is CPU-encode bound).
+// (4) G-buffer AO 16 samples default (temporal noise 0.351 vs 0.356 at 12).
+// (5) TAA sharpen default 0.22 (smallest sweep value clearing 0.950).
+
+test "w16a2c2 reflection realism defaults (analytic glass env, gain 2.0, K=1, full-res mirror, AO 16, sharpen 0.22)" {
+    provide { std.sys.Host } {
+        let g = sky.gpu.ground_gpu_new()
+        assert g.glass_env_analytic
+        assert g.planar_max == 1u64
+        assert g.planar_scale == 1u64
+        assert g.glass_tint_on && g.glass_planar_on && g.glass_fill_on
+        assert sky.gpu.D18_ENV_REFLECT == 2.0f32
+        let s = sky.gpu.sky_gpu_new()
+        assert s.gb_ao_samples == 16u64
+        let main = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(main, "SKY_GLASS_ENV".clone())
+        assert std.text.contains(main, "SKY_GB_AO_SAMPLES".clone())
+        assert std.text.contains(main, "\"0.22\"".clone())
+        let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
+        assert std.text.contains(gg, "glass_sel == -6i64 && !is_pg".clone())
+        assert std.text.contains(gg, "ctx.clear_env_faces()".clone())
+        assert std.text.contains(gg, "o.env_reflect = D18_ENV_REFLECT".clone())
+        let hdr = std.sys.Fs.read_text("../packages/sky.gpu/src/sky_hdr.blood")?
+        assert std.text.contains(hdr, "g.gb_ao_samples, 16u64".clone())
+    }
+}
+
+/// The D18 glass gain must stay inside the owner's F0 0.08-0.12 window at
+/// normal incidence (F0 = 0.04 * gain) while keeping the grazing multiplier
+/// near 1 (gain <= 2.0): 2.0 -> F0 0.08, grazing 2.0.
+test "w16a2c2 d18 gain within f0 window and grazing bound" {
+    let f0 = 0.04f32 * sky.gpu.D18_ENV_REFLECT
+    assert f0 >= 0.08f32 && f0 <= 0.12f32
+    assert sky.gpu.D18_ENV_REFLECT <= 2.0f32
+}

@@ -798,6 +798,12 @@ pub struct GroundGpu {
     /// Wave 16 A-IIc: independent curtain-wall fill escape (`SKY_GLASS_FILL=off`)
     /// and mirror render-size divisor (`SKY_PLANAR_SCALE=1|2|4`; 2 = half res).
     pub glass_fill_on: bool,
+    /// Wave 16 A-IIc2 (R-ENV else-branch: "glass never samples the captured
+    /// face set"): STYLE_GLASS upper / curtain glass samples the analytic
+    /// `EnvSky` gradient instead of the 256² face set. Default on;
+    /// `SKY_GLASS_ENV=face` restores the face set on glass (A/B); the
+    /// `SKY_GLASS_TINT=off` escape bypasses D18 entirely (original path).
+    pub glass_env_analytic: bool,
     pub planar_scale: u64,
     /// Mirror pass LOD (`SKY_MIRROR_LOD=0|1|2`; 1 = building masses only,
     /// 2 = also skip curtain spandrel/mullion strips).
@@ -1279,9 +1285,10 @@ pub fn ground_gpu_new() -> GroundGpu {
         glass_planar_on: true,
         glass_tint_on: true,
         glass_fill_on: true,
-        planar_scale: 2u64,
+        glass_env_analytic: true,
+        planar_scale: 1u64,
         mirror_lod: 1u64,
-        planar_max: 2u64,
+        planar_max: 1u64,
         planar_strength: 1.0f32,
         planar_eps_m: 0.5f32,
         glass_planes: Vec.new<GlassPlane>(),
@@ -5143,6 +5150,13 @@ pub const FACADE_ENV_BOOST: f32 = 2.8f32
 /// at 2.8: hit 66.4 %, tower Sobel 2.07×, refl/albedo 3.75×, max 242,
 /// block ≥240 0.052 %, clip 0.
 pub const FACADE_ENV_BOOST_GLASS: f32 = 2.8f32
+/// Wave 16 A-IIc2: D18 curtain-glass reflection gain (effective normal-
+/// incidence F0 = 0.04 * D18_ENV_REFLECT; the gpu3d specular field clamps at
+/// 1.0). The A-IIc value 2.8 gave F0 0.112 but also multiplied the grazing
+/// Fresnel term by 2.8 -> sun-side panes clipped to white; 2.0 keeps the
+/// D18 F0 window (0.08 at normal incidence, grazing 2.0) and removes the
+/// grazing blow-out.
+pub const D18_ENV_REFLECT: f32 = 2.0f32
 /// Wave 13 Phase A (D11a) glass highlight clamp: multiplier on the glass
 /// upper-wall env term. The Wave 12 value (×1.0) left 12,212 px ≥235 DN
 /// (2.67 % of the right-tower block, max 240) on `glass_closeup` — the pale
@@ -5338,10 +5352,13 @@ priv fn draw_facade_groups(
         // Wave 16 A-IIB: -4 skips every glass receiver group (the mirror pass
         // does not need the reflecting panes themselves).
         if glass_sel == -4i64 && is_pg { mut_take = false }
-        // Wave 16 A-IIc: -5 skips only the reflecting plane's bucket (the
+        // Wave 16 A-IIc: glass_sel == -5 skips only the reflecting plane's bucket (the
         // mirror pass still draws every other glass tower, as env glass, so
         // reflections contain the opposite skyline instead of holes).
+        // Wave 16 A-IIc2: -6 draws ONLY the glass receiver groups (D18 analytic
+        // env pass after the non-glass groups drew with the face set).
         if glass_sel == -5i64 && is_pg && grp.slot.to_i64() == bucket_a { mut_take = false }
+        if glass_sel == -6i64 && !is_pg { mut_take = false }
         // Wave 16 A-IIc: mirror LOD — the mirror pass draws building masses
         // (masonry/glass walls, storefronts, curtain glass) and skips the small
         // detail groups (kit units, relief, roofs, plinth extras; `>= 2` also
@@ -5657,11 +5674,11 @@ priv fn draw_facade_groups(
                         o.roughness = 0.06f32
                         // gpu3d validates specular in [0, 1] (F0 = 0.04 * specular
                         // => 0.04 max); the D18 F0 0.08-0.12 office-glass target
-                        // is therefore carried by the reflection gain:
-                        // specular 1.0 * env_reflect 2.8 => effective F0 ~0.112
-                        // at normal incidence (Fresnel still rises to 1 grazing).
+                        // is carried by the reflection gain D18_ENV_REFLECT
+                        // (2.0: effective F0 0.08 at normal incidence,
+                        // grazing 2.0 instead of 2.8 -> no sun-side white-out).
                         o.specular = 1.0f32
-                        o.env_reflect = 2.8f32
+                        o.env_reflect = D18_ENV_REFLECT
                         o.metallic = 0.0f32
                     }
                     if mp.normal && normal_on {
@@ -8393,7 +8410,53 @@ pub fn ground_draw_prepared(
                 // bucket with the gated planar binding, then the remaining
                 // glass (env on SKY_PLANAR=off, RT sample when SKY_GLASS_RT=on).
                 let nb = g.planar_bind_count
-                if nb == 0u64 {
+                // Wave 16 A-IIc2 (R-ENV else-branch: "glass never samples the
+                // captured face set"): D18 curtain glass draws with the
+                // analytic EnvSky gradient while every non-glass material
+                // keeps the 256² face set. The original single-pass path is
+                // kept verbatim for SKY_GLASS_TINT=off / SKY_GLASS_ENV=face.
+                let glass_an = g.glass_tint_on && g.glass_env_analytic
+                if glass_an {
+                    let face_save: Option<gpu3d.EnvFaceSet> = g.env_faces
+                    let ft0 = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, eu, ef, ao, mut_phase, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, gs, g.sheen_on, kt, -4i64, false, -1i64, -1i64, g.glass_tint_on, g.glass_rt_on, g.glass_rt_on)?
+                    tris += ft0
+                    let mut_sw = false
+                    match face_save {
+                        .Some(set) => {
+                            // gpu3d: a bound face set takes precedence over the
+                            // analytic gradient, so clear it for the glass pass
+                            // and rebind it for every other material after.
+                            let c_ok = try { ctx.clear_env_faces()?; true } catch { _ => false }
+                            if c_ok { mut_sw = true }
+                            let env = env_sky_pick(g, render_sun_alt_deg, coverage, sun_dir)
+                            let _ = try { ctx.set_env(env.zenith, env.horizon, env.ground, env.sun_dir)?; true } catch { _ => false }
+                            let _ = set
+                        }
+                        .None => ()
+                    }
+                    if nb == 0u64 {
+                        let ftg = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, eu, ef, ao, mut_phase, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, gs, g.sheen_on, kt, -6i64, false, -1i64, -1i64, g.glass_tint_on, g.glass_rt_on, g.glass_rt_on)?
+                        tris += ftg
+                    } else {
+                        for bi in 0..nb {
+                            let refl = gpu3d.PlanarRefl { vp_mirror: g.planar_bind_vp[bi], tex: g.planar_bind_tex[bi], strength: g.planar_strength, plane: .Some(g.planar_bind_plane[bi]), epsilon_m: g.planar_eps_m }
+                            ctx.set_planar(.Some(refl))?
+                            let ftp = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, eu, ef, ao, mut_phase, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, gs, g.sheen_on, kt, g.planar_bind_bucket[bi].to_i64(), true, -1i64, -1i64, g.glass_tint_on, g.glass_rt_on, false)?
+                            tris += ftp
+                        }
+                        ctx.clear_planar()
+                        let ba = g.planar_bind_bucket[0u64].to_i64()
+                        let bb = if nb > 1u64 { g.planar_bind_bucket[1u64].to_i64() } else { -1i64 }
+                        let ftr = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, eu, ef, ao, mut_phase, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, gs, g.sheen_on, kt, -3i64, false, ba, bb, g.glass_tint_on, g.glass_rt_on, g.glass_rt_on)?
+                        tris += ftr
+                    }
+                    if mut_sw {
+                        match face_save {
+                            .Some(set) => { let _ = try { ctx.set_env_faces(set)?; true } catch { _ => false } }
+                            .None => ()
+                        }
+                    }
+                } else if nb == 0u64 {
                     let ft = draw_facade_groups(rt, cam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, eu, ef, ao, mut_phase, g.normal_on, g.parallax_on, g.ssr_on, g.glass_mask, gs, g.sheen_on, kt, -2i64, false, -1i64, -1i64, g.glass_tint_on, g.glass_rt_on, g.glass_rt_on)?
                     tris += ft
                 } else {
@@ -8852,6 +8915,7 @@ priv fn draw_road_markings(
 /// (the half-res mirror target) with the plane-mirrored camera `mcam`.
 pub fn ground_draw_mirror(
     mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
     rt: gpu3d.RenderTarget,
     mcam: gpu3d.Camera,
     dome_sh: gpu3d.CustomShader,
@@ -8863,7 +8927,9 @@ pub fn ground_draw_mirror(
     clear_col: [f32; 4],
     osm_on: bool,
     glass_scale: f32,
-    skip_bucket: i64
+    skip_bucket: i64,
+    render_sun_alt_deg: f64,
+    coverage: f64
 ) -> bool needs { gpu3d.GpuMetal } {
     let aerial = gpu3d.Aerial.new(
         [0.55f32, 0.60f32, 0.68f32], 0.0f32,
@@ -8886,10 +8952,32 @@ pub fn ground_draw_mirror(
             let _ = draw_kerb_sidewalk(rt, mcam, g.kerb_mesh, ktex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, false, false)?
             let _ = draw_pavement(rt, mcam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, false, false)?
         }
-        let t_fac0 = std.perf.now_ns()
+    let t_fac0 = std.perf.now_ns()
             if g.facade_styles.len() > 0u64 {
                 let kt = KitTextures { albedo: g.kit_albedo, normal: g.kit_normal, orm: g.kit_orm, emissive: g.kit_emissive, sign_albedo: g.sign_albedo, sign_normal: g.sign_normal, sign_emissive: g.sign_emissive, sign_gain: g.sign_gain, spill_gain: g.sign_spill_gain }
+                // Wave 16 A-IIc2: glass towers reflected in the mirror also
+                // sample the analytic EnvSky (same R-ENV rule as the main
+                // pass) so the reflection carries a clean skyline instead of
+                // the 256² face-set mottle.
+                let msw = false
+                if g.glass_tint_on && g.glass_env_analytic {
+                    match g.env_faces {
+                        .Some(_s) => {
+                            let c_ok = try { ctx.clear_env_faces()?; true } catch { _ => false }
+                            if c_ok { msw = true }
+                            let env = env_sky_pick(g, render_sun_alt_deg, coverage, sun_dir)
+                            let _ = try { ctx.set_env(env.zenith, env.horizon, env.ground, env.sun_dir)?; true } catch { _ => false }
+                        }
+                        .None => ()
+                    }
+                }
                 let _ = draw_facade_groups(rt, mcam, g.facade_groups.view_of(), g.facade_styles.view_of(), g.facade_details.view_of(), light, hemi, fog, sun_dir, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_UPPER_MULT, HDR_EMISSIVE_GAIN * g.emissive_scale * HDR_FACADE_FRONT_MULT, false, 0u64, g.normal_on, g.parallax_on, false, 0u8, glass_scale, false, kt, -5i64, false, skip_bucket, -1i64, g.glass_tint_on, false, false, g.mirror_lod)?
+                if msw {
+                    match g.env_faces {
+                        .Some(set) => { let _ = try { ctx.set_env_faces(set)?; true } catch { _ => false } }
+                        .None => ()
+                    }
+                }
             }
         let t_end = std.perf.now_ns()
         rt.end_frame()?
