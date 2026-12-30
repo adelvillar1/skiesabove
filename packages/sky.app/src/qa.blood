@@ -474,6 +474,7 @@ pub enum QaExpect {
     Cascades(u64),
     RendererKind(str),
     AaMode(u64),
+    AaScale(f64, f64),
     AaWarmup(u64),
     TaaResets(u64),
     GbAmbientOn(bool),
@@ -711,6 +712,11 @@ priv fn parse_msg(ws: [str]) -> Option<QaAction> {
     if verb == "set_site" {
         if ws.len() != 3u64 { return .None }
         return .Some(QaAction.Msg(sky.hud.Msg.SetSite(ws[2u64].clone())))
+    }
+    // KI-W16-32: HUD RENDER row HQ AA chip (`taa` | `ssaa`):
+    if verb == "set_aa" {
+        if ws.len() != 3u64 { return .None }
+        return .Some(QaAction.Msg(sky.hud.Msg.SetAa(ws[2u64].clone())))
     }
     if verb == "spill" {
         if ws.len() != 3u64 { return .None }
@@ -1922,6 +1928,9 @@ priv fn parse_expect(ws: [str]) -> Option<QaExpect> {
     }
     if f == "tone_curve" { return .Some(QaExpect.ToneCurve(expected.clone())) }
     if f == "renderer_kind" { return .Some(QaExpect.RendererKind(expected.clone())) }
+    if f == "aa_scale" {
+        match expect_num(ws, 0.01) { .Some((v, t)) => return .Some(QaExpect.AaScale(v, t)), .None => return .None }
+    }
     if f == "aa_mode" {
         let v = parse_u64(ws[2u64]) ?? return .None
         return .Some(QaExpect.AaMode(v))
@@ -2569,6 +2578,7 @@ priv fn eval_expect(r: QaRunner, e: QaExpect, line: u64) -> QaResult needs { std
             text_result(line, "renderer_kind", got, want)
         }
         .AaMode(v) => count_result(line, "aa_mode", r.app.sky_gpu.aa_mode, v),
+        .AaScale(v, t) => num_result(line, "aa_scale", r.app.sky_gpu.aa_scale, v, t),
         .AaWarmup(v) => count_result(line, "aa_warmup", r.app.sky_gpu.aa_warmup, v),
         .TaaResets(v) => count_result(line, "taa_resets", r.app.sky_gpu.aa_resets, v),
         .GbAmbientOn(b) => bool_result(line, "gb_ambient_on", r.app.sky_gpu.gb_target_on, b),

@@ -1027,3 +1027,27 @@ items are **not implemented yet** (tracked here so nothing is implied done).
   Captures unchanged (no capture toggles daylight at daytime; qa_night_play is
   pre-dawn where the weight is 0 either way). Fresh verify green; DMG 1.6.0
   rebuild 5.
+
+- **KI-W16-32 — city flicker diagnosis + HUD HQ AA (SSAA 2×) option (owner
+  chose #2, 2026-12-30).** Diagnosis: the dense-city flicker is 1× TAA residual
+  on sub-pixel geometry / fine window grids (same-camera diff 0.86 % px > 10 in
+  the chicago street canyon, 2.06 % at chicago_res; `SKY_AA=off` → 0.000 %,
+  bit-identical; TAA gamma/blend/filter/taps knobs 0.86–1.11 %; 2× SSAA →
+  0.000 %). Secondary structural finding: `facade.lod_band_for(dist, 130, 400)`
+  + the 80 m relief gate are hard thresholds with no hysteresis (near count
+  68→69 over X 124.4→124.8 m at chicago_res) — pops while moving; not changed
+  in this item. **Added:** Sky panel **RENDER** row with `TAA` / `SSAA 2×`
+  chips (`sky.hud.Msg.SetAa` → `state.apply_aa_choice`: aa_mode 1/3, scale
+  1/2, sharpen restored, `decal_equal` G-buffer-only override, OSM ground
+  rebuild so the markings mesh lift matches the decal path, TAA history reset
+  in sky_hdr on mode/scale switch); row shown interactive + `SKY_HUD_AA=1`
+  (hidden in captures → HUD captures unchanged); QA verb `msg set_aa ssaa|taa`
+  + `aa_scale` probe; `tests/fixtures/phase22/qa_hq_aa.script` (6/6) in
+  `verify_fresh.sh`. Evidence: toggled SSAA byte-identical to a fresh
+  `SKY_AA=ssaa` launch (mean 0.000, 0.00 % px > 10), road paint 13,188 bright
+  px (matches fresh SSAA; 12 mm lift path), toggling back to TAA restores
+  paint (13,206) and TAA behaviour; SSAA same-camera frames 0.000 % vs TAA
+  1.19 %; HUD RENDER row vision-checked (selection follows state). Perf cost
+  ~2× (bench wall 23–30 → 43–49 ms); per-session (resets to TAA on launch
+  unless `SKY_AA=ssaa`). Fresh verify green (385 tests, 171 rows, matrix 6/6,
+  QA incl. HQ AA 6/6); DMG 1.6.0 rebuild 6.

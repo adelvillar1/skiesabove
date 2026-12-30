@@ -523,3 +523,31 @@
   mean 0.6/9.5/27.0; copied-out `qa_bundle_site` 41/41, `qa_bundle_weather`
   9/9, `qa_about` 6/6.
 - **Source commit:** KI-W16-31 on top of `bd8ab42`.
+
+## 1.6.0 rebuild 6 — HUD HQ AA option (SSAA 2×) KI-W16-32 (2026-12-30, same version, in place)
+
+- **Feature (owner choice #2 for city flicker):** Sky panel **RENDER** row with
+  `TAA` (default, 1×) and `SSAA 2×` chips — `sky.hud.Msg.SetAa` →
+  `state.apply_aa_choice` (aa_mode 1↔3, aa_scale 1↔2, boot sharpen restored,
+  SSAA G-buffer-only `decal_equal` override + OSM ground rebuild so the
+  markings mesh lift matches the decal path, TAA history reset on the switch in
+  sky_hdr). Row shown in interactive runs and with `SKY_HUD_AA=1` (hidden in
+  captures → earlier HUD captures unchanged). QA `msg set_aa ssaa|taa`,
+  `aa_scale` probe, `tests/fixtures/phase22/qa_hq_aa.script` (6/6) wired into
+  `verify_fresh.sh`. SSAA costs ~2× frame time (bench wall 23–30 → 43–49 ms);
+  per-session (defaults to TAA on launch unless `SKY_AA=ssaa`).
+- **Evidence:** toggled SSAA byte-identical to a fresh `SKY_AA=ssaa` launch
+  (mean 0.000, 0.00 % px > 10), road paint 13,188 bright px; back to TAA paint
+  13,206 and TAA same-camera diff 1.19 %; SSAA same-camera 0.00 %; HUD RENDER
+  row vision-checked (TAA then SSAA 2× selected). Captures unchanged.
+- **Build:** `scripts/package_dmg.sh 1.6.0`. `dist/SkiesAbove-1.6.0.dmg`
+  **147,383,408 B** (≤ 175 MB) sha256
+  `54019fba79fbc7f136cbef66d03f54026c44522bf167d90a3c2e6c8217754435`;
+  `hdiutil verify` VALID; plist 1.6.0, `codesign --verify --deep --strict` ok,
+  binary **6,919,984 B** sha256 `5723028d8787208153109930f43acd07812c9804c6882a2b969fa19fc42ebaf4`.
+- **Verification:** fresh `verify_fresh.sh` all green (385 tests, captures
+  check OK 171 rows, selftest 98×2, QA scripts incl. HQ AA 6/6, matrix 6/6);
+  mounted-DMG binary at chicago street TAA/SSAA/back-to-TAA vs repo build mean
+  0.003 / 0.005 / 0.003 DN (≤ 0.03 % px > 10), toggled SSAA paint 13,188; HQ AA
+  QA 6/6 from the mounted bundle; copied-out `qa_bundle_site` 41/41.
+- **Source commit:** KI-W16-32 on top of `7cde440`.

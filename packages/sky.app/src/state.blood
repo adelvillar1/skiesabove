@@ -185,6 +185,15 @@ pub struct AppState {
     /// `chicago_res` | `chicago_ind` | `golden` | `synthetic`).
     pub site_choice: str,
     pub site_effective: str,
+    /// KI-W16-32: HUD RENDER row HQ AA (SSAA 2x) toggle state — mirrors
+    /// `sky_gpu.aa_mode == 3` (ssaa) vs 1 (taa); `aa_taa_sharpen` restores the
+    /// boot TAA sharpen; `decal_equal_base` is the boot depth-equal decal flag
+    /// before the SSAA G-buffer-only override; `aa_ready` shows the row
+    /// (interactive + SKY_HUD_AA=1; hidden in captures).
+    pub hq_aa: bool,
+    pub aa_taa_sharpen: f32,
+    pub decal_equal_base: bool,
+    pub aa_ready: bool,
     /// DEM load mode from `SKY_TERRAIN_DEM` (`fixture` | `live` | `off`),
     /// kept so the SYN selector can restore the boot baseline.
     pub terrain_dem_mode: str,
@@ -370,6 +379,10 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         loc_buildings: 0u64,
         site_choice: "synthetic".clone(),
         site_effective: "synthetic".clone(),
+        hq_aa: false,
+        aa_taa_sharpen: 0.22,
+        decal_equal_base: true,
+        aa_ready: false,
         terrain_dem_mode: "fixture".clone(),
         loc_roads: Vec.new<sky.gpu.OsmRoadPath>(),
         ground_site_kind: "synthetic".clone(),
@@ -2867,6 +2880,30 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
 /// HUD / interaction message update. Pure state transitions plus the Phase-3
 /// synchronous data loads (services `Fs`, `Clock`, `Process`) and the clock
 /// reads for NOW/Tick.
+/// KI-W16-32: HUD RENDER row — switch AA between TAA 1x (aa_mode 1, boot
+/// sharpen restored) and SSAA 2x (aa_mode 3, sharpen off). SSAA runs the
+/// G-buffer-only ambient arm (velocity off), so depth-equal decals fall back
+/// to the lifted 12 mm path (gpu3d rejects decals on G-buffer-only targets);
+/// the sky pump rebuilds its targets when aa_mode/scale change and resets the
+/// TAA history. No-op in the legacy renderer (always MSAA 4x).
+pub fn apply_aa_choice(mut app: AppState, code: str) {
+    if !app.sky_gpu.renderer_v2 { return }
+    let want_ssaa = code == "ssaa"
+    app.hq_aa = want_ssaa
+    app.sky_gpu.aa_mode = if want_ssaa { 3u64 } else { 1u64 }
+    app.sky_gpu.aa_scale = if want_ssaa { 2.0 } else { 1.0 }
+    app.sky_gpu.aa_sharpen = if want_ssaa { 0.0f32 } else { app.aa_taa_sharpen }
+    let gb_only = want_ssaa && app.sky_gpu.gb_ambient_on && app.sky_gpu.ao_enabled
+    let want_equal = app.decal_equal_base && !gb_only
+    if want_equal != app.ground_gpu.decal_equal {
+        app.ground_gpu.decal_equal = want_equal
+        // The road-markings mesh bakes the 12 mm lift (or its removal for the
+        // depth-equal path) at upload time: force the OSM ground rebuild so
+        // the mesh matches the decal path (else paint z-fights / drops out).
+        app.ground_gpu.osm_built = false
+    }
+}
+
 pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>) needs {
     std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, imaging.ImageIO
 } {
@@ -3048,6 +3085,7 @@ pub fn on_msg(mut app: AppState, move m: sky.hud.Msg, cmds: ui.Cmds<sky.hud.Msg>
             let cfg = app.cfg.clone()
             let _ = apply_site_choice(mut app, cfg, code)
         }
+        .SetAa(code) => apply_aa_choice(mut app, code)
         .OpenGalaxyAtlas => open_galaxy_view(mut app, "m31".clone())
         .ViewGalaxy(id) => {
             if app.views.open && app.views.is_galaxy() && app.views.cat is .Some(_) {

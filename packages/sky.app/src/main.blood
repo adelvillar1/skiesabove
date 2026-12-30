@@ -315,7 +315,9 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
                 about: s.about.clone(),
                 about_ready: s.about_ready,
                 site_choice: s.site_choice.clone(),
-                site_effective: s.site_effective.clone()
+                site_effective: s.site_effective.clone(),
+                aa_hq: s.hq_aa,
+                aa_ready: s.aa_ready
             }
             sky.hud.draw_hud(mut v, hud_data, vp.w, vp.h)
             if s.views.open {
@@ -899,6 +901,10 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     }
     let aa_def_sharpen = if aa_mode == 1u64 { "0.22" } else { "0.0" }
     app.sky_gpu.aa_sharpen = parse_f64_or(env_or("SKY_AA_SHARPEN", aa_def_sharpen), 0.0).to_f32()
+    // KI-W16-32: HUD RENDER row HQ AA state (SSAA 2x) + the TAA sharpen to
+    // restore when toggling back from SSAA.
+    app.hq_aa = aa_mode == 3u64
+    app.aa_taa_sharpen = parse_f64_or(env_or("SKY_AA_SHARPEN", "0.22"), 0.22).to_f32()
     app.sky_gpu.aa_blend_min = parse_f64_or(env_or("SKY_AA_BLEND_MIN", "0.1"), 0.1).to_f32()
     app.sky_gpu.aa_blend_max = parse_f64_or(env_or("SKY_AA_BLEND_MAX", "0.9"), 0.9).to_f32()
     app.sky_gpu.aa_clip_gamma = parse_f64_or(env_or("SKY_AA_GAMMA", "1.0"), 1.0).to_f32()
@@ -958,6 +964,7 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     // velocity off, so its decals take the lifted 12 mm path instead.
     let gb_only_target = renderer_v2 && aa_mode == 3u64 && app.sky_gpu.gb_ambient_on && app.sky_gpu.ao_enabled
     app.ground_gpu.decal_equal = renderer_v2 && decal_mode_name != "lift" && !gb_only_target
+    app.decal_equal_base = renderer_v2 && decal_mode_name != "lift"
     // KI-W16-29: the v0.36 gpu3d decal vertex depth push (5 cm along the view
     // ray) gives the hardware test its coplanar tolerance; the gate epsilon
     // must admit that tolerance plus a margin so the depth-equal gate does not
@@ -1048,6 +1055,12 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     // earlier HUD baseline captures byte-identical).
     if std.sys.Env.var_non_empty("SKY_HUD_ABOUT") is .Some(_) {
         app.about_ready = true
+    }
+    // KI-W16-32: `SKY_HUD_AA=1` shows the Sky-panel RENDER row in captures
+    // (interactive runs set `aa_ready = true`; default false keeps earlier
+    // HUD captures byte-identical).
+    if std.sys.Env.var_non_empty("SKY_HUD_AA") is .Some(_) {
+        app.aa_ready = true
     }
     if hud_on {
         app.hud = sky.hud.HudUi.new(app.state.observer.clone())
@@ -2402,6 +2415,7 @@ priv fn qa_matrix(assets: sky.data.Assets) -> u8 needs {
         app.card = sky.hud.CardState.closed()
         app.about = sky.hud.AboutState.closed()
         app.about_ready = false
+        app.aa_ready = false
         let rc = capture_once(opath.clone(), mut app)
         if rc != 0u8 {
             print_out("matrix: capture failed for ${mv.name}\n")
@@ -2650,6 +2664,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let app = prepare_app(jd, move assets, DEFAULT_WIDTH, DEFAULT_HEIGHT, cfg, true)
         app.picker_ready = true
         app.about_ready = true
+        app.aa_ready = true
         run_interactive(move app)
     }
     rc
