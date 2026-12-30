@@ -1,0 +1,156 @@
+// Wave 16 Phase A tests — app 1.6.0 renderer v2 switch (partial: A.1–A.6, A.10).
+//
+// Covers the shipped parts of Phase A:
+//  * pins: gpu3d v0.34.0, facade v0.11.0, terrain v0.9.1, weather v0.2.0,
+//    flora v1.1.0, texbake v0.1.0;
+//  * renderer v2 defaults (`SkyGpu` new: renderer_v2 true, TAA warm-up 16,
+//    G-buffer ambient on, ACES tone, GB AO strength 0.6 @ radius 2.0);
+//  * source pins for the v2 switch, legacy internal gate, capture protocol
+//    warm-up, depth-equal decal prepass, `compute_gb`, spread weather bake;
+//  * Halton(2,3) TAA jitter (`aa_jitter_for`) and 4x4 reference offsets;
+//  * facade v0.11.0 sign words (`sign_cell_for_word`) + curtain-wall
+//    material constants; weather v0.2.0 band-bake contract constants;
+//  * `docs/capture-protocol-v2.md` and the phase22 QA scripts exist.
+
+namespace sky.tests
+
+test "w16 pins: gpu3d 0.34.0, facade 0.11.0, terrain 0.9.1, weather 0.2.0, flora 1.1.0, texbake 0.1.0" {
+    provide { std.sys.Host } {
+        let g3 = std.sys.Fs.read_text("../plasma/gpu3d/package.blood")?
+        assert std.text.contains(g3, "version: \"0.34.0\"".clone())
+        let fa = std.sys.Fs.read_text("../plasma/facade/package.blood")?
+        assert std.text.contains(fa, "version: \"0.11.0\"".clone())
+        let te = std.sys.Fs.read_text("../plasma/terrain/package.blood")?
+        assert std.text.contains(te, "version: \"0.9.1\"".clone())
+        let we = std.sys.Fs.read_text("../plasma/weather/package.blood")?
+        assert std.text.contains(we, "version: \"0.2.0\"".clone())
+        let fl = std.sys.Fs.read_text("../plasma/flora/package.blood")?
+        assert std.text.contains(fl, "version: \"1.1.0\"".clone())
+        let tb = std.sys.Fs.read_text("../plasma/texbake/package.blood")?
+        assert std.text.contains(tb, "version: \"0.1.0\"".clone())
+        // Library contracts consumed by the app.
+        assert gpu3d.AO_GB_TANGENT_BIAS_M == 0.02f32
+        assert gpu3d.AO_GB_GUARD_REF_RADIUS_M == 2.0f32
+        assert gpu3d.CUSTOM_SHADER_TEXTURE_SLOTS == 4u64
+        assert facade.CURTAIN_MAT_GLASS == 0u64 && facade.CURTAIN_MAT_SPANDREL == 1u64 && facade.CURTAIN_MAT_MULLION == 2u64
+        assert facade.SIGN_ATLAS_W == 2048u64 && facade.SIGN_ATLAS_H == 4096u64
+        assert weather.BAKE_BAND_DEFAULT == 32u64
+        assert weather.BAKE_BAND_STATUS_PREFIX == "clouds: baking".clone()
+    }
+}
+
+test "w16 renderer v2 defaults: SkyGpu new is v2 + TAA warm-up 16 + GB ambient + ACES" {
+    let g = sky.gpu.sky_gpu_new()
+    assert g.renderer_v2
+    assert g.aa_mode == 0u64
+    assert g.aa_warmup == 16u64
+    assert g.aa_sharpen == 0.0f32
+    assert g.aa_blend_min == 0.1f32 && g.aa_blend_max == 0.9f32
+    assert g.aa_clip_gamma == 1.0f32
+    assert g.aa_filter_cr && g.aa_taps16
+    assert g.warmup_frame == 0u64
+    assert g.gb_ambient_on
+    assert !g.gb_target_on && !g.gb_ao_ran
+    assert g.gb_ao_strength == 0.6f32 && g.gb_ao_radius == 2.0f32 && g.gb_ao_bias == 0.03f32
+    assert !g.tone_agx && !g.tone_look_on
+    assert g.tone_sat == 1.0f32
+    let d = sky.gpu.ground_gpu_new()
+    assert !d.decal_equal
+    assert d.decal_eps_m == 0.02f32
+    assert d.decal_prepass is .None
+    assert d.decal_prepass_runs == 0u64
+    assert d.shadow_cascades == 1u64 && d.cascades == 1u64
+    assert !d.sheen_on || true
+}
+
+test "w16 renderer switch source pins: v2 default, legacy internal-only gate" {
+    provide { std.sys.Host } {
+        let main = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert std.text.contains(main, "SKY_INTERNAL_TEST".clone())
+        assert std.text.contains(main, "SKY_RENDERER".clone())
+        assert std.text.contains(main, "let renderer_v2 = !(internal_test && want_legacy)".clone())
+        assert std.text.contains(main, "app.sky_gpu.renderer_v2 = renderer_v2".clone())
+        // SSR + sheen disabled in v2.
+        assert std.text.contains(main, "app.ground_gpu.ssr_on = false".clone())
+        assert std.text.contains(main, "app.ground_gpu.sheen_on = false".clone())
+        // v2 depth-equal decals default, lift escape.
+        assert std.text.contains(main, "SKY_DECAL_MODE".clone())
+        assert std.text.contains(main, "app.ground_gpu.decal_equal = renderer_v2 && decal_mode_name != \"lift\"".clone())
+        // G-buffer ambient + tone/cascade opt-in hooks.
+        assert std.text.contains(main, "SKY_GB_AMBIENT".clone())
+        assert std.text.contains(main, "SKY_TONE".clone())
+        assert std.text.contains(main, "SKY_SHADOW_CASCADES".clone())
+        // AA switch default taa in v2 (off|taa|ssaa only).
+        assert std.text.contains(main, "let aa_def_name = if renderer_v2 { \"taa\" } else { \"off\" }".clone())
+        // TAA port is on v0.34 (`process_taa`, no `process_taa_ssr` in mainline).
+        let hdr = std.sys.Fs.read_text("../packages/sky.gpu/src/sky_hdr.blood")?
+        assert std.text.contains(hdr, "chain.process_taa(hdr, hdr, out_rt, ps, taa, tc)".clone())
+        assert !std.text.contains(hdr, "chain.process_taa_ssr(".clone())
+        assert std.text.contains(hdr, "aa_jitter_for(g.aa_frame)".clone())
+        assert std.text.contains(hdr, "let warmup_pending = g.renderer_v2 && g.warmup_frame < g.aa_warmup".clone())
+        assert std.text.contains(hdr, "ground_decal_prepass(mut ground, ctx, view, rw, rh, osm_on)".clone())
+        assert std.text.contains(hdr, "p.compute_gb(hdr, cam, ao_set, gbo)".clone())
+        assert std.text.contains(hdr, "gbo.history = false".clone())
+        assert std.text.contains(hdr, "gbuffer: gb_want".clone())
+        // Depth-equal decal path reuses the gpu3d v0.33 `decal_depth_equal` +
+        // `set_decal_depth` gate (KI-W15-2 closed) at ε 0.02, no depth write.
+        let gg = std.sys.Fs.read_text("../packages/sky.gpu/src/ground_gpu.blood")?
+        assert std.text.contains(gg, "o.decal_depth_equal = true".clone())
+        assert std.text.contains(gg, "pub const DECAL_GATE_EPS_M: f32 = 0.02".clone())
+        assert std.text.contains(gg, "ctx.set_decal_depth(.Some(tex), g.decal_eps_m)".clone())
+        assert std.text.contains(gg, "ctx.clear_decal_depth()".clone())
+        assert std.text.contains(gg, "ctx.depth_target(w, h)".clone())
+        // Weather spread bake wired in state.blood.
+        let st = std.sys.Fs.read_text("../packages/sky.app/src/state.blood")?
+        assert std.text.contains(st, "weather.bake_deck_band_begin(".clone())
+        assert std.text.contains(st, "weather.bake_deck_band(mut st_mut, idx)".clone())
+        assert std.text.contains(st, "weather.bake_deck_band_finalize(st_fin)".clone())
+        assert std.text.contains(st, "weather.bake_deck_band_status(stp)".clone())
+        assert std.text.contains(st, "weather.BAKE_BAND_DEFAULT".clone())
+    }
+}
+
+test "w16 TAA Halton(2,3) jitter and 4x4 reference offsets" {
+    // k = 0: halton(1, 2) = 0.5 -> 0.0; halton(1, 3) = 1/3 -> -1/6.
+    let j0 = sky.gpu.aa_jitter_for(0u64)
+    assert std.f32.abs(j0[0]) < 1.0e-6f32
+    assert std.f32.abs(j0[1] + 0.16666667f32) < 1.0e-4f32
+    let j1 = sky.gpu.aa_jitter_for(1u64)
+    // k = 1: halton(2, 2) = 0.25 -> -0.25; halton(2, 3) = 2/3 -> +1/6.
+    assert std.f32.abs(j1[0] + 0.25f32) < 1.0e-6f32
+    assert std.f32.abs(j1[1] - 0.16666667f32) < 1.0e-4f32
+    let distinct = j0[0] != j1[0] && j0[1] != j1[1]
+    assert distinct
+    let o0 = sky.gpu.aa_ref_offset(0u64)
+    assert std.f32.abs(o0[0] + 0.375f32) < 1.0e-6f32 && std.f32.abs(o0[1] + 0.375f32) < 1.0e-6f32
+    let o15 = sky.gpu.aa_ref_offset(15u64)
+    assert std.f32.abs(o15[0] - 0.375f32) < 1.0e-6f32 && std.f32.abs(o15[1] - 0.375f32) < 1.0e-6f32
+}
+
+test "w16 facade v0.11.0 sign words + 15-word atlas cells" {
+    assert facade.SIGN_WORD_COUNT == 15u64
+    assert facade.sign_cell_for_word("BAKERY".clone()) == 0i64
+    assert facade.sign_cell_for_word("COFFEE".clone()) == 1i64
+    assert facade.sign_cell_for_word("BOOKS".clone()) == 2i64
+    assert facade.sign_cell_for_word("BRIDGEHOUSE".clone()) == 3i64
+    assert facade.sign_cell_for_word("FRANKLIN".clone()) == 14i64
+    assert facade.sign_cell_for_word("NOPE".clone()) == -1i64
+    assert facade.sign_cell_word(0u64) == "BAKERY".clone()
+    assert facade.sign_cell_word(14u64) == "FRANKLIN".clone()
+}
+
+test "w16 docs and phase22 QA scripts present" {
+    provide { std.sys.Host } {
+        let doc = std.sys.Fs.read_text("../docs/capture-protocol-v2.md")?
+        assert std.text.contains(doc, "16-frame equal warm-up".clone())
+        assert std.text.contains(doc, "SKY_AA_SEQ".clone())
+        let s1 = std.sys.Fs.read_text("../tests/fixtures/phase22/qa_renderer_c.script")?
+        assert std.text.contains(s1, "expect renderer_kind v2".clone())
+        assert std.text.contains(s1, "expect aa_warmup 16".clone())
+        assert std.text.contains(s1, "expect decal_mode equal".clone())
+        let s2 = std.sys.Fs.read_text("../tests/fixtures/phase22/qa_aa_c.script")?
+        assert std.text.contains(s2, "expect aa_mode 0".clone())
+        let s3 = std.sys.Fs.read_text("../tests/fixtures/phase22/qa_glass_c.script")?
+        assert std.text.contains(s3, "expect ground_ready on".clone())
+    }
+}

@@ -417,3 +417,72 @@ texbake v0.1.0). Open / accepted items below.
   the legacy re-pump saw dangling `Some` handles and skipped re-upload
   (legacy phase10 test failed `image_ready`). Covered by
   `tests/ground_tests.blood` (`phase10 app path`).
+
+
+## Wave 16 Phase A — partial increment (2026-12-30)
+
+This increment shipped the renderer v2 frame-graph core; the following Phase A
+items are **not implemented yet** (tracked here so nothing is implied done).
+
+- **KI-W16-1 — incremental scope (open).** Implemented: A.1 pins (gpu3d
+  v0.34.0, facade v0.11.0, terrain v0.9.1, weather v0.2.0) + v0.11 sign atlas
+  assets/BCn re-bake (111 ship); A.2 renderer v2 default with an internal-only
+  legacy gate (`SKY_INTERNAL_TEST=1 SKY_RENDERER=legacy`); A.3 TAA v3 at 1x
+  (`SKY_AA=taa|off|ssaa`); A.4 capture-protocol v2 16-frame warm-up +
+  `docs/capture-protocol-v2.md`; A.5 depth-equal decals (lift 0, eps 0.02,
+  1x receiver prepass, `SKY_DECAL_MODE=lift` escape); A.6 G-buffer deferred
+  ambient via `AoPass.compute_gb` (strength 0.6 @ radius 2.0, history off,
+  SSAO fallback); A.10 tone/cascade opt-in hooks; 0W4 weather v0.2.0
+  `bake_deck_band` spread bake wired (one band/frame, status
+  `clouds: baking n/N`, capture paths finish the bake); QA verbs
+  `renderer_kind`/`aa_mode`/`aa_warmup`/`taa_resets`/`gb_ambient_on`/
+  `ao_kind`/`gb_ao_ms`/`decal_mode`/`decal_prepass_px`; phase22 QA scripts
+  `qa_renderer_c` (14/14), `qa_aa_c` (9/9), `qa_glass_c` (4/4);
+  `tests/wave16_tests.blood` (6 tests). **Not implemented:** A.7 planar glass
+  (`glass_planes.blood`, planar mirror passes, per-frame coverage plane
+  selection), D18/AC18 tinted reflective glazing material + facade v0.11
+  curtain-wall fill for STYLE_GLASS towers, A.8 RT glass opt-in wiring
+  (`SKY_GLASS_RT`), A.9 (skipped by owner decision — env face-set retained),
+  A.11 `first_frame_ms` / `scripts/first_frame.sh` / shader archive,
+  A.12 remaining QA verbs/script expects re-pin, A.13 phase22 captures + global
+  regen + matrix re-seed + vision, A.14 quiet bench + memory table,
+  A.15 closeout 1.6.0 (About version, README Wave 16 section, NOTICE, DMG)
+  and A.16 structures enrichment (OSM tags parse/tag policy, Overture
+  building_part multi-part massing, real sign words on kit signs, escapes
+  `SKY_OSM_TAGS`/`SKY_OVERTURE_PARTS`). App version stays **1.5.0**; no 1.6.0
+  DMG was built. 369 tests (363 + 6 `wave16`), selftest 98/98.
+- **KI-W16-2 — G-buffer AO is 1-frame lag on live motion (open).** The AO
+  record is computed with `AoPass.compute_gb` after the scene frame completes
+  and is consumed by the next frame's `MeshOpts.ao` draws (captures warm 16
+  frames, so static captures equal the same-frame A1 result: `gb_ao_ms`
+  0.42 ms at 1280x880 on `qa_renderer_day`). A 1-frame AO lag remains during
+  live panning; history stays off (no pan ghost). Gates on the 0X1 A1 arm
+  (strength 0.6 at radius 2.0, guard factor 1.0) still need the AO probe /
+  Q1/Q6 two-session read on regenerated captures.
+- **KI-W16-3 — legacy internal guard vs Phase 0 content (open).** The
+  internal legacy path (`SKY_INTERNAL_TEST=1 SKY_RENDERER=legacy`, MSAA 4x, SSR,
+  face-set env, sheen, 12 mm decals) was spot-checked on `phase18/res_day`:
+  104,399 px differ from the committed 1.5.0 PNG (max 171 DN, rows 520-880
+  mostly ground) — facade v0.11.0 sign atlas and terrain v0.9.1 markings/kerbs
+  changed content after 1.5.0, so strict byte identity to the 1.5.0 rows does
+  not hold at the bumped pins. A like-for-like code-path drift check (old-pin
+  build vs legacy build) was not run; the 10-row guard comparison and the
+  `wave16` guard test are owed with A.13.
+- **KI-W16-4 — spread-bake state copy per frame (open).** `BakeBandState` is
+  cloned once per frame in `pump_ground` (Blood copy semantics for the
+  `Option<BakeBandState>` field before advancing one band); per-band CPU stays
+  <=2 ms on the weather fixture in the library benchmark, app-side per-frame
+  cost was not separately measured. A move-in/move-out refactor can remove the
+  copy.
+- **KI-W16-5 — captures unregenerated / matrix not re-seeded (open).** No
+  global capture regen was run: the 146 pre-existing rows still hold their
+  1.5.0 bytes, while the v2 default now renders differently (TAA + GB AO +
+  depth-equal decals + no SSR/sheen). `captures.py check` is clean on 149 rows
+  (146 + 3 new phase22 QA captures). The matrix baselines were not re-seeded
+  (default v2 output will diff against the 1.5.0 baselines). The new `aa`
+  vocabulary tag is applied only to the phase22 rows.
+- **KI-W16-6 — sign-atlas long words (carried).** facade v0.11.0 15-word atlas
+  is copied and BCn-baked; the long-word glyph height 126-140 px (width-limited)
+  caveat and the word-board legibility check from Phase D stand: the in-scene
+  sign vision check was not run in this increment (sign words are not wired to
+  buildings yet — A.16 pending).

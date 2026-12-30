@@ -35,7 +35,7 @@ SCHEMA = "skiesabove-captures/1"
 # this order for deterministic output.
 VOCAB = [
     "env-face", "ssr", "light-rig", "shadows", "look", "exposure", "dome-key",
-    "sky-radiance", "aerial", "frame-graph", "probes",
+    "sky-radiance", "aerial", "frame-graph", "aa", "probes",
     "sky-points", "milky", "sky-lines", "planets", "stars", "moon",
     "weather", "clouds", "night-sky", "glass", "sheen", "facade", "kit", "doors", "signage",
     "terrain", "flora", "trees", "sward", "shrubs", "roads", "kerbs", "materials", "tone",
@@ -314,6 +314,18 @@ put(["phase21/sheets/tod_strip_before_after.png"],
     ["sheets", "dome-key", "look", "exposure", "terrain", "flora", "trees", "sward", "roads", "sites"] + W15_BCN)
 put(["phase21/sheets/junction_apron_before_after.png"],
     ["sheets", "kerbs", "roads", "markings", "terrain", "sites", "facade"] + W15_BCN + W15_DEC)
+
+# --- Wave 16 Phase A (partial): renderer v2 QA captures (phase22) -----------
+# Seen increment: renderer v2 default (TAA 1x, G-buffer AO, depth-equal decals,
+# weather spread bake). Planar glass / D18 / RT / structures enrichment are NOT
+# in this increment (KI-W16); the global regen was not run.
+W16_AA = ["aa"]
+put(["phase22/qa_renderer_day.png"],
+    SITE_DAY + W16_AA + W15_BCN + W15_DEC)
+put(["phase22/qa_aa_day.png"],
+    SITE_DAY + W16_AA + W15_BCN + W15_DEC)
+put(["phase22/qa_glass_day.png"],
+    SITE_DAY + W16_AA + W15_BCN + W15_DEC)
 
 # --- Wave 13 Phase 4: content closeups (phase19) ---------------------------
 PHASE19 = SITE_DAY + ["materials", "tone"]
@@ -724,6 +736,22 @@ COMMANDS = {
     "phase21/sheets/bcn_off_on_terrain.png": None,
     "phase21/sheets/tod_strip_before_after.png": None,
     "phase21/sheets/junction_apron_before_after.png": None,
+    # Wave 16 Phase A (partial): phase22 QA captures.
+    "phase22/qa_renderer_day.png": qa(
+        "tests/fixtures/phase22/qa_renderer_c.script",
+        "SKY_QA_HUD=off SKY_OFFLINE=1 SKY_SITE=chicago_res SKY_LAYERS=osm SKY_STATUS=off "
+        "SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=121.5 SKY_CAPTURE_VIEW_Z=112.5 "
+        "SKY_QA_FOV=30 SKY_QA_EYE_Y=1.7 "),
+    "phase22/qa_aa_day.png": qa(
+        "tests/fixtures/phase22/qa_aa_c.script",
+        "SKY_AA=off SKY_QA_HUD=off SKY_OFFLINE=1 SKY_SITE=chicago_res SKY_LAYERS=osm SKY_STATUS=off "
+        "SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=121.5 SKY_CAPTURE_VIEW_Z=112.5 "
+        "SKY_QA_FOV=30 SKY_QA_EYE_Y=1.7 "),
+    "phase22/qa_glass_day.png": qa(
+        "tests/fixtures/phase22/qa_glass_c.script",
+        "SKY_QA_HUD=off SKY_OFFLINE=1 SKY_SITE=chicago SKY_LAYERS=osm SKY_STATUS=off "
+        "SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=40 SKY_CAPTURE_VIEW_Z=-9 "
+        "SKY_QA_FOV=40 SKY_QA_EYE_Y=8.0 "),
 }
 
 # Matrix baselines are produced by the golden matrix run (all six at once).

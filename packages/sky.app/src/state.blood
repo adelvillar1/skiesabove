@@ -210,6 +210,10 @@ pub struct AppState {
     /// `weather.WeatherNow`: kind, status, layers, cover, occ).
     pub weather_mode: str
     pub weather_fixture: str
+    /// Wave 16 0W4 (weather v0.2.0): spread-bake state for `bake_deck_band`
+    /// (one band per frame, ≤2 ms; `clouds: baking n/N` status while active).
+    pub deck_bake: Option<weather.BakeBandState>
+    pub deck_bake_key: u64
     pub weather_offline: bool
     pub weather_now: weather.WeatherNow
     pub weather_jd: f64
@@ -376,6 +380,8 @@ pub fn new_app(state: sky.model.State, assets: sky.data.Assets, width: f32, heig
         ground_rebuild_count: 0u64,
         weather_mode: "".clone(),
         weather_fixture: "".clone(),
+        deck_bake: .None,
+        deck_bake_key: 0u64,
         weather_offline: false,
         weather_now: weather.view_none(),
         weather_jd: 0.0,
@@ -2699,16 +2705,77 @@ pub fn pump_ground(mut app: AppState, mut window: ui.Window) -> bool needs {
     if wx_has_layers && app.sky_gpu.cloud_data_enabled {
         let deck_key = sky.gpu.cloud_deck_key(app.weather_now.status.clone(), wx_layers, sun_alt_deg, sun_az_deg)
         if app.sky_gpu.cloud_deck_key != deck_key || app.sky_gpu.cloud_deck.len() < sky.gpu.CLOUD_DECK_BYTES {
-            let tb = std.perf.now_ns()
-            let deck = weather.deck_bytes(app.weather_now.clone(), sun_alt_deg, sun_az_deg)
-            app.sky_gpu.cloud_deck = deck
-            app.sky_gpu.cloud_deck_w = sky.gpu.CLOUD_DECK_W
-            app.sky_gpu.cloud_deck_h = sky.gpu.CLOUD_DECK_H
-            app.sky_gpu.cloud_deck_key = deck_key
-            app.sky_gpu.cloud_bake_ms = (std.perf.now_ns() - tb).to_f64() / 1_000_000.0
+            // Wave 16 0W4 (weather v0.2.0): spread bake via `bake_deck_band` —
+            // one band per frame (≤ 2 ms), status `clouds: baking n/N` while
+            // it runs, final deck hash-identical to the synchronous bake.
+            // Clear sky is a single no-op band.
+            let mut_ready = false
+            let mut_progress = "".clone()
+            match app.deck_bake {
+                .Some(stp) => { mut_progress = weather.bake_deck_band_status(stp) }
+                .None => ()
+            }
+            if app.deck_bake_key != deck_key || app.deck_bake is .None {
+                let tb = std.perf.now_ns()
+                let begun: Option<weather.BakeBandState> = try {
+                    .Some(weather.bake_deck_band_begin(
+                        app.weather_now.clone(), sun_alt_deg, sun_az_deg,
+                        sky.gpu.CLOUD_DECK_W, sky.gpu.CLOUD_DECK_H, weather.DECK_SEED, weather.BAKE_BAND_DEFAULT
+                    )?)
+                } catch { _ => .None }
+                match begun {
+                    .Some(st0) => {
+                        app.deck_bake = .Some(st0)
+                        app.deck_bake_key = deck_key
+                        app.sky_gpu.cloud_bake_ms = (std.perf.now_ns() - tb).to_f64() / 1_000_000.0
+                    }
+                    .None => { app.deck_bake = .None }
+                }
+            }
+            match app.deck_bake {
+                .Some(st_prev) => {
+                    let st_mut = st_prev.clone()
+                    let idx = weather.bake_deck_band_progress(st_mut).0
+                    let done_opt: Option<bool> = try { .Some(weather.bake_deck_band(mut st_mut, idx)?) } catch { _ => .None }
+                    match done_opt {
+                        .Some(d) => {
+                            mut_ready = d
+                            app.deck_bake = .Some(st_mut)
+                        }
+                        .None => { app.deck_bake = .None }
+                    }
+                }
+                .None => ()
+            }
+            if mut_ready {
+                match app.deck_bake {
+                    .Some(st_fin) => {
+                        let fin: Option<Vec<u8>> = try { .Some(weather.bake_deck_band_finalize(st_fin)?) } catch { _ => .None }
+                        match fin {
+                            .Some(deck) => {
+                                app.sky_gpu.cloud_deck = deck
+                                app.sky_gpu.cloud_deck_w = sky.gpu.CLOUD_DECK_W
+                                app.sky_gpu.cloud_deck_h = sky.gpu.CLOUD_DECK_H
+                                app.sky_gpu.cloud_deck_key = deck_key
+                                app.sky_gpu.cloud_data_on = true
+                            }
+                            .None => ()
+                        }
+                    }
+                    .None => ()
+                }
+                app.deck_bake = .None
+            } else {
+                app.sky_gpu.cloud_data_on = false
+                if !app.status_hidden {
+                    app.status_clouds = mut_progress.clone()
+                }
+            }
+        } else {
+            app.sky_gpu.cloud_data_on = true
         }
-        app.sky_gpu.cloud_data_on = true
     } else {
+        app.deck_bake = .None
         app.sky_gpu.cloud_data_on = false
     }
     app.sky_gpu.cloud_cover_pct = app.weather_now.cover

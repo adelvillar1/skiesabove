@@ -1,5 +1,34 @@
 # Skies Above — Blood app (Wave 15 Phase A — version **1.5.0**, DMG `dist/SkiesAbove-1.5.0.dmg` **145,773,235 B** sha256 `98e34c2a…`; engine pins: gpu3d **v0.32.0** `30760df`, terrain **v0.9.0** `6fff134`, facade **v0.10.0** `d0182bf`, flora **v1.1.0** `4421a67`, texbake **v0.1.0** `575f0b6`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; **363 tests**, selftest 98, 24 QA invocations, matrix 6/6, **146 manifest rows** (128 captures + 18 sheets); bench NOT QUALIFIED (loaded host))
 
+
+## Wave 16 Phase A — partial increment (2026-12-30; app stays **1.5.0**)
+
+Renderer v2 frame-graph core landed on app `48fc152`+ (pins: gpu3d **v0.34.0**,
+facade **v0.11.0**, terrain **v0.9.1**, weather **v0.2.0**, flora v1.1.0,
+texbake v0.1.0):
+
+- **Renderer v2 default** — single-sample TAA v3 at 1x (`SKY_AA=taa`, 0.2
+  display-only sharpen, 16-frame capture protocol warm-up; `SKY_AA=off` = MSAA
+  4x inside v2, `SKY_AA=ssaa` stills); SSR and pane sheen off in v2; legacy
+  1.5.0 frame graph kept in-tree but internal-only
+  (`SKY_INTERNAL_TEST=1 SKY_RENDERER=legacy`).
+- **Depth-equal decals live** — 1x depth-only road-receiver prepass, markings
+  at lift 0, `decal_depth_equal` gate eps 0.02 (`SKY_DECAL_MODE=lift` escape).
+- **G-buffer deferred ambient** — `AoPass.compute_gb` (tangent-plane rule,
+  strength 0.6 @ 2.0 m guard, history off; `SKY_GB_AMBIENT=off` → SSAO).
+- **Weather spread bake** — weather v0.2.0 `bake_deck_band` one band/frame,
+  status `clouds: baking n/N`, deck hash-identical to `bake_deck`.
+- **Opt-in hooks** — `SKY_TONE=agx`, `SKY_TONE_LOOK`, `SKY_SHADOW_CASCADES=2`,
+  `SKY_CASCADE_SPLIT_M` (defaults byte-identical).
+- `docs/capture-protocol-v2.md`, `tests/wave16_tests.blood` (6 tests),
+  `tests/fixtures/phase22/qa_{renderer_c,aa_c,glass_c}.script` + 3 QA
+  captures; manifest 149 rows. Tests **369/369**, selftest 98/98.
+- **Not in this increment** (see `docs/known-issues.md` KI-W16-1..6): planar
+  glass + D18 tinted reflective glazing + facade v0.11 curtain-wall fill, RT
+  opt-in wiring, first-frame gate, global capture regen / matrix re-seed /
+  vision, quiet bench + memory table, 1.6.0 closeout + DMG, structures
+  enrichment (OSM tags / Overture parts / real sign words).
+
 ## Wave 15b fix pass — orchestrator vision defects (2026-12-29)
 
 App-only (`ground_gpu.blood`, `roads_net.blood`, captures/manifest/docs); **no
