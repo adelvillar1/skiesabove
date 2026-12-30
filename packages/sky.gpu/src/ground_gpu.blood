@@ -1875,7 +1875,7 @@ priv fn ensure_terrain(
     // `GroundPalette.dry_biome()`); every other site uses the lush root set.
     let site_sub = std.path.join(tiles_dir_in.clone(), "golden".clone())
     let use_sub = g.loc_site == "golden"
-        && (std.sys.Fs.exists(std.path.join(site_sub.clone(), "ring0_albedo.png".clone())) ?? false)
+        && tile_present(std.path.join(site_sub.clone(), "ring0_albedo.png".clone()))
     let tiles_dir = if use_sub { site_sub } else { tiles_dir_in.clone() }
     let t0 = std.perf.now_ns()
     let hf = match g.terrain_hf {
@@ -1893,7 +1893,7 @@ priv fn ensure_terrain(
     let mut_tex_bytes = 0u64
     let mut_orm_bytes = 0u64
     let mut_tris = 0u64
-    let use_assets = tiles_dir.len() > 0u64 && (std.sys.Fs.exists(std.path.join(tiles_dir.clone(), "ring0_albedo.png".clone())) ?? false)
+    let use_assets = tiles_dir.len() > 0u64 && tile_present(std.path.join(tiles_dir.clone(), "ring0_albedo.png".clone()))
     let hspecs = if g.far_hires_on { app_terrain_ring_specs_hires() } else { app_terrain_ring_specs() }
     if use_assets {
         while i < n {
@@ -2127,7 +2127,7 @@ priv fn ensure_road_lanes(
     if tiles_dir.len() == 0u64 {
         return false
     }
-    if !(std.sys.Fs.exists(std.path.join(tiles_dir.clone(), "road_lane_albedo.png".clone())) ?? false) {
+    if !tile_present(std.path.join(tiles_dir.clone(), "road_lane_albedo.png".clone())) {
         return false
     }
     let names: [str; 6] = ["road_lane".clone(), "road_apron".clone(), "road_gutter".clone(), "road_kerb".clone(), "road_tactile".clone(), "road_paint".clone()]
@@ -2253,6 +2253,15 @@ priv fn load_rgba_png(path: str, want_w: u64, want_h: u64) -> Option<Vec<u8>> ne
         }
         .None => .None
     }
+}
+
+/// Wave 16 fix (KI-W16-28): a tile is present when its PNG twin OR its `.bcn`
+/// twin exists — the shipped bundle carries only the `.bcn` twin of every
+/// `ship=bcn` manifest row, and PNG-only existence gates silently disabled
+/// whole tile sets in the DMG (road lane atlas, baked terrain ring ladder).
+pub fn tile_present(png_path: str) -> bool needs { std.sys.Fs } {
+    if (std.sys.Fs.exists(png_path.clone()) ?? false) { return true }
+    (std.sys.Fs.exists(bcn_path_for(png_path)) ?? false)
 }
 
 /// Wave 16 fix (KI-W16-27): PNG-or-BCn decoded tile loader. The shipped app

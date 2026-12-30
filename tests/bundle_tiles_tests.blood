@@ -84,3 +84,23 @@ test "bundle assets: load_rgba_tile decodes every ship=bcn facade tile from its 
         }
     }
 }
+
+// Wave 16 bugfix (KI-W16-28) — PNG-only existence gates silently disabled
+// whole tile sets in the bundle (road lane atlas -> pale zebra/kerb strips on
+// grass with no asphalt carriageway; baked terrain ring ladder -> runtime
+// procedural bake). `tile_present` accepts the `.bcn` twin as presence.
+test "bundle assets: tile_present accepts the .bcn twin when the PNG twin is absent" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("tilegate")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        let b = std.sys.Fs.read("../data/assets/terrain_tiles/road_lane_albedo.bcn".clone())?
+        std.sys.Fs.write_atomic("${root}/road_lane_albedo.bcn".clone(), b.view_of())?
+        // Bundle layout: only the .bcn twin is present.
+        assert sky.gpu.tile_present("${root}/road_lane_albedo.png".clone()) == true
+        // Repo layout: the PNG twin is present.
+        assert sky.gpu.tile_present("../data/assets/terrain_tiles/road_lane_albedo.png".clone()) == true
+        // Neither twin present -> false.
+        assert sky.gpu.tile_present("${root}/no_such_tile.png".clone()) == false
+    }
+}

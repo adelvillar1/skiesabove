@@ -401,3 +401,30 @@
   placeholder); copied-out runs from the mounted bundle (Resources cwd):
   `qa_bundle_site` **41/41**, `qa_bundle_weather` **9/9**, `qa_about` **6/6**.
 - **Source commit:** KI-W16-27 fix on top of `dd3057a` (Wave 16 closeout).
+
+## 1.6.0 rebuild 2 — bugfix KI-W16-28 (2026-12-30, same version, in place)
+
+- **Bug fixed:** KI-W16-28 — bundle-only: OSM road carriageways missing at
+  unbundled sites (pale grey zebra bars / kerb ribbons / pavement strips on
+  grass, flickering in motion). Three PNG-only `Fs.exists` gates ignored the
+  `.bcn` twins shipped for `ship=bcn` rows: `ensure_road_lanes` (gated on
+  `road_lane_albedo.png` → the 6-lane road tile atlas never loaded in the DMG)
+  and `ensure_terrain` `use_sub` / `use_assets` (gated on `ring0_albedo.png`
+  → DMG re-baked procedural terrain tiles; golden lost its dry-biome set).
+  Fix: `sky.gpu.tile_present` (PNG or `.bcn` twin) at the three gates;
+  `tests/bundle_tiles_tests.blood` second test → **385 tests**.
+- **Build:** `scripts/package_dmg.sh 1.6.0` at the fix commit.
+  `dist/SkiesAbove-1.6.0.dmg` **147,381,205 B** (≤ 175 MB) sha256
+  `d5fa5b7578cefbe20375f8891f54bdd7d0317826d04adaa374b1d35ade6c6621`;
+  `hdiutil verify` VALID; plist 1.6.0, `codesign --verify --deep --strict` ok,
+  binary **6,919,984 B** sha256 `77c333c0cbf6f6280c2a695d9d3d41ff4d281de2e27af95fc1e5455c337df8c6`,
+  **94 `.bcn`**, 0 PNG twins of ship=bcn rows.
+- **Verification:** fresh `verify_fresh.sh` all green (385 tests, captures
+  check OK 171 rows, selftest 98×2, QA scripts, matrix 6/6); mounted-DMG
+  binary at Thicket Court (29.677 N, 95.903 W; 2026-06-21 11:36 LMT; yaw 91
+  pitch 1 eye 1.7, OSM on): frame vs repo layout **mean 0.003 DN, 0.00 % px
+  > 8 DN** (old bundle 16.72 DN / 31.8 %), dark-asphalt fraction **0.541**
+  (old bundle 0.017); full bundle-layout data tree reproduces the same
+  (0.003 DN); copied-out runs from the mounted bundle: `qa_bundle_site`
+  **41/41**, `qa_bundle_weather` **9/9**, `qa_about` **6/6**.
+- **Source commit:** KI-W16-28 fix on top of `6442088`.

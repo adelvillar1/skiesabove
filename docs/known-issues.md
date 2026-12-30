@@ -932,3 +932,33 @@ items are **not implemented yet** (tracked here so nothing is implied done).
     used for the sward band tint) stays excluded from the bundle (size), so
     the band tint falls back to default in the DMG; detail/road tiles now
     decode from `.bcn` when the PNG twin is absent (same pixels, BC7 lossy).
+
+- **KI-W16-28 FIXED — bundle-only regression: after KI-W16-27, the OSM road
+  asphalt carriageway was missing at unbundled sites — pale grey zebra bars,
+  kerb/sidewalk ribbons and pavement strips floating on grass, flickering with
+  camera motion (DMG only; repo layout rendered dark asphalt + white zebra).**
+  Root cause: three PNG-only `Fs.exists` gates ignored the `.bcn` twins the
+  bundle ships for `ship=bcn` rows: `ensure_road_lanes` gated on
+  `road_lane_albedo.png` (absent → the 6-lane road tile atlas
+  `road_{lane,apron,gutter,kerb,tactile,paint}_{albedo,orm}` never loaded in
+  the DMG → carriageway not drawn), and `ensure_terrain`'s `use_sub` (golden
+  dry-biome set) / `use_assets` (baked ring ladder) gates gated on
+  `ring0_albedo.png` (absent → every unbundled site re-baked procedural
+  terrain tiles at startup in the DMG; golden lost its dry biome). Repo layout
+  kept PNG twins so captures/tests never saw it. Isolated by A/B: deleting only
+  the 12 road lane PNG twins from a repo-layout data tree reproduces the
+  bundle frame (dark-asphalt fraction 0.541 → 0.016; 16.4 mean DN vs repo);
+  deleting road_albedo/road_orm PNG twins alone is byte-identical to repo
+  (BC7 decode path already fine).
+  - Fix: new `sky.gpu.tile_present(png_path)` — PNG twin OR `.bcn` twin
+    exists; used at the three gates (`ensure_road_lanes`, `use_assets`,
+    `use_sub`). `upload_tex_any` already prefers `.bcn`, so the lane atlas and
+    ring ladder now load from the shipped `.bcn` twins.
+  - Evidence: `tests/bundle_tiles_tests.blood` second test (`tile_present`
+    accepts `.bcn` twin, PNG twin, rejects missing) → 385 tests; fresh
+    `verify_fresh.sh` green; full bundle-layout data tree (installed
+    `Contents/Resources/data`, all PNG twins absent) at Thicket Court
+    2026-06-21 11:36 LMT yaw 91 pitch 1 eye 1.7 with OSM on: frame vs repo
+    layout mean **0.003 DN**, 0.00 % pixels > 8 DN (was 16.72 DN / 31.8 %),
+    dark-asphalt fraction 0.541; rebuilt DMG 1.6.0 re-verified (bytes/sha in
+    `packaging/NOTES.md` §1.6.0 rebuild 2).
