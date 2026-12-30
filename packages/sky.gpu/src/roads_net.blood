@@ -31,13 +31,21 @@ pub const ROAD_UV_TILE_M: f64 = 8.0
 /// marking `surface_lift_m` match it (paint stays `ROAD_PAINT_LIFT_M` above
 /// the asphalt).
 pub const ROAD_LIFT_M: f64 = 0.08
-/// Wave 15 Phase A.3 (R-MARK): extra height (m) for the marking decal quads
-/// above the coplanar road surface (`ROAD_LIFT_M`). The gpu3d v0.30
-/// depth-equal decal gate rejected every marking fragment in the app's 4×
-/// MSAA HDR path (decals-on == `SKY_DECALS=off` byte-identical with 18,662
-/// marking tris drawn), so the app draws the paint as depth-tested quads
-/// held 12 mm above the road instead (see docs/known-issues.md KI-W15-3).
+/// Wave 15 Phase A.3 (R-MARK) / Wave 15b (KI-W15-2 restated): marking decal
+/// quads ride 12 mm above the coplanar road surface (`paint_lift_m 0.0` from
+/// terrain). The gpu3d v0.30 `decal_depth_equal` gate is single-sample-only
+/// in its view-z math: its shader takes `u.view_proj[2][2]` as the projection
+/// A, but VP[2][2] = A_p * V[2][2] (the camera back-axis z), so the gate's z
+/// reconstruction is wrong for any pitched/yawed camera (the library unit
+/// test passes only because its camera has V[2][2] = 1). Fix owed in gpu3d
+/// v0.33 (derive A_p/B_p from the projection, e.g. from V^-1 VP); until then
+/// the app keeps the 12 mm lift and hides no paint.
 pub const ROAD_DECAL_BIAS_M: f32 = 0.012f32
+/// Wave 15b: the tactile strip is a raised concrete blister pad — it keeps a
+/// deliberate 12 mm lift above the flush (`KERB_DROPPED_HEIGHT_M = 0`) dropped
+/// ramp so the pad reads as a proud mat and never z-fights the kerb/road
+/// surface (KI-W15-3: tactile lift is intentional, not a decal bias).
+pub const ROAD_TACTILE_LIFT_M: f32 = 0.012f32
 /// Kerb cross-section (terrain v0.8.0 8-column profile: 0.24 m kerbstone top
 /// × 0.15 m rise with a 0.30 m concrete gutter pan 5 mm above the asphalt,
 /// dropped-kerb zone half-length 3.4 m / ramp 1.5 m so dropped kerbs read
@@ -56,8 +64,11 @@ pub const ROAD_SIDEWALK_WIDTH_M: f64 = 2.0
 pub const ROAD_SIDEWALK_CROWN_M: f64 = 0.02
 /// Dropped-kerb zone: flattened kerb height above the base lift (m), linear
 /// ramp back to full height (m) and zone half-length along the kerb (m).
-pub const ROAD_DROPPED_HEIGHT_M: f64 = 0.02
-pub const ROAD_DROPPED_RAMP_M: f64 = 1.5
+/// Mirror terrain v0.9 constants: `KERB_DROPPED_HEIGHT_M = 0.0` (flush) and
+/// `DROPPED_RAMP_M = 1.75`; the crown zone spans `±3.4 m` (`4×0.5+3×0.6`
+/// zebra band at 2.0..5.8 m beyond the seam).
+pub const ROAD_DROPPED_HEIGHT_M: f64 = 0.0
+pub const ROAD_DROPPED_RAMP_M: f64 = 1.75
 pub const ROAD_KERB_ZONE_HALF_LEN_M: f64 = 3.4
 /// Zebra bars start this far beyond the junction seam (terrain
 /// `MarkingOpts.zebra_offset_m` default 2.0 m); the dropped-kerb zone centre
@@ -1074,7 +1085,7 @@ pub fn build_road_net(hf: terrain.Heightfield, paths: [OsmRoadPath]) -> RoadNetM
         let ti = 0u64
         while ti + 2u64 < ks.tactile.positions.len() {
             tc_pos.push(ks.tactile.positions[ti])
-            tc_pos.push(ks.tactile.positions[ti + 1u64] + ROAD_DECAL_BIAS_M)
+            tc_pos.push(ks.tactile.positions[ti + 1u64] + ROAD_TACTILE_LIFT_M)
             tc_pos.push(ks.tactile.positions[ti + 2u64])
             ti += 3u64
         }

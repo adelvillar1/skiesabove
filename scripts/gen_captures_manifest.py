@@ -659,9 +659,9 @@ COMMANDS = {
     "phase20/doors_closeup.png": p20(
         "doors_closeup.png", "chicago_res", "121.5", "112.5", "28", "0", "30", "1.7", "2461213.333333"),
     "phase20/kit_sign_closeup_day.png": p20(
-        "kit_sign_closeup_day.png", "chicago", "45", "-6.5", "115", "2", "26", "1.8", "2461213.333333"),
+        "kit_sign_closeup_day.png", "chicago", "97", "-26.1", "270", "0", "42", "1.8", "2461213.333333"),
     "phase20/kit_sign_closeup_night.png": p20(
-        "kit_sign_closeup_night.png", "chicago", "45", "-6.5", "115", "2", "26", "1.8", "2461213.60"),
+        "kit_sign_closeup_night.png", "chicago", "97", "-26.1", "270", "0", "42", "1.8", "2461213.60"),
     "phase20/kerb_closeup.png": p20(
         "kerb_closeup.png", "chicago_res", "125.36", "114.42", "100", "-18", "40", "1.6", "2461213.333333"),
     "phase20/glass_sheen_closeup.png": p20(
@@ -683,9 +683,9 @@ COMMANDS = {
     "phase20/sheets/junction_before_after.png": None,
     # --- Wave 15 Phase A: renderer v2 foundation (phase21) ------------------
     "phase21/kerb_straight.png": p21(
-        "kerb_straight.png", "chicago_res", "125.36", "114.42", "80", "-12", "45", "1.4", "2461213.333333"),
+        "kerb_straight.png", "chicago_res", "115.36", "113.02", "88", "-26", "45", "1.55", "2461213.333333"),
     "phase21/kerb_dropped.png": p21(
-        "kerb_dropped.png", "chicago_res", "125.36", "114.42", "72.7", "-22", "45", "1.5", "2461213.333333"),
+        "kerb_dropped.png", "chicago_res", "124.16", "112.22", "132", "-18", "50", "1.6", "2461213.333333"),
     "phase21/hero_tree_full_5m.png": cap(
         "tests/fixtures/phase21/hero_tree_full_5m.png", "2461213.25",
         P3_OSM + "SKY_CAPTURE_YAW=-140 SKY_CAPTURE_PITCH=16 SKY_CAPTURE_FOV=36 SKY_CAPTURE_EYE_Y=1.6 "),

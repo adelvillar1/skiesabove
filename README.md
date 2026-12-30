@@ -1,4 +1,76 @@
-# Skies Above — Blood app (Wave 15 Phase A — version **1.5.0**, DMG `dist/SkiesAbove-1.5.0.dmg` **145,769,956 B** sha256 `bccd94bf…`; engine pins: gpu3d **v0.32.0** `30760df`, terrain **v0.9.0** `6fff134`, facade **v0.10.0** `d0182bf`, flora **v1.1.0** `4421a67`, texbake **v0.1.0** `575f0b6`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; **363 tests**, selftest 98, 24 QA invocations, matrix 6/6, **146 manifest rows** (128 captures + 18 sheets); bench NOT QUALIFIED (loaded host))
+# Skies Above — Blood app (Wave 15 Phase A — version **1.5.0**, DMG `dist/SkiesAbove-1.5.0.dmg` **145,773,235 B** sha256 `98e34c2a…`; engine pins: gpu3d **v0.32.0** `30760df`, terrain **v0.9.0** `6fff134`, facade **v0.10.0** `d0182bf`, flora **v1.1.0** `4421a67`, texbake **v0.1.0** `575f0b6`, weather v0.1.1 `077ac14`, typology v0.1.0 `974d9d3`; **363 tests**, selftest 98, 24 QA invocations, matrix 6/6, **146 manifest rows** (128 captures + 18 sheets); bench NOT QUALIFIED (loaded host))
+
+## Wave 15b fix pass — orchestrator vision defects (2026-12-29)
+
+App-only (`ground_gpu.blood`, `roads_net.blood`, captures/manifest/docs); **no
+Plasma edits, no pin changes** (gpu3d v0.32.0, terrain v0.9.0, facade v0.10.0,
+flora v1.1.0, texbake v0.1.0). `CHANGE SET: {facade, doors, signage, terrain,
+roads, kerbs, markings, decals, materials, tone, flora, sward, sites, qa,
+captures}`.
+
+- **Sign day regression.** Our single-session lead first read the two panels;
+  the v0.10 board is the same physical size as v0.9 (2.0 × 0.985 m + 0.12 m
+  bracket, `sign_h_lock 0.985` on kitchen style), but facade v0.10
+  `door_bay_variant` moved the BAKERY bay along the frontage so the old
+  `kit_sign_closeup` camera saw it obliquely behind a relief pier, and the
+  BAKERY atlas cell renders "BAKER" (Y at x≈1758–1806 inside cell x958..1890
+  is missing in the render, both BCn and PNG) — filed **KI-W15-11** (facade
+  v0.10.1). `kit_sign_closeup_day|night` reframed to the frontal COFFEE kit
+  sign (`chicago`, X 97 / Z −26.1, yaw 270, pitch 0, FOV 42, eye 1.8): full
+  word legible and natural, lead read day 4.5–5/5, night 5/5 (`sign_face_p99`
+  215 at that camera, hot 0). `sign_day_v09_v10` / `sign_night_v09_v10`
+  sheets rebuilt; QA `protocol_b` spill A/B stays on the old camera (19/19,
+  +67.49 DN).
+- **Dropped kerbs + tactile.** `ROAD_DROPPED_HEIGHT_M 0.0` /
+  `ROAD_DROPPED_RAMP_M 1.75` now mirror terrain v0.9 (was 0.02 / 1.5);
+  probe on chicago_res: all 4 picked crossing kerb zones drop to the ramp
+  with 8–9 stations each, no raised station > 0.12 m at the approaches;
+  tactile `road_tactile_tris 40` on every dropped corner, lifted by its own
+  `ROAD_TACTILE_LIFT_M = 0.012` (KI-W15-3 restated: proud blister mat, not
+  decal bias). `kerb_dropped` reframed to a 3.6 m oblique of the corner
+  (124.16, 112.22, yaw 132, pitch −18, FOV 50, eye 1.6): tactile band + fan
+  ramp + crossing bars, lead 4/5 (was 1.5/5).
+- **Kerb face.** `kerb_straight` reframed 4 m off the kerb (115.36, 113.02,
+  yaw 88, pitch −26, FOV 45, eye 1.55): gutter band/lip and wheel streaks in
+  the adjacent lane read, lead 3/5 (was 2/5); kerbstone joints remain subtle
+  (joint contrast lives in the terrain road_kerb lane texture).
+- **Grass off asphalt.** 0.5 m road-occupancy mask rasterised from the
+  road/junction/kerb/sidewalk/tactile meshes in `apply_osm_ground`;
+  `ensure_osm` runs before `ensure_trees`; sward band (masked mesh builder,
+  index fix), radial blade scatter and grass clumps are filtered
+  (`road_mask_filter_layout`). chicago_res: 9,858 of 20,336 sward-band clump
+  tris hit the mask; `ground_sward_horizon_tris` 20,336 → 10,914; junction
+  captures clean.
+- **Decals (KI-W15-2 root cause).** Wired the 1× depth-only prepass
+  (`ctx.depth_target` + `draw_mesh_depth` + `set_decal_depth`) and verified
+  the depth target populates (103,659 non-far px) but gpu3d v0.30's decal
+  shader reconstructs view-z from `u.view_proj[2][2]`, which equals
+  `A_p·V[2][2]` — only correct when the camera has no pitch/yaw (the
+  library unit test camera). Gate passes only at ε ≥ ~1000 m; reverted to
+  the 12 mm paint lift. KI-W15-2 restated with the exact library fix
+  (gpu3d v0.33). Paint visible (`decal_on on`, `decal_px 1011`).
+- **KI-W15-1 junction paint.** `junction_surface_mesh(..., paint=true)` +
+  road_paint lane re-tested top-down: stripes shear into wedges (2/10) —
+  clean apron + seam-side strip decals retained.
+- **Stale phase20 sunface fixtures.** `res_golden_sunface.png` and
+  `golden_golden_sunface.png` recaptured from the current tree by the global
+  regen (sun probe 244.5–250) and repinned.
+- **Regen/verify:** 122 manifest commands re-run; **55 capture rows changed
+  sha** (139 affected / 7 unaffected; unaffected guard 7/7 PASS; captures
+  check OK, 146 rows); 11 phase21 sheets rebuilt (old refs from `2ca35ae`);
+  matrix 6/6; fresh verify `verify_fresh.sh` **all green** (blood check, 363
+  tests, selftest 98×2, all QA scripts, matrix). DMG rebuilt at this commit:
+  `dist/SkiesAbove-1.5.0.dmg` `dist/SkiesAbove-1.5.0.dmg` **145,773,235 B** sha256
+  `98e34c2aa7846f8a8c55f6a3da755048dff9d6f61603bde9c2f32520f16e6305`
+  (≤ 175 MB; previous 1.5.0 Wave 15 A build 145,769,956 B). `hdiutil verify`
+  checksum VALID; mounted `-nobrowse -readonly`: `CFBundleIdentifier
+  com.alejandrodelvillar.skiesabove`, `CFBundleShortVersionString` /
+  `CFBundleVersion` 1.5.0, adhoc codesign ok, icon `75a66100…`, binary
+  6,455,088 B `d4a5b451…`, **95 `.bcn` shipped** (kit 4 bcn, sign 3 bcn /
+  0 PNG twins), NOTICE present, detach clean; copied-out bundle runs:
+  `qa_bundle_site` 41/41, `qa_bundle_weather` 9/9, `qa_about` 6/6 (bundle
+  capture 976,348 B `03f959f1…`), default auto day capture 1,019,118 B
+  `45efe09c…`..
 
 ## Wave 15 Phase A — renderer v2 foundation: app **1.5.0** (2026-12-29)
 

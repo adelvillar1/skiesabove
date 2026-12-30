@@ -320,3 +320,21 @@
   9/9, `qa_about` 6/6 (bundle capture `03f959f1…`, 976,348 B — bundle About
   card, differs from repo `phase16/about_hud.png` e1a08f1a… as before),
   default auto day capture 1,019,118 B `45efe09c…` (1280×880).
+
+## Wave 15b rebuild — 1.5.0 (2026-12-29, same version, in place)
+
+- **DMG:** `dist/SkiesAbove-1.5.0.dmg` **145,773,235 B** sha256
+  `98e34c2aa7846f8a8c55f6a3da755048dff9d6f61603bde9c2f32520f16e6305`
+  (≤ 175 MB). `hdiutil verify` checksum VALID ("verified CRC32 $E6590858");
+  mounted `-nobrowse -readonly`: plist `com.alejandrodelvillar.skiesabove` +
+  1.5.0 in both version keys, adhoc codesign valid, icon `75a66100…`,
+  binary 6,455,088 B `d4a5b451…`; 95 `.bcn` shipped (kit 4 bcn / 0 PNG
+  twins; sign 3 bcn / 0 PNG); NOTICE present; detach clean.
+- **Copied-out runs (bundle Resources cwd):** `qa_bundle_site` 41/41,
+  `qa_bundle_weather` (fixture:sct_kmdw_281153Z) 9/9, `qa_about` 6/6
+  (bundle capture 976,348 B `03f959f1…`), default auto day capture
+  1,019,118 B `45efe09c…` (1280×880).
+- **Source commit:** Wave 15b fix pass on top of `e468196` (ground_gpu/
+  roads_net wiring, 55 capture rows changed + 11 sheets, docs). `verify_fresh.sh`
+  all green (363 tests, selftest 98×2, QA scripts, matrix 6/6).
+

@@ -17,24 +17,53 @@ texbake v0.1.0). Open / accepted items below.
   lane (`paint = false`, `apron_strip_uvs`, `road_apron_albedo/orm`) and gets
   stop bars / zebra / dashes from the strip decals outside the seam. R-MARK's
   "inside-junction baked paint" is therefore **not** used; a rectangle-aware
-  paint mapping is a Wave 16 terrain candidate.
-- **KI-W15-2 — gpu3d v0.30 depth-equal decal gate discards everything in the
-  app HDR path (open, not root-caused).** With `MeshOpts.decal_depth_equal`
-  + `set_decal_depth(tex, 0.02 m)` (and 3.0 m) the markings draw returns
-  18,662 tris but the frame is byte-identical to `SKY_DECALS=off`: the main
-  target is 1280×880 **4× MSAA** (`rt_samples=4`), the prepass target 1280×880
-  s1, cameras identical (`camera_for_view(view)`), reconstruction formula per
-  gpu3d KI-103. The gpu3d `wave30` decal test passes on a 4× target, so the
-  app-specific cause is still unknown. The app instead draws the paint quads
-  depth-tested, `depth_write = false`, lifted `ROAD_DECAL_BIAS_M = 0.012 m`
-  above the road (`road_markings_mesh` vertices shifted in `roads_net.blood`);
-  `decal_px` / `decal_on` / `SKY_DECALS=off` still gate and count the paint.
-  Wave 16: fix the gpu3d gate, drop the 12 mm bias.
-- **KI-W15-3 — tactile strip 12 mm lift (accepted).** terrain v0.9
-  `KerbSidewalkMesh.tactile` sits flush (0.0 m dropped ramp) at road lift,
-  so it z-fought into pale wedges; lifted by `ROAD_DECAL_BIAS_M` in
-  `roads_net.blood` (pads read on the corners, `road_tactile_tris` 40 on
-  chicago_res).
+  paint mapping is a Wave 16 terrain candidate. Wave 15b re-tested `paint=true`
+  on the current road_paint lane with a top-down junction capture: white
+  stripes shatter into sheared wedges/slivers (2/10) — clean apron + strip
+  decals stays.
+- **KI-W15-2 — gpu3d v0.30 decal depth gate is wrong for pitched/yawed
+  cameras (open, library).** Wave 15b wired the 1× depth-only prepass
+  (`ctx.depth_target` + `draw_mesh_depth`, 1280×880 s1) and confirmed the
+  depth texture is populated (103,659 non-far px; road/junction/kerb/sidewalk
+  all bound) and the gate passes only at ε ≈ 1000 m, i.e. the shader's view-z
+  reconstruction is wrong. Root cause in `gpu3d_metal.m` `g3d_mesh_decal_fs`:
+  it reads `A = u.view_proj[2][2]` and `B = u.view_proj[3][2] - A *
+  u.view[3][2]`, but `(PV)[2][2] = A_p * V[2][2]` where `V[2][2]` is the
+  camera back-axis z component — `A` is only `A_p` when the view rotation is
+  identity (the `wave30` unit test camera looks straight down −z, so it
+  passes). For any pitched/yawed camera `zs = -B/(d + A)` is off by metres and
+  every fragment is discarded. Fix owed in gpu3d v0.33: derive `A_p`/`B_p`
+  from the projection (`A_p = dot((PV)row2.xyz, Vrow2.xyz)/|Vrow2.xyz|²`,
+  `B_p = (PV)[2][3] - A_p * V[2][3]`, column-major MSL indices). Until then
+  the app keeps the 12 mm paint lift `ROAD_DECAL_BIAS_M = 0.012` (paint draws,
+  z-fight-free at the captured scales).
+- **KI-W15-3 — tactile strip 12 mm lift (accepted, now explicit).** terrain
+  v0.9 `KerbSidewalkMesh.tactile` sits flush (0.0 m dropped ramp) at road
+  lift, so it z-fought into pale wedges; Wave 15b gives it its own
+  `ROAD_TACTILE_LIFT_M = 0.012 m` (`roads_net.blood`) — the pad is a proud
+  concrete blister mat, not a decal — while the paint decals keep
+  `ROAD_DECAL_BIAS_M` (KI-W15-2). `road_tactile_tris` 40 on chicago_res.
+- **KI-W15-11 — BAKERY kit sign renders "BAKER" (open, facade/atlas).**
+  `data/assets/facade_kits/sign_albedo.png` cell `x958..1890,y0..459` reads
+  BAKERY (Y at x≈1758–1806, border x≈1864, inside `kit_rect` u1 0.92285);
+  the rendered board (v0.10 mesh w 2.0 × h 0.985 m, full cell UV 0..1) at
+  every tested camera reads BAKER with a blank right margin, through both
+  BCn and PNG twins. The board geometry is the v0.9 physical size (same
+  2.0 × 0.985 m + 0.12 m bracket envelope); the v0.9→v0.10 day-sign
+  regression in the orchestrator read was the kit bay moving along the
+  frontage (`door_bay_variant(style, variant)`) into an oblique / relief-
+  clipped position from the old camera. Wave 15b reframes
+  `kit_sign_closeup_day|night` onto a frontal COFFEE kit sign (COFFEE renders
+  complete: 4.5/5); facade v0.10.1 should check the BAKERY cell/UV contract
+  and keep kit-sign bays clear of ground-floor relief piers.
+- **KI-W15-12 — dropped kerbs + road mask (Wave 15b, resolved).** The app now
+  mirrors terrain `KERB_DROPPED_HEIGHT_M = 0.0` / `DROPPED_RAMP_M = 1.75`
+  (`ROAD_DROPPED_HEIGHT_M/RAMP_M`, was 0.02/1.5) at the picked crossings'
+  4 kerb zones + tactile at every dropped corner (40 tactile tris). A 0.5 m
+  road-occupancy mask (road/junction/kerb/sidewalk/tactile meshes, ±160 m)
+  rasterised in `apply_osm_ground` filters sward band, radial blade scatter
+  and grass clumps (junction had grass blades; chicago_res sward band
+  20,336 → 10,914 tris in-scene; 9,858 of 20,336 clump tris hit the mask).
 - **KI-W15-4 — hero R-LOD selection is boot-time only (accepted).**
   `hero_level_boot` selects Full/Light per site in `ensure_trees`
   (Full when `px ≥ 240` or `dist ≤ 12 m`), `hero_level_step` hysteresis

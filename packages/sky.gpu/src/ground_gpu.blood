@@ -688,6 +688,13 @@ pub struct GroundGpu {
     pub rt_w: u64,
     pub rt_h: u64,
     pub rt_samples: u64,
+    /// Wave 15b: 0.5 m ground-occupancy mask (1 = asphalt / kerb / sidewalk /
+    /// tactile) rasterised from the road-network meshes; sward + blade scatter
+    /// reject any clump whose x/z hits a masked cell (no grass on asphalt).
+    pub road_mask: Vec<u8>,
+    pub road_mask_w: u64,
+    pub road_mask_half_m: f64,
+    pub road_mask_cell_m: f64,
     pub kerb_uv_mode: u64,
     pub strip_decals: u64,
     pub junction_paints: u64,
@@ -1131,6 +1138,10 @@ pub fn ground_gpu_new() -> GroundGpu {
         rt_w: 0u64,
         rt_h: 0u64,
         rt_samples: 0u64,
+        road_mask: Vec.new<u8>(),
+        road_mask_w: 0u64,
+        road_mask_half_m: 0.0,
+        road_mask_cell_m: 0.5,
         kerb_uv_mode: 1u64,
         strip_decals: 0u64,
         junction_paints: 0u64,
@@ -1663,6 +1674,10 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     g.road_tactile_orm = .None
     g.road_paint_albedo = .None
     g.road_paint_orm = .None
+    g.road_mask = Vec.new<u8>()
+    g.road_mask_w = 0u64
+    g.road_mask_half_m = 0.0
+    g.road_mask_cell_m = 0.5
     g.sign_albedo = .None
     g.sign_normal = .None
     g.sign_emissive = .None
@@ -2903,38 +2918,48 @@ priv fn ensure_cover(
                 }
             }
         }
-        g.sward_candidates = sw.candidates
-        g.sward_rej_road = sw.rej_road
-        g.sward_rej_building = sw.rej_building
-        g.sward_rej_slope = sw.rej_slope
-        g.sward_rej_camera = sw.rej_camera
-        g.sward_rej_class = sw.rej_class
-        g.sward_rej_tree = sw.rej_tree
-        if sw.count > 0u64 {
+        let sw_f = if g.road_mask_w > 0u64 {
+            road_mask_filter_layout(sw, g.road_mask.view_of(), g.road_mask_w, g.road_mask_half_m, g.road_mask_cell_m)
+        } else {
+            sw
+        }
+        g.sward_candidates = sw_f.candidates
+        g.sward_rej_road = sw_f.rej_road
+        g.sward_rej_building = sw_f.rej_building
+        g.sward_rej_slope = sw_f.rej_slope
+        g.sward_rej_camera = sw_f.rej_camera
+        g.sward_rej_class = sw_f.rej_class
+        g.sward_rej_tree = sw_f.rej_tree
+        if sw_f.count > 0u64 {
             let bm = flora.blade_clump_mesh16(BLADE_COVER_SEED)
             let mb_b = flora_mesh_raw(bm.mesh)
             match upload_mesh(ctx, mb_b) {
                 .Some(m) => g.blade_mesh = .Some(m),
                 .None => return false
             }
-            let made_b: Option<gpu3d.InstanceBatch> = try { .Some(ctx.instance_batch(sw.records.view_of())?) } catch { _ => .None }
+            let made_b: Option<gpu3d.InstanceBatch> = try { .Some(ctx.instance_batch(sw_f.records.view_of())?) } catch { _ => .None }
             match made_b {
                 .Some(b) => g.blade_batch = .Some(b),
                 .None => return false
             }
             if !ensure_flora_atlas(mut g, ctx, flora.ATLAS_BLADE_GEO) { return false }
-            g.blade_count = sw.count
-            g.blade_tris = sw.tris
+            g.blade_count = sw_f.count
+            g.blade_tris = sw_f.tris
         }
     }
     if g.cover_grass_on {
-        let cl = match avoid_geom {
+        let cl_raw = match avoid_geom {
             .Some(geo) => build_grass_clumps(geo.verts.view_of(), geo.tris.view_of(), layout.sites.view_of(), hf_opt),
             .None => {
                 let ev = Vec.new<geom.Vec3>()
                 let et = Vec.new<osmgeo.Tri>()
                 build_grass_clumps(ev.view_of(), et.view_of(), layout.sites.view_of(), hf_opt)
             }
+        }
+        let cl = if g.road_mask_w > 0u64 {
+            road_mask_filter_layout(cl_raw, g.road_mask.view_of(), g.road_mask_w, g.road_mask_half_m, g.road_mask_cell_m)
+        } else {
+            cl_raw
         }
         let clump_kind = 0u64
         while clump_kind < 3u64 {
@@ -3029,12 +3054,17 @@ priv fn ensure_cover(
         let hm = flora.sward_band_mesh(BLADE_COVER_SEED ^ 0x40F1u64)
         let nt_h = hm.mesh.indices.len() / 3u64
         if nt_h > 0u64 {
-            let mb_h = sward_horizon_ground_mesh(hm, hf_opt)
+            let mb_h = if g.road_mask_w > 0u64 {
+                sward_horizon_ground_mesh_masked(hm.clone(), hf_opt, g.road_mask.view_of(), g.road_mask_w, g.road_mask_half_m, g.road_mask_cell_m)
+            } else {
+                sward_horizon_ground_mesh(hm.clone(), hf_opt)
+            }
+            let nt_m = mb_h.indices.len() / 3u64
             match upload_mesh(ctx, mb_h) {
                 .Some(m) => {
                     g.sward_horizon_mesh = .Some(m)
                     g.sward_horizon_count = hm.cards
-                    g.sward_horizon_tris = nt_h
+                    g.sward_horizon_tris = nt_m
                 }
                 .None => return false
             }
@@ -3945,6 +3975,192 @@ priv fn ensure_osm(
     true
 }
 
+/// Wave 15b: 0.5 m ground-occupancy mask (asphalt / kerb / sidewalk /
+/// tactile) — the sward band, radial blade scatter and grass clumps reject
+/// any clump whose x/z hits a masked cell, so grass never sprouts on the
+/// junction or carriageways (the strip-edge-only avoid test missed the wide
+/// junction interior).
+pub const ROAD_MASK_HALF_M: f64 = 160.0
+pub const ROAD_MASK_CELL_M: f64 = 0.5
+pub const ROAD_MASK_N: u64 = 640u64
+
+priv fn rmask_side(ax: f64, az: f64, bx: f64, bz: f64, px: f64, pz: f64) -> f64 {
+    (bx - ax) * (pz - az) - (bz - az) * (px - ax)
+}
+
+pub fn rmask_raster(mut mask: Vec<u8>, mb: MeshBuf) -> () {
+    let half = ROAD_MASK_HALF_M
+    let inv = 1.0 / ROAD_MASK_CELL_M
+    let n = ROAD_MASK_N.to_i64()
+    let nvp = mb.positions.len() / 3u64
+    let ni = mb.indices.len()
+    let mut_t = 0u64
+    while mut_t + 2u64 < ni {
+        let ia = mb.indices[mut_t].to_u64()
+        let ib = mb.indices[mut_t + 1u64].to_u64()
+        let ic = mb.indices[mut_t + 2u64].to_u64()
+        if ia < nvp && ib < nvp && ic < nvp {
+            let ax = mb.positions[ia * 3u64].to_f64()
+            let az = mb.positions[ia * 3u64 + 2u64].to_f64()
+            let bx = mb.positions[ib * 3u64].to_f64()
+            let bz = mb.positions[ib * 3u64 + 2u64].to_f64()
+            let cx = mb.positions[ic * 3u64].to_f64()
+            let cz = mb.positions[ic * 3u64 + 2u64].to_f64()
+            let mut_minx = std.f64.min(ax, std.f64.min(bx, cx))
+            let mut_maxx = std.f64.max(ax, std.f64.max(bx, cx))
+            let mut_minz = std.f64.min(az, std.f64.min(bz, cz))
+            let mut_maxz = std.f64.max(az, std.f64.max(bz, cz))
+            let mut_ix0 = std.f64.floor((mut_minx + half) * inv).to_i64() - 1i64
+            let mut_ix1 = std.f64.floor((mut_maxx + half) * inv).to_i64() + 1i64
+            let mut_iz0 = std.f64.floor((mut_minz + half) * inv).to_i64() - 1i64
+            let mut_iz1 = std.f64.floor((mut_maxz + half) * inv).to_i64() + 1i64
+            if mut_ix0 < 0i64 { mut_ix0 = 0i64 }
+            if mut_iz0 < 0i64 { mut_iz0 = 0i64 }
+            if mut_ix1 >= n { mut_ix1 = n - 1i64 }
+            if mut_iz1 >= n { mut_iz1 = n - 1i64 }
+            if mut_ix1 >= mut_ix0 && mut_iz1 >= mut_iz0 {
+                let area = rmask_side(ax, az, bx, bz, cx, cz)
+                if std.f64.abs(area) > 1.0e-9 {
+                    let sy = if area > 0.0 { 1.0 } else { -1.0 }
+                    let iz = mut_iz0
+                    while iz <= mut_iz1 {
+                        let ix = mut_ix0
+                        while ix <= mut_ix1 {
+                            let px = (ix.to_f64() + 0.5) * ROAD_MASK_CELL_M - half
+                            let pz = (iz.to_f64() + 0.5) * ROAD_MASK_CELL_M - half
+                            let s0 = rmask_side(ax, az, bx, bz, px, pz) * sy
+                            let s1 = rmask_side(bx, bz, cx, cz, px, pz) * sy
+                            let s2 = rmask_side(cx, cz, ax, az, px, pz) * sy
+                            if s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0 {
+                                mask[(iz.to_u64() * ROAD_MASK_N) + ix.to_u64()] = 1u8
+                            }
+                            ix += 1i64
+                        }
+                        iz += 1i64
+                    }
+                }
+            }
+        }
+        mut_t += 3u64
+    }
+}
+
+pub fn road_mask_hit(mask: [u8], w: u64, half: f64, cell: f64, x: f64, z: f64) -> bool {
+    if w == 0u64 || mask.len() == 0u64 {
+        return false
+    }
+    let n = w.to_i64()
+    let ix = std.f64.floor((x + half) / cell).to_i64()
+    let iz = std.f64.floor((z + half) / cell).to_i64()
+    if ix < 0i64 || iz < 0i64 || ix >= n || iz >= n {
+        return false
+    }
+    let mut_dx = -1i64
+    while mut_dx <= 1i64 {
+        let mut_dz = -1i64
+        while mut_dz <= 1i64 {
+            let qx = ix + mut_dx
+            let qz = iz + mut_dz
+            if qx >= 0i64 && qz >= 0i64 && qx < n && qz < n {
+                if mask[(qz.to_u64() * w) + qx.to_u64()] != 0u8 {
+                    return true
+                }
+            }
+            mut_dz += 1i64
+        }
+        mut_dx += 1i64
+    }
+    false
+}
+
+/// Wave 15b: drops clumps whose x/z land on a masked road cell (records are
+/// 20-float instances with x at +12 and z at +14).
+priv fn road_mask_filter_layout(cl: ClumpLayout, mask: [u8], w: u64, half: f64, cell: f64) -> ClumpLayout {
+    if w == 0u64 {
+        return cl.clone()
+    }
+    let out = Vec.with_capacity<f32>(cl.records.len())
+    let kinds = Vec.with_capacity<u64>(cl.kinds.len())
+    let n = cl.count
+    let mut_kept = 0u64
+    let mut_drop = 0u64
+    let i = 0u64
+    while i < n {
+        let base = i * 20u64
+        let x = cl.records[base + 12u64].to_f64()
+        let z = cl.records[base + 14u64].to_f64()
+        if road_mask_hit(mask, w, half, cell, x, z) {
+            mut_drop += 1u64
+        } else {
+            let j = 0u64
+            while j < 20u64 {
+                out.push(cl.records[base + j])
+                j += 1u64
+            }
+            kinds.push(cl.kinds[i])
+            mut_kept += 1u64
+        }
+        i += 1u64
+    }
+    let tris_each = if n > 0u64 { cl.tris / n } else { 0u64 }
+    ClumpLayout {
+        records: out, kinds: kinds, count: mut_kept, tris: mut_kept * tris_each,
+        candidates: cl.candidates, rej_road: cl.rej_road + mut_drop,
+        rej_building: cl.rej_building, rej_slope: cl.rej_slope,
+        rej_camera: cl.rej_camera, rej_class: cl.rej_class, rej_tree: cl.rej_tree
+    }
+}
+
+/// Wave 15b: sward band mesh filtered by the road mask — triangles whose
+/// centroid lands on asphalt / kerb / sidewalk are dropped before seating.
+pub fn sward_horizon_ground_mesh_masked(
+    hm: flora.ClumpMesh,
+    hf_opt: Option<terrain.Heightfield>,
+    mask: [u8],
+    mw: u64,
+    half: f64,
+    cell: f64
+) -> MeshBuf {
+    let out = MeshBuf.new()
+    let src = hm.mesh
+    let nv = src.positions.len() / 3u64
+    let ni = src.indices.len()
+    let mut_t = 0u64
+    while mut_t + 2u64 < ni {
+        let ia = src.indices[mut_t].to_u64()
+        let ib = src.indices[mut_t + 1u64].to_u64()
+        let ic = src.indices[mut_t + 2u64].to_u64()
+        if ia < nv && ib < nv && ic < nv {
+            let cx = (src.positions[ia * 3u64].to_f64() + src.positions[ib * 3u64].to_f64() + src.positions[ic * 3u64].to_f64()) / 3.0
+            let cz = (src.positions[ia * 3u64 + 2u64].to_f64() + src.positions[ib * 3u64 + 2u64].to_f64() + src.positions[ic * 3u64 + 2u64].to_f64()) / 3.0
+            if !road_mask_hit(mask, mw, half, cell, cx, cz) {
+                let ids = [ia, ib, ic]
+                let ob = (out.positions.len() / 3u64).to_u32()
+                let q = 0u64
+                while q < 3u64 {
+                    let v = ids[q]
+                    let x = src.positions[v * 3u64]
+                    let z = src.positions[v * 3u64 + 2u64]
+                    out.positions.push(x)
+                    out.positions.push(src.positions[v * 3u64 + 1u64] + GROUND_Y.to_f32() + cover_y(hf_opt, x.to_f64(), z.to_f64()).to_f32())
+                    out.positions.push(z)
+                    out.normals.push(src.normals[v * 3u64])
+                    out.normals.push(src.normals[v * 3u64 + 1u64])
+                    out.normals.push(src.normals[v * 3u64 + 2u64])
+                    out.uvs.push(src.uvs[v * 2u64])
+                    out.uvs.push(src.uvs[v * 2u64 + 1u64])
+                    q += 1u64
+                }
+                out.indices.push(ob)
+                out.indices.push(ob + 1u32)
+                out.indices.push(ob + 2u32)
+            }
+        }
+        mut_t += 3u64
+    }
+    out
+}
+
 /// Uploads one `OsmGround` (groups, roads, aprons, spills, style sets, kerb
 /// ribbons) into the ground pass and copies its counters into `g`.
 priv fn apply_osm_ground(
@@ -3972,6 +4188,24 @@ priv fn apply_osm_ground(
     let pav_mb = og.pavement
     let group_list = og.groups
     let style_list = og.styles
+    // Wave 15b: 0.5 m ground-occupancy mask from the road-network meshes
+    // (asphalt strips + junction + kerb + sidewalk + tactile) — sward/blade
+    // scatter rejects masked cells (no grass on asphalt).
+    let mut_mask_buf = Vec.with_capacity<u8>(ROAD_MASK_N * ROAD_MASK_N)
+    let mut_mi = 0u64
+    while mut_mi < ROAD_MASK_N * ROAD_MASK_N {
+        mut_mask_buf.push(0u8)
+        mut_mi += 1u64
+    }
+    rmask_raster(mut mut_mask_buf, road_mb.clone())
+    rmask_raster(mut mut_mask_buf, junction_mb.clone())
+    rmask_raster(mut mut_mask_buf, kerb_mb.clone())
+    rmask_raster(mut mut_mask_buf, sidewalk_mb.clone())
+    rmask_raster(mut mut_mask_buf, tactile_mb.clone())
+    g.road_mask = mut_mask_buf
+    g.road_mask_w = ROAD_MASK_N
+    g.road_mask_half_m = ROAD_MASK_HALF_M
+    g.road_mask_cell_m = ROAD_MASK_CELL_M
     // Wave 11 Phase 5.2 road-network counters (from the single network build).
     g.kerb_tris = og.road_kerb_tris
     g.sidewalk_tris = og.road_sidewalk_tris
@@ -4424,6 +4658,10 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.road_tactile_orm = .None
     g.road_paint_albedo = .None
     g.road_paint_orm = .None
+    g.road_mask = Vec.new<u8>()
+    g.road_mask_w = 0u64
+    g.road_mask_half_m = 0.0
+    g.road_mask_cell_m = 0.5
     g.road_lane_bytes = 0u64
     g.ground_detail_albedo = .None
     g.ground_detail_normal = .None
@@ -4561,6 +4799,10 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.road_tactile_orm = .None
     g.road_paint_albedo = .None
     g.road_paint_orm = .None
+    g.road_mask = Vec.new<u8>()
+    g.road_mask_w = 0u64
+    g.road_mask_half_m = 0.0
+    g.road_mask_cell_m = 0.5
     g.sign_albedo = .None
     g.sign_normal = .None
     g.sign_emissive = .None
@@ -7052,17 +7294,17 @@ pub fn ground_pump(
     }
     g.hero_fov_deg = view.fov_y_deg
     g.hero_h_px = view.height
-    if !ensure_trees(mut g, ctx, tree_key, osm_avoid, g.terrain_hf) {
-        g.failed = true
-        g.image_ready = false
-        return false
-    }
     if need_osm_build {
         if !ensure_osm(mut g, ctx, osm_rev, osm, osm_kinds, osm_roads, g.terrain_hf) {
             g.failed = true
             g.image_ready = false
             return false
         }
+    }
+    if !ensure_trees(mut g, ctx, tree_key, osm_avoid, g.terrain_hf) {
+        g.failed = true
+        g.image_ready = false
+        return false
     }
     let b1 = std.perf.now_ns()
     g.build_ms = (b1 - b0).to_f64() / 1_000_000.0
@@ -7348,17 +7590,17 @@ pub fn ground_prepare(
     }
     g.hero_fov_deg = view.fov_y_deg
     g.hero_h_px = view.height
-    if !ensure_trees(mut g, ctx, tree_key, osm_avoid, g.terrain_hf) {
-        g.failed = true
-        g.image_ready = false
-        return false
-    }
     if need_osm_build {
         if !ensure_osm(mut g, ctx, osm_rev, osm, osm_kinds, osm_roads, g.terrain_hf) {
             g.failed = true
             g.image_ready = false
             return false
         }
+    }
+    if !ensure_trees(mut g, ctx, tree_key, osm_avoid, g.terrain_hf) {
+        g.failed = true
+        g.image_ready = false
+        return false
     }
     let b1 = std.perf.now_ns()
     g.build_ms = (b1 - b0).to_f64() / 1_000_000.0
@@ -8210,8 +8452,14 @@ priv fn draw_road_markings(
                 o.roughness = ROAD_PAINT_ROUGHNESS
                 o.specular = ROAD_PAINT_SPECULAR
                 o.env_reflect = ROAD_PAINT_ENV_REFLECT
-                // Wave 15 Phase A.3 (R-MARK): paint decal quads held
-                // ROAD_DECAL_BIAS_M above the road; depth-tested, no write.
+                // Wave 15 Phase A.3 / Wave 15b (KI-W15-2): paint decal quads
+                // ride `ROAD_DECAL_BIAS_M` above the road (depth-tested, no
+                // write). gpu3d v0.30's `decal_depth_equal` shader reads
+                // `u.view_proj[2][2]` as the projection A but VP[2][2] =
+                // A_p * V[2][2] (the camera back-axis z) — the view-z
+                // reconstruction is wrong for any pitched/yawed camera (the
+                // gpu3d unit test camera has V[2][2] = 1); fixed in gpu3d
+                // v0.33, not usable here.
                 if decal {
                     o.depth_test = true
                     o.depth_write = false
