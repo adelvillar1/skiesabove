@@ -3017,10 +3017,21 @@ pub const TERRAIN_PAD_FILL_THRESHOLD_M: f64 = 0.35
 /// terrain-local height the building base sits at; `fill_m > 0` means a
 /// plinth skirt must fill `base_rel - fill_m .. base_rel` down to the lowest
 /// corner. Gentle slopes keep the Wave 9 min-corner seat with no skirt.
+/// Wave 17 P3: the pad datum and foot come from the library
+/// `terrain.building_base_profile` over the exact footprint rectangle (edges
+/// split at terrain grid lines, so bilinear extremes are exact); the skirt
+/// reaches `PLINTH_UNDERCUT_M` (0.75 m) below the foot so no gap opens on a
+/// coarse DEM mesh.
+pub const PLINTH_UNDERCUT_M: f64 = 0.75
+
 pub fn terrain_building_base(hf: terrain.Heightfield, x: f64, z: f64, w: f64, d: f64) -> (f64, f64) {
-    let fit = terrain.pad_fit(hf, x, z, w * 0.5, d * 0.5, 0.0, 0.45)
-    if fit.ok && fit.fill_m > TERRAIN_PAD_FILL_THRESHOLD_M {
-        (fit.pad_h, fit.fill_m)
+    let hw = w * 0.5
+    let hd = d * 0.5
+    let ring_xz: [f64; 8] = [x - hw, z - hd, x + hw, z - hd, x + hw, z + hd, x - hw, z + hd]
+    let (datum, foot) = terrain.building_base_profile(hf, ring_xz)
+    let cut = datum - foot
+    if cut > TERRAIN_PAD_FILL_THRESHOLD_M {
+        (datum, cut + PLINTH_UNDERCUT_M)
     } else {
         (terrain_base_y(hf, x, z, w, d), 0.0)
     }
