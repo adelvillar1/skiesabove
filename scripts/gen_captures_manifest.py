@@ -383,8 +383,11 @@ put(["phase25/heroes_night.png"], SITE_NIGHT + W17_LANDMARKS)
 # view 42,-8 is the Dearborn/Jackson junction, eye 55 m, yaw 0 (north) down the
 # canyon, pitch -30 — the elevated street framing where the 4.4 m car boxes and
 # the night lamps/trails read (the T5.5 300 m overview leaves them 2-4 px).
-# `boats_lake_day.png` is `chicago_lake` with `SKY_BOATS` ON: view -638,281
+# `boats_lake_day.png` is `chicago_lake` with `SKY_BOATS` ON: view -631,86
 # looks north at the DuSable Harbor boat (t = 10 s pose) 23 m away, eye 6 m.
+# (Water v0.3.0 changed the loop: the 979 m 12 m-inset route puts the t = 10 s
+# pose at (-630.9, 62.8), so the round-3 recapture moved the view from
+# -638,281 to -631,86 — same 23 m standoff.)
 # `snow_chicago_day.png` is the phase25 LaSalle canyon framing with the
 # `SKY_SNOW` gate ON and the synthetic snow weather fixture (`.Snow` →
 # intensity 1.0, 4000 flakes, overcast sky).
@@ -566,12 +569,13 @@ def p26t(png, jd, extra=""):
     return P26_TRAFFIC_BASE % (jd, extra, png)
 
 
-# `boats_lake_day.png`: view -638,281 looks north at the DuSable Harbor boat
-# (the t = 10 s pose of the 3 m fallback inset loop, KI-W17-16), eye 6 m — 23 m
-# away, the closest framing where the hull + cabin boxes read on the water.
+# `boats_lake_day.png`: view -631,86 looks north at the DuSable Harbor boat
+# (the t = 10 s pose of the 979 m 12 m-inset loop, water v0.3.0), eye 6 m —
+# 23 m away, the closest framing where the hull + cabin boxes read on the
+# water.
 P26_BOATS = ("SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_SITE=chicago_lake SKY_LAYERS=osm "
-             "SKY_STATUS=off SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=-638 "
-             "SKY_CAPTURE_VIEW_Z=281 SKY_CAPTURE_YAW=3 SKY_CAPTURE_PITCH=-6 SKY_CAPTURE_FOV=62 "
+             "SKY_STATUS=off SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=-631 "
+             "SKY_CAPTURE_VIEW_Z=86 SKY_CAPTURE_YAW=2 SKY_CAPTURE_PITCH=-5 SKY_CAPTURE_FOV=62 "
              "SKY_CAPTURE_EYE_Y=6 SKY_CAPTURE_JD=%s SKY_BOATS=on SKY_BOATS_N=4 "
              "SKY_CARS=on SKY_CARS_N=40 SKY_CAPTURE_PNG=tests/fixtures/phase26/%s $APP")
 

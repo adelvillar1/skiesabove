@@ -829,7 +829,7 @@ def build_water(site, osm):
                        "by_class": {c: sum(1 for b in bodies if b["class"] == c) for c in sorted({b["class"] for b in bodies})}}}
 
 
-def build_veg(site, osm, wc_raw):
+def build_veg(site, osm, wc_raw, water_bundle=None):
     half = sites.HALF_EXTENT_M
     grid = [[None] * SUB_N for _ in range(SUB_N)]   # [sz][sx] -> class key
     sub = sites.SUB_M
@@ -848,6 +848,37 @@ def build_veg(site, osm, wc_raw):
                 px = -half + (sx + 0.5) * sub
                 if point_in_rings(px, pz, rings):
                     cb(sx, sz)
+
+    # Wave 17 KI-W17-10: water mask from the baked water bodies (the `build_water`
+    # polygons, local metres; exterior + holes, even-odd). Cells whose centre is
+    # inside a water polygon are water cells (dominant_class `water`, trees_per_ha
+    # 0) and tree points / tree-row samples inside a water ring are dropped, so no
+    # trees stand in the harbour basin or the river.
+    water_rings = []
+    for body in (water_bundle or {}).get("bodies", []):
+        for poly in body.get("polys", []):
+            water_rings.append([poly["exterior"]] + list(poly.get("holes", [])))
+
+    def in_water(x, z):
+        for rings in water_rings:
+            if point_in_rings(x, z, rings):
+                return True
+        return False
+
+    water_sub = [[False] * SUB_N for _ in range(SUB_N)]
+    for rings in water_rings:
+        bx = rings_bbox(rings)
+        sx0 = max(0, int(math.floor((bx[0] + half) / sub)))
+        sx1 = min(SUB_N - 1, int(math.floor((bx[2] + half) / sub)))
+        sz0 = max(0, int(math.floor((bx[1] + half) / sub)))
+        sz1 = min(SUB_N - 1, int(math.floor((bx[3] + half) / sub)))
+        for sz in range(sz0, sz1 + 1):
+            pz = -half + (sz + 0.5) * sub
+            wrow = water_sub[sz]
+            for sx in range(sx0, sx1 + 1):
+                px = -half + (sx + 0.5) * sub
+                if in_water(px, pz):
+                    wrow[sx] = True
 
     for vc, e in osm["veg_polys"]:
         prio = CLASS_PRIORITY[vc]
@@ -879,6 +910,7 @@ def build_veg(site, osm, wc_raw):
 
     # OSM trees
     pts = []
+    dropped_pts = 0
     for e in osm["trees"]:
         lat, lon = e.get("lat"), e.get("lon")
         if lat is None or lon is None:
@@ -886,6 +918,9 @@ def build_veg(site, osm, wc_raw):
             continue
         x, z = sites.project(site, lat, lon)
         if abs(x) > half or abs(z) > half:
+            continue
+        if in_water(x, z):
+            dropped_pts += 1
             continue
         tg = e.get("tags", {})
         crown = parse_float(tg.get("crown_diameter"))
@@ -918,7 +953,7 @@ def build_veg(site, osm, wc_raw):
         hedge_lines.append(hl)
 
     # length per 250 m cell (5 m sampling along each polyline, midpoint rule)
-    def lengths_by_cell(lines):
+    def lengths_by_cell(lines, skip_water=False):
         L = collections.defaultdict(float)
         for line in lines:
             for i in range(len(line) - 1):
@@ -935,6 +970,8 @@ def build_veg(site, osm, wc_raw):
                     zm = z0 + (z1 - z0) * t
                     if abs(xm) >= half or abs(zm) >= half:
                         continue
+                    if skip_water and in_water(xm, zm):
+                        continue
                     ix = int((xm + half) // sites.CELL_M)
                     iz = int((zm + half) // sites.CELL_M)
                     ix = min(max(ix, 0), sites.NX - 1)
@@ -942,7 +979,7 @@ def build_veg(site, osm, wc_raw):
                     L[iz * sites.NX + ix] += ds
         return L
 
-    row_len_cell = lengths_by_cell(tree_rows)
+    row_len_cell = lengths_by_cell(tree_rows, skip_water=True)
     hedge_len_cell = lengths_by_cell(hedge_lines)
     hedge_m = sum(math.hypot(line[i + 1][0] - line[i][0], line[i + 1][1] - line[i][1])
                   for line in hedge_lines for i in range(len(line) - 1))
@@ -957,6 +994,8 @@ def build_veg(site, osm, wc_raw):
         pts_by_cell[iz * sites.NX + ix].append(p)
 
     cells = []
+    water_cells_n = 0
+    water_trees_removed = 0.0
     for iz in range(sites.NZ):
         for ix in range(sites.NX):
             idx = iz * sites.NX + ix
@@ -970,6 +1009,19 @@ def build_veg(site, osm, wc_raw):
                         cls_counts[c] += 1
             nsub = SUBS_PER_CELL * SUBS_PER_CELL
             osm_fracs = {k: round(v / nsub, 4) for k, v in cls_counts.items()}
+            # water mask fraction from the baked water polygons (subcell centres)
+            wsub = 0
+            for sz in range(iz * SUBS_PER_CELL, (iz + 1) * SUBS_PER_CELL):
+                wrow = water_sub[sz]
+                for sx in range(ix * SUBS_PER_CELL, (ix + 1) * SUBS_PER_CELL):
+                    if wrow[sx]:
+                        wsub += 1
+            water_frac = round(wsub / nsub, 4)
+            water_cell = False
+            if water_rings:
+                cx = -half + (ix + 0.5) * sites.CELL_M
+                cz = -half + (iz + 0.5) * sites.CELL_M
+                water_cell = in_water(cx, cz)
             osm_veg_cover = round(sum(cls_counts.values()) / nsub, 4)
             osm_weighted = sum((v / nsub) * CLASS_FACTOR[k] for k, v in cls_counts.items())
             # WorldCover
@@ -1012,12 +1064,20 @@ def build_veg(site, osm, wc_raw):
             else:
                 mean_crown = 0.0
                 crown_src = "none"
+            if water_cell:
+                # KI-W17-10: a cell whose centre lies in water carries no trees
+                # and is classed water, so the scatter never seats trees in the basin.
+                water_cells_n += 1
+                water_trees_removed += trees_per_ha * cell_area_ha
+                trees_per_ha = 0.0
+                dominant = "water"
             cells.append({
                 "trees_per_ha": round(trees_per_ha, 2),
                 "veg_fraction": round(veg_fraction, 4),
                 "dominant_class": dominant,
                 "mean_crown_m": round(mean_crown, 2),
                 "class_fracs": fr,
+                "water_frac": water_frac,
                 "source": "osm+worldcover" if wc_valid else "osm",
                 "points_per_ha": round(points_per_ha, 2),
                 "cover_per_ha": round(cover_per_ha, 2),
@@ -1048,6 +1108,8 @@ def build_veg(site, osm, wc_raw):
             "veg_fraction": "max(osm_veg_polygon_cover, worldcover(tree+shrub+grass))",
             "mean_crown": "mean osm crown_diameter (>=3 pts) else 0.55*mean osm height (>=3) else prior of dominant veg class if its frac >= 0.05 (tree 6.5, shrub 2.0), else 0",
             "crown_prior_m": CROWN_PRIOR,
+            "water_frac": "fraction of 10x10 subcell centres inside a baked water polygon (build_water bodies, exterior minus holes); a cell whose centre lies in water is dominant_class `water` with trees_per_ha 0 (KI-W17-10)",
+            "tree_points": "OSM tree points inside a water polygon are dropped (KI-W17-10)",
             "subcell_m": sites.SUB_M,
             "tree_point_tuple": "[x, z, crown_m, height_m, species, leaf_type] (first five per contract; leaf_type appended for the species-mix resolver)",
         },
@@ -1084,6 +1146,9 @@ def build_veg(site, osm, wc_raw):
         "osm_landuse_polys": dict(collections.Counter(e["tags"]["landuse"] for e in osm["landuse_polys"]).most_common(12)),
         "cells_by_veg_fraction_over_0.5": sum(1 for c in cells if c["veg_fraction"] >= 0.5),
         "cells_trees_per_ha_zero": sum(1 for c in cells if c["trees_per_ha"] == 0),
+        "water_cells": water_cells_n,
+        "water_trees_removed_implied": round(water_trees_removed, 1),
+        "tree_points_dropped_in_water": dropped_pts,
     }
     return veg, stats
 
@@ -1178,15 +1243,16 @@ def main():
         cov = coverage_stats(records)
         t_bld = time.time() - t0
 
-        t0 = time.time()
-        veg, vstats = build_veg(site, osm, wc_raw)
-        t_veg = time.time() - t0
-
         # Wave 17 P3: water bodies (chicago_lake; empty for sites whose raw
-        # Overpass extract predates the water query).
+        # Overpass extract predates the water query). Built before the veg grid
+        # so the veg water mask (KI-W17-10) uses the same polygons.
         t0 = time.time()
         water_bundle = build_water(site, osm)
         t_water = time.time() - t0
+
+        t0 = time.time()
+        veg, vstats = build_veg(site, osm, wc_raw, water_bundle)
+        t_veg = time.time() - t0
 
         outdir = sites.out_dir(site)
         bpath = os.path.join(outdir, "buildings.json")
@@ -1220,6 +1286,8 @@ def main():
                 "buildings_osm_only": cov["n_osm_only"],
                 "building_parts": sum(len(r["parts"]) for r in records),
                 "tree_points": vstats["osm_trees"],
+                "tree_points_dropped_in_water": vstats["tree_points_dropped_in_water"],
+                "veg_water_cells": vstats["water_cells"],
                 "tree_rows": vstats["osm_tree_rows"],
                 "veg_polygons_osm": vstats["osm_veg_polygons"],
                 "veg_cells": vstats["cells"],
