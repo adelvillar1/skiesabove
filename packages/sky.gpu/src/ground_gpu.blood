@@ -863,6 +863,63 @@ pub struct GroundGpu {
     pub loc_heroes: Vec<landmark.HeroRecord>,
     /// Count of `loc_heroes` (mirrored for cheap status/QA reads).
     pub loc_heroes_n: u64,
+    /// Wave 17 P5 T5.5: live-traffic gates (`SKY_CARS` / `SKY_BOATS` /
+    /// `SKY_SNOW`, all default OFF; `on|1|true` enables). With all three off
+    /// nothing is built, uploaded or drawn — the pre-traffic scene is
+    /// reproduced byte-for-byte.
+    pub cars_on: bool,
+    pub boats_on: bool,
+    pub snow_on: bool,
+    /// Built traffic model for the current site (road graph, car schedule,
+    /// boat loops). `.None` when the gates are off or there are no roads/water.
+    pub traffic: Option<TrafficBuild>,
+    /// Uploaded car body instance batch, the two night-lamp batches (front /
+    /// rear), the streak ribbon mesh and the boat instance batch.
+    pub cars_batch: Option<gpu3d.InstanceBatch>,
+    pub light_front_batch: Option<gpu3d.InstanceBatch>,
+    pub light_rear_batch: Option<gpu3d.InstanceBatch>,
+    pub trail_mesh: Option<gpu3d.Mesh>,
+    pub trail_tris: u64,
+    pub boat_batch: Option<gpu3d.InstanceBatch>,
+    /// Uploaded snow point cloud + the flake count of the last frame.
+    pub snow_cloud: Option<gpu3d.PointCloud>,
+    /// The three static instance meshes (unit box for the car bodies, the
+    /// 0.14 × 0.12 × 0.10 lamp box, the hull + cabin boat).
+    pub car_mesh_opt: Option<gpu3d.Mesh>,
+    pub light_mesh_opt: Option<gpu3d.Mesh>,
+    pub boat_mesh_opt: Option<gpu3d.Mesh>,
+    /// QA counters: road-graph edges, scheduled cars, boats on the water,
+    /// snow flakes in the cloud, traffic triangles of the last draw.
+    pub traffic_edges: u64,
+    pub traffic_cars: u64,
+    pub traffic_boats: u64,
+    pub snow_flakes: u64,
+    pub traffic_tris: u64,
+    /// Frame timing inputs (`SKY_TRAFFIC_T` seconds into the 180 s loop,
+    /// `SKY_SNOW_T` seconds of snow fall, `SKY_SNOW_N` base flake count); a
+    /// frame is rebuilt (CPU + re-upload) whenever these or the night state
+    /// change, so a static capture builds exactly once.
+    pub traffic_t: f64,
+    pub snow_t: f64,
+    pub snow_intensity: f64,
+    pub snow_base_n: u64,
+    /// Requested counts from the env gates (`SKY_CARS_N` / `SKY_BOATS_N`) —
+    /// the inputs `traffic_build` is called with (kept apart from the built
+    /// counters `traffic_cars` / `traffic_boats`).
+    pub traffic_cars_req: u64,
+    pub traffic_boats_req: u64,
+    /// Night state of the current frame (`traffic_night_for(render_sun_alt)`),
+    /// set by `ground_prepare` / `ground_pump` before the OSM build so the
+    /// lamps and trails are built with the same flag the draw uses.
+    pub traffic_night: bool,
+    /// Built-frame bookkeeping (`traffic_frame_*` / `snow_frame_*`).
+    pub traffic_frame_t: f64,
+    pub traffic_frame_night: bool,
+    pub traffic_frame_ok: bool,
+    pub snow_frame_t: f64,
+    pub snow_frame_k: f64,
+    pub snow_frame_n: u64,
+    pub snow_frame_ok: bool,
     /// Wave 16 A.8: RT glass opt-in (`SKY_GLASS_RT=on`, default OFF).
     pub glass_rt_on: bool
 }
@@ -1355,6 +1412,39 @@ pub fn ground_gpu_new() -> GroundGpu {
         heroes_on: false,
         loc_heroes: Vec.new<landmark.HeroRecord>(),
         loc_heroes_n: 0u64,
+        cars_on: false,
+        boats_on: false,
+        snow_on: false,
+        traffic: .None,
+        cars_batch: .None,
+        light_front_batch: .None,
+        light_rear_batch: .None,
+        trail_mesh: .None,
+        trail_tris: 0u64,
+        boat_batch: .None,
+        snow_cloud: .None,
+        car_mesh_opt: .None,
+        light_mesh_opt: .None,
+        boat_mesh_opt: .None,
+        traffic_edges: 0u64,
+        traffic_cars: 0u64,
+        traffic_boats: 0u64,
+        snow_flakes: 0u64,
+        traffic_tris: 0u64,
+        traffic_t: 10.0,
+        snow_t: 6.0,
+        snow_intensity: 0.0,
+        snow_base_n: weather.SNOW_DEFAULT_COUNT,
+        traffic_cars_req: 40u64,
+        traffic_boats_req: 4u64,
+        traffic_night: false,
+        traffic_frame_t: -1.0,
+        traffic_frame_night: false,
+        traffic_frame_ok: false,
+        snow_frame_t: -1.0,
+        snow_frame_k: -1.0,
+        snow_frame_n: 0u64,
+        snow_frame_ok: false,
         glass_rt_on: false
     }
 }
@@ -1645,6 +1735,8 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
             release_tex(g.water_foam_tex, c)
             g.water_tex = .None
             g.water_foam_tex = .None
+            // Wave 17 P5 T5.5: traffic batches/meshes/cloud.
+            release_traffic_meshes(mut g, c)
             g.flora_atlases = none_textures(FLORA_ATLAS_SLOTS)
             g.flora_barks = none_textures(FLORA_BARK_SLOTS)
             g.flora_bark_normals = none_textures(FLORA_BARK_SLOTS)
@@ -1789,6 +1881,25 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     g.water_bodies = 0u64
     g.water_polys = 0u64
     g.water_level_m = 0.0
+    // Wave 17 P5 T5.5: traffic handles + counters.
+    g.traffic = .None
+    g.cars_batch = .None
+    g.light_front_batch = .None
+    g.light_rear_batch = .None
+    g.trail_mesh = .None
+    g.trail_tris = 0u64
+    g.boat_batch = .None
+    g.snow_cloud = .None
+    g.car_mesh_opt = .None
+    g.light_mesh_opt = .None
+    g.boat_mesh_opt = .None
+    g.traffic_edges = 0u64
+    g.traffic_cars = 0u64
+    g.traffic_boats = 0u64
+    g.snow_flakes = 0u64
+    g.traffic_tris = 0u64
+    g.traffic_frame_ok = false
+    g.snow_frame_ok = false
     g.flora_tiles_png = 0u64
     g.flora_tex_bytes = 0u64
     g.flora_build_ms = 0.0
@@ -1896,6 +2007,289 @@ priv fn release_water_meshes(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () need
     g.water_bodies = 0u64
     g.water_polys = 0u64
     g.water_level_m = 0.0
+}
+
+// ------------------------------------------------- Wave 17 P5 T5.5 traffic
+
+/// Releases every Wave 17 P5 traffic GPU handle — the car/light/boat instance
+/// batches, the streak ribbon mesh, the snow point cloud and the three static
+/// instance meshes — and zeroes the traffic counters. Called from the same
+/// three places the water meshes are released (`ensure_osm` top,
+/// `ground_forget`, `ground_site_reset`) plus `ground_release`.
+priv fn release_traffic_batches(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu3d.GpuMetal } {
+    match g.cars_batch {
+        .Some(b) => { let _ = try { b.release(ctx)?; true } catch { _ => false } }
+        .None => ()
+    }
+    match g.light_front_batch {
+        .Some(b) => { let _ = try { b.release(ctx)?; true } catch { _ => false } }
+        .None => ()
+    }
+    match g.light_rear_batch {
+        .Some(b) => { let _ = try { b.release(ctx)?; true } catch { _ => false } }
+        .None => ()
+    }
+    match g.boat_batch {
+        .Some(b) => { let _ = try { b.release(ctx)?; true } catch { _ => false } }
+        .None => ()
+    }
+    release_mesh(g.trail_mesh, ctx)
+    match g.snow_cloud {
+        .Some(c) => { let _ = try { c.release(ctx)?; true } catch { _ => false } }
+        .None => ()
+    }
+    g.cars_batch = .None
+    g.light_front_batch = .None
+    g.light_rear_batch = .None
+    g.boat_batch = .None
+    g.trail_mesh = .None
+    g.trail_tris = 0u64
+    g.snow_cloud = .None
+    g.snow_flakes = 0u64
+    g.traffic_tris = 0u64
+    g.traffic_frame_ok = false
+    g.snow_frame_ok = false
+}
+
+/// Releases the static instance meshes (unit car box, lamp box, boat) too —
+/// the site-data reset path: the next build re-uploads them.
+priv fn release_traffic_meshes(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu3d.GpuMetal } {
+    release_traffic_batches(mut g, ctx)
+    release_mesh(g.car_mesh_opt, ctx)
+    release_mesh(g.light_mesh_opt, ctx)
+    release_mesh(g.boat_mesh_opt, ctx)
+    g.car_mesh_opt = .None
+    g.light_mesh_opt = .None
+    g.boat_mesh_opt = .None
+    g.traffic_edges = 0u64
+    g.traffic_cars = 0u64
+    g.traffic_boats = 0u64
+}
+
+/// Flat fallback heightfield (zero relief) for the car seat when the site has
+/// no terrain heightfield yet: `height_at` returns 0, so cars sit on `GROUND_Y`.
+priv fn traffic_flat_hf() -> terrain.Heightfield {
+    let p = terrain.HeightParams {
+        amplitude_m: 0.0,
+        detail_m: 0.0,
+        warp_m: 0.0,
+        ridge_mix: 0.0,
+        terrace_steps: 0u64,
+        erosion_passes: 0u64,
+        ..terrain.HeightParams.default()
+    }
+    terrain.heightfield_new(p, 0.0, 0.0, 8.0, 2u64)
+}
+
+/// World y of the site's water surface for the boats: `GROUND_Y + (max body
+/// level − DEM datum at the observer origin)` — the same conversion
+/// `build_water_ground` uses per body, for the highest body (0 when the site
+/// has no water bodies).
+pub fn traffic_water_world_y(g: GroundGpu) -> f64 {
+    let mut_level = 0.0
+    let mut_any = false
+    for b in g.loc_water.view_of() {
+        if !mut_any || b.level_m > mut_level {
+            mut_level = b.level_m
+            mut_any = true
+        }
+    }
+    if !mut_any {
+        return 0.0
+    }
+    let datum = match g.terrain_hf_abs {
+        .Some(a) => terrain.height_at(a, 0.0, 0.0),
+        .None => 0.0
+    }
+    GROUND_Y + (mut_level - datum)
+}
+
+/// Builds the traffic model for the current site (`g.traffic`) plus the three
+/// static instance meshes, then builds the first frame. Runs from
+/// `apply_osm_ground` after the water upload; a no-op when all three gates are
+/// off (the pre-traffic scene stays byte-identical).
+priv fn apply_traffic_ground(
+    mut g: GroundGpu,
+    ctx: gpu3d.GpuContext,
+    road_paths: [OsmRoadPath],
+    night: bool
+) -> bool needs { gpu3d.GpuMetal } {
+    if !(g.cars_on || g.boats_on || g.snow_on) {
+        return true
+    }
+    let want_cars = g.cars_on && road_paths.len() > 0u64
+    let want_boats = g.boats_on && g.loc_water.len() > 0u64
+    if want_cars || want_boats {
+        let tb = traffic_build(road_paths, g.loc_water.view_of(), TRAFFIC_SEED, g.traffic_cars_req, g.traffic_boats_req)
+        g.traffic_edges = tb.edges
+        let all_cars = tb.cars
+        let all_boats = tb.boat_count
+        g.traffic = .Some(tb)
+        g.traffic_cars = all_cars
+        g.traffic_boats = all_boats
+    }
+    if g.car_mesh_opt.is_none() && (g.cars_on || g.boats_on) {
+        match upload_mesh(ctx, car_body_mesh()) {
+            .Some(m) => g.car_mesh_opt = .Some(m),
+            .None => return false
+        }
+    }
+    if g.light_mesh_opt.is_none() && g.cars_on {
+        match upload_mesh(ctx, car_light_mesh()) {
+            .Some(m) => g.light_mesh_opt = .Some(m),
+            .None => return false
+        }
+    }
+    if g.boat_mesh_opt.is_none() && g.boats_on {
+        match upload_mesh(ctx, boat_mesh()) {
+            .Some(m) => g.boat_mesh_opt = .Some(m),
+            .None => return false
+        }
+    }
+    traffic_frame_refresh(mut g, ctx, night)
+}
+
+/// Rebuilds the CPU frame + re-uploads the instance batches, trail mesh and
+/// snow cloud when the timing inputs (`traffic_t`, `snow_t`, the night flag,
+/// `snow_intensity`, `snow_base_n`) changed since the last build. A static
+/// capture builds exactly once; an animation loop re-uploads per step.
+priv fn traffic_frame_refresh(mut g: GroundGpu, ctx: gpu3d.GpuContext, night: bool) -> bool needs { gpu3d.GpuMetal } {
+    if !(g.cars_on || g.boats_on || g.snow_on) {
+        return true
+    }
+    let cars_dirty = g.cars_on && (g.traffic_frame_ok == false || g.traffic_frame_t != g.traffic_t || g.traffic_frame_night != night)
+    let boats_dirty = g.boats_on && (g.boat_batch.is_none())
+    let snow_dirty = g.snow_on && (g.snow_frame_ok == false || g.snow_frame_t != g.snow_t || g.snow_frame_k != g.snow_intensity || g.snow_frame_n != g.snow_base_n)
+    if !(cars_dirty || boats_dirty || snow_dirty) {
+        return true
+    }
+    if cars_dirty {
+        match g.cars_batch {
+            .Some(b) => { let _ = try { b.release(ctx)?; true } catch { _ => false } }
+            .None => ()
+        }
+        match g.light_front_batch {
+            .Some(b) => { let _ = try { b.release(ctx)?; true } catch { _ => false } }
+            .None => ()
+        }
+        match g.light_rear_batch {
+            .Some(b) => { let _ = try { b.release(ctx)?; true } catch { _ => false } }
+            .None => ()
+        }
+        release_mesh(g.trail_mesh, ctx)
+        g.cars_batch = .None
+        g.light_front_batch = .None
+        g.light_rear_batch = .None
+        g.trail_mesh = .None
+        g.trail_tris = 0u64
+        let hf = match g.terrain_hf {
+            .Some(h) => clone_heightfield(h),
+            .None => traffic_flat_hf()
+        }
+        match g.traffic {
+            .Some(tb0) => {
+                let tb = tb0.clone()
+                let cs = cars_frame(tb, g.traffic_t, night, hf, traffic_palette())
+                if cs.batch.len() > 0u64 {
+                    let res: Option<gpu3d.InstanceBatch> = try {
+                        .Some(ctx.instance_batch(cs.batch.view_of())?)
+                    } catch { _ => .None }
+                    match res {
+                        .Some(b) => g.cars_batch = .Some(b),
+                        .None => return false
+                    }
+                }
+                if cs.lights_front.len() > 0u64 {
+                    let res: Option<gpu3d.InstanceBatch> = try {
+                        .Some(ctx.instance_batch(cs.lights_front.view_of())?)
+                    } catch { _ => .None }
+                    match res {
+                        .Some(b) => g.light_front_batch = .Some(b),
+                        .None => return false
+                    }
+                }
+                if cs.lights_rear.len() > 0u64 {
+                    let res: Option<gpu3d.InstanceBatch> = try {
+                        .Some(ctx.instance_batch(cs.lights_rear.view_of())?)
+                    } catch { _ => .None }
+                    match res {
+                        .Some(b) => g.light_rear_batch = .Some(b),
+                        .None => return false
+                    }
+                }
+                let streak_tris = cs.streaks.indices.len() / 3u64
+                if streak_tris > 0u64 {
+                    match upload_mesh(ctx, cs.streaks) {
+                        .Some(m) => {
+                            g.trail_mesh = .Some(m)
+                            g.trail_tris = streak_tris
+                        }
+                        .None => return false
+                    }
+                }
+                g.traffic_frame_t = g.traffic_t
+                g.traffic_frame_night = night
+                g.traffic_frame_ok = true
+            }
+            .None => {
+                g.traffic_frame_ok = true
+                g.traffic_frame_t = g.traffic_t
+                g.traffic_frame_night = night
+            }
+        }
+    }
+    if boats_dirty {
+        match g.boat_batch {
+            .Some(b) => { let _ = try { b.release(ctx)?; true } catch { _ => false } }
+            .None => ()
+        }
+        g.boat_batch = .None
+        let wy = traffic_water_world_y(g)
+        match g.traffic {
+            .Some(tb0) => {
+                let tb = tb0.clone()
+                let (records, bn) = boats_frame(tb, g.traffic_t, wy)
+                let _ = bn
+                if records.len() > 0u64 {
+                    let res: Option<gpu3d.InstanceBatch> = try {
+                        .Some(ctx.instance_batch(records.view_of())?)
+                    } catch { _ => .None }
+                    match res {
+                        .Some(b) => g.boat_batch = .Some(b),
+                        .None => return false
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+    if snow_dirty {
+        match g.snow_cloud {
+            .Some(c) => { let _ = try { c.release(ctx)?; true } catch { _ => false } }
+            .None => ()
+        }
+        g.snow_cloud = .None
+        g.snow_flakes = 0u64
+        let base = weather.SnowParams { count: g.snow_base_n, ..weather.SnowParams.default() }
+        let sc = snow_cloud(base, g.snow_t, g.snow_intensity)
+        if sc.count > 0u64 {
+            let res: Option<gpu3d.PointCloud> = try {
+                .Some(ctx.point_cloud(sc.positions.view_of(), sc.colors.view_of(), sc.sizes.view_of(), sc.alphas.view_of())?)
+            } catch { _ => .None }
+            match res {
+                .Some(c) => {
+                    g.snow_cloud = .Some(c)
+                    g.snow_flakes = sc.count
+                }
+                .None => return false
+            }
+        }
+        g.snow_frame_t = g.snow_t
+        g.snow_frame_k = g.snow_intensity
+        g.snow_frame_n = g.snow_base_n
+        g.snow_frame_ok = true
+    }
+    true
 }
 
 /// Ensures the one-time base textures are uploaded (Wave 9 Phase 2b: the old
@@ -4162,6 +4556,8 @@ priv fn ensure_osm(
     }
     g.pavement_tris = 0u64
     release_water_meshes(mut g, ctx)
+    release_traffic_meshes(mut g, ctx)
+    g.traffic = .None
     release_ribbons(mut g, ctx)
     reset_road_counters(mut g)
     g.building_count = 0u64
@@ -4556,6 +4952,13 @@ priv fn apply_osm_ground(
                 .None => return false
             }
         }
+    }
+    // Wave 17 P5 T5.5: cars / boats / snow (gates default OFF). Builds the
+    // traffic model from the observer-frame road paths + water bodies, the
+    // three static instance meshes and the first frame; a no-op when all three
+    // gates are off, so the pre-traffic scene is byte-identical.
+    if !apply_traffic_ground(mut g, ctx, road_paths, g.traffic_night) {
+        return false
     }
     // Wave 15 A.2/A.7 / Wave 16 A-IId: keep the sign mesh CPU copy for the
     // projected sign-face probe — all KIT_SIGN groups concatenated (signs of
@@ -5050,6 +5453,25 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.water_bodies = 0u64
     g.water_polys = 0u64
     g.water_level_m = 0.0
+    // Wave 17 P5 T5.5: traffic handles + counters.
+    g.traffic = .None
+    g.cars_batch = .None
+    g.light_front_batch = .None
+    g.light_rear_batch = .None
+    g.trail_mesh = .None
+    g.trail_tris = 0u64
+    g.boat_batch = .None
+    g.snow_cloud = .None
+    g.car_mesh_opt = .None
+    g.light_mesh_opt = .None
+    g.boat_mesh_opt = .None
+    g.traffic_edges = 0u64
+    g.traffic_cars = 0u64
+    g.traffic_boats = 0u64
+    g.snow_flakes = 0u64
+    g.traffic_tris = 0u64
+    g.traffic_frame_ok = false
+    g.snow_frame_ok = false
     g.flora_tiles_png = 0u64
     g.flora_tex_bytes = 0u64
     g.flora_build_ms = 0.0
@@ -5202,6 +5624,8 @@ pub fn ground_site_reset(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { 
     }
     g.pavement_tris = 0u64
     release_water_meshes(mut g, ctx)
+    release_traffic_meshes(mut g, ctx)
+    g.traffic = .None
     release_ribbons(mut g, ctx)
     reset_road_counters(mut g)
     g.building_count = 0u64
@@ -7835,8 +8259,20 @@ pub fn ground_pump(
     }
     g.hero_fov_deg = view.fov_y_deg
     g.hero_h_px = view.height
+    // Wave 17 P5 T5.5: night state of this frame (lamps + trails), read by the
+    // traffic build inside `ensure_osm` and by the draw hook.
+    g.traffic_night = traffic_night_for(render_sun_alt_deg)
     if need_osm_build {
         if !ensure_osm(mut g, ctx, osm_rev, osm, osm_kinds, osm_roads, g.terrain_hf) {
+            g.failed = true
+            g.image_ready = false
+            return false
+        }
+    }
+    // Wave 17 P5 T5.5: rebuild the traffic frame when the timing inputs
+    // (`SKY_TRAFFIC_T` / `SKY_SNOW_T` / night) changed since the last build.
+    if g.cars_on || g.boats_on || g.snow_on {
+        if !traffic_frame_refresh(mut g, ctx, g.traffic_night) {
             g.failed = true
             g.image_ready = false
             return false
@@ -7994,6 +8430,19 @@ pub fn ground_pump(
             if g.water_on {
                 tris += draw_water(rt, cam, g.water_surface_mesh, g.water_bank_mesh, g.water_foam_mesh, g.water_surface_tris, g.water_bank_tris, g.water_foam_tris, g.water_tex, g.water_foam_tex, light, hemi, fog, sun_dir, shadows_on, false)?
             }
+            // Wave 17 P5 T5.5: cars / boats / snow draw hook (gates default
+            // OFF; nothing is drawn when all three are off).
+            if g.cars_on || g.boats_on || g.snow_on {
+                let tt = traffic_draw(
+                    rt, cam, g.car_mesh_opt, g.cars_batch,
+                    g.light_mesh_opt, g.light_front_batch, g.light_rear_batch,
+                    g.trail_mesh, g.trail_tris,
+                    g.boat_mesh_opt, g.boat_batch, g.snow_cloud,
+                    light, hemi, fog, sun_dir, traffic_night_for(render_sun_alt_deg), false
+                )?
+                tris += tt
+                g.traffic_tris = tt
+            }
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
@@ -8134,8 +8583,20 @@ pub fn ground_prepare(
     }
     g.hero_fov_deg = view.fov_y_deg
     g.hero_h_px = view.height
+    // Wave 17 P5 T5.5: night state of this frame (lamps + trails), read by the
+    // traffic build inside `ensure_osm` and by the draw hook.
+    g.traffic_night = traffic_night_for(render_sun_alt_deg)
     if need_osm_build {
         if !ensure_osm(mut g, ctx, osm_rev, osm, osm_kinds, osm_roads, g.terrain_hf) {
+            g.failed = true
+            g.image_ready = false
+            return false
+        }
+    }
+    // Wave 17 P5 T5.5: rebuild the traffic frame when the timing inputs
+    // (`SKY_TRAFFIC_T` / `SKY_SNOW_T` / night) changed since the last build.
+    if g.cars_on || g.boats_on || g.snow_on {
+        if !traffic_frame_refresh(mut g, ctx, g.traffic_night) {
             g.failed = true
             g.image_ready = false
             return false
@@ -8696,6 +9157,19 @@ pub fn ground_draw_prepared(
             tris += g.pavement_tris
             if g.water_on {
                 tris += draw_water(rt, cam, g.water_surface_mesh, g.water_bank_mesh, g.water_foam_mesh, g.water_surface_tris, g.water_bank_tris, g.water_foam_tris, g.water_tex, g.water_foam_tex, light, hemi, fog, sun_dir, shadows_on, ao)?
+            }
+            // Wave 17 P5 T5.5: cars / boats / snow draw hook (gates default
+            // OFF; nothing is drawn when all three are off).
+            if g.cars_on || g.boats_on || g.snow_on {
+                let tt = traffic_draw(
+                    rt, cam, g.car_mesh_opt, g.cars_batch,
+                    g.light_mesh_opt, g.light_front_batch, g.light_rear_batch,
+                    g.trail_mesh, g.trail_tris,
+                    g.boat_mesh_opt, g.boat_batch, g.snow_cloud,
+                    light, hemi, fog, sun_dir, traffic_night_for(render_sun_alt_deg), ao
+                )?
+                tris += tt
+                g.traffic_tris = tt
             }
             g.cpu_roads_ms = (std.perf.now_ns() - rd0).to_f64() / 1_000_000.0
             mut_fc0 = std.perf.now_ns()

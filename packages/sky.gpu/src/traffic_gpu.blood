@@ -1,0 +1,817 @@
+/// Wave 17 P5 T5.5: cars, boats and snow for the ground pass.
+///
+/// Pure CPU builders — road ways → `traffic.Way`, the car/light/boat meshes,
+/// per-frame instance records + streak ribbons + snow point arrays — plus the
+/// single `traffic_draw` draw helper. No GPU calls outside
+/// `needs { gpu3d.GpuMetal }`; `ground_gpu.blood` owns upload, release and the
+/// draw hook.
+///
+/// Frame conventions: local metres, x east, z south, y up (`GROUND_Y` is the
+/// ground-plane offset, terrain local height is `terrain.height_at`). Heading
+/// is `atan2(dz, dx)` (direction of travel) — the same XZ yaw
+/// `gpu3d.instance_batch_add_box` / `instance_batch_add_car` take (`heading 0`
+/// = +X, `π/2` = +Z). "Right of the heading" is `(-sin h, +cos h)`: heading
+/// north (−z, h = −π/2) → right = (+1, 0) = east; heading east (+x, h = 0) →
+/// right = (0, +1) = south. That is the side `traffic` means by positive
+/// `lane_offset_m` (US right-hand traffic).
+namespace sky.gpu
+
+// ---------------------------------------------------------------- constants
+
+/// Lane-class code table shared with `traffic.Way.class` (0 primary … 7
+/// footway; unknown → 6 unclassified, footways → 7 so the lib drops them).
+pub const TRAFFIC_CLASS_PRIMARY: u8 = 0u8
+pub const TRAFFIC_CLASS_SECONDARY: u8 = 1u8
+pub const TRAFFIC_CLASS_TERTIARY: u8 = 2u8
+pub const TRAFFIC_CLASS_RESIDENTIAL: u8 = 3u8
+pub const TRAFFIC_CLASS_LIVING_STREET: u8 = 4u8
+pub const TRAFFIC_CLASS_SERVICE: u8 = 5u8
+pub const TRAFFIC_CLASS_UNCLASSIFIED: u8 = 6u8
+pub const TRAFFIC_CLASS_FOOTWAY: u8 = 7u8
+
+/// Deterministic schedule seed for the app's traffic build (any fixed value:
+/// the schedule must reproduce byte-identically across runs).
+pub const TRAFFIC_SEED: u64 = 0x5A17C0DEu64
+
+/// Car box (m): length along the heading, width across, height up. The base
+/// sits `CAR_BASE_LIFT_M` above the terrain drape — 2 cm above the
+/// `ROAD_LIFT_M` (0.08 m) road ribbon the site's roads are seated on, so the
+/// wheels' footprint never z-fights the asphalt.
+pub const CAR_LENGTH_M: f64 = 4.4
+pub const CAR_WIDTH_M: f64 = 1.8
+pub const CAR_HEIGHT_M: f64 = 1.45
+pub const CAR_BASE_LIFT_M: f64 = 0.10
+/// Unit instance box triangles (the mesh `car_body_mesh()` / the light mesh
+/// both emit: 6 faces × 2 tris).
+pub const CAR_MESH_TRIS: u64 = 12u64
+pub const LIGHT_MESH_TRIS: u64 = 12u64
+
+/// Night lamps: two per car, `LAMP_FORWARD_M` ahead / behind the pose centre at
+/// `LAMP_Y_M` above the car base. Warm white ahead, red behind. The offset is
+/// just outside the 2.2 m body half-length so the lamp bars are not buried
+/// inside the body box.
+pub const LAMP_FORWARD_M: f64 = 2.25
+pub const LAMP_Y_M: f64 = 0.55
+pub const LAMP_FRONT_TINT: [f32; 3] = [1.0f32, 0.92f32, 0.78f32]
+pub const LAMP_REAR_TINT: [f32; 3] = [1.0f32, 0.12f32, 0.08f32]
+/// Light box (m): 0.20 long × 0.16 high × 1.30 wide — a lamp bar across the car
+/// front/rear, so the lamps resolve as lights at a 100–300 m elevated view
+/// (the brief's 0.14 × 0.12 × 0.10 cube was sub-pixel past ~80 m; a real
+/// headlight/tail cluster is ~1.3 m wide).
+pub const LAMP_LENGTH_M: f64 = 0.20
+pub const LAMP_HEIGHT_M: f64 = 0.16
+pub const LAMP_WIDTH_M: f64 = 1.30
+/// Emissive colours the two light batches draw with (`traffic_draw`).
+pub const LAMP_FRONT_EMISSIVE: [f32; 3] = [1.0f32, 0.95f32, 0.8f32]
+pub const LAMP_REAR_EMISSIVE: [f32; 3] = [1.0f32, 0.15f32, 0.1f32]
+pub const LAMP_EMISSIVE_STRENGTH: f32 = 1.6f32
+
+/// Trail ribbon: 10 samples, 0.12 s apart back along the route (a 5 m/s car
+/// drags a 5.4 m trail, a 13 m/s primary road 14 m — the ribbon must outrun
+/// the 4.4 m car body or it hides underneath it: 7 × 0.06 s at 5 m/s was
+/// 2.1 m, entirely inside the body). 0.8 m wide, 0.12 m above the terrain
+/// drape (4 cm above the `ROAD_LIFT_M` road ribbon, so it is never hidden
+/// under the asphalt by the depth test). Emissive red, alpha-blended.
+pub const STREAK_SAMPLES: u64 = 10u64
+pub const STREAK_DT_S: f64 = 0.12
+pub const STREAK_WIDTH_M: f64 = 0.8
+pub const STREAK_LIFT_M: f64 = 0.12
+pub const STREAK_EMISSIVE: [f32; 3] = [1.0f32, 0.18f32, 0.10f32]
+pub const STREAK_ALPHA: f32 = 0.85f32
+/// Trail opacity blending: ON (alpha 0.85).
+pub const STREAK_BLEND: bool = true
+
+/// Boat hull (m): 6.5 long × 1.9 wide × 0.9 hull + a 1.8 × 1.4 × 1.1 cabin on
+/// top (`boat_mesh()`, 24 tris), base `BOAT_BASE_LIFT_M` above the water.
+pub const BOAT_LENGTH_M: f64 = 6.5
+pub const BOAT_WIDTH_M: f64 = 1.9
+pub const BOAT_HULL_M: f64 = 0.9
+pub const BOAT_CABIN_LENGTH_M: f64 = 1.8
+pub const BOAT_CABIN_WIDTH_M: f64 = 1.4
+pub const BOAT_CABIN_HEIGHT_M: f64 = 1.1
+pub const BOAT_BASE_LIFT_M: f64 = 0.05
+pub const BOAT_MESH_TRIS: u64 = 24u64
+/// Boat loop inset from the shoreline (m) and the smallest water polygon
+/// (m²) that can carry a boat loop (`traffic.boats_from_water` arguments).
+pub const BOAT_INSET_M: f64 = 12.0
+pub const BOAT_MIN_AREA_M2: f64 = 4000.0
+/// Fallback inset ladder (`BOAT_INSET_M` first, as contracted). `water`
+/// v0.2.0 `loop_route` refuses any polygon whose inset reverses an edge — on
+/// real OSM shoreline rings (harbour basins, breakwaters, the site-clipped
+/// Lake Michigan ring) that rejects every body at 12 m, so the app retries at
+/// 6 m and 3 m and merges the boats with a route-geometry dedupe. KI-W17-16
+/// tracks the library-side fix (`water` v0.3.0).
+pub const BOAT_INSET_FALLBACKS: [f64; 3] = [12.0, 6.0, 3.0]
+pub const BOAT_TINT: [f32; 3] = [0.82f32, 0.84f32, 0.88f32]
+
+/// Snow flake point size range (px at `size_scale` 1) and the draw-time size
+/// multiplier + attenuation reference distance.
+pub const SNOW_SIZE_MIN_PX: f32 = 0.05f32
+pub const SNOW_SIZE_MAX_PX: f32 = 0.11f32
+pub const SNOW_SIZE_SCALE: f32 = 20.0f32
+pub const SNOW_REF_DIST_M: f32 = 30.0f32
+/// Snow flake colour (linear white, slightly blue) — per-flake alpha rides in
+/// the packed colour's A channel (gpu3d composites `colors[3]`).
+pub const SNOW_COLOR: [f32; 3] = [0.92f32, 0.95f32, 1.0f32]
+/// Sun-altitude (deg, rendered) below which the traffic draw is "night": lamps
+/// and trails are built and drawn. The frame build and the draw both read the
+/// same threshold, so they cannot disagree.
+pub const TRAFFIC_NIGHT_SUN_ALT_DEG: f64 = -4.0
+
+/// Material constants for `traffic_draw` (paint / glass-ish body, dark hull).
+pub const CAR_ROUGHNESS: f32 = 0.55f32
+pub const CAR_SPECULAR: f32 = 0.25f32
+pub const CAR_ENV_REFLECT: f32 = 0.25f32
+pub const BOAT_ROUGHNESS: f32 = 0.62f32
+pub const BOAT_SPECULAR: f32 = 0.30f32
+pub const BOAT_ENV_REFLECT: f32 = 0.22f32
+pub const BOAT_DARKEN: [f32; 3] = [0.55f32, 0.58f32, 0.62f32]
+
+// ---------------------------------------------------------------- helpers
+
+priv fn v3(x: f64, y: f64, z: f64) -> geom.Vec3 {
+    geom.Vec3.new(x, y, z)
+}
+
+priv fn quad_face(mut mb: MeshBuf, a: geom.Vec3, b: geom.Vec3, c: geom.Vec3, d: geom.Vec3, n: geom.Vec3) -> () {
+    let u0: [f32; 2] = [0.0f32, 0.0f32]
+    let u1: [f32; 2] = [1.0f32, 0.0f32]
+    let u2: [f32; 2] = [1.0f32, 1.0f32]
+    let u3: [f32; 2] = [0.0f32, 1.0f32]
+    mb.oriented_tri(a, b, c, n, u0, u1, u2)
+    mb.oriented_tri(a, c, d, n, u0, u2, u3)
+}
+
+/// Appends one axis-aligned box to `mb`: `sx` × `sy` × `sz`, centred on
+/// `(cx, cz)` in x/z with its base at `y0` (y spans `y0 .. y0 + sy`). 24
+/// vertices, 12 triangles, flat-shaded outward normals.
+pub fn append_box(mut mb: MeshBuf, cx: f64, y0: f64, cz: f64, sx: f64, sy: f64, sz: f64) -> () {
+    let hx = sx * 0.5
+    let hz = sz * 0.5
+    let x0 = cx - hx
+    let x1 = cx + hx
+    let z0 = cz - hz
+    let z1 = cz + hz
+    let ya = y0
+    let yb = y0 + sy
+    quad_face(mut mb, v3(x0, yb, z0), v3(x1, yb, z0), v3(x1, yb, z1), v3(x0, yb, z1), v3(0.0, 1.0, 0.0))
+    quad_face(mut mb, v3(x0, ya, z0), v3(x1, ya, z0), v3(x1, ya, z1), v3(x0, ya, z1), v3(0.0, -1.0, 0.0))
+    quad_face(mut mb, v3(x1, ya, z0), v3(x1, ya, z1), v3(x1, yb, z1), v3(x1, yb, z0), v3(1.0, 0.0, 0.0))
+    quad_face(mut mb, v3(x0, ya, z0), v3(x0, ya, z1), v3(x0, yb, z1), v3(x0, yb, z0), v3(-1.0, 0.0, 0.0))
+    quad_face(mut mb, v3(x0, ya, z1), v3(x1, ya, z1), v3(x1, yb, z1), v3(x0, yb, z1), v3(0.0, 0.0, 1.0))
+    quad_face(mut mb, v3(x0, ya, z0), v3(x1, ya, z0), v3(x1, yb, z0), v3(x0, yb, z0), v3(0.0, 0.0, -1.0))
+}
+
+// ---------------------------------------------------------------- class map
+
+/// App road class string (`OsmRoadPath.class` / `roads.json` `class`) → the
+/// `traffic` lane-class code 0..7. Mirrors the app's OSM highway tags:
+/// primary/trunk/motorway (and their `_link` ramps) → 0, secondary → 1,
+/// tertiary → 2, residential → 3, living_street → 4, service → 5, everything
+/// else → 6 unclassified; footway/path/pedestrian/cycleway/steps → 7, which
+/// `traffic.graph_from_ways` drops (speed 0).
+pub fn traffic_class_code(class: str) -> u8 {
+    if class == "primary" || class == "trunk" || class == "motorway" {
+        return TRAFFIC_CLASS_PRIMARY
+    }
+    if class == "primary_link" || class == "trunk_link" || class == "motorway_link" {
+        return TRAFFIC_CLASS_PRIMARY
+    }
+    if class == "secondary" || class == "secondary_link" {
+        return TRAFFIC_CLASS_SECONDARY
+    }
+    if class == "tertiary" || class == "tertiary_link" {
+        return TRAFFIC_CLASS_TERTIARY
+    }
+    if class == "residential" {
+        return TRAFFIC_CLASS_RESIDENTIAL
+    }
+    if class == "living_street" {
+        return TRAFFIC_CLASS_LIVING_STREET
+    }
+    if class == "service" {
+        return TRAFFIC_CLASS_SERVICE
+    }
+    if class == "footway" || class == "path" || class == "pedestrian" || class == "cycleway" || class == "steps" {
+        return TRAFFIC_CLASS_FOOTWAY
+    }
+    TRAFFIC_CLASS_UNCLASSIFIED
+}
+
+// ---------------------------------------------------------------- ways
+
+/// `[OsmRoadPath]` → `Vec<traffic.Way>` with flat `points_xz` copies.
+///
+/// **Frame:** `sky.app.apply_loc_bundle` already shifts the road polylines it
+/// stores in `app.loc_roads` by `−(vx, vz)` when the bundle is drawn in the
+/// observer view frame — the same shift `loc_water_shift` applies to the water
+/// polygons and `loc_shift_bldgs` to the footprints. So the app passes
+/// `use_view = false` with a zero offset and the points are copied verbatim
+/// (never shifted twice). `use_view = true` shifts by `(vx, vz)` itself, for a
+/// caller holding raw bundle coordinates.
+pub fn traffic_ways_from(roads: [OsmRoadPath], vx: f64, vz: f64, use_view: bool) -> Vec<traffic.Way> {
+    let out = Vec.with_capacity<traffic.Way>(roads.len())
+    for r in roads {
+        let n = r.points_xz.len() / 2u64
+        let pts = Vec.with_capacity<f64>(n * 2u64)
+        let i = 0u64
+        while i < n {
+            let mut_x = r.points_xz[i * 2u64]
+            let mut_z = r.points_xz[i * 2u64 + 1u64]
+            if use_view {
+                mut_x = mut_x - vx
+                mut_z = mut_z - vz
+            }
+            pts.push(mut_x)
+            pts.push(mut_z)
+            i += 1u64
+        }
+        out.push(traffic.Way {
+            class: traffic_class_code(r.class.clone()),
+            oneway: r.oneway,
+            width_m: r.width_m,
+            points_xz: pts
+        })
+    }
+    out
+}
+
+// ---------------------------------------------------------------- build
+
+/// Built traffic state for one site: the road graph, the car schedule and the
+/// boat agents, plus the counters the QA expects read.
+pub struct TrafficBuild {
+    pub graph: traffic.RoadGraph,
+    pub schedule: traffic.Schedule,
+    pub boats: Vec<traffic.BoatAgent>,
+    pub edges: u64,
+    pub cars: u64,
+    pub boat_count: u64
+}
+
+/// Two boat agents' routes are the same loop (first point + length, cm
+/// resolution) — used to merge the inset fallback ladder without duplicates.
+priv fn same_boat_route(a: traffic.BoatAgent, b: traffic.BoatAgent) -> bool {
+    if a.route.pts_xz.len() < 2u64 || b.route.pts_xz.len() < 2u64 {
+        return false
+    }
+    let dx = a.route.pts_xz[0u64] - b.route.pts_xz[0u64]
+    let dz = a.route.pts_xz[1u64] - b.route.pts_xz[1u64]
+    let dl = a.route.length_m - b.route.length_m
+    dx * dx + dz * dz < 0.0001 && dl * dl < 0.0001
+}
+
+/// `traffic.boats_from_water` over the `BOAT_INSET_FALLBACKS` ladder: the
+/// contracted 12 m inset first, then 6 m and 3 m for the bodies the inset
+/// reversal check rejected (see KI-W17-16). Boats from a later inset are kept
+/// only when no earlier boat already covers the same route, and the total
+/// never exceeds `boats_max`.
+pub fn boats_for_water(bodies: [water.Body], seed: u64, boats_max: u64) -> Vec<traffic.BoatAgent> {
+    let out = Vec.with_capacity<traffic.BoatAgent>(boats_max)
+    if boats_max == 0u64 || bodies.len() == 0u64 {
+        return out
+    }
+    let k = 0u64
+    while k < 3u64 && out.len() < boats_max {
+        let got = traffic.boats_from_water(bodies, seed, BOAT_INSET_FALLBACKS[k], BOAT_MIN_AREA_M2, boats_max)
+        for b in got.view_of() {
+            let dup = false
+            for o in out.view_of() {
+                if same_boat_route(o.clone(), b.clone()) {
+                    dup = true
+                }
+            }
+            if !dup && out.len() < boats_max {
+                out.push(b.clone())
+            }
+        }
+        k += 1u64
+    }
+    out
+}
+
+/// Builds the traffic model for one site: roads → `traffic.Way` → road graph →
+/// seeded car schedule (`traffic.LOOP_S` / `traffic.STEP_S`), water bodies →
+/// `water.Body` → boat loops (`BOAT_INSET_M`, `BOAT_MIN_AREA_M2`, `boats_max`).
+/// Ways and polygons are taken in the observer frame as-is (see
+/// `traffic_ways_from`).
+pub fn traffic_build(
+    roads: [OsmRoadPath],
+    water_bodies: [WaterBodyRec],
+    seed: u64,
+    cars: u64,
+    boats_max: u64
+) -> TrafficBuild {
+    let ways = traffic_ways_from(roads, 0.0, 0.0, false)
+    let graph = traffic.graph_from_ways(ways, traffic.SNAP_M)
+    let (nodes_n, edges_n) = traffic.graph_stats(graph.clone())
+    let _ = nodes_n
+    let schedule = if cars > 0u64 {
+        traffic.schedule_new(graph.clone(), seed, cars, traffic.LOOP_S, traffic.STEP_S)
+    } else {
+        traffic.Schedule {
+            agents: Vec.with_capacity<traffic.Agent>(0u64),
+            loop_s: traffic.LOOP_S,
+            step_s: traffic.STEP_S
+        }
+    }
+    let bodies = Vec.with_capacity<water.Body>(water_bodies.len())
+    let kk = water.Kind.Unknown
+    let bi = 0u64
+    while bi < water_bodies.len() {
+        let b = water_bodies[bi].clone()
+        bodies.push(water.Body {
+            id: bi + 1u64,
+            kind: kk,
+            level_m: b.level_m,
+            polys: b.polys
+        })
+        bi += 1u64
+    }
+    let boats = if boats_max > 0u64 && bodies.len() > 0u64 {
+        boats_for_water(bodies.view_of(), seed, boats_max)
+    } else {
+        Vec.with_capacity<traffic.BoatAgent>(0u64)
+    }
+    TrafficBuild {
+        graph: graph,
+        schedule: schedule,
+        boats: boats,
+        edges: edges_n,
+        cars: schedule.agents.len(),
+        boat_count: boats.len()
+    }
+}
+
+// ---------------------------------------------------------------- meshes
+
+/// The unit instance box (1 × 1 × 1, centred on the origin, 12 tris) used for
+/// the car bodies: the per-instance record from `gpu3d.instance_batch_add_car`
+/// carries the translation (`x, y0 + h/2, z`), the XZ yaw and the
+/// `(4.4, 1.45, 1.8)` scale, so the mesh itself must be the unit cube the
+/// record scales.
+pub fn car_body_mesh() -> MeshBuf {
+    let mb = MeshBuf.new()
+    append_box(mut mb, 0.0, -0.5, 0.0, 1.0, 1.0, 1.0)
+    mb
+}
+
+/// The night-lamp box: 0.14 (along the heading) × 0.12 (up) × 0.10 (across),
+/// centred on the origin — drawn with a unit scale per instance.
+pub fn car_light_mesh() -> MeshBuf {
+    let mb = MeshBuf.new()
+    append_box(mut mb, 0.0, -LAMP_HEIGHT_M * 0.5, 0.0, LAMP_LENGTH_M, LAMP_HEIGHT_M, LAMP_WIDTH_M)
+    mb
+}
+
+/// The boat: hull 6.5 × 0.9 × 1.9 with a 1.8 × 1.1 × 1.4 cabin on top, base at
+/// y = 0 (24 tris). Drawn with a unit scale per instance (the mesh carries the
+/// real proportions; the record only translates and yaws it).
+pub fn boat_mesh() -> MeshBuf {
+    let mb = MeshBuf.new()
+    append_box(mut mb, 0.0, 0.0, 0.0, BOAT_LENGTH_M, BOAT_HULL_M, BOAT_WIDTH_M)
+    append_box(mut mb, -0.4, BOAT_HULL_M, 0.0, BOAT_CABIN_LENGTH_M, BOAT_CABIN_HEIGHT_M, BOAT_CABIN_WIDTH_M)
+    mb
+}
+
+/// Copies a `gpu3d.StreakMesh` into a ground-pass `MeshBuf` (positions,
+/// normals, uvs, indices verbatim).
+pub fn streak_to_meshbuf(sm: gpu3d.StreakMesh) -> MeshBuf {
+    let mb = MeshBuf.new()
+    append_streak(mut mb, sm)
+    mb
+}
+
+/// Appends one `gpu3d.StreakMesh` into `mb`, rebasing its indices onto the
+/// running vertex count. Returns the triangles appended.
+pub fn append_streak(mut mb: MeshBuf, sm: gpu3d.StreakMesh) -> u64 {
+    let base = mb.positions.len() / 3u64
+    for p in sm.positions.view_of() { mb.positions.push(p) }
+    for nn in sm.normals.view_of() { mb.normals.push(nn) }
+    for uv in sm.uvs.view_of() { mb.uvs.push(uv) }
+    for ii in sm.indices.view_of() { mb.indices.push((ii.to_u64() + base).to_u32()) }
+    sm.tris
+}
+
+// ---------------------------------------------------------------- cars
+
+/// One built car frame: the car body instance records, the two night-lamp
+/// batches (front / rear — separate because `MeshOpts.emissive` is a constant
+/// per draw), the trail ribbon mesh and the night flag the frame was built
+/// for.
+pub struct CarSet {
+    pub batch: Vec<f32>,
+    pub lights_front: Vec<f32>,
+    pub lights_rear: Vec<f32>,
+    pub streaks: MeshBuf,
+    pub night: bool
+}
+
+/// Default 8-slot car paint palette (linear RGB: silver, white, dark grey,
+/// black, red, blue, green, taxi yellow).
+pub fn traffic_palette() -> [[f32; 3]; 8] {
+    [
+        [0.62f32, 0.64f32, 0.67f32],
+        [0.86f32, 0.87f32, 0.88f32],
+        [0.22f32, 0.23f32, 0.25f32],
+        [0.08f32, 0.08f32, 0.09f32],
+        [0.46f32, 0.06f32, 0.05f32],
+        [0.08f32, 0.14f32, 0.42f32],
+        [0.10f32, 0.26f32, 0.14f32],
+        [0.72f32, 0.55f32, 0.08f32]
+    ]
+}
+
+/// The step index for time `t_cars_s` in a schedule (`round(t / step_s) mod
+/// step_count`) — the discrete step `traffic.schedule_pose` samples.
+pub fn cars_step(t_cars_s: f64, step_s: f64, steps: u64) -> u64 {
+    if steps == 0u64 {
+        return 0u64
+    }
+    let ss = if step_s > 0.0 { step_s } else { traffic.STEP_S }
+    let r = std.f64.round(t_cars_s / ss)
+    if r <= 0.0 {
+        return 0u64
+    }
+    r.to_u64() % steps
+}
+
+/// Builds the car frame at `t_cars_s` into the 180 s loop.
+///
+/// Per agent: `traffic.schedule_pose` at the discrete step, the lateral
+/// `lane_offset_m` applied along the right normal `(-sin h, cos h)`, the base
+/// seated on the terrain (`GROUND_Y + terrain.height_at(hf, x, z)`) and one
+/// `gpu3d.instance_batch_add_car` record of 4.4 × 1.8 × 1.45 m.
+///
+/// `night = true` adds two lamp boxes per car (warm white `+2.1 m` ahead, red
+/// `−2.1 m` behind, `0.55 m` above the base) and one `STREAK_SAMPLES`-sample
+/// trail ribbon per car: samples `s_now − v·(k·0.06 s)` read back along the
+/// agent's own route (`traffic.route_at`, laterally offset like the car),
+/// `STREAK_WIDTH_M` wide at the car's base height + 0.04 m. `night = false`
+/// leaves both batches empty and the ribbon mesh empty (0 tris).
+pub fn cars_frame(
+    build: TrafficBuild,
+    t_cars_s: f64,
+    night: bool,
+    terrain_hf: terrain.Heightfield,
+    palette: [[f32; 3]; 8]
+) -> CarSet {
+    let batch = gpu3d.instance_batch_new()
+    let lf = gpu3d.instance_batch_new()
+    let lr = gpu3d.instance_batch_new()
+    let streaks = MeshBuf.new()
+    let sched = build.schedule.clone()
+    let steps = traffic.step_count(sched.loop_s, sched.step_s)
+    let n = sched.agents.len()
+    if n == 0u64 || steps == 0u64 {
+        return CarSet { batch: batch, lights_front: lf, lights_rear: lr, streaks: streaks, night: night }
+    }
+    let step = cars_step(t_cars_s, sched.step_s, steps)
+    let t_now = step.to_f64() * sched.step_s
+    let widths = Vec.with_capacity<f64>(STREAK_SAMPLES)
+    let k0 = 0u64
+    while k0 < STREAK_SAMPLES {
+        widths.push(STREAK_WIDTH_M)
+        k0 += 1u64
+    }
+    let i = 0u64
+    while i < n {
+        let a = sched.agents[i].clone()
+        let p = traffic.schedule_pose(sched.clone(), a.id, step)
+        let h = p.heading_rad
+        let sh = std.f64.sin(h)
+        let ch = std.f64.cos(h)
+        let lane = a.lane_offset_m
+        let x = p.x - sh * lane
+        let z = p.z + ch * lane
+        let y0 = GROUND_Y + terrain.height_at(terrain_hf, x, z)
+        let tint = palette[a.color % 8u64]
+        gpu3d.instance_batch_add_car(
+            mut batch, x, z, y0 + CAR_BASE_LIFT_M,
+            CAR_LENGTH_M, CAR_WIDTH_M, CAR_HEIGHT_M, h, tint
+        )
+        if night {
+            let ly = y0 + LAMP_Y_M
+            gpu3d.instance_batch_add_box(mut lf, x + ch * LAMP_FORWARD_M, ly, z + sh * LAMP_FORWARD_M, 1.0, 1.0, 1.0, h, LAMP_FRONT_TINT)
+            gpu3d.instance_batch_add_box(mut lr, x - ch * LAMP_FORWARD_M, ly, z - sh * LAMP_FORWARD_M, 1.0, 1.0, 1.0, h, LAMP_REAR_TINT)
+            let len = a.route.length_m
+            if len > 1.0e-6 {
+                let s_now = std.f64.rem_euclid(a.s0_m + a.speed_mps * t_now, len)
+                let pts = Vec.with_capacity<f64>(STREAK_SAMPLES * 2u64)
+                let k = 0u64
+                while k < STREAK_SAMPLES {
+                    let s_k = std.f64.rem_euclid(s_now - a.speed_mps * (k.to_f64() * STREAK_DT_S), len)
+                    let pk = traffic.route_at(a.route.clone(), s_k)
+                    pts.push(pk.x - std.f64.sin(pk.heading_rad) * lane)
+                    pts.push(pk.z + std.f64.cos(pk.heading_rad) * lane)
+                    k += 1u64
+                }
+                let sm = gpu3d.streak_ribbon(pts.view_of(), widths.view_of(), y0 + STREAK_LIFT_M)
+                let _ = append_streak(mut streaks, sm)
+            }
+        }
+        i += 1u64
+    }
+    CarSet { batch: batch, lights_front: lf, lights_rear: lr, streaks: streaks, night: night }
+}
+
+// ---------------------------------------------------------------- boats
+
+/// Boat instance records at `t_s`: one `gpu3d.instance_batch_add_box` record
+/// per boat at its `traffic.boat_pose_at` pose, unit scale (the `boat_mesh()`
+/// carries the hull proportions), base `level_world_y + BOAT_BASE_LIFT_M`.
+/// Returns `(records, boat count)`.
+pub fn boats_frame(build: TrafficBuild, t_s: f64, level_world_y: f64) -> (Vec<f32>, u64) {
+    let batch = gpu3d.instance_batch_new()
+    let n = build.boats.len()
+    let i = 0u64
+    while i < n {
+        let b = build.boats[i].clone()
+        let p = traffic.boat_pose_at(b, t_s)
+        gpu3d.instance_batch_add_box(
+            mut batch, p.x, level_world_y + BOAT_BASE_LIFT_M, p.z,
+            1.0, 1.0, 1.0, p.heading_rad, BOAT_TINT
+        )
+        i += 1u64
+    }
+    (batch, n)
+}
+
+// ---------------------------------------------------------------- snow
+
+/// One snow frame as parallel arrays (the shape `ctx.point_cloud` uploads).
+pub struct SnowCloud {
+    pub positions: Vec<f32>,
+    pub colors: Vec<f32>,
+    pub sizes: Vec<f32>,
+    pub alphas: Vec<f32>,
+    pub count: u64
+}
+
+/// Empty snow frame.
+pub fn snow_cloud_empty() -> SnowCloud {
+    SnowCloud {
+        positions: Vec.with_capacity<f32>(0u64),
+        colors: Vec.with_capacity<f32>(0u64),
+        sizes: Vec.with_capacity<f32>(0u64),
+        alphas: Vec.with_capacity<f32>(0u64),
+        count: 0u64
+    }
+}
+
+/// Builds the snow cloud for time `t_snow_s` at `intensity` (0..1).
+///
+/// The flake count is `round(params.count * intensity)` (0 → empty cloud), the
+/// `weather.SnowField` is advanced in `weather.SNOW_MAX_DT_S` (0.5 s) chunks
+/// plus the remainder, positions come from `weather.snow_positions` (local
+/// metres around the observer origin — no world offset, the box is centred on
+/// the camera) and the per-flake alpha from `weather.snow_pack_points`.
+/// Colours are `SNOW_COLOR × alpha` with the alpha in the A channel (gpu3d
+/// composites `colors[3]`; the `alphas` companion array is ignored by the
+/// renderer), sizes ramp `SNOW_SIZE_MIN_PX .. SNOW_SIZE_MAX_PX` with the alpha.
+pub fn snow_cloud(params: weather.SnowParams, t_snow_s: f64, intensity: f64) -> SnowCloud {
+    let k = clamp01(intensity)
+    let cntf = std.f64.round(params.count.to_f64() * k)
+    if cntf < 1.0 {
+        return snow_cloud_empty()
+    }
+    let sp = weather.SnowParams {
+        count: cntf.to_u64(),
+        half_w: params.half_w,
+        half_d: params.half_d,
+        height_m: params.height_m,
+        fall_mps: params.fall_mps,
+        drift_x: params.drift_x,
+        drift_z: params.drift_z,
+        swirl_m: params.swirl_m,
+        swirl_hz: params.swirl_hz,
+        seed: params.seed
+    }
+    let mut_f = weather.snow_init(sp)
+    let t = if t_snow_s > 0.0 { t_snow_s } else { 0.0 }
+    let dt = weather.SNOW_MAX_DT_S
+    let whole = std.f64.floor(t / dt).to_u64()
+    let c = 0u64
+    while c < whole {
+        weather.snow_advance(mut mut_f, dt)
+        c += 1u64
+    }
+    let rem = t - whole.to_f64() * dt
+    if rem > 1.0e-9 {
+        weather.snow_advance(mut mut_f, rem)
+    }
+    let n = weather.snow_count(mut_f.clone())
+    let positions = weather.snow_positions(mut_f.clone())
+    let alphas = weather.snow_pack_points(mut_f.clone(), k)
+    let colors = Vec.with_capacity<f32>(n * 4u64)
+    let sizes = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let a = if i < alphas.len() { alphas[i] } else { k.to_f32() }
+        colors.push(SNOW_COLOR[0u64] * a)
+        colors.push(SNOW_COLOR[1u64] * a)
+        colors.push(SNOW_COLOR[2u64] * a)
+        colors.push(a)
+        let an = clamp01(((a - 0.6f32) / 0.4f32).to_f64()).to_f32()
+        sizes.push(SNOW_SIZE_MIN_PX + (SNOW_SIZE_MAX_PX - SNOW_SIZE_MIN_PX) * an)
+        i += 1u64
+    }
+    SnowCloud {
+        positions: positions,
+        colors: colors,
+        sizes: sizes,
+        alphas: alphas,
+        count: n
+    }
+}
+
+/// The packed point-cloud floats for one snow frame (`gpu3d.pack_points`
+/// layout: 8 floats per flake — x, y, z, r, g, b, a, size). Zero flakes (or an
+/// intensity of 0) → an empty `Vec`.
+pub fn snow_frame(params: weather.SnowParams, t_snow_s: f64, intensity: f64) -> Vec<f32> {
+    let c = snow_cloud(params, t_snow_s, intensity)
+    if c.count == 0u64 {
+        return Vec.with_capacity<f32>(0u64)
+    }
+    match gpu3d.pack_points(c.positions.view_of(), c.colors.view_of(), c.sizes.view_of(), c.alphas.view_of()) {
+        .Some(v) => v,
+        .None => Vec.with_capacity<f32>(0u64)
+    }
+}
+
+// ---------------------------------------------------------------- draw
+
+/// Whether the traffic draw is in night mode for a rendered Sun altitude (deg).
+pub fn traffic_night_for(render_sun_alt_deg: f64) -> bool {
+    render_sun_alt_deg < TRAFFIC_NIGHT_SUN_ALT_DEG
+}
+
+/// Draws the traffic layer into the open ground frame: car bodies (instanced
+/// unit box, per-instance paint tint, roughness 0.55 / specular 0.25 /
+/// env_reflect 0.25, sun-shadow + AO receiving), the two night-lamp batches
+/// (`emissive_strength` lit, warm white front / red rear, depth-tested without
+/// writing depth), the trail ribbons (alpha-blended emissive red, `alpha` 0.5,
+/// `depth_write = false`, `cull_back = false`, fogged), the boats (darker
+/// instance tint of the car material family) and the snow point cloud
+/// (`additive = false`, `attenuate = true` at `SNOW_REF_DIST_M`).
+///
+/// `night = false` skips the lamps and the trails entirely. Returns the
+/// triangles submitted (snow adds 0 tris — its flakes are counted by the QA
+/// counter, not as triangles).
+pub fn traffic_draw(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    car_mesh: Option<gpu3d.Mesh>,
+    car_batch: Option<gpu3d.InstanceBatch>,
+    light_mesh: Option<gpu3d.Mesh>,
+    lights_front: Option<gpu3d.InstanceBatch>,
+    lights_rear: Option<gpu3d.InstanceBatch>,
+    trail_mesh: Option<gpu3d.Mesh>,
+    trail_tris: u64,
+    boat_mesh: Option<gpu3d.Mesh>,
+    boat_batch: Option<gpu3d.InstanceBatch>,
+    snow_cloud: Option<gpu3d.PointCloud>,
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    night: bool,
+    ao: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let tris = 0u64
+    let amb = [light.ambient[0u64] + light.floor[0u64], light.ambient[1u64] + light.floor[1u64], light.ambient[2u64] + light.floor[2u64]]
+    match car_mesh {
+        .Some(m) => match car_batch {
+            .Some(b) => {
+                let o = gpu3d.MeshOpts.default()
+                o.albedo = .None
+                o.roughness = CAR_ROUGHNESS
+                o.specular = CAR_SPECULAR
+                o.env_reflect = CAR_ENV_REFLECT
+                o.tint = [1.0f32, 1.0f32, 1.0f32]
+                o.sun_dir = sun_dir
+                o.sun_color = light.sun_color
+                o.ambient = amb
+                o.hemi = .Some(hemi)
+                o.fog = .Some(fog)
+                o.receive_shadow = true
+                o.cull_back = true
+                o.depth_test = true
+                o.ao = ao
+                rt.draw_mesh_instanced(m, cam, b, o)?
+                tris += CAR_MESH_TRIS * b.count
+            }
+            .None => ()
+        }
+        .None => ()
+    }
+    if night {
+        match light_mesh {
+            .Some(m) => {
+                match lights_front {
+                    .Some(bf) => {
+                        let o = gpu3d.MeshOpts.default()
+                        o.albedo = .None
+                        o.emissive = LAMP_FRONT_EMISSIVE
+                        o.emissive_strength = LAMP_EMISSIVE_STRENGTH
+                        o.sun_color = [0.0f32, 0.0f32, 0.0f32]
+                        o.ambient = [0.0f32, 0.0f32, 0.0f32]
+                        o.tint = [1.0f32, 1.0f32, 1.0f32]
+                        o.fog = .Some(fog)
+                        o.cull_back = false
+                        o.depth_test = true
+                        o.depth_write = false
+                        o.receive_shadow = false
+                        o.ao = false
+                        rt.draw_mesh_instanced(m, cam, bf, o)?
+                        tris += LIGHT_MESH_TRIS * bf.count
+                    }
+                    .None => ()
+                }
+                match lights_rear {
+                    .Some(br) => {
+                        let o = gpu3d.MeshOpts.default()
+                        o.albedo = .None
+                        o.emissive = LAMP_REAR_EMISSIVE
+                        o.emissive_strength = LAMP_EMISSIVE_STRENGTH
+                        o.sun_color = [0.0f32, 0.0f32, 0.0f32]
+                        o.ambient = [0.0f32, 0.0f32, 0.0f32]
+                        o.tint = [1.0f32, 1.0f32, 1.0f32]
+                        o.fog = .Some(fog)
+                        o.cull_back = false
+                        o.depth_test = true
+                        o.depth_write = false
+                        o.receive_shadow = false
+                        o.ao = false
+                        rt.draw_mesh_instanced(m, cam, br, o)?
+                        tris += LIGHT_MESH_TRIS * br.count
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        match trail_mesh {
+            .Some(m) => {
+                if trail_tris > 0u64 {
+                    let o = gpu3d.MeshOpts.default()
+                    o.albedo = .None
+                    o.emissive = STREAK_EMISSIVE
+                    o.emissive_strength = 1.0f32
+                    o.alpha = STREAK_ALPHA
+                    o.blend_alpha = STREAK_BLEND
+                    o.sun_color = [0.0f32, 0.0f32, 0.0f32]
+                    o.ambient = [0.0f32, 0.0f32, 0.0f32]
+                    o.tint = [1.0f32, 1.0f32, 1.0f32]
+                    o.fog = .Some(fog)
+                    o.cull_back = false
+                    o.depth_test = true
+                    o.depth_write = false
+                    o.receive_shadow = false
+                    o.ao = false
+                    rt.draw_mesh(m, cam, o)?
+                    tris += trail_tris
+                }
+            }
+            .None => ()
+        }
+    }
+    match boat_mesh {
+        .Some(m) => match boat_batch {
+            .Some(b) => {
+                let o = gpu3d.MeshOpts.default()
+                o.albedo = .None
+                o.roughness = BOAT_ROUGHNESS
+                o.specular = BOAT_SPECULAR
+                o.env_reflect = BOAT_ENV_REFLECT
+                o.tint = BOAT_DARKEN
+                o.sun_dir = sun_dir
+                o.sun_color = light.sun_color
+                o.ambient = amb
+                o.hemi = .Some(hemi)
+                o.fog = .Some(fog)
+                o.receive_shadow = true
+                o.cull_back = true
+                o.depth_test = true
+                o.ao = ao
+                rt.draw_mesh_instanced(m, cam, b, o)?
+                tris += BOAT_MESH_TRIS * b.count
+            }
+            .None => ()
+        }
+        .None => ()
+    }
+    match snow_cloud {
+        .Some(c) => {
+            let po = gpu3d.PointOpts.default()
+            po.additive = false
+            po.size_scale = SNOW_SIZE_SCALE
+            po.fade = 1.0f32
+            po.attenuate = true
+            po.ref_dist = SNOW_REF_DIST_M
+            rt.draw_points(c, cam, po)?
+        }
+        .None => ()
+    }
+    tris
+}

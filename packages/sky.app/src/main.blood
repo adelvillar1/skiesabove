@@ -371,6 +371,20 @@ priv fn parse_u64_or(text: str, fallback: u64) -> u64 {
     }
 }
 
+/// Wave 17 P5 T5.5: `on|1|true` enables a default-OFF traffic gate; anything
+/// else (and an unset variable) leaves it off.
+priv fn env_gate_on(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var_non_empty(name) {
+        .Some(v) => v == "on" || v == "1" || v == "true",
+        .None => false
+    }
+}
+
+/// Clamp a count into `0..=hi`.
+priv fn clamp_u64(v: u64, hi: u64) -> u64 {
+    if v > hi { hi } else { v }
+}
+
 priv fn parse_size(text: str) -> (f32, f32) {
     let parts = std.text.split(text, "x")
     if parts.len() != 2u64 { return (DEFAULT_WIDTH, DEFAULT_HEIGHT) }
@@ -669,6 +683,24 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .Some(v) => v == "on" || v == "1" || v == "true",
         .None => true
     }
+    // Wave 17 P5 T5.5: live-traffic gates (`SKY_CARS` / `SKY_BOATS` /
+    // `SKY_SNOW`, all default OFF; `on|1|true` enables). Read HERE, before
+    // `apply_loc_site`, because `apply_osm_ground` consumes them while the
+    // bundle is wired (same pitfall as `SKY_HEROES`). Counts: `SKY_CARS_N`
+    // (40, clamp 0..200), `SKY_BOATS_N` (4, clamp 0..12), `SKY_SNOW_N` (4000,
+    // clamp 0..20000); frame times: `SKY_TRAFFIC_T` (10.0 s into the 180 s
+    // loop), `SKY_SNOW_T` (6.0 s of fall). With all three gates off the
+    // traffic layer builds, uploads and draws nothing.
+    app.ground_gpu.cars_on = env_gate_on("SKY_CARS")
+    app.ground_gpu.boats_on = env_gate_on("SKY_BOATS")
+    app.ground_gpu.snow_on = env_gate_on("SKY_SNOW")
+    app.ground_gpu.traffic_cars_req = clamp_u64(parse_u64_or(env_or("SKY_CARS_N", "40"), 40u64), 200u64)
+    app.ground_gpu.traffic_boats_req = clamp_u64(parse_u64_or(env_or("SKY_BOATS_N", "4"), 4u64), 12u64)
+    app.ground_gpu.snow_base_n = clamp_u64(parse_u64_or(env_or("SKY_SNOW_N", "4000"), 4000u64), 20000u64)
+    let tt_env = parse_f64_or(env_or("SKY_TRAFFIC_T", "10.0"), 10.0)
+    app.ground_gpu.traffic_t = if tt_env < 0.0 { 0.0 } else { tt_env }
+    let st_env = parse_f64_or(env_or("SKY_SNOW_T", "6.0"), 6.0)
+    app.ground_gpu.snow_t = if st_env < 0.0 { 0.0 } else { st_env }
     let loc_site_arg = mut_site_arg.clone()
     apply_loc_site(mut app, cfg.clone(), loc_site_arg, data_src, lod_near_m, lod_mid_m, mut_ov_x, mut_ov_z, mut_ov_on, tiles_on)
     // Wave 12 Phase 6: selector state (chosen code + effective resolved site)
