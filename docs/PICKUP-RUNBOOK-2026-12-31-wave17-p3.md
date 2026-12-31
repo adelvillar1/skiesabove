@@ -1,5 +1,20 @@
 # Pickup runbook — Skies Above Wave 17 (cities), P3 in progress (2026-12-31)
 
+> **CLOSED 2026-12-31 — Wave 17 P3 is complete (app 1.9.0).** This file is kept as the
+> session's pickup record; the body below describes the pre-T3.7 state and is superseded by
+> the plan record (`~/.hermes/plans/2026-12-31_0948-wave17-cities-roadmap.md`, entries after
+> "T3.6 DONE") and `packaging/NOTES.md` § "Release artifact — 1.9.0".
+>
+> Final state: T3.7 water renderer (`ebd64a6`, `55cf7d5`, `b203931`), T3.8 phase24 QA +
+> captures (`3e9c359`), T3.9 closeout 1.9.0 (`cd97e33`, `e08f6e4`), lake-polygon bake fix
+> after the owner's phase24 review (`7aa2803`, `bd143d9`). App **1.9.0**; DMG
+> `dist/SkiesAbove-1.9.0.dmg` **148,015,750 B** sha256
+> `98abccd60ec5d759241718e799c4456aee36f0b0f85d5b351c803f823ef73bca` (mounted plist 1.9.0,
+> codesign ok; `chicago_lake` bundled as the 5th site); tests **398/398**; selftest 98/98 ×2;
+> matrix 6/6; captures manifest **180 rows** (`water` tag, phase24 day/dusk/night + wateroff).
+> Open KIs: W17-1, W17-2, W17-3, W17-4, W17-6, W17-7, W17-8, W17-10 (W17-5, W17-9 resolved).
+> Next phase: **P4 landmarks** (`landmark` v0.1 + `facade` v0.13 → app 1.10.0).
+
 Forward-looking handoff for the next session. Read this after `README.md` / `docs/known-issues.md`;
 the authoritative plan and detailed log are in
 `~/.hermes/plans/2026-12-31_0948-wave17-cities-roadmap.md` (state per phase + every commit id).
