@@ -2,7 +2,7 @@
 # Package Skies Above (Blood native macOS app) as SkiesAbove.app + SkiesAbove-<ver>.dmg
 #
 # Usage: scripts/package_dmg.sh [version]
-#   version defaults to 1.10.0
+#   version defaults to 1.11.0
 #
 # Wave 12 Phase 6 (D15): bundles the real data under Contents/Resources/data:
 #   data/sites/{chicago,chicago_res,chicago_ind,golden,chicago_lake}/ (site.json,
@@ -10,7 +10,8 @@
 #     also ships water.json — Wave 17 P3 lakefront water bodies)
 #   data/dem/{chicago,chicago_res,chicago_ind,golden,chicago_lake}/ (z14
 #     terrarium tiles)
-#   data/weather/ (the 5 recorded fixture pairs + SOURCES.md + raw/)
+#   data/weather/ (the 5 recorded fixture pairs, the synthetic snow QA pair
+#     snow_kord_271351Z, SOURCES.md + raw/)
 #   data/fixtures/phase3/ (overpass_chicago.json + terrain/ runtime only —
 #     not the 1.1 MB capture PNG or NOTES)
 # plus data/assets, data/gpu, data/art, data/landmarks (hero registry, Wave 17
@@ -20,7 +21,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-1.10.0}"
+VERSION="${1:-1.11.0}"
 BUILD="$ROOT/build/package"
 APP="$BUILD/SkiesAbove.app"
 DIST="$ROOT/dist"
@@ -93,7 +94,14 @@ for site in chicago chicago_res chicago_ind golden chicago_lake; do
   fi
   cp "$ROOT/tests/fixtures/dem/$site/"*.png "$APP/Contents/Resources/data/dem/$site/"
 done
-for name in sct_kmdw_281153Z ovc_kord_271351Z clear_kord_280251Z golden_clear_kbjc_281215Z golden_bkn_kbjc_252150Z; do
+# Wave 17 P5 (KI-W17-22): the six fixture pairs — the five recorded ones plus
+# `snow_kord_271351Z`, a SYNTHETIC QA fixture (hand-written METAR, not a
+# recorded observation; labelled as such in tests/fixtures/weather/NOTES.md).
+# It is the only fixture that produces snow, so the packaged app can still
+# demonstrate the snow field via `SKY_WEATHER=fixture:snow_kord_271351Z`
+# (the auto/time weather match cannot reach it — WEATHER_FIXTURE_NAMES is a
+# fixed list in plasma/weather, see KI-W17-22).
+for name in sct_kmdw_281153Z ovc_kord_271351Z clear_kord_280251Z golden_clear_kbjc_281215Z golden_bkn_kbjc_252150Z snow_kord_271351Z; do
   cp "$ROOT/tests/fixtures/weather/$name.metar.txt" "$APP/Contents/Resources/data/weather/"
   cp "$ROOT/tests/fixtures/weather/$name.openmeteo.json" "$APP/Contents/Resources/data/weather/"
 done
