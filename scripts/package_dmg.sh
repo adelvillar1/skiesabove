@@ -2,12 +2,14 @@
 # Package Skies Above (Blood native macOS app) as SkiesAbove.app + SkiesAbove-<ver>.dmg
 #
 # Usage: scripts/package_dmg.sh [version]
-#   version defaults to 1.8.0
+#   version defaults to 1.9.0
 #
 # Wave 12 Phase 6 (D15): bundles the real data under Contents/Resources/data:
-#   data/sites/{chicago,chicago_res,chicago_ind,golden}/ (site.json,
-#     buildings.json, roads.json, veg_density.json, SOURCES.md)
-#   data/dem/{chicago,chicago_res,chicago_ind,golden}/ (z14 terrarium tiles)
+#   data/sites/{chicago,chicago_res,chicago_ind,golden,chicago_lake}/ (site.json,
+#     buildings.json, roads.json, veg_density.json, SOURCES.md; chicago_lake
+#     also ships water.json — Wave 17 P3 lakefront water bodies)
+#   data/dem/{chicago,chicago_res,chicago_ind,golden,chicago_lake}/ (z14
+#     terrarium tiles)
 #   data/weather/ (the 5 recorded fixture pairs + SOURCES.md + raw/)
 #   data/fixtures/phase3/ (overpass_chicago.json + terrain/ runtime only —
 #     not the 1.1 MB capture PNG or NOTES)
@@ -17,7 +19,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${1:-1.8.0}"
+VERSION="${1:-1.9.0}"
 BUILD="$ROOT/build/package"
 APP="$BUILD/SkiesAbove.app"
 DIST="$ROOT/dist"
@@ -74,11 +76,16 @@ cp -R "$ROOT/data/art" "$APP/Contents/Resources/data/art"
 echo "== bundling real data (sites, dem, weather, fixtures/phase3)"
 mkdir -p "$APP/Contents/Resources/data/sites" "$APP/Contents/Resources/data/dem" \
          "$APP/Contents/Resources/data/weather" "$APP/Contents/Resources/data/fixtures/phase3/terrain"
-for site in chicago chicago_res chicago_ind golden; do
+for site in chicago chicago_res chicago_ind golden chicago_lake; do
   mkdir -p "$APP/Contents/Resources/data/sites/$site" "$APP/Contents/Resources/data/dem/$site"
   for f in site.json buildings.json roads.json veg_density.json SOURCES.md; do
     cp "$ROOT/tests/fixtures/loc/$site/$f" "$APP/Contents/Resources/data/sites/$site/$f"
   done
+  # Wave 17 P3: the lakefront site carries `water.json` (10 water bodies at
+  # 175.8 m); the four earlier sites have none and must stay water-less.
+  if [ -f "$ROOT/tests/fixtures/loc/$site/water.json" ]; then
+    cp "$ROOT/tests/fixtures/loc/$site/water.json" "$APP/Contents/Resources/data/sites/$site/water.json"
+  fi
   cp "$ROOT/tests/fixtures/dem/$site/"*.png "$APP/Contents/Resources/data/dem/$site/"
 done
 for name in sct_kmdw_281153Z ovc_kord_271351Z clear_kord_280251Z golden_clear_kbjc_281215Z golden_bkn_kbjc_252150Z; do
