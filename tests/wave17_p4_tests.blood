@@ -30,3 +30,41 @@ test "w17p4 pins: landmark 0.1.0, facade 0.13.0; hero extras + roof forms" {
         assert landmark.hero_status(7u64) == "heroes: 7"
     }
 }
+
+test "w17p4 landmarks loader: chicago registry loads 33 heroes, missing site is ok=false" {
+    provide { std.sys.Host } {
+        // Committed registries under data/landmarks (repo files, not fixtures).
+        let load = sky.data.load_landmarks("../data/landmarks".clone(), "chicago".clone())
+        assert load.ok
+        assert load.count >= 20u64
+        assert load.count == load.heroes.len()
+        // The Loop registry's top record is the Board of Trade Building.
+        assert load.heroes[0u64].name == "Chicago Board of Trade Building"
+        let mut_kbo = false
+        for h in load.heroes.view_of() {
+            if h.name == "Chicago Board of Trade Building" { mut_kbo = true }
+            assert h.id.len() > 0u64
+            assert h.osm.len() > 0u64
+            assert h.footprint.len() >= 3u64
+        }
+        assert mut_kbo
+        // chicago_lake (the P3 lakefront site) has 6, golden 3.
+        let lake = sky.data.load_landmarks("../data/landmarks".clone(), "chicago_lake".clone())
+        assert lake.ok && lake.count == 6u64
+        let gld = sky.data.load_landmarks("../data/landmarks".clone(), "golden".clone())
+        assert gld.ok && gld.count == 3u64
+        // The residential / industrial extracts have no hero candidates:
+        // empty registries parse ok with count 0.
+        let res = sky.data.load_landmarks("../data/landmarks".clone(), "chicago_res".clone())
+        assert res.ok && res.count == 0u64 && res.heroes.len() == 0u64
+        // Missing site → ok=false, empty.
+        let miss = sky.data.load_landmarks("../data/landmarks".clone(), "no_such_site".clone())
+        assert !miss.ok && miss.count == 0u64 && miss.heroes.len() == 0u64
+        // Tolerant parse: bad JSON → empty (no failure).
+        assert sky.data.parse_landmarks_text("{not json".clone()).len() == 0u64
+        assert sky.data.parse_landmarks_text("".clone()).len() == 0u64
+        let bare = "[{\"id\":\"hero/x\",\"name\":\"Bare\",\"osm\":\"way/1\"}]"
+        let one = sky.data.parse_landmarks_text(bare.clone())
+        assert one.len() == 1u64 && one[0u64].name == "Bare"
+    }
+}

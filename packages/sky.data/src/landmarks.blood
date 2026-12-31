@@ -1,0 +1,47 @@
+/// Wave 17 P4 T4.4: hero-building landmark registry loader.
+///
+/// Reads the committed `data/landmarks/<site>/heroes.json` registries produced
+/// by `plasma/landmark/scripts/discover.py` and returns the parsed
+/// `landmark.HeroRecord` list. Everything except the file read is pure
+/// parsing (`landmark.parse_heroes_json`, tolerant per record); a missing,
+/// unreadable or malformed registry comes back as `ok = false` with an empty
+/// list, never a panic.
+namespace sky.data
+
+/// Result of one landmark registry load. `ok` is true when `<dir>/<site>/
+/// heroes.json` existed, was readable and parsed (an empty registry — the
+/// `chicago_res` / `chicago_ind` extracts have no hero candidates — is
+/// `ok = true, count = 0`); `false` when the file is missing or the JSON is
+/// malformed.
+pub struct LandmarkLoad {
+    pub ok: bool
+    pub heroes: Vec<landmark.HeroRecord>
+    pub count: u64
+}
+
+/// Parses a `heroes.json` registry text into hero records. Tolerant by
+/// contract (see `landmark.parse_heroes_json`): malformed JSON, another root
+/// kind or an object without a `heroes` array all yield an empty `Vec` here —
+/// callers that need to tell "bad" from "empty" go through `load_landmarks`.
+pub fn parse_landmarks_text(text: str) -> Vec<landmark.HeroRecord> {
+    try { landmark.parse_heroes_json(text)? } catch { _ => Vec.new<landmark.HeroRecord>() }
+}
+
+/// Loads `landmarks_dir/<site>/heroes.json`. Missing file / unreadable text /
+/// malformed JSON → `ok = false`, empty list, `count = 0`; a valid registry →
+/// `ok = true` with its heroes in file order (score desc, id asc — the
+/// registry's own order) and `count` = the number of heroes.
+pub fn load_landmarks(landmarks_dir: str, site: str) -> LandmarkLoad needs { std.sys.Fs } {
+    let dir = std.path.join(landmarks_dir.clone(), site.clone())
+    let path = std.path.join(dir, "heroes.json".clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return LandmarkLoad { ok: false, heroes: Vec.new<landmark.HeroRecord>(), count: 0u64 }
+    }
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch { _ => "".clone() }
+    if text.len() == 0u64 {
+        return LandmarkLoad { ok: false, heroes: Vec.new<landmark.HeroRecord>(), count: 0u64 }
+    }
+    let heroes = try { landmark.parse_heroes_json(text)? } catch { _ => return LandmarkLoad { ok: false, heroes: Vec.new<landmark.HeroRecord>(), count: 0u64 } }
+    let n = heroes.len()
+    LandmarkLoad { ok: true, heroes: heroes, count: n }
+}

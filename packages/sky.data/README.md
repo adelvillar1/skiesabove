@@ -169,6 +169,24 @@ constellation card catalogue (`name, meaning, cls, abbr, art`) parsed from the
 same `constellations.json`; the card WebP images under `data/art/cards/` are
 read/decoded lazily by `sky.app.open_card` (not at boot).
 
+### Landmark registry loader (`src/landmarks.blood`, Wave 17 P4 T4.4)
+
+```blood
+pub struct LandmarkLoad { ok: bool, heroes: Vec<landmark.HeroRecord>, count: u64 }
+pub fn parse_landmarks_text(text: str) -> Vec<landmark.HeroRecord>
+pub fn load_landmarks(landmarks_dir: str, site: str) -> LandmarkLoad needs { std.sys.Fs }
+```
+
+Reads the committed `data/landmarks/<site>/heroes.json` hero-building
+registries (`plasma/landmark`, written by `plasma/landmark/scripts/discover.py`
+from the site's raw OSM extract; frame = the bundle's local metres, x east /
+z south). `load_landmarks` returns `ok = true` with the parsed records in file
+order (score desc, id asc) when the file exists, is readable and parses —
+including an empty registry (`count = 0`, the `chicago_res` / `chicago_ind`
+extracts have no hero candidates) — and `ok = false, count = 0` when the file
+is missing, unreadable or the JSON is malformed. `parse_landmarks_text` is the
+pure tolerant parse (`landmark.parse_heroes_json`): bad JSON → empty `Vec`.
+
 ### Fixture cache seeding (`src/fixtures.blood`)
 
 ```blood
