@@ -20,7 +20,16 @@
 > (chicago 33 heroes), `SKY_HEROES` default on, phase25 hero captures, manifest 183 rows / 57
 > vocab, tests 408/408, DMG `dist/SkiesAbove-1.10.0.dmg` 148,044,306 B sha256
 > `872d4b04073965873a08a50097cb9ad20b2c74fd040184d9a7e36ed1dd05c04a` (bundles `data/landmarks`,
-> KI-W17-15 resolved). Next phase: **P5** traffic/boats/snow (app 1.11.0).
+> KI-W17-15 resolved).
+>
+> **P5 (cars, boats, snow) also closed 2026-12-31 — app 1.11.0**: `traffic` v0.1.0 + `weather`
+> v0.3.0 (`snow.blood`) + `gpu3d` v0.37.0 (`streak_ribbon`, box/car instance helpers),
+> `SKY_CARS`/`SKY_BOATS`/`SKY_SNOW` default off, phase26 captures (`traffic`/`boats`/`snow` tags),
+> manifest 187 rows / 60 vocab, tests 419/419, bench p95 gate FAIL on the snow cloud (KI-W17-21,
+> NOT QUALIFIED), DMG `dist/SkiesAbove-1.11.0.dmg` 148,065,744 B sha256
+> `02e39225c0cd4ff164a695bbbcd664692b5dc8971ab7afd5c05c9801202304f7` (ships the snow fixture).
+> Open KIs W17-1, 2, 3, 4, 6, 7, 8, 10, 11, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24. Next:
+> optional P6 polish (1.12.0) or stop Wave 17 here.
 
 Forward-looking handoff for the next session. Read this after `README.md` / `docs/known-issues.md`;
 the authoritative plan and detailed log are in
