@@ -913,3 +913,108 @@ Release artifact 1.7.0 DMG build is the remaining closeout step.
   `traffic` v0.2.0; the snow **point packing** (`snow_pack_points` → `gpu3d` point batch) and the
   attenuation/size curves belong in `weather`; and the night lamp/trail batch layout belongs in
   `gpu3d` (it is geometry, not site data).
+
+## Wave 17 bench summary (P6, 2026-12-31) — final attempt on this host
+
+Repeat of the T5.6 p95 gate on the **P6 tree** (HEAD `3cac4cf`, app 1.11.0, release binary
+`app`, 7,160,048 B). Method: `SKY_HDR_BENCH=1 SKY_BENCH_FRAMES=30`, 1280×880, `chicago`, day +
+night in one process per run, **3 runs per arm, ABBA-alternating**, fresh `SKY_STORE_DIR` per
+run, `SKY_OFFLINE=1 SKY_SITE=chicago SKY_LAYERS=osm SKY_STATUS=off`; **OFF** = no gate env,
+**ON** = `SKY_CARS=on SKY_CARS_N=120 SKY_SNOW=on SKY_SNOW_N=4000
+SKY_WEATHER=fixture:snow_kord_271351Z`. Host macOS 27.2.1, 10 CPUs; `sysctl -n vm.loadavg`
+read at the start of each arm. Raw log `~/.hermes/cache/scratch/w17/t6a/bench_out.txt`
+(script `bench.sh`, not committed).
+
+| Arm | run | load1 | tris day / night | day p50 / p95 wall | night p50 / p95 wall | day p50 / p95 GPU | night p50 / p95 GPU |
+|---|---|---|---|---|---|---|---|
+| OFF | 1 | 1.61 | 499544 / 499576 | 16.3 / 19.2 | 15.1 / 16.3 | 3.8 / 5.9 | 4.0 / 5.7 |
+| ON | 1 | 1.73 | 500984 / 506056 | 18.5 / 27.1 | 17.7 / 19.6 | 5.1 / 10.8 | 5.5 / 6.7 |
+| ON | 2 | 1.83 | 500984 / 506056 | 21.0 / 29.7 | 17.9 / 21.1 | 5.8 / 13.8 | 5.5 / 6.7 |
+| OFF | 2 | 2.00 | 499544 / 499576 | 16.3 / 18.6 | 16.4 / 17.7 | 3.6 / 5.7 | 4.3 / 6.1 |
+| OFF | 3 | 2.16 | 499544 / 499576 | 24.9 / 31.7 | 16.3 / 23.0 | 7.6 / 13.5 | 4.7 / 10.7 |
+| ON | 3 | 2.39 | 500984 / 506056 | 19.2 / 21.2 | 23.0 / 36.9 | 5.1 / 6.7 | 7.4 / 21.2 |
+
+(load1 at the start of the next arm rose 1.61 → 2.39 and `loadavg_end` was **2.56** — the
+bench's own 30-frame render loop is what loads the host.)
+
+| Phase | p95 min OFF / ON | Δ min | p95 median OFF / ON | Δ median | p50 median OFF / ON | GPU p50 median OFF / ON |
+|---|---|---|---|---|---|---|
+| day | 18.6 / 21.2 | **+2.6 ms** | 19.2 / 27.1 | +7.9 ms | 16.3 / 19.2 | 3.8 / 5.1 (+1.3) |
+| night | 16.3 / 19.6 | **+3.3 ms** | 17.7 / 21.1 | +3.4 ms | 16.3 / 17.9 | 4.3 / 5.5 (+1.2) |
+
+`tris` deltas reproduce T5.6 exactly: day **+1,440** (120 × 12 car tris), night **+6,480**
+(+ 2,880 lamp bars + 2,160 trail quads) — the geometry has not changed.
+
+**Verdict: NOT QUALIFIED, gate still FAIL.** Arms 4–6 (OFF 2, OFF 3, ON 3) started at load1
+2.00 / 2.16 / 2.39 — at or above the < 2.0 quiet-host gate — so this table is again annotated
+**NOT QUALIFIED** as a budget table (host load is self-inflicted by the bench itself). The
+direction is the same as T5.6, and it already shows in the three quiet arms (load1 1.61–1.83):
+OFF 19.2 / 16.3 vs ON 27.1 / 19.6 and 29.7 / 21.1 day. The snow p95 delta stays an order of
+magnitude over the ≤ 0.5 ms gate, and the load-independent GPU median delta (+1.3 ms day /
++1.2 ms night) is over it too. **KI-W17-21 stays open** (not updated, not closed). A qualified
+table needs a host that stays under load1 2.0 for all six arms — e.g. one arm per process
+launch with a settle period, or fewer frames per arm.
+
+Bench-line observation: every steady line prints `ao=off ... ao_gpu_ms=0.0 ... prepass_gpu_ms=0.0`
+because `ao=` reports the SSAO/pre-pass pass (`sky_gpu.ao_ran`), which renderer v2 does **not**
+use — the deferred AO in v2 is the G-buffer path (`gb_ao_ran` / `gb_ao_ms`), which the HDR bench
+line never prints. So the bench cannot show the AO cost at all; filed as **KI-W17-25**.
+
+### P6 polish decisions (T6.1–T6.3, 2026-12-31)
+
+- **T6.1 — EUBUCCO heights: NOT adopted (deferred).** Per plan §10 **Q7** (owner: skip until a
+  European site exists); all five baked sites are US (`tests/fixtures/loc/`: `chicago`,
+  `chicago_res`, `chicago_ind`, `golden`, and the lakefront `chicago_lake`).
+  **Data source when it lands:** EUBUCCO v0.1 (EUropean BUilding stock Characteristics in a
+  Common and Open database), **ODbL 1.0** with two regional exceptions (Prague CC-BY-SA,
+  Abruzzo CC-BY-NC — filter on `geometry_source`). **Where it plugs in:** a new
+  `tools/loc_bake/extract_eubucco.py` writing height / subtype enrichment into
+  `buildings.json`, merged under the existing **Overture precedence** already implemented in
+  `plasma/typology` v0.2.0 (`src/heights.blood`: ≥40 % footprint coverage, sample median, ×1.2
+  floor-count correction). **Trigger:** the first European site bake. NOTICE carries the
+  deferred note, not an attribution-as-used.
+- **T6.1 — PMTiles reader in `tiles`: NOT adopted.** No consumer: the live-tile path
+  (`SKY_CITY_TILES`) caches OpenFreeMap z14 tiles content-addressed in the `cache` store via
+  `net`/`tiles`, and the five baked sites ship JSON bundles, so an archive reader would have
+  nothing to read. **Trigger:** offline tile bundles (a shipped `.pmtiles`/`.mbtiles` archive
+  for a site with no bundle).
+- **T6.2 — shade/AO reference (city-3d 384² sky-openness + 224² lamp-glow map): NOT adopted.**
+  The renderer already runs G-buffer deferred ambient AO. Measured at HEAD on this host
+  (`chicago_res` doors_closeup camera, 1280×880, load1 2.25, scratch script
+  `~/.hermes/cache/scratch/w17/t6a/ao_on.script`): `ao_kind gb`, `gb_ambient_on on`,
+  **`gb_ao_ms = 0.4661 ms`**; with `SKY_AO=off` the same probe gives `ao_kind off`,
+  `gb_ao_ms = 0.0000` — i.e. the whole deferred AO costs ~0.47 ms of GPU per frame. Wave 16's
+  16-sample default decision measured `gb_ao_ms` median 0.297 → 0.328 ms
+  (`tests/fixtures/phase22/NOTES.md`), and the terrain chunk ORM already carries tile AO × DEM
+  cavity AO (`plasma/terrain` v0.10.0, `material.blood`). Adopting the shade map means a new
+  bake in `terrain` v0.11.0 + a texture + shader wiring for a marginal gain, and the open AO
+  complaint is **glazing over-darkening**, not missing occlusion (`docs/city-3d-analysis.md`
+  §3). **Trigger:** AO cost/quality regression (e.g. `gb_ao_ms` ≳ 1.5 ms, or a visible
+  missing-sky-openness report on a 1.6 km live-tile site).
+- **T6.3 — markings reference (city-3d `markings.ts`): NOT adopted.** The app already emits
+  class-gated **centre dashes**, clipped **edge lines**, **stop bars**, **junction paint UVs**
+  (the zebra paint moved into the junction apron cell), **dropped-kerb tactile strips**,
+  **kerbs** and **sidewalks** — `packages/sky.gpu/src/roads_net.blood` (`road_markings_trimmed`,
+  `junction_paint_uvs`, `road_tactile`, `road_kerb`, `road_sidewalk`; `terrain` markings) drawn
+  as depth-equal decals since gpu3d v0.36. city-3d's rules are lane lines, junction discs and
+  zebra crossings derived from the street graph — the only genuinely new item is **per-class
+  dash patterns**, and the owner had the separate zebra stripes **removed** (`KI-W16-30`,
+  2026-12-30, `roads_net.blood:992`), so porting their crossing rules would contradict that
+  decision. **Trigger:** a real per-road-class dash-pattern spec from a site's OSM tags.
+
+### DMG size history — Wave 17 (from the release sections above)
+
+| Version | DMG bytes | sha256 (first 16) | Δ vs previous |
+|---|---:|---|---:|
+| 1.7.0 | 147,394,019 | `e33b601b097a72a2` | — |
+| 1.8.0 | 147,422,929 | `08344077c972cf27` | +28,910 |
+| 1.9.0 | 148,015,750 | `98abccd60ec5d759` | +592,821 |
+| 1.10.0 | 148,044,306 | `872d4b0407396587` | +28,556 |
+| 1.11.0 | 148,065,744 | `02e39225c0cd4ff1` | +21,438 |
+
+Wave 17 growth 1.7.0 → 1.11.0: **+671,725 B (+0.46 %)**, still 26.9 MB under the 175 MB gate
+(`dist/SkiesAbove-1.11.0.dmg` re-hashed at HEAD: 148,065,744 B `02e39225c0cd4ff1…`).
+**1.11.0 app size:** `build/package/SkiesAbove.app` (`CFBundleShortVersionString 1.11.0`,
+built 2026-12-31 15:04) `du -sk` **187,864 KiB (~183.5 MiB)**, 696 files; the packaged
+executable `Contents/MacOS/SkiesAbove-bin` is **7,118,576 B**; the unbundled release binary
+`app` rebuilt from HEAD `3cac4cf` is **7,160,048 B**.
