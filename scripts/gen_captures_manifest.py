@@ -41,7 +41,7 @@ VOCAB = [
     "terrain", "flora", "trees", "sward", "shrubs", "roads", "kerbs", "materials", "tone",
     "markings", "decals", "bcn", "dem", "sites", "hud", "panels", "chips", "about", "toggles",
     "sheets", "envelope", "matrix", "golden", "sunface", "planar", "rt", "ambient",
-    "city-tiles", "water",
+    "city-tiles", "water", "landmarks",
 ]
 
 # Data PNGs under tests/fixtures/ that are runtime fixture tiles, not captures.
@@ -365,6 +365,19 @@ W17_WATER = ["water"]
 put(["phase24/lake_day.png", "phase24/lake_day_wateroff.png"], SITE_DAY + W17_WATER)
 put(["phase24/lake_dusk.png"], SITE_NIGHT + W17_WATER)
 put(["phase24/lake_night.png"], SITE_NIGHT + W17_WATER)
+# --- Wave 17 P4 T4.6: hero-building captures (phase25) ----------------------
+# `chicago` (the Loop bundle, 192 buildings, 33 hero records under
+# data/landmarks/chicago/heroes.json) with the `SKY_HEROES` gate ON by default
+# (T4.6 flipped it): the 33 heroes render at LOD_NEAR, the footprint mask
+# drops 10 generic buildings (192 -> 182) and the status line gains the
+# ` · heroes: 33` suffix. Framing: South LaSalle Street at street level
+# (view -205,-70 = on LaSalle St, yaw 167 down the canyon to the Chicago Board
+# of Trade at -171.5,76.8 — 141 m ahead and centred, pitch 16, fov 62, eye
+# 2.0 m) so the hero walls stand left/right and the Board of Trade closes the
+# canyon. `heroes_off.png` is the `SKY_HEROES=off` A/B of heroes_day.png.
+W17_LANDMARKS = ["landmarks"]
+put(["phase25/heroes_day.png", "phase25/heroes_off.png"], SITE_DAY + W17_LANDMARKS)
+put(["phase25/heroes_night.png"], SITE_NIGHT + W17_LANDMARKS)
 # Contact sheets (PIL composites, see phase22 NOTES; no single capture command).
 put(["phase22/sheets/aa_off_taa_ssaa.png"], ["sheets", "aa", "light-rig", "exposure", "facade", "terrain", "roads", "sites"])
 put(["phase22/sheets/glass_planar_rt_4way.png"], ["sheets", "glass", "planar", "rt", "ssr", "facade", "sites"])
@@ -504,6 +517,20 @@ P24_BASE = ("SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_SITE=chicago_lake SKY_
 
 def p24(png, jd, extra=""):
     return P24_BASE % (jd, extra, png)
+
+
+# Wave 17 P4 T4.6 hero-city framing: South LaSalle Street at street level
+# (view -205,-70 is on the LaSalle roadway, yaw 167 looks down the canyon to
+# the Chicago Board of Trade at -171.5,76.8), pitch 16, fov 62, eye 2.0 m.
+# `extra` carries `SKY_HEROES=off ` for the gate A/B (phase25/heroes_off.png).
+P25_BASE = ("SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_SITE=chicago SKY_LAYERS=osm "
+            "SKY_STATUS=off SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=-205 "
+            "SKY_CAPTURE_VIEW_Z=-70 SKY_CAPTURE_YAW=167 SKY_CAPTURE_PITCH=16 SKY_CAPTURE_FOV=62 "
+            "SKY_CAPTURE_EYE_Y=2.0 SKY_CAPTURE_JD=%s %sSKY_CAPTURE_PNG=tests/fixtures/phase25/%s $APP")
+
+
+def p25(png, jd, extra=""):
+    return P25_BASE % (jd, extra, png)
 
 
 P18_RES = ("SKY_CAPTURE_VIEW_X=127.9 SKY_CAPTURE_VIEW_Z=111.0 SKY_CAPTURE_YAW=80 "
@@ -891,12 +918,41 @@ COMMANDS = {
     "phase24/lake_dusk.png": p24("lake_dusk.png", "2461213.576388889"),
     "phase24/lake_night.png": p24("lake_night.png", "2461216.667"),
     "phase24/lake_day_wateroff.png": p24("lake_day_wateroff.png", "2461213.333333", "SKY_WATER=off "),
+    # Wave 17 P4 T4.6: hero city (chicago, SKY_HEROES default ON) — day, night
+    # and the SKY_HEROES=off A/B of the same LaSalle canyon framing.
+    "phase25/heroes_day.png": p25("heroes_day.png", "2461213.333333"),
+    "phase25/heroes_night.png": p25("heroes_night.png", "2461216.667"),
+    "phase25/heroes_off.png": p25("heroes_off.png", "2461213.333333", "SKY_HEROES=off "),
 }
 
 # Matrix baselines are produced by the golden matrix run (all six at once).
 for _m in ["day_1280x880", "day_1024x768", "dusk_1280x880", "dusk_1024x768",
            "night_1280x880", "night_1024x768"]:
     COMMANDS["phase4/matrix/%s.png" % _m] = "SKY_STORE_DIR=$(mktemp -d) SKY_QA_MATRIX=1 $APP"
+
+# --- Wave 17 P4 T4.6: `landmarks` tag by rendered site ----------------------
+# The hero registry is per site (`data/landmarks/<site>/heroes.json`) and the
+# `SKY_HEROES` gate is ON by default since T4.6, so every capture whose
+# documented command loads a site that HAS heroes moves whenever the landmark
+# set does: `chicago` (33 heroes, 10 buildings masked), `chicago_lake` (6),
+# `golden` (3). `chicago_res` / `chicago_ind` have empty registries, the
+# `synthetic`/fixture and tile-city rows never load a registry — those keep
+# their byte-identical guard. Derived from COMMANDS (not hand-listed) so a new
+# hero-site capture is tagged the moment its command names the site.
+HERO_SITES = ("chicago", "chicago_lake", "golden")
+
+
+def _cmd_sites(cmd):
+    if not cmd:
+        return []
+    return [tok.split("=", 1)[1] for tok in cmd.split() if tok.startswith("SKY_SITE=")]
+
+
+for _p in list(TAGS.keys()):
+    _sites = _cmd_sites(COMMANDS.get(_p))
+    if any(_s in HERO_SITES for _s in _sites):
+        if "landmarks" not in TAGS[_p]:
+            TAGS[_p].append("landmarks")
 
 
 def is_data_png(rel):
