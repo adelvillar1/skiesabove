@@ -52,6 +52,15 @@ The app is seven Blood packages in this repository, composed over 30 Plasma libr
 - **Build & verify** — Blood 0.0.28 toolchain: `blood build sky.app.main --release` from the repo root, `scripts/package_dmg.sh` builds `SkiesAbove.app` + DMG. Verification: 385 Blood tests, QA capture scripts and a golden matrix (`scripts/captures.py`). The diagram shows the runtime architecture; the offline bake tools and test harness are omitted.
 
 
+## Roof forms
+
+Facade v0.12.0 meshes thirteen roof forms from `roof:shape` tags (`osmgeo.bldgtags`): flat, gable,
+hip, saw-tooth, mansard, distance-field hip (irregular footprints), plus **gambrel, saltbox,
+skillion, half-hip, pyramid, cone and spire**; `roof:direction` (compass or degrees) is parsed and
+saturation/lightness of tagged colours is clamped by an HSL sanitiser. `typology` v0.2.0 adds
+neighbourhood height inference (`guess_height`: median prior or area/density prior, isolated cap,
+shed/party-wall/under-stack signals, EUBUCCO merge policy).
+
 ## Cities anywhere
 
 Beyond the four baked 350 m sites, Skies Above can build a city on demand from

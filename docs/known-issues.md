@@ -1160,3 +1160,21 @@ square (Loop: 6130 → 2060 road runs; first frame 22 s → 1.7 s).
 (GPU p95 7–11 ms; bundled Chicago reference 17–33 ms wall / 5.5–9 ms GPU). Over the 16.7 ms 1×
 wall gate; not yet measured at 2× after the road clip. Main driver: near-band detailed
 buildings (473 vs 192 bundled) + road mesh ground CPU pass (~14 ms).
+
+## KI-W17-2 — Wave 17 P2 buildings vocabulary + roof forms (app 1.8.0)
+
+Library work: `facade` v0.12.0 (gambrel, saltbox, skillion, half-hip, pyramid, cone, spire OBB
+meshers; `roof_id`/`roof_name`; complex-footprint fallback list extended; far LOD keeps the
+gable/hip prism), `typology` v0.3.0 (`RoofForm` 13 forms; `skillion` no longer maps to Flat,
+`pyramidal` no longer maps to Hip — they now get their own meshers), `typology` v0.2.0 heights
+(`guess_height` etc.), `osmgeo` v0.2.1 `bldgtags`. App: submodule pins bumped; `tag_roof_code`
+delegates to `osmgeo.roof_shape_of` (codes 6..12); baked `roof_shape` strings flow through
+`typology.parse_roof_shape` → `facade.roof_id`. Verified: facade 138/138, typology 13/13,
+osmgeo 30/30, app 389/389, `verify_fresh.sh` pass, DMG 1.8.0 mounted OK.
+
+Not yet wired (follow-ups): `typology.guess_height` is not yet applied to buildings with missing
+heights at runtime (sites' null-height rows and the 5/0-guessed tile buildings still fall through
+to the archetype prior); `osmgeo.wall_colour_of`/`roof_colour_of` are not yet consumed by the
+renderer (no per-building colour channel); OMT vector tiles carry no `roof:shape`/material tags so
+`bldgtags` applies to OSM-tag enrichment only; no dedicated phase24 visual capture (the four baked
+sites have only flat/gabled roofs, so nothing renders differently until richer tagged data lands).

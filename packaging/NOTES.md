@@ -634,3 +634,20 @@ Release artifact 1.7.0 DMG build is the remaining closeout step.
   issue; road runs 6130 → 2060 after clipping roads to the coverage square; remaining cost is
   more detailed near-band buildings + road mesh). 2× not re-measured after the road clip.
 
+## Release artifact — 1.8.0 (Wave 17 P2, 2026-12-31)
+
+- **DMG:** `dist/SkiesAbove-1.8.0.dmg` **147,422,929 B** (≤ 175 MB) sha256
+  `08344077c972cf271b3a803467bd90387ad597ea3f70e35a315c2191191fc609`; mounted: plist `1.8.0`,
+  `codesign --verify --deep --strict` ok.
+- **Content:** roof forms + tag vocabulary + height inference libraries: `facade` **v0.12.0**
+  (7 new OBB roof meshers: gambrel, saltbox, skillion, half-hip, pyramid, cone, spire; ids 6..12),
+  `typology` **v0.3.0** (`RoofForm` 13 forms, names/ids/pitch, `parse_roof_shape`), `osmgeo`
+  **v0.2.1** (`bldgtags`: unit-aware `metres`, levels, roof shapes/direction, colour/material +
+  HSL sanitiser, `bldg_tags`), `typology` v0.2.0 heights (`guess_height`, cells, shed/party-wall/
+  under-stack, EUBUCCO policy); `sky.data.tag_policy.tag_roof_code` delegates to
+  `osmgeo.roof_shape_of` (codes 6..12).
+- **Verify:** tests **389/389**; `verify_fresh.sh` pass (selftest 38/38 + 11/11 + 98/98 ×2, all QA
+  phases, golden matrix); captures check OK (176 rows); About re-captured for 1.8.0
+  (`about_hud.png` 944,449 B sha `0f902f81…`). No site capture changed: the baked fixtures carry
+  only `flat`/`gabled` roof shapes, so new forms affect only buildings tagged with the new
+  `roof:shape` values.
