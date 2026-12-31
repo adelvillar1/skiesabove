@@ -83,6 +83,11 @@ pub const WATER_BANK_RIM_M: f64 = 0.35
 /// level (Chicago River vs. the harbour basins) do not z-fight where their
 /// polygons overlap.
 pub const WATER_LEVEL_EPS_M: f64 = 0.0005
+/// World-metre span of one water texture tile. The `water` lib emits world
+/// xz UVs in metres; sampling the 128² ripple tile at 1 m repeated as a fine
+/// woven grid across the lake (T3.7 orchestrator vision read), so the app
+/// scales the UVs to one tile per 12 m instead.
+pub const WATER_UV_TILE_M: f64 = 12.0
 
 /// Built water layers for the ground pass: the three `MeshBuf`s (world-local
 /// metres, `GROUND_Y` added to y), their triangle counts and the summary
@@ -114,11 +119,14 @@ pub fn WaterGround.empty() -> WaterGround {
 }
 
 /// Appends one `water.WaterMesh` to a ground-pass `MeshBuf`: every position y
-/// gets `GROUND_Y` added and every index is offset by the running vertex base.
-/// Returns the triangles appended.
-priv fn append_water_mesh(mut mb: MeshBuf, wm: water.WaterMesh) -> u64 {
+/// gets `GROUND_Y` added, every index is offset by the running vertex base and
+/// the world-metre UVs are scaled to `WATER_UV_TILE_M` (`scale_v` false keeps
+/// the foam band's 0..1 shore→inland gradient on v). Returns the triangles
+/// appended.
+priv fn append_water_mesh(mut mb: MeshBuf, wm: water.WaterMesh, scale_v: bool) -> u64 {
     let base = (mb.positions.len() / 3u64).to_u32()
     let y_off = GROUND_Y.to_f32()
+    let uv_k = (1.0 / WATER_UV_TILE_M).to_f32()
     let nv = wm.positions.len() / 3u64
     let i = 0u64
     while i < nv {
@@ -130,8 +138,16 @@ priv fn append_water_mesh(mut mb: MeshBuf, wm: water.WaterMesh) -> u64 {
     for n in wm.normals.view_of() {
         mb.normals.push(n)
     }
-    for u in wm.uvs.view_of() {
-        mb.uvs.push(u)
+    let nu = wm.uvs.len()
+    let j = 0u64
+    while j + 1u64 < nu {
+        mb.uvs.push(wm.uvs[j] * uv_k)
+        if scale_v {
+            mb.uvs.push(wm.uvs[j + 1u64] * uv_k)
+        } else {
+            mb.uvs.push(wm.uvs[j + 1u64])
+        }
+        j += 2u64
     }
     for v in wm.indices.view_of() {
         mb.indices.push((v.to_u64() + base.to_u64()).to_u32())
@@ -160,9 +176,9 @@ pub fn build_water_ground(bodies: [WaterBodyRec], datum_abs_m: f64) -> WaterGrou
         let sm = water.surface_mesh(b.polys.clone(), local)
         let bm = water.bank_strip_mesh(b.polys.clone(), local, local + WATER_BANK_RIM_M)
         let fm = water.foam_band_mesh(b.polys.clone(), local, water.FOAM_WIDTH_M)
-        let st = append_water_mesh(mut wg.surface, sm)
-        let bt = append_water_mesh(mut wg.bank, bm)
-        let ft = append_water_mesh(mut wg.foam, fm)
+        let st = append_water_mesh(mut wg.surface, sm, true)
+        let bt = append_water_mesh(mut wg.bank, bm, true)
+        let ft = append_water_mesh(mut wg.foam, fm, false)
         wg.surface_tris += st
         wg.bank_tris += bt
         wg.foam_tris += ft

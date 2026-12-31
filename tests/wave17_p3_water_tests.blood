@@ -123,6 +123,23 @@ test "w17p3 build_water_ground: surface/bank/foam meshes, datum offset, level_m"
         }
         assert bank_max > surf_y + 0.30
         assert bank_max <= surf_y + sky.gpu.WATER_BANK_RIM_M + 0.01
+        // World-metre UVs are scaled to one ripple tile per WATER_UV_TILE_M
+        // (surface u = x / tile, v = z / tile) so the 1 m repeat grid is gone.
+        let vx0 = wg.surface.positions[0u64].to_f64()
+        let vz0 = wg.surface.positions[2u64].to_f64()
+        assert std.f64.abs(wg.surface.uvs[0u64].to_f64() - vx0 / sky.gpu.WATER_UV_TILE_M) <= 1.0e-4
+        assert std.f64.abs(wg.surface.uvs[1u64].to_f64() - vz0 / sky.gpu.WATER_UV_TILE_M) <= 1.0e-4
+        // Foam keeps its 0..1 shore→inland gradient on v.
+        let foam_v_min = 1.0e9
+        let foam_v_max = -1.0e9
+        let fv = 0u64
+        while fv < wg.foam.uvs.len() / 2u64 {
+            let vv = wg.foam.uvs[fv * 2u64 + 1u64].to_f64()
+            if vv < foam_v_min { foam_v_min = vv }
+            if vv > foam_v_max { foam_v_max = vv }
+            fv += 1u64
+        }
+        assert foam_v_min <= 0.001 && foam_v_max >= 0.999
         // Empty input -> no meshes, zero counters.
         let none = sky.gpu.build_water_ground(Vec.new<sky.gpu.WaterBodyRec>().view_of(), 175.21)
         assert none.surface_tris == 0u64 && none.bank_tris == 0u64 && none.foam_tris == 0u64
