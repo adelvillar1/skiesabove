@@ -1,0 +1,568 @@
+/// City tiles (Wave 17 P1): on-demand OpenFreeMap / OpenMapTiles city data for
+/// any observer location. Downloads z14 vector tiles through `tiles` +
+/// `maptile` (cache-first, offline-safe), decodes them with `vectile`, converts
+/// tile coordinates to the app's local metre frame (x east, z south, origin at
+/// the observer) and assembles a `LocBundle` compatible with the existing
+/// `sky.gpu` location pipeline (buildings, roads, an empty vegetation grid).
+///
+/// Pure conversion lives in `bundle_from_tile_pieces`; only
+/// `load_tile_bundle` touches the filesystem, cache and network.
+namespace sky.data
+
+/// Default OpenFreeMap edition pinned for deterministic tests and captures.
+pub const TILE_CITY_EDITION_DEFAULT: str = "20261227_080001_pt"
+/// Default tile zoom for city tiles (OpenMapTiles z14: ~1.8 km ground per tile at Chicago).
+pub const TILE_CITY_Z: u32 = 14
+/// Default coverage radius in metres (Q2: 600 m, clamp 250..1600).
+pub const TILE_CITY_RADIUS_DEFAULT_M: f64 = 600.0
+/// Earth circumference in metres (WGS84 mean, Web Mercator world width).
+pub const TILE_CITY_WORLD_M: f64 = 40075016.686
+
+/// Options for `load_tile_bundle` / `bundle_from_tile_pieces`.
+@derive(Copy, Eq)
+pub struct TileCityOpts {
+    pub lat: f64
+    pub lon: f64
+    /// Coverage radius in metres around (lat, lon); clamped to 250..1600.
+    pub radius_m: f64
+    /// Tile zoom (14 recommended).
+    pub z: u32
+    /// Near LOD radius (m): buildings beyond it count against `max_mid` only.
+    pub near_m: f64
+    /// Cap on buildings within `near_m` (tall ones, height >= 40 m, always kept).
+    pub max_near: u64
+    /// Cap on buildings beyond `near_m` (tall ones always kept).
+    pub max_mid: u64
+}
+
+/// Default opts for a location (600 m radius, near 130 m, caps 1200/1600).
+pub fn TileCityOpts.default(lat: f64, lon: f64) -> TileCityOpts {
+    TileCityOpts {
+        lat: lat, lon: lon, radius_m: TILE_CITY_RADIUS_DEFAULT_M, z: TILE_CITY_Z,
+        near_m: 130.0, max_near: 1200u64, max_mid: 1600u64,
+    }
+}
+
+/// One decoded tile positioned in the slippy tile grid.
+pub struct TilePiece {
+    pub tx: u32
+    pub ty: u32
+    pub city: maptile.CityTile
+}
+
+/// Counters from converting tiles into a bundle.
+@derive(Copy, Eq)
+pub struct TileBundleStats {
+    /// Buildings decoded across all tiles (after OpenMapTiles hide_3d / 2 m² filters).
+    pub buildings_total: u64,
+    /// Buildings kept in the bundle after radius + cap pruning.
+    pub buildings_kept: u64,
+    /// Buildings dropped by caps (outside radius drops are not counted here).
+    pub pruned: u64,
+    /// Roads kept (line features with a mapped drivable class).
+    pub roads_kept: u64,
+    /// Roads skipped because their OMT class has no drivable mapping (rail, path, pier, area).
+    pub roads_skipped: u64,
+}
+
+/// Result of `load_tile_bundle`.
+pub struct TileCityLoad {
+    pub ok: bool,
+    pub bundle: LocBundle,
+    pub stats: TileBundleStats,
+    pub edition: str,
+    pub tiles_requested: u64,
+    pub tiles_ok: u64,
+    pub tiles_cached: u64,
+    pub tiles_failed: u64,
+    pub status: str,
+}
+
+// ---------------------------------------------------------------- helpers
+
+/// Parse `SKY_TILE_AT` (`"lat,lon"` decimal degrees, e.g. `41.8781,-87.6298`).
+/// `.None` for malformed values or out-of-range latitude/longitude.
+pub fn parse_tile_at(raw: str) -> Option<(f64, f64)> {
+    let parts = std.text.split(raw.clone(), ",".clone())
+    if parts.len() != 2u64 { return .None }
+    let lat_s = parts[0].clone().trim().clone()
+    let lon_s = parts[1].clone().trim().clone()
+    let lat = try { std.num.parse_f64(lat_s)? } catch { std.Malformed { .. } => return .None }
+    let lon = try { std.num.parse_f64(lon_s)? } catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(lat) || !std.f64.is_finite(lon) { return .None }
+    if lat < -85.0 || lat > 85.0 || lon < -180.0 || lon > 180.0 { return .None }
+    .Some((lat, lon))
+}
+
+/// OpenMapTiles `transportation.class` → app road class used by
+/// `terrain.LANE_CLASS_*` / `roads_net`. `.None` for classes the app does not
+/// render as carriageways (rail, transit, ferry, pier, bridge areas, paths).
+pub fn omt_road_class(omt: str) -> Option<str> {
+    if omt == "motorway" || omt == "trunk" || omt == "primary" { return .Some("primary".clone()) }
+    if omt == "secondary" { return .Some("secondary".clone()) }
+    if omt == "tertiary" { return .Some("tertiary".clone()) }
+    if omt == "minor" { return .Some("residential".clone()) }
+    if omt == "service" || omt == "busway" { return .Some("service".clone()) }
+    if omt == "track" { return .Some("unclassified".clone()) }
+    if omt == "path" || omt == "steps" || omt == "pedestrian" { return .Some("footway".clone()) }
+    .None
+}
+
+/// `terrain.LANE_CLASS_*` code for an app road class (mirrors `roads_net`).
+fn lane_class_of(class: str) -> u64 {
+    if class == "service" { return 1u64 }
+    if class == "residential" { return 2u64 }
+    if class == "living_street" { return 3u64 }
+    if class == "tertiary" { return 4u64 }
+    if class == "secondary" { return 5u64 }
+    if class == "primary" { return 6u64 }
+    if class == "footway" { return 7u64 }
+    0u64
+}
+
+/// Ground width in metres of one z-level tile at `lat_deg` (the local scale
+/// applied to both axes because Web Mercator is conformal).
+pub fn tile_width_m(lat_deg: f64, z: u32) -> f64 {
+    let n = (1u64 << (z & 31u32)).to_f64()
+    TILE_CITY_WORLD_M * std.f64.cos(lat_deg * std.f64.PI / 180.0) / n
+}
+
+fn local_point(tx: u32, ty: u32, p: vectile.Pt, extent: u64, fx: f64, fy: f64, tw: f64, ex: f64) -> LocPoint {
+    let gx = tx.to_f64() + p.x.to_f64() / ex - fx
+    let gy = ty.to_f64() + p.y.to_f64() / ex - fy
+    LocPoint { x: gx * tw, z: gy * tw }
+}
+
+fn local_fpt(tx: u32, ty: u32, p: vectile.Fpt, extent: u64, fx: f64, fy: f64, tw: f64) -> LocPoint {
+    let ex = extent.to_f64()
+    let gx = tx.to_f64() + p.x / ex - fx
+    let gy = ty.to_f64() + p.y / ex - fy
+    LocPoint { x: gx * tw, z: gy * tw }
+}
+
+fn same_pt(a: LocPoint, b: LocPoint) -> bool {
+    let dx = a.x - b.x
+    let dz = a.z - b.z
+    let adx = if dx < 0.0 { -dx } else { dx }
+    let adz = if dz < 0.0 { -dz } else { dz }
+    adx <= 1e-6 && adz <= 1e-6
+}
+
+/// Convert a clipped ring (tile units, open) to a footprint ring in local
+/// metres, dropping consecutive duplicates (clipping can produce them).
+fn fpts_to_footprint(pts: Vec<vectile.Fpt>, tx: u32, ty: u32, extent: u64, fx: f64, fy: f64, tw: f64) -> Vec<LocPoint> {
+    let out = Vec.with_capacity<LocPoint>(pts.len())
+    let i = 0u64
+    while i < pts.len() {
+        let lp = local_fpt(tx, ty, pts[i].clone(), extent, fx, fy, tw)
+        if out.len() == 0u64 || !same_pt(out[out.len() - 1u64].clone(), lp.clone()) {
+            out.push(lp)
+        }
+        i += 1u64
+    }
+    // Drop a closing duplicate (last == first).
+    let n = out.len()
+    if n > 1u64 && same_pt(out[0].clone(), out[n - 1u64].clone()) {
+        let trimmed = Vec.with_capacity<LocPoint>(n - 1u64)
+        let j = 0u64
+        while j + 1u64 < n {
+            trimmed.push(out[j].clone())
+            j += 1u64
+        }
+        return trimmed
+    }
+    out
+}
+
+/// Convert one closed MVT ring to a footprint (closing duplicate dropped).
+fn ring_to_footprint(ring: Vec<vectile.Pt>, tx: u32, ty: u32, extent: u64, fx: f64, fy: f64, tw: f64) -> Vec<LocPoint> {
+    let out = Vec.with_capacity<LocPoint>(ring.len())
+    let ex = extent.to_f64()
+    let n = ring.len()
+    let limit = if n > 1u64 {
+        let a = ring[0].clone()
+        let b = ring[n - 1u64].clone()
+        if a.x == b.x && a.y == b.y { n - 1u64 } else { n }
+    } else { n }
+    let i = 0u64
+    while i < limit {
+        out.push(local_point(tx, ty, ring[i].clone(), extent, fx, fy, tw, ex))
+        i += 1u64
+    }
+    out
+}
+
+fn centroid_dist(ring: Vec<LocPoint>) -> f64 {
+    let n = ring.len()
+    if n == 0u64 { return 0.0 }
+    let sx = 0.0
+    let sz = 0.0
+    let i = 0u64
+    while i < n {
+        let p = ring[i].clone()
+        sx += p.x
+        sz += p.z
+        i += 1u64
+    }
+    let cx = sx / n.to_f64()
+    let cz = sz / n.to_f64()
+    std.f64.sqrt(cx * cx + cz * cz)
+}
+
+fn empty_veg_grid() -> VegGrid {
+    let nx = 20u32
+    let nz = 20u32
+    let cells = Vec.with_capacity<VegCell>(nx.to_u64() * nz.to_u64())
+    let iz = 0u32
+    while iz < nz {
+        let ix = 0u32
+        while ix < nx {
+            cells.push(VegCell {
+                cell: iz.to_u64() * nx.to_u64() + ix.to_u64(),
+                ix: ix, iz: iz,
+                trees_per_ha: 0.0, veg_fraction: 0.0,
+                dominant_class: "built".clone(), mean_crown_m: 0.0,
+                class_fracs: VegClassFracs { tree: 0.0, shrub: 0.0, grass: 0.0, water: 0.0, built: 1.0, bare: 0.0 },
+                source: "tiles".clone(), osm_scrub: 0.0,
+            })
+            ix += 1u32
+        }
+        iz += 1u32
+    }
+    VegGrid { cell_m: 250.0, origin_x: -2500.0, origin_z: -2500.0, nx: nx, nz: nz, cells: cells }
+}
+
+/// Empty bundle for a location (used on failure: zero buildings/roads, empty veg).
+pub fn empty_tile_bundle(lat: f64, lon: f64, radius_m: f64) -> LocBundle {
+    LocBundle {
+        site: LocSite {
+            name: "tiles".clone(), lat: lat, lon: lon, radius_m: radius_m,
+            dem_zoom: TILE_CITY_Z, frame: "osmgeo".clone(),
+            buildings: 0u64, building_parts: 0u64, veg_cells: 400u64, tree_points: 0u64, dem_tiles: 0u64,
+            bake_tool: "tiles/1".clone(), overture_release: "".clone(), ran_at: "".clone(),
+            view_x: 0.0, view_z: 0.0, view_yaw_deg: 0.0, has_view: false,
+        },
+        buildings: Vec.new<LocBuilding>(),
+        veg: empty_veg_grid(),
+        roads: Vec.new<LocRoad>(),
+    }
+}
+
+/// Pure: convert decoded tiles at the slippy grid positions into a `LocBundle`
+/// in the local frame (origin at `(opts.lat, opts.lon)`; x east, z south, in
+/// metres). Buildings: OpenMapTiles hide_3d + 2 m² cutoffs already applied by
+/// `maptile`; tallest polygon ring becomes the footprint; `height_m` is
+/// `.None` for OpenMapTiles guessed heights (5/0) so `typology` resolves them;
+/// tall buildings (>= 40 m) are never pruned; near (<= `near_m`) and mid
+/// caps apply to the rest deterministically in decode order. Roads: line
+/// features with a mapped drivable class; `width_m` 0 (terrain class default);
+/// footways are kept as `"footway"` and skipped by the caller like bundle roads.
+pub fn bundle_from_tile_pieces(pieces: Vec<TilePiece>, opts: TileCityOpts) -> (LocBundle, TileBundleStats) {
+    let lat = opts.lat
+    let lon = opts.lon
+    let radius = if opts.radius_m < 250.0 { 250.0 } else if opts.radius_m > 1600.0 { 1600.0 } else { opts.radius_m }
+    let z = opts.z
+    let fx = geodesy.lon_to_tile_x(lon, z)
+    let fy = geodesy.lat_to_tile_y(lat, z)
+    let tw = tile_width_m(lat, z)
+    let limit_m = radius + 60.0
+
+    let out_b = Vec.new<LocBuilding>()
+    let out_r = Vec.new<LocRoad>()
+    let total = 0u64
+    let pruned = 0u64
+    let near_kept = 0u64
+    let mid_kept = 0u64
+    let roads_skipped = 0u64
+
+    let pi = 0u64
+    while pi < pieces.len() {
+        let piece = pieces[pi].clone()
+        let tx = piece.tx
+        let ty = piece.ty
+        let city = piece.city.clone()
+        let extent = city.extent
+
+        let bi = 0u64
+        while bi < city.buildings.len() {
+            let b = city.buildings[bi].clone()
+            total += 1u64
+            // Tallest polygon's exterior ring is the footprint.
+            let mut_best = 0u64
+            let mut_best_area = 0.0
+            let p = 0u64
+            while p < b.polys.len() {
+                let poly = b.polys[p].clone()
+                let a = vectile.ring_area2(poly.exterior.view_of())
+                if a > mut_best_area {
+                    mut_best_area = a
+                    mut_best = p
+                }
+                p += 1u64
+            }
+            if b.polys.len() == 0u64 {
+                pruned += 1u64
+                bi += 1u64
+                continue
+            }
+            let chosen = b.polys[mut_best].clone()
+            // Clip the footprint to this tile's own rect (MVT buffers repeat
+            // geometry across tile borders; clipping keeps each tile's share
+            // and prevents duplicate/overlapping buildings from neighbours).
+            let rect = vectile.Rect { x0: 0.0, y0: 0.0, x1: extent.to_f64(), y1: extent.to_f64() }
+            let clipped = vectile.clip_ring(chosen.exterior.view_of(), rect)
+            let footprint = fpts_to_footprint(clipped, tx, ty, extent, fx, fy, tw)
+            if footprint.len() < 3u64 {
+                pruned += 1u64
+                bi += 1u64
+                continue
+            }
+            let dist = centroid_dist(footprint.clone())
+            if dist > limit_m {
+                bi += 1u64
+                continue
+            }
+            let h_opt = if b.guessed || b.height_m <= 0.0 { Option<f64>.None } else { Option.Some(b.height_m) }
+            let tall = if h_opt is .Some(h) { h >= 40.0 } else { false }
+            let near = dist <= opts.near_m
+            let keep = if tall { true } else if near { near_kept < opts.max_near } else { mid_kept < opts.max_mid }
+            if keep {
+                if near { near_kept += 1u64 } else { mid_kept += 1u64 }
+                let min_h = if b.min_height_m > 0.0 { Option.Some(b.min_height_m) } else { Option<f64>.None }
+                out_b.push(LocBuilding {
+                    id: "tiles:${tx}:${ty}:${b.id}",
+                    footprint: footprint,
+                    class: Option<str>.None,
+                    subtype: Option<str>.None,
+                    levels: Option<u32>.None,
+                    floors: Option<u32>.None,
+                    height_m: h_opt,
+                    min_height_m: min_h,
+                    roof_shape: Option<str>.None,
+                    has_parts: false,
+                    parts: Vec.new<LocPart>(),
+                    landuse: Option<str>.None,
+                    osm: Option<LocOsmTags>.None,
+                    source: "tiles".clone(),
+                    osm_id: Option.Some("${b.id}"),
+                })
+            } else {
+                pruned += 1u64
+            }
+            bi += 1u64
+        }
+
+        let ri = 0u64
+        while ri < city.roads.len() {
+            let r = city.roads[ri].clone()
+            if r.is_area {
+                roads_skipped += 1u64
+                ri += 1u64
+                continue
+            }
+            let mapped = omt_road_class(r.class.clone())
+            if mapped is .Some(cls) {
+                let lc = lane_class_of(cls.clone())
+                let rect_r = vectile.Rect { x0: 0.0, y0: 0.0, x1: extent.to_f64(), y1: extent.to_f64() }
+                let li = 0u64
+                while li < r.lines.len() {
+                    let line = r.lines[li].clone()
+                    let runs = vectile.clip_polyline(line.view_of(), rect_r)
+                    let qi = 0u64
+                    while qi < runs.len() {
+                        let pts = fpts_to_footprint(runs[qi].clone(), tx, ty, extent, fx, fy, tw)
+                        if pts.len() >= 2u64 {
+                            // Total length guard: drop sub-metre slivers.
+                            let len_m = 0.0
+                            let k = 0u64
+                            while k + 1u64 < pts.len() {
+                                let a = pts[k].clone()
+                                let b = pts[k + 1u64].clone()
+                                let dx = b.x - a.x
+                                let dz = b.z - a.z
+                                len_m += std.f64.sqrt(dx * dx + dz * dz)
+                                k += 1u64
+                            }
+                            if len_m >= 1.0 {
+                                let flat = Vec.with_capacity<f64>(pts.len() * 2u64)
+                                let k2 = 0u64
+                                while k2 < pts.len() {
+                                    let lp = pts[k2].clone()
+                                    flat.push(lp.x)
+                                    flat.push(lp.z)
+                                    k2 += 1u64
+                                }
+                                out_r.push(LocRoad {
+                                    id: "tiles:${tx}:${ty}:${r.id}:${li}:${qi}",
+                                    class: cls.clone(),
+                                    lane_class: lc,
+                                    oneway: r.oneway,
+                                    name: "".clone(),
+                                    width_m: 0.0,
+                                    points_xz: flat,
+                                })
+                            }
+                        }
+                        qi += 1u64
+                    }
+                    li += 1u64
+                }
+            } else {
+                roads_skipped += 1u64
+            }
+            ri += 1u64
+        }
+        pi += 1u64
+    }
+
+    let stats = TileBundleStats {
+        buildings_total: total,
+        buildings_kept: out_b.len(),
+        pruned: pruned,
+        roads_kept: out_r.len(),
+        roads_skipped: roads_skipped,
+    }
+    let bundle = LocBundle {
+        site: LocSite {
+            name: "tiles".clone(), lat: lat, lon: lon, radius_m: radius,
+            dem_zoom: z, frame: "osmgeo".clone(),
+            buildings: out_b.len(), building_parts: 0u64, veg_cells: 400u64, tree_points: 0u64, dem_tiles: 0u64,
+            bake_tool: "tiles/1".clone(), overture_release: "".clone(), ran_at: "".clone(),
+            view_x: 0.0, view_z: 0.0, view_yaw_deg: 0.0, has_view: false,
+        },
+        buildings: out_b,
+        veg: empty_veg_grid(),
+        roads: out_r,
+    }
+    (bundle, stats)
+}
+
+fn failed_load(lat: f64, lon: f64, radius: f64, edition: str, requested: u64, ok: u64, cached: u64, failed: u64, why: str) -> TileCityLoad {
+    TileCityLoad {
+        ok: false,
+        bundle: empty_tile_bundle(lat, lon, radius),
+        stats: TileBundleStats { buildings_total: 0u64, buildings_kept: 0u64, pruned: 0u64, roads_kept: 0u64, roads_skipped: 0u64 },
+        edition: edition.clone(),
+        tiles_requested: requested,
+        tiles_ok: ok,
+        tiles_cached: cached,
+        tiles_failed: failed,
+        status: why.clone(),
+    }
+}
+
+/// Fetch + decode + convert city tiles for one location. Cache-first via
+/// `tiles.fetch` (edition-pinned template → edition-keyed cache entries);
+/// `allow_network` false stays offline (cache hits still work). Never traps:
+/// any decode/fetch failure counts into `tiles_failed`; `ok` is true only
+/// when at least one tile decoded and at least one building survived pruning.
+pub fn load_tile_bundle(cache_root: str, edition: str, opts: TileCityOpts, allow_network: bool) -> TileCityLoad needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let lat = opts.lat
+    let lon = opts.lon
+    let radius = if opts.radius_m < 250.0 { 250.0 } else if opts.radius_m > 1600.0 { 1600.0 } else { opts.radius_m }
+    let template = "https://tiles.openfreemap.org/planet/${edition}/{z}/{x}/{y}.pbf"
+    let src_opt = maptile.city_source_from_template(template.clone())
+    if src_opt is .None {
+        return failed_load(lat, lon, radius, edition, 0u64, 0u64, 0u64, 0u64, "tiles: bad edition ${edition}")
+    }
+    let source = tiles.TileSource {
+        url_template: template.clone(),
+        min_z: opts.z, max_z: opts.z,
+        headers: Vec.new<net.Header>(),
+        user_agent: Option.Some("skiesabove-city-tiles/1.7".clone()),
+        timeout_s: 20u64,
+        max_bytes: 4_194_304u64,
+    }
+    let coords = tiles.tiles_for_radius(geodesy.LatLon.new(lat, lon), radius, opts.z)
+    let requested = coords.len()
+    let .Some(c) = open_shared_cache(cache_root.clone(), 67_108_864u64, 0u64) else {
+        return failed_load(lat, lon, radius, edition, requested, 0u64, 0u64, 0u64, "tiles: cache unavailable")
+    }
+    let tw = tile_width_m(lat, opts.z)
+    let pieces = Vec.with_capacity<TilePiece>(requested)
+    let ok_n = 0u64
+    let cached_n = 0u64
+    let failed_n = 0u64
+    let ci = 0u64
+    while ci < coords.len() {
+        let coord = coords[ci].clone()
+        let f = tiles.fetch(mut c, source.clone(), coord.clone(), allow_network)
+        if f.class == net.ResponseClass.Ok {
+            if f.data is .Some(bytes) {
+                let decoded: Option<maptile.CityTile> = try { .Some(maptile.decode_city_tile(bytes.view_of(), tw)?) } catch {
+                    _ => .None
+                }
+                if decoded is .Some(city) {
+                    ok_n += 1u64
+                    if f.from_cache { cached_n += 1u64 }
+                    pieces.push(TilePiece { tx: coord.x, ty: coord.y, city: city })
+                } else {
+                    failed_n += 1u64
+                }
+            } else {
+                failed_n += 1u64
+            }
+        } else {
+            failed_n += 1u64
+        }
+        ci += 1u64
+    }
+    let (bundle, stats) = bundle_from_tile_pieces(pieces, opts)
+    let ok = stats.buildings_kept > 0u64
+    let status = "tiles: on (edition ${edition}) · ${ok_n}/${requested} tiles (${cached_n} cached, ${failed_n} failed) · ${stats.buildings_kept} buildings (${stats.pruned} pruned) · ${stats.roads_kept} roads"
+    TileCityLoad {
+        ok: ok,
+        bundle: bundle,
+        stats: stats,
+        edition: edition.clone(),
+        tiles_requested: requested,
+        tiles_ok: ok_n,
+        tiles_cached: cached_n,
+        tiles_failed: failed_n,
+        status: status,
+    }
+}
+
+/// Seed cached city tiles from a local fixture directory for offline runs
+/// (captures/tests): reads `<fixtures_dir>/<tx>_<ty>.pbf` for every tile that
+/// covers the radius window and stores the bytes under the edition-pinned
+/// `tiles.cache_key`. Returns how many tiles were seeded; missing files are
+/// skipped silently (a live network fetch or a clean failure follows).
+pub fn seed_city_tiles_from_dir(cache_root: str, fixtures_dir: str, edition: str, opts: TileCityOpts) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let template = "https://tiles.openfreemap.org/planet/${edition}/{z}/{x}/{y}.pbf"
+    let source = tiles.TileSource {
+        url_template: template.clone(),
+        min_z: opts.z, max_z: opts.z,
+        headers: Vec.new<net.Header>(),
+        user_agent: Option.Some("skiesabove-city-tiles/1.7".clone()),
+        timeout_s: 20u64,
+        max_bytes: 4_194_304u64,
+    }
+    let radius = if opts.radius_m < 250.0 { 250.0 } else if opts.radius_m > 1600.0 { 1600.0 } else { opts.radius_m }
+    let coords = tiles.tiles_for_radius(geodesy.LatLon.new(opts.lat, opts.lon), radius, opts.z)
+    let .Some(c) = open_shared_cache(cache_root, 67_108_864u64, 0u64) else { return 0u64 }
+    let seeded = 0u64
+    let i = 0u64
+    while i < coords.len() {
+        let coord = coords[i].clone()
+        let name = "${coord.x}_${coord.y}.pbf"
+        let path = std.path.join(fixtures_dir.clone(), name)
+        let exists = std.sys.Fs.exists(path.clone()) ?? false
+        if exists {
+            let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+            if raw.len() > 0u64 {
+                let ok = try {
+                    cache.put(mut c, tiles.cache_key(source.clone(), coord), raw)?
+                    true
+                } catch {
+                    cache.CacheError.InvalidRoot => false,
+                    cache.CacheError.Io { .. } => false,
+                    cache.CacheError.TooLarge { .. } => false
+                }
+                if ok { seeded += 1u64 }
+            }
+        }
+        i += 1u64
+    }
+    seeded
+}

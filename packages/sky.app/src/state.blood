@@ -656,13 +656,9 @@ pub fn apply_loc_site(
     lod_mid_m: f64,
     ov_x: f64,
     ov_z: f64,
-    ov_on: bool
-) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    let _ = cfg
-    let loc_site = match sky.data.parse_sky_site(site.clone()) {
-        .Some(s) => s,
-        .None => return
-    }
+    ov_on: bool,
+    tiles_on: bool
+) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     app.ground_gpu.loc_near_m = lod_near_m
     app.ground_gpu.loc_mid_m = lod_mid_m
     if mode is sky.data.DataSrc.Off {
@@ -671,6 +667,15 @@ pub fn apply_loc_site(
         app.loc_status = sky.data.loc_status_fallback()
         app.status_osm = app.loc_status.clone()
         return
+    }
+    if tiles_on {
+        apply_tile_city(mut app, cfg.clone(), lod_near_m, lod_mid_m)
+        return
+    }
+    let _ = cfg
+    let loc_site = match sky.data.parse_sky_site(site.clone()) {
+        .Some(s) => s,
+        .None => return
     }
     let dir = sites_dir()
     match sky.data.load_loc(dir, loc_site.clone()) {
@@ -689,82 +694,7 @@ pub fn apply_loc_site(
                 }
                 app.state.observer = sky.model.Observer { name: nm, lat_deg: st.lat, lon_deg: st.lon, zone: zone }
             }
-            let bldgs = sky.gpu.loc_bldgs_from(bundle.buildings.view_of())
-            // Wave 11 Phase 5.1: capture-time viewpoint override
-            // (`SKY_CAPTURE_VIEW_X/Z` metres in the bundle frame): stand at
-            // the chosen road point instead of the bundle `view`, so a
-            // capture can frame the site's subject without re-baking the
-            // fixture. The bundle `view` stays the default observer spot.
-            let use_view = st.has_view || ov_on
-            let vx = if ov_on { ov_x } else { st.view_x }
-            let vz = if ov_on { ov_z } else { st.view_z }
-            if use_view {
-                sky.gpu.loc_shift_bldgs(mut bldgs, vx, vz)
-                if !ov_on {
-                    app.state.look.yaw_deg = st.view_yaw_deg
-                }
-                app.state.look.pitch_deg = 3.0
-            }
-            // Wave 16 A.16: structures enrichment (OSM tags + Overture parts +
-            // real sign words) from the committed assets; escapes are honoured
-            // in `enrich_rows_from` so off reproduces the pre-enrichment bytes.
-            let asset_site = if loc_site == "chicago" { "chicago_loop".clone() } else { loc_site.clone() }
-            let sload = sky.data.load_structures(assets_dir(), asset_site, st.lat, st.lon)
-            if sload.ok {
-                let tags_on = env_flag_on("SKY_OSM_TAGS")
-                let parts_on = env_flag_on("SKY_OVERTURE_PARTS")
-                let sign_on = env_flag_on("SKY_SIGN_WORDS")
-                let rows = sky.gpu.enrich_rows_from(sload, tags_on, parts_on, sign_on)
-                if rows.len() > 0u64 {
-                    let matched = sky.gpu.loc_apply_enrich(mut bldgs, rows.view_of())
-                    app.ground_gpu.loc_enrich = rows
-                    app.ground_gpu.enrich_loaded = matched > 0u64
-                }
-            }
-            // Wave 12 Phase 5a: soft tree-gating density table (landuse prior
-            // from the bundle buildings, restored to the bundle grid frame by
-            // adding back the observer view offset).
-            app.ground_gpu.veg_soft = Vec.with_capacity<sky.gpu.SoftVegCells>(1u64)
-            app.ground_gpu.veg_soft.push(sky.gpu.soft_veg_cells(bundle.veg.clone(), bldgs.view_of(), vx, vz))
-            let n = bldgs.len()
-            let region_nm = sky.gpu.loc_region(loc_site.clone())
-            let summary = sky.gpu.loc_summary_text(bldgs.view_of(), region_nm)
-            let roads = Vec.with_capacity<sky.gpu.OsmRoadPath>(bundle.roads.len())
-            for r in bundle.roads.view_of() {
-                if r.class == "footway" { continue }
-                let pts = r.points_xz.clone()
-                if use_view {
-                    let i = 0u64
-                    while i < pts.len() / 2u64 {
-                        pts[i * 2u64] = pts[i * 2u64] - vx
-                        pts[i * 2u64 + 1u64] = pts[i * 2u64 + 1u64] - vz
-                        i += 1u64
-                    }
-                }
-                roads.push(sky.gpu.OsmRoadPath { class: r.class.clone(), points_xz: pts, width_m: r.width_m, oneway: r.oneway })
-            }
-            app.loc_roads = roads
-            app.ground_gpu.loc_bldgs = bldgs
-            app.ground_gpu.loc_site = loc_site.clone()
-            app.ground_gpu.loc_on = true
-            app.loc_on = true
-            app.loc_site = loc_site.clone()
-            app.loc_buildings = n
-            app.loc_status = "${sky.data.loc_status(n, bundle.veg.cells.len(), loc_site.clone(), mode)} · ${summary}"
-            app.status_osm = app.loc_status.clone()
-            // Wave 11 Phase 6: vegetation density grid from `veg_density.json`
-            // (20×20 cells of 250 m → terrain.DensityGrid) for the real-site
-            // tree/blade scatter. Wave 12 Phase 5a (veg-grid frame fix): the
-            // grid origin is shifted to the observer frame like buildings and
-            // roads (was off by the ~24 m view offset).
-            let vg = sky.gpu.density_grid_from_veg(bundle.veg)
-            let vg = terrain.DensityGrid {
-                w: vg.w, h: vg.h, origin_x: vg.origin_x - vx, origin_z: vg.origin_z - vz,
-                cell_m: vg.cell_m, cells: vg.cells, classes: vg.classes, ref_trees_per_ha: vg.ref_trees_per_ha
-            }
-            app.ground_gpu.veg_grid = Vec.with_capacity<terrain.DensityGrid>(1u64)
-            app.ground_gpu.veg_grid.push(vg)
-            app.osm_rev += 1u64
+            apply_loc_bundle(mut app, bundle, loc_site, mode, ov_x, ov_z, ov_on, Option<str>.None)
         }
         .Failed { error } => {
             let _ = error
@@ -774,6 +704,166 @@ pub fn apply_loc_site(
             app.status_osm = app.loc_status.clone()
         }
     }
+}
+
+/// Local city-tile fixture directory (`tests/fixtures/tiles/<tx>_<ty>.pbf`),
+/// resolved relative to cwd (repo root or `tests/`). `.None` in packaged runs
+/// (no fixtures: tiles come from cache/network).
+priv fn tiles_fixture_dir() -> Option<str> needs { std.sys.Fs } {
+    if std.sys.Fs.exists("tests/fixtures/tiles".clone()) ?? false { return .Some("tests/fixtures/tiles".clone()) }
+    if std.sys.Fs.exists("../tests/fixtures/tiles".clone()) ?? false { return .Some("../tests/fixtures/tiles".clone()) }
+    if std.sys.Fs.exists("fixtures/tiles".clone()) ?? false { return .Some("fixtures/tiles".clone()) }
+    .None
+}
+
+/// Wave 17 P1: OpenFreeMap city tiles for any observer location
+/// (`SKY_CITY_TILES=on` or packaged `auto` with no bundled site within 50 km).
+/// `SKY_TILE_AT=lat,lon` overrides the location (QA/captures), `SKY_TILE_AT`
+/// unset uses the current observer; `SKY_TILE_RADIUS_M` (default 600, clamp
+/// 250..1600) and `SKY_TILE_EDITION` (default `TILE_CITY_EDITION_DEFAULT`).
+/// Shares the bundle wiring with `apply_loc_bundle` (site name `tiles`).
+pub fn apply_tile_city(
+    mut app: AppState,
+    cfg: DataConfig,
+    lod_near_m: f64,
+    lod_mid_m: f64
+) -> () needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let edition = match std.sys.Env.var_non_empty("SKY_TILE_EDITION") {
+        .Some(v) => v,
+        .None => sky.data.TILE_CITY_EDITION_DEFAULT.clone()
+    }
+    let radius_raw = match std.sys.Env.var_non_empty("SKY_TILE_RADIUS_M") {
+        .Some(v) => parse_f64_or(v, sky.data.TILE_CITY_RADIUS_DEFAULT_M),
+        .None => sky.data.TILE_CITY_RADIUS_DEFAULT_M
+    }
+    let radius = if radius_raw < 250.0 { 250.0 } else if radius_raw > 1600.0 { 1600.0 } else { radius_raw }
+    let at = match std.sys.Env.var_non_empty("SKY_TILE_AT") {
+        .Some(v) => sky.data.parse_tile_at(v),
+        .None => Option<(f64, f64)>.None
+    }
+    let mut_lat = app.state.observer.lat_deg
+    let mut_lon = app.state.observer.lon_deg
+    if at is .Some(pair) {
+        let (lat, lon) = pair
+        mut_lat = lat
+        mut_lon = lon
+    }
+    let opts = sky.data.TileCityOpts {
+        lat: mut_lat, lon: mut_lon, radius_m: radius, z: sky.data.TILE_CITY_Z,
+        near_m: lod_near_m, max_near: 1200u64, max_mid: 1600u64,
+    }
+    let cache_root = sky.data.cache_dir(cfg.store_dir.clone())
+    if tiles_fixture_dir() is .Some(tiles_dir) {
+        let _ = sky.data.seed_city_tiles_from_dir(cache_root.clone(), tiles_dir, edition.clone(), opts)
+    }
+    let load = sky.data.load_tile_bundle(cache_root, edition.clone(), opts, cfg.allow_network)
+    app.state.observer = sky.model.Observer { name: "OpenFreeMap city".clone(), lat_deg: mut_lat, lon_deg: mut_lon, zone: "UTC".clone() }
+    if !load.ok {
+        app.loc_on = false
+        app.loc_buildings = 0u64
+        app.loc_status = load.status.clone()
+        app.status_osm = app.loc_status.clone()
+        return
+    }
+    let prefix = Option.Some(load.status.clone())
+    apply_loc_bundle(mut app, load.bundle.clone(), "tiles".clone(), sky.data.DataSrc.Live, 0.0, 0.0, false, prefix)
+}
+
+/// Shared post-load bundle wiring for bundled sites and city tiles: buildings
+/// into flat rings (view-shifted), structures enrichment, roads onto ground
+/// paths, veg density grid, status line (`status_prefix` overrides the standard
+/// `loc:` line — tiles pass their own `tiles: on (edition …)` line).
+pub fn apply_loc_bundle(
+    mut app: AppState,
+    bundle: sky.data.LocBundle,
+    loc_site: str,
+    mode: sky.data.DataSrc,
+    ov_x: f64,
+    ov_z: f64,
+    ov_on: bool,
+    status_prefix: Option<str>
+) -> () needs { std.sys.Fs, std.sys.Env } {
+    let st = bundle.site.clone()
+    let bldgs = sky.gpu.loc_bldgs_from(bundle.buildings.view_of())
+    // Wave 11 Phase 5.1: capture-time viewpoint override
+    // (`SKY_CAPTURE_VIEW_X/Z` metres in the bundle frame): stand at
+    // the chosen road point instead of the bundle `view`, so a
+    // capture can frame the site's subject without re-baking the
+    // fixture. The bundle `view` stays the default observer spot.
+    let use_view = st.has_view || ov_on
+    let vx = if ov_on { ov_x } else { st.view_x }
+    let vz = if ov_on { ov_z } else { st.view_z }
+    if use_view {
+        sky.gpu.loc_shift_bldgs(mut bldgs, vx, vz)
+        if !ov_on {
+            app.state.look.yaw_deg = st.view_yaw_deg
+        }
+        app.state.look.pitch_deg = 3.0
+    }
+    // Wave 16 A.16: structures enrichment (OSM tags + Overture parts +
+    // real sign words) from the committed assets; escapes are honoured
+    // in `enrich_rows_from` so off reproduces the pre-enrichment bytes.
+    let asset_site = if loc_site == "chicago" { "chicago_loop".clone() } else { loc_site.clone() }
+    let sload = sky.data.load_structures(assets_dir(), asset_site, st.lat, st.lon)
+    if sload.ok {
+        let tags_on = env_flag_on("SKY_OSM_TAGS")
+        let parts_on = env_flag_on("SKY_OVERTURE_PARTS")
+        let sign_on = env_flag_on("SKY_SIGN_WORDS")
+        let rows = sky.gpu.enrich_rows_from(sload, tags_on, parts_on, sign_on)
+        if rows.len() > 0u64 {
+            let matched = sky.gpu.loc_apply_enrich(mut bldgs, rows.view_of())
+            app.ground_gpu.loc_enrich = rows
+            app.ground_gpu.enrich_loaded = matched > 0u64
+        }
+    }
+    // Wave 12 Phase 5a: soft tree-gating density table (landuse prior
+    // from the bundle buildings, restored to the bundle grid frame by
+    // adding back the observer view offset).
+    app.ground_gpu.veg_soft = Vec.with_capacity<sky.gpu.SoftVegCells>(1u64)
+    app.ground_gpu.veg_soft.push(sky.gpu.soft_veg_cells(bundle.veg.clone(), bldgs.view_of(), vx, vz))
+    let n = bldgs.len()
+    let region_nm = sky.gpu.loc_region(loc_site.clone())
+    let summary = sky.gpu.loc_summary_text(bldgs.view_of(), region_nm)
+    let roads = Vec.with_capacity<sky.gpu.OsmRoadPath>(bundle.roads.len())
+    for r in bundle.roads.view_of() {
+        if r.class == "footway" { continue }
+        let pts = r.points_xz.clone()
+        if use_view {
+            let i = 0u64
+            while i < pts.len() / 2u64 {
+                pts[i * 2u64] = pts[i * 2u64] - vx
+                pts[i * 2u64 + 1u64] = pts[i * 2u64 + 1u64] - vz
+                i += 1u64
+            }
+        }
+        roads.push(sky.gpu.OsmRoadPath { class: r.class.clone(), points_xz: pts, width_m: r.width_m, oneway: r.oneway })
+    }
+    app.loc_roads = roads
+    app.ground_gpu.loc_bldgs = bldgs
+    app.ground_gpu.loc_site = loc_site.clone()
+    app.ground_gpu.loc_on = true
+    app.loc_on = true
+    app.loc_site = loc_site.clone()
+    app.loc_buildings = n
+    let base_line = match status_prefix.clone() {
+        .Some(prefix) => "${prefix} · ${summary}",
+        .None => "${sky.data.loc_status(n, bundle.veg.cells.len(), loc_site.clone(), mode)} · ${summary}",
+    }
+    app.loc_status = base_line
+    app.status_osm = app.loc_status.clone()
+    // Wave 11 Phase 6: vegetation density grid from `veg_density.json`
+    // (20×20 cells of 250 m → terrain.DensityGrid) for the real-site
+    // tree/blade scatter. Wave 12 Phase 5a (veg-grid frame fix): the
+    // grid origin is shifted to the observer frame like buildings and
+    // roads (was off by the ~24 m view offset).
+    let vg = sky.gpu.density_grid_from_veg(bundle.veg)
+    let vg = terrain.DensityGrid {
+        w: vg.w, h: vg.h, origin_x: vg.origin_x - vx, origin_z: vg.origin_z - vz,
+        cell_m: vg.cell_m, cells: vg.cells, classes: vg.classes, ref_trees_per_ha: vg.ref_trees_per_ha
+    }
+    app.ground_gpu.veg_grid = Vec.with_capacity<terrain.DensityGrid>(1u64)
+    app.ground_gpu.veg_grid.push(vg)
+    app.osm_rev += 1u64
 }
 
 /// Loads the real horizon for the current observer (synchronous; cache-first).

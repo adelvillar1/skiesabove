@@ -1,0 +1,174 @@
+// Wave 17 P1 tests: OpenFreeMap city tiles (sky.data.city_tiles) — pure helpers
+// (`parse_tile_at`, `omt_road_class`, `tile_width_m`) and golden conversion of
+// the pinned Chicago Loop z14 tile (edition 20261227_080001_pt, x=4203 y=6089)
+// into a `LocBundle` (footprints in local metres, guessed heights → None, road
+// class mapping, caps/radius pruning, empty veg grid).
+// Fixture: tests/fixtures/tiles/chicago_z14_4203_6089.pbf (local-only).
+
+priv fn w17_fixture() -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("fixtures/tiles/chicago_z14_4203_6089.pbf")?
+}
+
+priv fn w17_near(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+test "w17 city tiles: TILE_AT parse and road class mapping" {
+    if sky.data.parse_tile_at("41.8781,-87.6298") is .Some(pair) {
+        let (lat, lon) = pair
+        assert w17_near(lat, 41.8781, 1e-9)
+        assert w17_near(lon, -87.6298, 1e-9)
+    } else {
+        assert false
+    }
+    if sky.data.parse_tile_at(" 41.3874 , 2.1686 ") is .Some(p2) {
+        let (lat2, lon2) = p2
+        assert w17_near(lat2, 41.3874, 1e-9)
+        assert w17_near(lon2, 2.1686, 1e-9)
+    } else {
+        assert false
+    }
+    assert sky.data.parse_tile_at("41.8781").is_none()
+    assert sky.data.parse_tile_at("abc,def").is_none()
+    assert sky.data.parse_tile_at("95.0,0.0").is_none()
+    assert sky.data.parse_tile_at("0.0,200.0").is_none()
+    assert sky.data.parse_tile_at("").is_none()
+
+    assert sky.data.omt_road_class("motorway".clone()) == .Some("primary".clone())
+    assert sky.data.omt_road_class("primary".clone()) == .Some("primary".clone())
+    assert sky.data.omt_road_class("secondary".clone()) == .Some("secondary".clone())
+    assert sky.data.omt_road_class("tertiary".clone()) == .Some("tertiary".clone())
+    assert sky.data.omt_road_class("minor".clone()) == .Some("residential".clone())
+    assert sky.data.omt_road_class("service".clone()) == .Some("service".clone())
+    assert sky.data.omt_road_class("path".clone()) == .Some("footway".clone())
+    assert sky.data.omt_road_class("rail".clone()).is_none()
+    assert sky.data.omt_road_class("ferry".clone()).is_none()
+    assert sky.data.omt_road_class("pier".clone()).is_none()
+    assert sky.data.omt_road_class("".clone()).is_none()
+
+    // z14 tile ground width at the Loop: 40075016.686 * cos(41.8781 deg) / 16384.
+    assert w17_near(sky.data.tile_width_m(41.8781, 14u32), 1821.1990449748014, 1e-6)
+    assert w17_near(sky.data.tile_width_m(0.0, 14u32), 2445.984905125639, 1e-6)
+}
+
+test "w17 city tiles: golden Chicago tile converts to a bundle" {
+    provide { std.sys.Host } {
+        let bytes = w17_fixture()?
+        let tw = sky.data.tile_width_m(41.8781, 14u32)
+        let city = maptile.decode_city_tile(bytes.view_of(), tw)?
+        assert city.stats.buildings == 265u64
+        let pieces = Vec.with_capacity<sky.data.TilePiece>(1u64)
+        pieces.push(sky.data.TilePiece { tx: 4203u32, ty: 6089u32, city: city })
+        let opts = sky.data.TileCityOpts.default(41.8781, -87.6298)
+        let (bundle, stats) = sky.data.bundle_from_tile_pieces(pieces, opts)
+
+        assert stats.buildings_total == 265u64
+        assert stats.buildings_kept > 100u64
+        assert stats.buildings_kept <= 265u64
+        assert stats.buildings_kept + stats.pruned <= 265u64
+        assert bundle.site.name == "tiles"
+        assert bundle.site.lat == 41.8781
+        assert bundle.site.radius_m == 600.0
+        assert bundle.site.buildings == stats.buildings_kept
+        assert bundle.buildings.len() == stats.buildings_kept
+        assert bundle.veg.nx == 20u32 && bundle.veg.nz == 20u32
+        assert bundle.veg.cells.len() == 400u64
+        assert bundle.veg.cells[0].clone().trees_per_ha == 0.0
+        assert bundle.veg.cells[399].clone().source == "tiles"
+
+        // Every kept footprint sits inside radius + 60 m of the observer and
+        // has at least three open-ring vertices; heights are either a positive
+        // tagged height or None (guessed -> typology resolves).
+        let i = 0u64
+        let with_height = 0u64
+        let no_height = 0u64
+        let max_h = 0.0
+        while i < bundle.buildings.len() {
+            let b = bundle.buildings[i].clone()
+            assert b.source == "tiles"
+            assert b.footprint.len() >= 3u64
+            assert b.osm_id.is_some()
+            let sx = 0.0
+            let sz = 0.0
+            let k = 0u64
+            while k < b.footprint.len() {
+                let p = b.footprint[k].clone()
+                sx += p.x
+                sz += p.z
+                k += 1u64
+            }
+            let cx = sx / b.footprint.len().to_f64()
+            let cz = sz / b.footprint.len().to_f64()
+            let dist = std.f64.sqrt(cx * cx + cz * cz)
+            assert dist <= 660.0
+            if b.height_m is .Some(h) {
+                with_height += 1u64
+                assert h > 0.0 && h <= 600.0
+                if h > max_h { max_h = h }
+            } else {
+                no_height += 1u64
+            }
+            i += 1u64
+        }
+        assert with_height + no_height == stats.buildings_kept
+        assert with_height > no_height
+        // The Loop tile's tallest building (527 m) is inside the 600 m window.
+        assert max_h == 527.0
+
+        // Roads: mapped drivable classes only, flat xz polylines, finite coords.
+        assert stats.roads_kept > 50u64
+        assert bundle.roads.len() == stats.roads_kept
+        assert stats.roads_skipped > 0u64
+        let r = 0u64
+        while r < bundle.roads.len() {
+            let road = bundle.roads[r].clone()
+            assert road.class == "primary" || road.class == "secondary" || road.class == "tertiary"
+                || road.class == "residential" || road.class == "service" || road.class == "unclassified"
+                || road.class == "footway"
+            assert road.points_xz.len() >= 4u64
+            assert road.points_xz.len() % 2u64 == 0u64
+            assert road.width_m == 0.0
+            r += 1u64
+        }
+        // Radius pruning: building 407854230 (height 11 m in the tile) sits
+        // ~1560 m from the Loop centre, outside the 600 m (+60 m) window.
+        let found = 0u64
+        let j = 0u64
+        while j < bundle.buildings.len() {
+            let b = bundle.buildings[j].clone()
+            if b.osm_id == .Some("407854230".clone()) { found += 1u64 }
+            j += 1u64
+        }
+        assert found == 0u64
+    }
+}
+
+test "w17 city tiles: tight caps prune deterministically, tall kept" {
+    provide { std.sys.Host } {
+        let bytes = w17_fixture()?
+        let tw = sky.data.tile_width_m(41.8781, 14u32)
+        let city = maptile.decode_city_tile(bytes.view_of(), tw)?
+        let pieces = Vec.with_capacity<sky.data.TilePiece>(1u64)
+        pieces.push(sky.data.TilePiece { tx: 4203u32, ty: 6089u32, city: city })
+        let mut_opts = sky.data.TileCityOpts.default(41.8781, -87.6298)
+        mut_opts.max_near = 5u64
+        mut_opts.max_mid = 5u64
+        let (bundle, stats) = sky.data.bundle_from_tile_pieces(pieces.clone(), mut_opts)
+        assert stats.buildings_kept > 10u64
+        assert stats.buildings_kept < 265u64
+        assert stats.pruned > 0u64
+        // Tall (>= 40 m) buildings survive the caps: the 527 m tower remains.
+        let tall = 0u64
+        let i = 0u64
+        while i < bundle.buildings.len() {
+            let b = bundle.buildings[i].clone()
+            if b.height_m is .Some(h) && h >= 40.0 { tall += 1u64 }
+            i += 1u64
+        }
+        assert tall >= 10u64
+        // Deterministic: same input → identical footprint count.
+        let (bundle2, stats2) = sky.data.bundle_from_tile_pieces(pieces, mut_opts)
+        assert stats2.buildings_kept == stats.buildings_kept
+        assert bundle2.buildings.len() == bundle.buildings.len()
+    }
+}
