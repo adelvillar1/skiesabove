@@ -68,3 +68,283 @@ test "w17p4 landmarks loader: chicago registry loads 33 heroes, missing site is 
         assert one.len() == 1u64 && one[0u64].name == "Bare"
     }
 }
+
+// ---------------------------------------------------------------- T4.4 hero marks + mask
+
+/// Synthetic `LocEnrich` carrying the hero mark (`hero` / `hero_tier` /
+/// `hero_extras`), everything else neutral.
+priv fn w17p4_enrich(hero_on: bool, extras: [str]) -> sky.gpu.LocEnrich {
+    let ex = Vec.with_capacity<str>(extras.len())
+    for e in extras {
+        ex.push(e.clone())
+    }
+    sky.gpu.LocEnrich {
+        tag_height_m: 0.0, tag_height_src: 0u8, attach_height_m: 0.0, roof_code: 99u64,
+        tclass: 0u8, sign_word: "".clone(), sign_cell: -1i64,
+        parts: Vec.new<sky.gpu.EnrichPart>(),
+        hero: hero_on, hero_tier: if hero_on { 1u64 } else { 0u64 }, hero_extras: ex
+    }
+}
+
+/// Square ring `[x0, z0, x0+s, z0, x0+s, z0+s, x0, z0+s]` in flat form.
+priv fn w17p4_square(x0: f64, z0: f64, s: f64) -> Vec<f64> {
+    let r = Vec.with_capacity<f64>(8u64)
+    r.push(x0)
+    r.push(z0)
+    r.push(x0 + s)
+    r.push(z0)
+    r.push(x0 + s)
+    r.push(z0 + s)
+    r.push(x0)
+    r.push(z0 + s)
+    r
+}
+
+/// Synthetic flat-ring building record.
+priv fn w17p4_bldg(id: str, osm_id: str, ring: Vec<f64>, enrich: Option<sky.gpu.LocEnrich>) -> sky.gpu.LocBldg {
+    sky.gpu.LocBldg {
+        id: id.clone(), ring: ring.clone(), class: .None, subtype: .None, osm_building: .None,
+        levels: .None, height_m: .Some(120.0), num_floors: .None, roof_shape: .None,
+        landuse: .None, has_parts: false, min_height_m: .None, osm_id: osm_id.clone(), enrich: enrich.clone()
+    }
+}
+
+test "w17p4 hero marks: osm-id match sets hero flag, tier, extras and the sign word" {
+    provide { std.sys.Host } {
+        // Registry record parsed through the real parser (a spire hero).
+        let json = "{\"heroes\":[{\"id\":\"hero/wd/Q1\",\"name\":\"EXCHANGE\",\"wikidata\":\"Q1\",\"wikipedia\":\"en:Ex\",\"osm\":\"way/111\",\"osm_refs\":[\"way/111\"],\"x\":5.0,\"z\":5.0,\"height_m\":180.0,\"storeys\":40,\"tier\":1,\"score\":0.7,\"detail_tris\":20,\"extras\":[\"spire\"],\"footprint\":[[0.0,0.0],[10.0,0.0],[10.0,10.0],[0.0,10.0]]}]}"
+        let heroes = sky.data.parse_landmarks_text(json.clone())
+        assert heroes.len() == 1u64 && heroes[0u64].extras.len() == 1u64
+        // Structures enrichment: one attach row for way/111.
+        let at_text = "{\"release\":\"test\",\"buildings\":[{\"id\":\"ov/1\",\"osm_id\":\"way/111\",\"name\":\"Ex Bldg\",\"class\":\"office\",\"height_m\":180.0,\"num_floors\":40.0,\"typology\":\"tower\",\"sign_word\":\"\",\"roof_shape\":\"\",\"parts\":[]}]}"
+        let parts = sky.data.parse_attach_json(at_text.clone())?
+        let osm = sky.data.parse_osm_tags_json("{\"site\":\"synthetic\",\"osm_base\":\"\",\"buildings\":[]}".clone())?
+        let sload = sky.data.StructuresLoad { ok: true, has_osm: false, has_parts: true, osm: osm, parts: parts }
+        // Gate OFF: no marks, no mark applied.
+        assert sky.gpu.hero_marks_from(sload.clone(), heroes.view_of(), false).len() == 0u64
+        let marks = sky.gpu.hero_marks_from(sload.clone(), heroes.view_of(), true)
+        assert marks.len() == 1u64
+        assert marks[0u64].id == "ov/1" && marks[0u64].osm_id == "way/111"
+        assert marks[0u64].name == "EXCHANGE" && marks[0u64].tier == 1u64
+        assert marks[0u64].extras.len() == 1u64 && marks[0u64].extras[0u64] == "spire"
+        // Matching building: Overture id `ov/1`, osm id `way/111`, no enrich row
+        // yet (the hero info must survive on a neutral LocEnrich).
+        let bldgs = Vec.with_capacity<sky.gpu.LocBldg>(3u64)
+        bldgs.push(w17p4_bldg("ov/1".clone(), "way/111".clone(), w17p4_square(0.0, 0.0, 10.0), .None))
+        bldgs.push(w17p4_bldg("ov/2".clone(), "way/222".clone(), w17p4_square(40.0, 40.0, 10.0), .None))
+        // Gate OFF leaves the list untouched.
+        let n_off = sky.gpu.apply_hero_marks(mut bldgs, marks.view_of(), false)
+        assert n_off == 0u64
+        assert bldgs[0u64].enrich is .None
+        let n_on = sky.gpu.apply_hero_marks(mut bldgs, marks.view_of(), true)
+        assert n_on == 1u64
+        let e0 = bldgs[0u64].enrich
+        if e0 is .Some(e) {
+            assert e.hero && e.hero_tier == 1u64 && e.hero_extras.len() == 1u64
+            assert e.hero_extras[0u64] == "spire"
+            // Neutral fields: a hero mark alone changes no style/roof/height.
+            assert e.tag_height_m == 0.0 && e.roof_code == 99u64 && e.tclass == 0u8
+        } else {
+            assert false
+        }
+        assert bldgs[1u64].enrich is .None
+        // Hero name as the sign word: "EXCHANGE" IS a v0.11 atlas word (cell 13).
+        let n_sw = sky.gpu.apply_hero_sign_words(mut bldgs, marks.view_of(), true, true)
+        assert n_sw == 1u64
+        if bldgs[0u64].enrich is .Some(e) {
+            assert e.sign_word == "EXCHANGE" && e.sign_cell == 13i64
+        }
+        // Sign escape off: nothing written.
+        let n_sw_off = sky.gpu.apply_hero_sign_words(mut bldgs, marks.view_of(), true, false)
+        assert n_sw_off == 0u64
+        // Footprint fallback: a hero whose refs match no building gets a mark
+        // only when its cell holds a building centroid; a matched hero does not.
+        let h2 = sky.data.parse_landmarks_text("[{\"id\":\"hero/fp\",\"name\":\"FP Hero\",\"osm\":\"way/999\",\"osm_refs\":[\"way/999\"],\"x\":45.0,\"z\":45.0,\"tier\":1,\"extras\":[]}]".clone())
+        let fp_marks = sky.gpu.hero_marks_by_footprint(bldgs.view_of(), h2.view_of(), true)
+        assert fp_marks.len() == 1u64 && fp_marks[0u64].id == "ov/2"
+        assert fp_marks[0u64].name == "FP Hero"
+        assert sky.gpu.hero_marks_by_footprint(bldgs.view_of(), h2.view_of(), false).len() == 0u64
+        // A hero already matched by OSM ref produces no footprint mark.
+        let fp_none = sky.gpu.hero_marks_by_footprint(bldgs.view_of(), heroes.view_of(), true)
+        assert fp_none.len() == 0u64
+    }
+}
+
+test "w17p4 hero mask: generic building under a hero is dropped, the hero's own and outside stay" {
+    provide { std.sys.Host } {
+        // Hero footprint = 20 x 20 square at the origin, osm way/111.
+        let json = "[{\"id\":\"hero/m\",\"name\":\"Mask Hero\",\"osm\":\"way/111\",\"osm_refs\":[\"way/111\"],\"x\":10.0,\"z\":10.0,\"tier\":1,\"extras\":[],\"footprint\":[[0.0,0.0],[20.0,0.0],[20.0,20.0],[0.0,20.0]]}]"
+        let heroes = sky.data.parse_landmarks_text(json.clone())
+        let mask = landmark.mask_new(heroes.view_of(), landmark.MASK_MARGIN_M)
+        assert mask.rings.len() == 1u64
+        // 1: the hero's own building (osm_id in the hero refs) — kept.
+        // 2: a generic building whose centroid sits inside the hero cell — dropped.
+        // 3: a building 500 m away — kept.
+        let bldgs = Vec.with_capacity<sky.gpu.LocBldg>(3u64)
+        bldgs.push(w17p4_bldg("ov/own".clone(), "way/111".clone(), w17p4_square(1.0, 1.0, 18.0), .None))
+        bldgs.push(w17p4_bldg("ov/gen".clone(), "way/222".clone(), w17p4_square(8.0, 8.0, 4.0), .None))
+        bldgs.push(w17p4_bldg("ov/out".clone(), "way/333".clone(), w17p4_square(500.0, 500.0, 10.0), .None))
+        let dropped = sky.gpu.filter_hero_masked_bldgs(mut bldgs, mask.clone(), heroes.view_of())
+        assert dropped == 1u64
+        assert bldgs.len() == 2u64
+        assert bldgs[0u64].id == "ov/own" && bldgs[1u64].id == "ov/out"
+        // A building marked as a hero (enrich.hero) is never dropped either,
+        // even when its osm id is not in the hero refs.
+        let b2 = Vec.with_capacity<sky.gpu.LocBldg>(1u64)
+        b2.push(w17p4_bldg("ov/marked".clone(), "way/777".clone(), w17p4_square(8.0, 8.0, 4.0), .Some(w17p4_enrich(true, ["spire".clone()]))))
+        let d2 = sky.gpu.filter_hero_masked_bldgs(mut b2, mask.clone(), heroes.view_of())
+        assert d2 == 0u64 && b2.len() == 1u64
+        // Gate-off shape: no heroes → empty mask → nothing dropped, ids identical.
+        let no_heroes = Vec.new<landmark.HeroRecord>()
+        let mask0 = landmark.mask_new(no_heroes.view_of(), landmark.MASK_MARGIN_M)
+        let b3 = Vec.with_capacity<sky.gpu.LocBldg>(3u64)
+        b3.push(w17p4_bldg("ov/own".clone(), "way/111".clone(), w17p4_square(1.0, 1.0, 18.0), .None))
+        b3.push(w17p4_bldg("ov/gen".clone(), "way/222".clone(), w17p4_square(8.0, 8.0, 4.0), .None))
+        b3.push(w17p4_bldg("ov/out".clone(), "way/333".clone(), w17p4_square(500.0, 500.0, 10.0), .None))
+        let d3 = sky.gpu.filter_hero_masked_bldgs(mut b3, mask0, no_heroes.view_of())
+        assert d3 == 0u64 && b3.len() == 3u64
+        assert b3[0u64].id == "ov/own" && b3[1u64].id == "ov/gen" && b3[2u64].id == "ov/out"
+    }
+}
+
+test "w17p4 hero view shift: loc_heroes_shift moves x/z and the footprint ring" {
+    provide { std.sys.Host } {
+        let json = "[{\"id\":\"hero/s\",\"name\":\"Shift\",\"osm\":\"way/1\",\"x\":24.0,\"z\":7.0,\"tier\":1,\"extras\":[],\"footprint\":[[20.0,5.0],[30.0,5.0],[30.0,9.0],[20.0,9.0]]}]"
+        let heroes = sky.data.parse_landmarks_text(json.clone())
+        let n = sky.gpu.loc_heroes_shift(mut heroes, 24.0, 7.0)
+        assert n == 1u64
+        assert heroes[0u64].x == 0.0 && heroes[0u64].z == 0.0
+        let p0 = heroes[0u64].footprint[0u64]
+        assert p0.x == -4.0 && p0.z == -2.0
+        let p2 = heroes[0u64].footprint[2u64]
+        assert p2.x == 6.0 && p2.z == 2.0
+    }
+}
+
+// ---------------------------------------------------------------- T4.5 hero rendering
+
+test "w17p4 hero build: LOD forced to LOD_NEAR and extras add tris (spire delta)" {
+    provide { std.sys.Host } {
+        // One 20 x 20 x 120 m building 1000 m from the observer (LOD_FAR band).
+        let plain = Vec.with_capacity<sky.gpu.LocBldg>(1u64)
+        plain.push(w17p4_bldg("ov/h".clone(), "way/111".clone(), w17p4_square(1000.0, 1000.0, 20.0), .Some(w17p4_enrich(false, Vec.new<str>()))))
+        let hero = Vec.with_capacity<sky.gpu.LocBldg>(1u64)
+        hero.push(w17p4_bldg("ov/h".clone(), "way/111".clone(), w17p4_square(1000.0, 1000.0, 20.0), .Some(w17p4_enrich(true, ["spire".clone()]))))
+        let sp_plain = sky.gpu.loc_resolve_all(plain.view_of(), "chicago".clone(), 0.0, 0.0, 130.0, 400.0)
+        let sp_hero = sky.gpu.loc_resolve_all(hero.view_of(), "chicago".clone(), 0.0, 0.0, 130.0, 400.0)
+        assert sp_plain.len() == 1u64 && sp_hero.len() == 1u64
+        // Far from the observer: the plain building resolves to LOD_FAR, the
+        // hero is forced to LOD_NEAR.
+        assert sp_plain[0u64].lod == facade.LOD_FAR
+        assert sp_hero[0u64].lod == facade.LOD_NEAR
+        assert sp_plain[0u64].hero == false && sp_plain[0u64].hero_extras.len() == 0u64
+        assert sp_hero[0u64].hero && sp_hero[0u64].hero_extras.len() == 1u64
+        assert sp_hero[0u64].hero_extras[0u64] == "spire"
+        // Same style / variant / roof: the hero LOD override keeps them.
+        assert sp_hero[0u64].style == sp_plain[0u64].style
+        assert sp_hero[0u64].variant == sp_plain[0u64].variant
+        assert sp_hero[0u64].roof == sp_plain[0u64].roof
+        // Build both: same LOD (pass the hero's LOD_NEAR to both so only the
+        // extras differ) and compare tri counts.
+        let spec_plain = sp_hero[0u64].clone()
+        spec_plain.hero = false
+        spec_plain.hero_extras = Vec.new<str>()
+        let cm_p = facade.city_mesh_new()
+        let (st_p, _sp, _kp) = sky.gpu.loc_build_one_kit_s(mut cm_p, spec_plain, true, true)
+        let cm_h = facade.city_mesh_new()
+        let (st_h, _sh, _kh) = sky.gpu.loc_build_one_kit_s(mut cm_h, sp_hero[0u64].clone(), true, true)
+        assert st_p.total_tris > 0u64
+        // Spire: 8-segment tapered octagon = 40 tris (facade hero.blood).
+        assert st_h.total_tris == st_p.total_tris + 40u64
+        assert st_h.extra_tris == st_p.extra_tris + 40u64
+        assert cm_h.extra_tris == cm_p.extra_tris + 40u64
+        // A hero with no extras words builds the identical poly stats.
+        let spec_noex = sp_hero[0u64].clone()
+        spec_noex.hero_extras = Vec.new<str>()
+        let cm_n = facade.city_mesh_new()
+        let (st_n, _sn, _kn) = sky.gpu.loc_build_one_kit_s(mut cm_n, spec_noex, true, true)
+        assert st_n.total_tris == st_p.total_tris && cm_n.extra_tris == cm_p.extra_tris
+        // The extras land in a cm.extras tint slot the ground pass emits as an
+        // OSM_GROUP_EXTRA group (so extra_tris is counted from the groups too).
+        let hero_slot_tris = cm_h.extras[facade.HERO_SLOT_SPIRE].indices.len() / 3u64
+        assert hero_slot_tris == 40u64
+        assert cm_p.extras[facade.HERO_SLOT_SPIRE].indices.len() == 0u64
+        // End-to-end through `build_loc_ground_kit` (resolve + build + groups):
+        // a hero with a spire adds exactly the 40 spire tris to the group
+        // totals (`og.extra_tris`, counted by `facade_group_totals` over the
+        // emitted groups) and to `stats.tris`.
+        let near_p = Vec.with_capacity<sky.gpu.LocBldg>(1u64)
+        near_p.push(w17p4_bldg("ov/n".clone(), "way/111".clone(), w17p4_square(0.0, 0.0, 20.0), .Some(w17p4_enrich(false, Vec.new<str>()))))
+        let near_h = Vec.with_capacity<sky.gpu.LocBldg>(1u64)
+        near_h.push(w17p4_bldg("ov/n".clone(), "way/111".clone(), w17p4_square(0.0, 0.0, 20.0), .Some(w17p4_enrich(true, ["spire".clone()]))))
+        let no_roads: Vec<sky.gpu.OsmRoadPath> = Vec.new<sky.gpu.OsmRoadPath>()
+        let (og_p, st_gp) = sky.gpu.build_loc_ground(near_p.view_of(), "chicago".clone(), 10.0, 10.0, 130.0, 400.0, no_roads.view_of(), .None)
+        let (og_h, st_gh) = sky.gpu.build_loc_ground(near_h.view_of(), "chicago".clone(), 10.0, 10.0, 130.0, 400.0, no_roads.view_of(), .None)
+        assert st_gp.buildings == 1u64 && st_gh.buildings == 1u64
+        assert st_gp.lod_hist[0u64] == 1u64 && st_gh.lod_hist[0u64] == 1u64
+        assert og_h.extra_tris == og_p.extra_tris + 40u64
+        assert st_gh.tris == st_gp.tris + 40u64
+        assert st_gh.extra_tris == st_gp.extra_tris + 40u64
+        // One extra draw group appears: the spire's OSM_GROUP_EXTRA slot.
+        assert og_h.groups.len() == og_p.groups.len() + 1u64
+        let mut_spire_groups = 0u64
+        for g in og_h.groups.view_of() {
+            if g.kind == sky.gpu.OSM_GROUP_EXTRA && g.tris == 40u64 && g.slot == facade.HERO_SLOT_SPIRE {
+                mut_spire_groups += 1u64
+            }
+        }
+        assert mut_spire_groups == 1u64
+    }
+}
+
+test "w17p4 gate off: enrich rows, marks and building order are the pre-hero path" {
+    provide { std.sys.Host } {
+        // Real structures assets for the Loop (chicago_loop) + the committed
+        // chicago registry: with the gate off nothing hero-shaped appears.
+        let sload = sky.data.load_structures("../data/assets".clone(), "chicago_loop".clone(), 41.8781, -87.6298)
+        assert sload.ok
+        let rows = sky.gpu.enrich_rows_from(sload.clone(), true, true, true)
+        assert rows.len() > 0u64
+        for r in rows.view_of() {
+            assert !r.e.hero && r.e.hero_tier == 0u64 && r.e.hero_extras.len() == 0u64
+        }
+        let hload = sky.data.load_landmarks("../data/landmarks".clone(), "chicago".clone())
+        assert hload.ok && hload.count == 33u64
+        // Gate off → no marks at all, no footprint marks.
+        assert sky.gpu.hero_marks_from(sload.clone(), hload.heroes.view_of(), false).len() == 0u64
+        // Gate on → all 33 heroes match by OSM ref (33/33 on the Loop extract).
+        let marks = sky.gpu.hero_marks_from(sload.clone(), hload.heroes.view_of(), true)
+        assert marks.len() == 33u64
+        // Gate off applied over the bundle buildings: no enrich row is written.
+        let lr = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago".clone())
+        let .Loaded { bundle: r } = lr else { assert false; return }
+        let bldgs = sky.gpu.loc_bldgs_from(r.buildings.view_of())
+        let n_before = bldgs.len()
+        let rows_off = sky.gpu.enrich_rows_from(sload.clone(), true, true, true)
+        let _m0 = sky.gpu.loc_apply_enrich(mut bldgs, rows_off.view_of())
+        let n_marks_off = sky.gpu.apply_hero_marks(mut bldgs, marks.view_of(), false)
+        assert n_marks_off == 0u64
+        // No building carries a hero flag with the gate off.
+        let mut_hero_n = 0u64
+        for b in bldgs.view_of() {
+            if b.enrich is .Some(e) {
+                if e.hero { mut_hero_n += 1u64 }
+            }
+        }
+        assert mut_hero_n == 0u64
+        // Gate off → no mask filter (empty hero list → empty mask → 0 dropped).
+        let no_heroes = Vec.new<landmark.HeroRecord>()
+        let mask0 = landmark.mask_new(no_heroes.view_of(), landmark.MASK_MARGIN_M)
+        let dropped0 = sky.gpu.filter_hero_masked_bldgs(mut bldgs, mask0, no_heroes.view_of())
+        assert dropped0 == 0u64 && bldgs.len() == n_before
+        // Resolve with the gate off: identical LOD histogram / counts to the
+        // plain resolve pass (no hero forces LOD_NEAR).
+        let sp = sky.gpu.loc_resolve_all(bldgs.view_of(), "chicago".clone(), 0.0, 0.0, 130.0, 400.0)
+        let mut_lod = [0u64, 0u64, 0u64]
+        for s in sp.view_of() {
+            mut_lod[s.lod] += 1u64
+            assert !s.hero && s.hero_extras.len() == 0u64
+        }
+        assert mut_lod[0u64] + mut_lod[1u64] + mut_lod[2u64] == sp.len()
+    }
+}

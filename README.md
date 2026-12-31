@@ -75,3 +75,17 @@ resolved by `typology`), roads map `motorway/trunk/primary/secondary/tertiary/mi
 to the app's carriageway classes, and footprints are clipped to each tile's rect (no duplicates
 across buffers; 2 m² cutoff). See `docs/known-issues.md` KI-W17-1 for current limits (no landcover
 ground dressing yet, empty vegetation grid, footprint holes dropped).
+
+## Hero buildings (landmark registry)
+
+`data/landmarks/<site>/heroes.json` is the per-site hero-building registry, written by
+`plasma/landmark` v0.1.0 (`scripts/discover.py`: OSM buildings carrying Wikidata / Wikipedia /
+heritage / architect / height evidence, scored 0..1 by `hero_score` and deduped). `sky.data.load_landmarks`
+reads it, `sky.gpu` marks the matching buildings (`hero_marks_from` by OSM ref, `hero_marks_by_footprint`
+as the fallback), drops the generic buildings a hero replaces (`filter_hero_masked_bldgs` over
+`landmark.mask_new`) and builds marked buildings at hero LOD (`facade.LOD_NEAR`) plus `facade` v0.13
+hero extras; the status line gains ` · heroes: N`. Everything sits behind the `SKY_HEROES` gate
+(`SKY_HEROES=on`), **off by default** in this phase — with the gate off the pre-hero scene is
+byte-identical. Registry counts: chicago 33, chicago_lake 6, golden 3, chicago_res 0, chicago_ind 0.
+Limits: `docs/known-issues.md` KI-W17-11 (hero names have no sign-atlas cell) and KI-W17-12 (no
+committed record carries `extras`, so no spire/dome/colonnade geometry builds on real data yet).

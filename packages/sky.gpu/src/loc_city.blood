@@ -167,7 +167,13 @@ pub struct LocBldgSpec {
     /// Part base offset (m) above terrain for multi-part massing (0 = ground).
     pub base_extra_m: f64,
     /// Podium/ground-touching part flag (plinth + spill emission).
-    pub ground_touch: bool
+    pub ground_touch: bool,
+    /// Wave 17 P4 T4.5: hero building (`enrich.hero`). Heroes force
+    /// `lod = facade.LOD_NEAR` ("hero LOD") and get their extras built on top
+    /// of the resolved massing (`hero_extras` → `facade.hero_extras_for`).
+    pub hero: bool,
+    /// Hero extras words (`"spire"`, `"colonnade"`, `"dome"`, `"onion"`).
+    pub hero_extras: Vec<str>
 }
 
 /// Aggregate QA statistics for one built location city.
@@ -327,6 +333,8 @@ pub fn loc_resolve_all(
         let mut_sign_cell = -1i64
         let mut_e_parts = Vec.new<EnrichPart>()
         let mut_e_has = false
+        let mut_hero = false
+        let mut_hero_extras = Vec.new<str>()
         if lb.enrich is .Some(e) {
             let ee = e.clone()
             mut_e_has = true
@@ -334,6 +342,8 @@ pub fn loc_resolve_all(
             mut_roof_code = ee.roof_code
             mut_sign_cell = ee.sign_cell
             mut_e_parts = ee.parts.clone()
+            mut_hero = ee.hero
+            mut_hero_extras = ee.hero_extras.clone()
             if ee.tag_height_m > 0.0 {
                 mut_inp.height_m = .Some(ee.tag_height_m)
                 mut_h_src = 1u8
@@ -412,7 +422,12 @@ pub fn loc_resolve_all(
         let cx = mut_sx / n.to_f64()
         let cz = mut_sz / n.to_f64()
         let dist = std.f64.sqrt((cx - obs_x) * (cx - obs_x) + (cz - obs_z) * (cz - obs_z))
-        let lod = facade.lod_band_for(dist, lod_near, lod_mid)
+        let mut_lod = facade.lod_band_for(dist, lod_near, lod_mid)
+        // Wave 17 P4 T4.5: hero LOD — a marked hero building always builds at
+        // the near band (the highest-fidelity kit/relief path), whatever its
+        // distance from the observer.
+        if mut_hero { mut_lod = facade.LOD_NEAR }
+        let lod = mut_lod
         // Wave 16 A-IId (KI-W16-19): near-band kit frontages must use a
         // door-capable variant (R-DOOR); see `loc_kit_door_variant`.
         variant = loc_kit_door_variant(su, variant, seed, spec.height_m, lb.ring.view_of(), lod == facade.LOD_NEAR && dist <= facade.RELIEF_NEAR_ONLY_M)
@@ -442,7 +457,9 @@ pub fn loc_resolve_all(
             e_tag_height: mut_h_src == 1u8,
             e_parts: mut_e_parts,
             base_extra_m: 0.0,
-            ground_touch: true
+            ground_touch: true,
+            hero: mut_hero,
+            hero_extras: mut_hero_extras
         })
     }
     out
@@ -731,7 +748,34 @@ pub fn loc_build_one_kit_s(mut cm: facade.CityMesh, s: LocBldgSpec, kit_on: bool
     // Wave 12 Phase 4: facade v0.7.0 anchors extras to the footprint ring
     // (0 extras > 2.6 m outside over the 995 real rings) — the Wave 11
     // app-side `loc_filter_extras` + plinth-drop workaround is deleted.
-    (st, spec, mut_kst)
+    // Wave 17 P4 T4.5: hero extras (spire / colonnade / dome / onion) on top of
+    // the resolved massing, into the `cm.extras` tint slots the ground pass
+    // already emits as `OSM_GROUP_EXTRA` (so `facade_group_totals` counts them
+    // in `extra_tris`). The added tris are folded back into the returned
+    // `PolyStats` (`extra_tris` + `total_tris`) so `build_loc_ground_kit`'s
+    // `stats.tris` and the facade set tally include them.
+    let mut_st = st
+    if s.hero && s.hero_extras.len() > 0u64 {
+        let hx = facade.hero_extras_for(s.hero_extras.view_of())
+        let ht = facade.add_hero_extras(mut cm, spec.clone(), hx)
+        if ht > 0u64 {
+            mut_st = facade.PolyStats {
+                wall_tris: st.wall_tris,
+                roof_tris: st.roof_tris,
+                pitched_tris: st.pitched_tris,
+                gable_tris: st.gable_tris,
+                extra_tris: st.extra_tris + ht,
+                total_tris: st.total_tris + ht,
+                roof_used: st.roof_used,
+                fallback: st.fallback,
+                h: st.h,
+                floors: st.floors,
+                bays: st.bays,
+                rng: st.rng
+            }
+        }
+    }
+    (mut_st, spec, mut_kst)
 }
 
 /// Zero-height 4×4 heightfield used when no DEM is loaded (`SKY_TERRAIN_DEM=off`):
@@ -1182,6 +1226,11 @@ pub fn loc_part_specs(s: LocBldgSpec) -> Vec<LocBldgSpec> {
         mut_ps.e_parts = Vec.new<EnrichPart>()
         mut_ps.base_extra_m = p.base_m
         mut_ps.ground_touch = gnd
+        // Wave 17 P4: hero extras belong to the whole-building hero spec, not
+        // to each Overture part (a multipart hero keeps the hero LOD band and
+        // its style/variant, but the extras are skipped on the parts).
+        mut_ps.hero = false
+        mut_ps.hero_extras = Vec.new<str>()
         out.push(mut_ps)
     }
     out

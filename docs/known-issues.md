@@ -1366,3 +1366,37 @@ Not fixed here (out of scope for the polygon fix, and the fix is a mesh change o
 options — zero `trees_per_ha` in cells whose water fraction exceeds a threshold, mask scattered
 trees against the water polygons in `sky.gpu` tree scatter, or scatter from `tree_points` only
 over water-adjacent cells.
+
+## KI-W17-11 — a hero name cannot render as a sign word (v0.11 atlas carries 15 fixed words, exact match) (open, found 2026-12-31, T4.4/T4.5)
+
+`plasma/facade/src/signs.blood:476` (`SIGN_WORDS`, `SIGN_WORD_COUNT = 15`) is a fixed atlas —
+`BAKERY`, `COFFEE`, `BOOKS`, `BRIDGEHOUSE`, `BANK`, `MONROE`, `LASALLE`, `WACKER`, `COLLEGE`,
+`GOLDEN`, `WELLS`, `UNIVERSITY`, `MILLENNIUM`, `EXCHANGE`, `FRANKLIN` — and
+`facade.sign_cell_for_word` (`signs.blood:506`) is an **exact** string match over it, returning
+-1 for anything else. T4.4 wires the hero name to the sign path anyway
+(`sky.gpu.apply_hero_sign_words`, `packages/sky.gpu/src/heroes.blood`): with `heroes_on` and
+`SKY_SIGN_WORDS` both on, a marked building takes `sign_word = hero.name` and
+`sign_cell = sign_cell_for_word(name)`; `loc_build_one_kit_s`
+(`packages/sky.gpu/src/loc_city.blood:717`) only calls `recell_sign_uvs` when `sign_cell >= 0`,
+so a real hero name keeps the kit's default board — no crash, no visual change.
+
+Measured on the committed registries (`data/landmarks/*/heroes.json`, 42 records): **0 of 42**
+hero names match an atlas word exactly, so no hero sign renders today. **5 of 42** carry an atlas
+word as a *token* of the name — `Federal Reserve Bank of Chicago` (BANK), `Chicago Stock Exchange`
+(EXCHANGE), `Amalgamated Bank` (BANK), `190 South Lasalle` (LASALLE), `55 West Monroe` (MONROE) —
+so either a token-match rule in `sign_cell_for_word` or a hero-name atlas extension would light
+up those five. Not done here: the atlas is baked art (`data/assets/facade_kits`, 15 cells) and
+inventing a 16th cell is a bake, not an edit.
+
+## KI-W17-12 — every committed hero record has `extras: []`, so hero extras geometry never builds on real data (open, found 2026-12-31, T4.5)
+
+`plasma/landmark/scripts/discover.py` derives `extras` from `roof:shape` (`dome` / `onion` /
+`spire`) and from `building:columns` / `colonnade`, and none of the five site extracts carries
+those tags on a hero candidate: **42 of 42** records across `data/landmarks/*/heroes.json` have
+`extras: []` (all `tier: 1`). `facade.add_hero_extras` therefore adds 0 tris for every real
+building in this phase — the extras path is exercised only by the synthetic test in
+`tests/wave17_p4_tests.blood` (spire = +40 tris) and by any hand-authored registry. The T4.6
+recapture will show the hero LOD band, the mask suppression and the ` · heroes: N` status suffix
+(chicago 192 → 182 buildings) but **no spires / domes / colonnades**. Options: a curated extras
+override list (name → extras) in `data/landmarks/<site>/heroes.json`, or reading `roof:shape`
+from a wider source than the 350 m Overpass extract.
