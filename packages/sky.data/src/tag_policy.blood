@@ -106,19 +106,37 @@ pub fn tag_height(tags: [Tag]) -> Option<f64> {
 }
 
 /// Tag roof-shape policy: returns the facade roof-form index
-/// (`0 flat, 1 gable, 2 hip, 3 saw, 4 mansard, 5 df_hip`, 99 = none) for an
-/// OSM `roof:shape` value. `round` / `dome` / `cone` map to hip; `gambrel`
-/// maps to gable; `skillion` maps to flat.
+/// (`0 flat, 1 gable, 2 hip, 3 saw, 4 mansard, 5 df_hip, 6 gambrel,
+/// 7 saltbox, 8 skillion, 9 half_hip, 10 pyramid, 11 cone, 12 spire`,
+/// 99 = none) for an OSM `roof:shape` value, via `osmgeo.roof_shape_of`.
+/// `round` / `dome` / `onion` map to hip.
 pub fn tag_roof_code(tags: [Tag]) -> u64 {
     match tag_get(tags, "roof:shape") {
         .Some(s) => {
-            if s == "flat" || s == "flat_roof" || s == "skillion" { return 0u64 }
-            if s == "gabled" || s == "gable" || s == "gambrel" || s == "saltbox" { return 1u64 }
-            if s == "hipped" || s == "hip" || s == "pyramidal" || s == "half-hipped" { return 2u64 }
-            if s == "sawtooth" || s == "saw_tooth" || s == "saw-tooth" { return 3u64 }
-            if s == "mansard" || s == "side_hipped" { return 4u64 }
-            if s == "round" || s == "dome" || s == "cone" { return 2u64 }
-            99u64
+            let low = std.text.lower(s.trim().clone())
+            if low == "flat_roof" { return 0u64 }
+            if low == "side_hipped" { return 4u64 }
+            // Wave 17 P2: canonical roof vocabulary lives in osmgeo.bldgtags;
+            // codes 0..5 are legacy, 6..12 are the facade v0.12.0 forms.
+            match osmgeo.roof_shape_of(low) {
+                osmgeo.RoofShape.Flat => 0u64,
+                osmgeo.RoofShape.Gable => 1u64,
+                osmgeo.RoofShape.Hip => 2u64,
+                osmgeo.RoofShape.Sawtooth => 3u64,
+                osmgeo.RoofShape.Mansard => 4u64,
+                osmgeo.RoofShape.Gambrel => 6u64,
+                osmgeo.RoofShape.Saltbox => 7u64,
+                osmgeo.RoofShape.Skillion => 8u64,
+                osmgeo.RoofShape.HalfHip => 9u64,
+                osmgeo.RoofShape.Pyramid => 10u64,
+                osmgeo.RoofShape.Cone => 11u64,
+                osmgeo.RoofShape.Spire => 12u64,
+                osmgeo.RoofShape.Round => 2u64,
+                osmgeo.RoofShape.Dome => 2u64,
+                osmgeo.RoofShape.Onion => 2u64,
+                osmgeo.RoofShape.Butterfly => 0u64,
+                osmgeo.RoofShape.Unknown => 99u64
+            }
         }
         .None => 99u64
     }
