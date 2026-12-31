@@ -610,3 +610,10 @@
   imaging 12, typology 9, starcat 9, streetscape 16; texbake 18/19 one
   pre-existing stale terrain-tile count test).
 - **Source commit:** KI-W16-34 on top of `e058f5d`.
+
+## Wave 17 P1 — city tiles (1.7.0 candidate, not yet packaged)
+
+Adds OpenFreeMap city tiles for any location. Submodule pins: `vectile` v0.1.2 (new),
+`maptile` v0.3.1, `tiles` v0.2.0, `net` v0.3.0, `terrain` v0.9.2. New capture rows phase23
+(5: Chicago Loop day/dusk/night, Barcelona day, `qa_city_tiles.png`); manifest 176 rows.
+Release artifact 1.7.0 DMG build is the remaining closeout step.

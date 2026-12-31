@@ -140,6 +140,21 @@ fn local_fpt(tx: u32, ty: u32, p: vectile.Fpt, extent: u64, fx: f64, fy: f64, tw
     LocPoint { x: gx * tw, z: gy * tw }
 }
 
+fn footprint_area_m2(pts: Vec<LocPoint>) -> f64 {
+    let n = pts.len()
+    if n < 3u64 { return 0.0 }
+    let acc = 0.0
+    let i = 0u64
+    while i < n {
+        let a = pts[i].clone()
+        let b = pts[(i + 1u64) % n].clone()
+        acc += a.x * b.z - b.x * a.z
+        i += 1u64
+    }
+    let half = acc * 0.5
+    if half < 0.0 { -half } else { half }
+}
+
 fn same_pt(a: LocPoint, b: LocPoint) -> bool {
     let dx = a.x - b.x
     let dz = a.z - b.z
@@ -286,68 +301,55 @@ pub fn bundle_from_tile_pieces(pieces: Vec<TilePiece>, opts: TileCityOpts) -> (L
         let bi = 0u64
         while bi < city.buildings.len() {
             let b = city.buildings[bi].clone()
-            total += 1u64
-            // Tallest polygon's exterior ring is the footprint.
-            let mut_best = 0u64
-            let mut_best_area = 0.0
-            let p = 0u64
-            while p < b.polys.len() {
-                let poly = b.polys[p].clone()
-                let a = vectile.ring_area2(poly.exterior.view_of())
-                if a > mut_best_area {
-                    mut_best_area = a
-                    mut_best = p
-                }
-                p += 1u64
-            }
-            if b.polys.len() == 0u64 {
-                pruned += 1u64
-                bi += 1u64
-                continue
-            }
-            let chosen = b.polys[mut_best].clone()
-            // Clip the footprint to this tile's own rect (MVT buffers repeat
-            // geometry across tile borders; clipping keeps each tile's share
-            // and prevents duplicate/overlapping buildings from neighbours).
-            let rect = vectile.Rect { x0: 0.0, y0: 0.0, x1: extent.to_f64(), y1: extent.to_f64() }
-            let clipped = vectile.clip_ring(chosen.exterior.view_of(), rect)
-            let footprint = fpts_to_footprint(clipped, tx, ty, extent, fx, fy, tw)
-            if footprint.len() < 3u64 {
-                pruned += 1u64
-                bi += 1u64
-                continue
-            }
-            let dist = centroid_dist(footprint.clone())
-            if dist > limit_m {
-                bi += 1u64
-                continue
-            }
             let h_opt = if b.guessed || b.height_m <= 0.0 { Option<f64>.None } else { Option.Some(b.height_m) }
             let tall = if h_opt is .Some(h) { h >= 40.0 } else { false }
-            let near = dist <= opts.near_m
-            let keep = if tall { true } else if near { near_kept < opts.max_near } else { mid_kept < opts.max_mid }
-            if keep {
-                if near { near_kept += 1u64 } else { mid_kept += 1u64 }
-                let min_h = if b.min_height_m > 0.0 { Option.Some(b.min_height_m) } else { Option<f64>.None }
-                out_b.push(LocBuilding {
-                    id: "tiles:${tx}:${ty}:${b.id}",
-                    footprint: footprint,
-                    class: Option<str>.None,
-                    subtype: Option<str>.None,
-                    levels: Option<u32>.None,
-                    floors: Option<u32>.None,
-                    height_m: h_opt,
-                    min_height_m: min_h,
-                    roof_shape: Option<str>.None,
-                    has_parts: false,
-                    parts: Vec.new<LocPart>(),
-                    landuse: Option<str>.None,
-                    osm: Option<LocOsmTags>.None,
-                    source: "tiles".clone(),
-                    osm_id: Option.Some("${b.id}"),
-                })
-            } else {
-                pruned += 1u64
+            let min_h = if b.min_height_m > 0.0 { Option.Some(b.min_height_m) } else { Option<f64>.None }
+            // OpenMapTiles groups many footprints under one feature (attributes
+            // like render_height are shared): every polygon of the feature is a
+            // separate building, clipped to this tile's own rect so neighbouring
+            // tiles' buffers never duplicate it.
+            let rect = vectile.Rect { x0: 0.0, y0: 0.0, x1: extent.to_f64(), y1: extent.to_f64() }
+            let pj = 0u64
+            while pj < b.polys.len() {
+                total += 1u64
+                let poly = b.polys[pj].clone()
+                let clipped = vectile.clip_ring(poly.exterior.view_of(), rect)
+                let footprint = fpts_to_footprint(clipped, tx, ty, extent, fx, fy, tw)
+                if footprint.len() < 3u64 || footprint_area_m2(footprint.clone()) < 2.0 {
+                    pruned += 1u64
+                    pj += 1u64
+                    continue
+                }
+                let dist = centroid_dist(footprint.clone())
+                if dist > limit_m {
+                    pj += 1u64
+                    continue
+                }
+                let near = dist <= opts.near_m
+                let keep = if tall { true } else if near { near_kept < opts.max_near } else { mid_kept < opts.max_mid }
+                if keep {
+                    if near { near_kept += 1u64 } else { mid_kept += 1u64 }
+                    out_b.push(LocBuilding {
+                        id: "tiles:${tx}:${ty}:${b.id}:${pj}",
+                        footprint: footprint,
+                        class: Option<str>.None,
+                        subtype: Option<str>.None,
+                        levels: Option<u32>.None,
+                        floors: Option<u32>.None,
+                        height_m: h_opt,
+                        min_height_m: min_h,
+                        roof_shape: Option<str>.None,
+                        has_parts: false,
+                        parts: Vec.new<LocPart>(),
+                        landuse: Option<str>.None,
+                        osm: Option<LocOsmTags>.None,
+                        source: "tiles".clone(),
+                        osm_id: Option.Some("${b.id}"),
+                    })
+                } else {
+                    pruned += 1u64
+                }
+                pj += 1u64
             }
             bi += 1u64
         }

@@ -41,6 +41,7 @@ VOCAB = [
     "terrain", "flora", "trees", "sward", "shrubs", "roads", "kerbs", "materials", "tone",
     "markings", "decals", "bcn", "dem", "sites", "hud", "panels", "chips", "about", "toggles",
     "sheets", "envelope", "matrix", "golden", "sunface", "planar", "rt", "ambient",
+    "city-tiles",
 ]
 
 # Data PNGs under tests/fixtures/ that are runtime fixture tiles, not captures.
@@ -342,6 +343,13 @@ put(["phase22/loop_glazing_day.png", "phase22/loop_tower_street.png", "phase22/l
     SITE_DAY + W16_AA + W16_P)
 put(["phase22/kit_sign_closeup_day.png"], SITE_DAY + ["kit", "signage"] + W16_P)
 put(["phase22/kit_sign_closeup_night.png"], SITE_NIGHT + ["kit", "signage"] + W16_P)
+# --- Wave 17 P1: OpenFreeMap city tiles (phase23) ---------------------------
+CITY_TILES = ["city-tiles", "sites"]
+put(["phase23/tiles_chicago_day.png"], DAY_GROUND + CITY_TILES + ["kerbs", "markings", "ssr"])
+put(["phase23/tiles_chicago_dusk.png"], GH_GROUND + CITY_TILES + ["kerbs", "markings", "ssr", "sky-radiance", "aerial", "frame-graph"])
+put(["phase23/tiles_chicago_night.png"], NIGHT_GROUND + CITY_TILES + ["kerbs", "markings", "ssr"])
+put(["phase23/tiles_barcelona_day.png"], DAY_GROUND + CITY_TILES + ["kerbs", "markings", "ssr"])
+put(["phase23/qa_city_tiles.png"], DAY_GROUND + CITY_TILES + ["kerbs", "markings", "ssr", "hud", "panels"])
 # Contact sheets (PIL composites, see phase22 NOTES; no single capture command).
 put(["phase22/sheets/aa_off_taa_ssaa.png"], ["sheets", "aa", "light-rig", "exposure", "facade", "terrain", "roads", "sites"])
 put(["phase22/sheets/glass_planar_rt_4way.png"], ["sheets", "glass", "planar", "rt", "ssr", "facade", "sites"])
@@ -824,6 +832,30 @@ COMMANDS = {
     "phase22/sheets/osm_tags_vs_head.png": None,
     "phase22/sheets/bcn_on_off.png": None,
     "phase22/sheets/env_face_kept.png": None,
+    # phase 23 — Wave 17 P1 city tiles (OpenFreeMap z14 vector tiles)
+    "phase23/tiles_chicago_day.png": (
+        "SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_CITY_TILES=on SKY_TILE_AT=41.877292,-87.624198 "
+        "SKY_LAYERS=osm SKY_STATUS=off SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_YAW=3 "
+        "SKY_CAPTURE_PITCH=6 SKY_CAPTURE_FOV=65 SKY_CAPTURE_EYE_Y=6.0 SKY_CAPTURE_JD=2461213.333333 "
+        "SKY_CAPTURE_PNG=tests/fixtures/phase23/tiles_chicago_day.png $APP"),
+    "phase23/tiles_chicago_dusk.png": (
+        "SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_CITY_TILES=on SKY_TILE_AT=41.877292,-87.624198 "
+        "SKY_LAYERS=osm SKY_STATUS=off SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_YAW=3 "
+        "SKY_CAPTURE_PITCH=6 SKY_CAPTURE_FOV=65 SKY_CAPTURE_EYE_Y=6.0 SKY_CAPTURE_JD=2461213.576388889 "
+        "SKY_CAPTURE_PNG=tests/fixtures/phase23/tiles_chicago_dusk.png $APP"),
+    "phase23/tiles_chicago_night.png": (
+        "SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_CITY_TILES=on SKY_TILE_AT=41.877292,-87.624198 "
+        "SKY_LAYERS=osm SKY_STATUS=off SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_YAW=3 "
+        "SKY_CAPTURE_PITCH=6 SKY_CAPTURE_FOV=65 SKY_CAPTURE_EYE_Y=6.0 SKY_CAPTURE_JD=2461216.667 "
+        "SKY_CAPTURE_PNG=tests/fixtures/phase23/tiles_chicago_night.png $APP"),
+    "phase23/tiles_barcelona_day.png": (
+        "SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_SITE=barcelona SKY_CITY_TILES=on "
+        "SKY_TILE_AT=41.387461,2.168724 SKY_LAYERS=osm SKY_STATUS=off SKY_LOD_NEAR=130 SKY_LOD_MID=400 "
+        "SKY_CAPTURE_YAW=243 SKY_CAPTURE_PITCH=5 SKY_CAPTURE_FOV=65 SKY_CAPTURE_EYE_Y=6.0 "
+        "SKY_CAPTURE_JD=2461213.041667 SKY_CAPTURE_PNG=tests/fixtures/phase23/tiles_barcelona_day.png $APP"),
+    "phase23/qa_city_tiles.png": qa(
+        "tests/fixtures/phase23/qa_city_tiles.script",
+        "SKY_OFFLINE=1 SKY_CITY_TILES=on SKY_TILE_AT=41.877292,-87.624198 SKY_LAYERS=osm SKY_QA_HUD=off "),
 }
 
 # Matrix baselines are produced by the golden matrix run (all six at once).

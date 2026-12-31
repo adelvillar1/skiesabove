@@ -1132,3 +1132,21 @@ items are **not implemented yet** (tracked here so nothing is implied done).
   scripts incl. Settings 11/11 + HQ AA 6/6); DMG 1.6.0 rebuild 8. Benefits:
   pkg/ui 0.0.28 smooth discrete wheel scrolling, std.f32.pow f64 fast path;
   binary 6,822,272 B (≈98 KB smaller).
+
+## KI-W17-1 — Wave 17 P1 city tiles (app 1.7.0 candidate)
+
+OpenFreeMap / OpenMapTiles z14 city tiles for any location (new plasma `vectile` v0.1.2,
+`maptile` v0.3.1 `omt.blood` city decoding, `tiles` v0.2.0 `source_edition`/`backoff_delay_ms`/
+`should_retry`, `net` v0.3.0 `--compressed`, `terrain` v0.9.2 degenerate-junction guard;
+`sky.data.city_tiles` adapter + `SKY_CITY_TILES` / `SKY_TILE_AT` / `SKY_TILE_RADIUS_M` /
+`SKY_TILE_EDITION` env gates). 388/388 tests; QA script `tests/fixtures/phase23/qa_city_tiles.script`
+asserts tile status/building count/DEM base; captures `tests/fixtures/phase23/*` (Chicago Loop
+day/dusk/night + Barcelona day). Measured: Chicago Loop 473 buildings / 6130 roads / DEM 183.00 m;
+Barcelona 1762 buildings (5806 pruned by caps) / 5349 roads.
+
+Known limits (carried to P2+): landcover/landuse decoded but not yet dressed on ground; empty
+vegetation grid (no tile trees); footprint holes dropped (`LocBuilding.footprint` exterior only —
+a viewpoint inside a courtyard hole is inside that block); DEM for tile cities comes from the
+`SKY_SITE`-named fixture dir or `SKY_TERRAIN_DEM=live`, otherwise procedural fallback; first frame
+(ground build + probes bake) ~22 s headless on the Loop tile city, steady-state perf bench pending;
+version bump to 1.7.0, DMG and `verify_fresh.sh` closeout pending.
