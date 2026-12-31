@@ -1,0 +1,53 @@
+namespace sky.tests
+
+test "w17p3 pins: water 0.1.0, dem 0.2.0, terrain 0.10.0; water/dem/terrain P3 API" {
+    provide { std.sys.Host } {
+        let wt = std.sys.Fs.read_text("../plasma/water/package.blood")?
+        assert std.text.contains(wt, "version: \"0.1.0\"".clone())
+        let dm = std.sys.Fs.read_text("../plasma/dem/package.blood")?
+        assert std.text.contains(dm, "version: \"0.2.0\"".clone())
+        let tr = std.sys.Fs.read_text("../plasma/terrain/package.blood")?
+        assert std.text.contains(tr, "version: \"0.10.0\"".clone())
+
+        // water: kind map, square area, inset/bank ring, foam factor.
+        assert water.kind_from_class("lake".clone()) == water.Kind.Lake
+        let ring = Vec.with_capacity<water.Pt>(4u64)
+        ring.push(water.Pt { x: 0.0, z: 0.0 })
+        ring.push(water.Pt { x: 100.0, z: 0.0 })
+        ring.push(water.Pt { x: 100.0, z: 100.0 })
+        ring.push(water.Pt { x: 0.0, z: 100.0 })
+        assert water.ring_signed_area(ring.view_of()) == 10000.0
+        let bank = water.bank_ring(water.Poly { exterior: ring.clone(), holes: Vec.new<Vec<water.Pt>>() }, water.BANK_STRIP_M)
+        assert bank.len() == 4u64
+        assert water.foam_factor(0.0) == 1.0 && water.foam_factor(water.FOAM_WIDTH_M) == 0.0
+        // water_at / level_at.
+        let polys = Vec.with_capacity<water.Poly>(1u64)
+        polys.push(water.Poly { exterior: ring, holes: Vec.new<Vec<water.Pt>>() })
+        let bodies = Vec.with_capacity<water.Body>(1u64)
+        bodies.push(water.Body { id: 1u64, kind: water.Kind.Lake, level_m: 175.8, polys: polys })
+        assert water.level_at(bodies.view_of(), 50.0, 50.0) == .Some(175.8)
+        assert water.water_at(bodies.view_of(), 500.0, 0.0).is_none()
+
+        // dem: spike rejection on a small grid.
+        let g = Vec.with_capacity<f32>(9u64)
+        let i = 0u64
+        while i < 9u64 {
+            if i == 4u64 { g.push(90.0f32) } else { g.push(2.0f32) }
+            i += 1u64
+        }
+        assert dem.count_spikes(g.view_of(), 3u64, 3u64, dem.SPIKE_THRESHOLD_M) == 1u64
+        let c = dem.clean_grid(g.view_of(), 3u64, 3u64, dem.SPIKE_THRESHOLD_M, 1u64)
+        assert c[4u64] == 2.0f32
+
+        // terrain: flat heightfield seat profile (datum == foot, no skirt).
+        let hf = terrain.heightfield_new(terrain.HeightParams { erosion_passes: 0u64, ..terrain.HeightParams.default() }, 0.0, 0.0, 8.0, 3u64)
+        let rxz: [f64; 8] = [-2.0, -2.0, 2.0, -2.0, 2.0, 2.0, -2.0, 2.0]
+        let (datum, foot) = terrain.building_base_profile(hf, rxz)
+        assert std.f64.is_finite(datum) && std.f64.is_finite(foot)
+        assert datum >= foot
+        let (base, fill) = terrain.building_seat(hf, rxz)
+        assert base == datum && fill == datum - foot
+        let prof = terrain.edge_profile(hf, 0.0, 0.0, 4.0, 0.0)
+        assert prof.len() >= 2u64
+    }
+}
