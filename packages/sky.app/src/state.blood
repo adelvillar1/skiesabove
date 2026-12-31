@@ -1429,6 +1429,38 @@ pub fn rebuild_ground_for_site(mut app: AppState, cfg: DataConfig) -> bool needs
                             app.ground_gpu.enrich_loaded = matched > 0u64
                         }
                     }
+                    // KI-W17-14: mirror the boot path's hero wiring on a runtime
+                    // site switch — registry (`data/landmarks/<site>/heroes.json`),
+                    // shift into the observer frame, marks, mask filter and the
+                    // ` · heroes: N` status suffix. Gate off → empty list, no-op.
+                    let heroes_on = app.ground_gpu.heroes_on
+                    let hload = sky.data.load_landmarks(landmarks_dir(), site.clone())
+                    let heroes = if heroes_on && hload.ok {
+                        hload.heroes.clone()
+                    } else {
+                        Vec.new<landmark.HeroRecord>()
+                    }
+                    if heroes_on && heroes.len() > 0u64 {
+                        let _ = sky.gpu.loc_heroes_shift(mut heroes, sx, sz)
+                        let sign_on = env_flag_on("SKY_SIGN_WORDS")
+                        let marks0 = sky.gpu.hero_marks_from(sload.clone(), heroes.view_of(), heroes_on)
+                        let marks1 = sky.gpu.hero_marks_by_footprint(bldgs.view_of(), heroes.view_of(), heroes_on)
+                        let marks = Vec.with_capacity<sky.gpu.HeroMark>(marks0.len() + marks1.len())
+                        for m in marks0.view_of() { marks.push(m.clone()) }
+                        for m in marks1.view_of() { marks.push(m.clone()) }
+                        let _ = sky.gpu.apply_hero_marks(mut bldgs, marks.view_of(), heroes_on)
+                        let _ = sky.gpu.apply_hero_sign_words(mut bldgs, marks.view_of(), heroes_on, sign_on)
+                        let mask = landmark.mask_new(heroes.view_of(), landmark.MASK_MARGIN_M)
+                        let _dropped = sky.gpu.filter_hero_masked_bldgs(mut bldgs, mask, heroes.view_of())
+                    }
+                    app.ground_gpu.loc_heroes = heroes
+                    app.ground_gpu.loc_heroes_n = app.ground_gpu.loc_heroes.len()
+                    // KI-W17-28: mirror the boot path's water wiring on a runtime
+                    // site switch — the baked water bodies shifted into the
+                    // observer frame (empty for the four pre-lakefront bundles).
+                    let mut_wb = sky.gpu.loc_water_from(bundle.water.clone())
+                    let _ = sky.gpu.loc_water_shift(mut mut_wb, sx, sz)
+                    app.ground_gpu.loc_water = mut_wb
                     let n = bldgs.len()
                     let region_nm = sky.gpu.loc_region(site.clone())
                     let summary = sky.gpu.loc_summary_text(bldgs.view_of(), region_nm)
@@ -1463,7 +1495,19 @@ pub fn rebuild_ground_for_site(mut app: AppState, cfg: DataConfig) -> bool needs
                     app.loc_site = site.clone()
                     app.loc_buildings = n
                     let status_mode = if sites_bundled() { sky.data.DataSrc.Bundled } else { sky.data.DataSrc.Fixture }
-                    app.loc_status = "${sky.data.loc_status(n, bundle.veg.cells.len(), site.clone(), status_mode)} · ${summary}"
+                    let base_line = "${sky.data.loc_status(n, bundle.veg.cells.len(), site.clone(), status_mode)} · ${summary}"
+                    let water_line = if bundle.water.bodies.len() > 0u64 {
+                        "${base_line} · water: ${bundle.water.bodies.len()} bodies (level ${loc_level_label(bundle.water.level_m)} m)"
+                    } else {
+                        base_line
+                    }
+                    // KI-W17-14: hero count suffix, matching the boot path.
+                    let mut_line = if heroes_on && app.ground_gpu.loc_heroes_n > 0u64 {
+                        "${water_line} · ${landmark.hero_status(app.ground_gpu.loc_heroes_n)}"
+                    } else {
+                        water_line
+                    }
+                    app.loc_status = mut_line
                     app.status_osm = app.loc_status.clone()
                     app.osm = OsmLoad.Idle
                     buildings_line = "buildings: ${n} (${site})"

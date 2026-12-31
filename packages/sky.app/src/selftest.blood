@@ -1221,7 +1221,8 @@ priv fn st_picker(
     // 1) open state: observer pending, zoom 13 viewport, 6 fixture tiles.
     let op = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
     st_send(mut op, sky.hud.Msg.PickOnMap)
-    if picker_selftest_skip_tiles(tile_expected, op.picker.tiles.len()) {
+    let no_tile_fixtures = picker_selftest_skip_tiles(tile_expected, op.picker.tiles.len())
+    if no_tile_fixtures {
         add_check(mut out, "picker tile checks skipped (no tile fixtures)",
             true,
             "phase5 tile fixtures absent (bundle / fixture-less run): steps 1-4 skipped, search/saved/cancel/apply/offline checks still run")
@@ -1338,10 +1339,25 @@ priv fn st_picker(
 
     // 5) search through the seeded fixture cache (offline): result row,
     // pick result centres + names pending, short/unknown error copy.
+    // KI-W17-27: the recorded Nominatim body (`search_chicago.json`) is a repo
+    // fixture the bundle does not ship — with no seeded search cache the result
+    // row is empty by construction, so report a skip instead of a failure.
     let se = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
     st_send(mut se, sky.hud.Msg.PickOnMap)
     st_picker_search(mut se, "Chicago".clone())
     let res_n = se.picker.results.len()
+    if !search_seeded {
+        add_check(mut out, "picker search fixture skipped (no search fixture)",
+            true,
+            "search_chicago.json absent (bundle / fixture-less run): results=${res_n} status \"${se.picker.search_status}\"; short/unknown error copy + bad-pick no-op still checked below")
+        st_picker_search(mut se, " a ".clone())
+        let short_only = se.picker.search_status.clone()
+        st_picker_search(mut se, "Atlantis".clone())
+        let miss_only = se.picker.search_status.clone()
+        add_check(mut out, "picker search error copy",
+            short_only == "type at least two characters" && miss_only == "search unavailable — check network",
+            "short=\"${short_only}\" miss=\"${miss_only}\"")
+    } else {
     let res0_name = "".clone()
     let res0_disp = "".clone()
     let res0_lat = 0.0
@@ -1374,6 +1390,7 @@ priv fn st_picker(
         s_ok && pick_ok && short_status == "type at least two characters"
         && miss_status == "search unavailable — check network" && bad_pick_noop,
         "results=${res_n} ${res0_name} @ ${f4v(res0_lat)},${f4v(res0_lon)} pick=${pick_ok} short=\"${short_status}\" miss=\"${miss_status}\"")
+    }
 
     // 6) saved places: save pending, store round-trip, dedupe, reopen load, pick, apply.
     let saved_store = "${picker_store}-saved".clone()
@@ -1453,11 +1470,14 @@ priv fn st_picker(
     st_picker_click(mut ap, 330.0, 100.0)
     st_send(mut ap, sky.hud.Msg.PickerApply)
     let obs = ap.state.observer.clone()
+    // KI-W17-27: the release queue (>= 6 tile batches) only fills when phase-5
+    // tile fixtures loaded; with none (bundle) the queue clause is not required.
+    let queue_ok = if no_tile_fixtures { true } else { ap.picker_release.len() >= 6u64 }
     let apply_ok = !ap.picker.open && obs.name == "picked location"
         && near(obs.lat_deg, 41.8898577468, 1.0e-8) && near(obs.lon_deg, -87.6133205078, 1.0e-8)
         && near(ap.hud.lat_draft, obs.lat_deg, 1.0e-9) && near(ap.hud.lon_draft, obs.lon_deg, 1.0e-9)
         && sky.hud.preset_index(obs) is .None && ap.picker.pending is .None
-        && ap.picker.tiles.len() == 0u64 && ap.picker_release.len() >= 6u64
+        && ap.picker.tiles.len() == 0u64 && queue_ok
     st_send(mut ap, sky.hud.Msg.SkyDown(600.0, 400.0, 0u64))
     st_send(mut ap, sky.hud.Msg.SkyMove(660.0, 400.0))
     st_send(mut ap, sky.hud.Msg.SkyUp(660.0, 400.0, 50_000_000u64))
@@ -1795,6 +1815,13 @@ priv fn st_clock_locate(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg:
         "../plasma/geocode/tests/fixtures/ip_locate_sample.json".clone(),
         "../../plasma/geocode/tests/fixtures/ip_locate_sample.json".clone()
     ])
+    // KI-W17-27: the recorded ipwho.is body is a repo fixture the bundle does
+    // not ship — report a skip instead of a failure when it is absent.
+    if fixture_opt is .None {
+        add_check(mut out, "locate fixture skipped (no ip_locate fixture)",
+            true,
+            "plasma/geocode/tests/fixtures/ip_locate_sample.json absent (bundle / fixture-less run): fixture locate check skipped; offline + failure-copy checks still run")
+    } else {
     let loc_app = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)
     loc_app.ip_loc_fixture = fixture_opt.clone()
     st_send(mut loc_app, sky.hud.Msg.SetPreset(3u64))
@@ -1829,6 +1856,7 @@ priv fn st_clock_locate(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg:
         && mut_matched_ok
     add_check(mut out, "locate fixture applies observer zone stamp", c4_ok,
         "Tokyo ${before.when_text} → ${loc_app.state.observer.name} (${loc_app.state.observer.zone}) ${after.when_text}; status \"${loc_app.hud.loc_status}\"; preset match keeps London/Europe/London")
+    }
 
     // Offline: no fixture + allow_network=false -> warn copy, observer intact.
     let off_app = st_app(assets.clone(), cfg.clone(), DEFAULT_JD)

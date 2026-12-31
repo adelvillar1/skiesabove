@@ -1,0 +1,219 @@
+// Wave 17 KI burndown round 3 tests — the app side of the pins adopted in
+// this round: `water` v0.3.0 hole-aware meshes + robust inset (KI-W17-4/16),
+// `weather` v0.3.1 `chicago_lake` site_info + six-name fixture set
+// (KI-W17-19/22), the bake veg-over-water mask (KI-W17-10), and the runtime
+// site-switch hero + water wiring (KI-W17-14/28).
+
+priv fn w17bd3_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+priv fn w17bd3_obs(lat: f64, lon: f64) -> sky.model.Observer {
+    sky.model.Observer { name: "Custom".clone(), lat_deg: lat, lon_deg: lon, zone: "".clone() }
+}
+
+// water v0.3.0: `surface_mesh` cuts the polygon hole (the hole ring is folded
+// into the triangulation, so the ring's points appear in the mesh and the
+// triangle count exceeds the no-hole case).
+test "w17bd3 water v0.3.0: hole-aware surface mesh + triangulate_poly" {
+    let ext = Vec.with_capacity<water.Pt>(4u64)
+    ext.push(water.Pt { x: 0.0, z: 0.0 })
+    ext.push(water.Pt { x: 100.0, z: 0.0 })
+    ext.push(water.Pt { x: 100.0, z: 100.0 })
+    ext.push(water.Pt { x: 0.0, z: 100.0 })
+    let hole = Vec.with_capacity<water.Pt>(4u64)
+    hole.push(water.Pt { x: 40.0, z: 40.0 })
+    hole.push(water.Pt { x: 60.0, z: 40.0 })
+    hole.push(water.Pt { x: 60.0, z: 60.0 })
+    hole.push(water.Pt { x: 40.0, z: 60.0 })
+    let solid = water.Poly { exterior: ext.clone(), holes: Vec.new<Vec<water.Pt>>() }
+    let holes = Vec.with_capacity<Vec<water.Pt>>(1u64)
+    holes.push(hole)
+    let holed = water.Poly { exterior: ext.clone(), holes: holes }
+    assert water.triangulate_poly(solid.clone()).len() > 0u64
+    let th = water.triangulate_poly(holed.clone())
+    assert th.len() > water.triangulate_poly(solid.clone()).len()
+    // poly_area_m2 subtracts the hole rings: 100x100 exterior − 20x20 hole.
+    assert w17bd3_close(water.poly_area_m2(holed.clone()), 9600.0, 1e-6)
+    // `poly_ring` / `triangulate_poly` keep the hole inside the exterior.
+    assert !water.point_in_poly(holed.clone(), 50.0, 50.0)
+    assert water.point_in_poly(holed.clone(), 10.0, 10.0)
+    let one = Vec.with_capacity<water.Poly>(1u64)
+    one.push(holed.clone())
+    let m = water.surface_mesh(one, 175.8)
+    assert m.tris > 0u64
+    let one_s = Vec.with_capacity<water.Poly>(1u64)
+    one_s.push(solid.clone())
+    let ms = water.surface_mesh(one_s, 175.8)
+    assert m.tris > ms.tris
+    assert water.INSET_FALLBACK_STEPS == 7u64
+}
+
+// water v0.3.0 + traffic: the robust inset resolves the real lakefront rings at
+// the contracted 12 m (DuSable 979 m, River 2,056 m), Monroe at 9 m (2,331 m);
+// Lake Michigan still has no loop; the ladder yields 4 boats (KI-W17-16).
+test "w17bd3 water v0.3.0: robust inset loops on the chicago_lake bodies" {
+    provide { std.sys.Host } {
+        let lc = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_lake".clone())
+        let .Loaded { bundle } = lc else { assert false; return }
+        assert bundle.water.bodies.len() == 10u64
+        let mut_dus = 0.0
+        let mut_dus_eff = 0.0
+        let mut_mon = 0.0
+        let mut_mon_eff = 0.0
+        let mut_riv = 0.0
+        let mut_riv_eff = 0.0
+        let mut_lake_some = false
+        let bi = 0u64
+        while bi < bundle.water.bodies.len() {
+            let b = bundle.water.bodies[bi].clone()
+            let p = b.polys[0u64].clone()
+            let ext = Vec.with_capacity<water.Pt>(p.exterior.len())
+            for q in p.exterior.view_of() { ext.push(water.Pt { x: q.x, z: q.z }) }
+            let holes = Vec.with_capacity<Vec<water.Pt>>(p.holes.len())
+            for h in p.holes.view_of() {
+                let hr = Vec.with_capacity<water.Pt>(h.len())
+                for q in h.view_of() { hr.push(water.Pt { x: q.x, z: q.z }) }
+                holes.push(hr)
+            }
+            let poly = water.Poly { exterior: ext, holes: holes }
+            let id = b.id.clone()
+            if id == "relation/1205149" {
+                if water.loop_route(poly.clone(), 12.0, 4.6) is .Some(_) { mut_lake_some = true }
+            }
+            match water.loop_route_inset(poly.clone(), 12.0, 4.6) {
+                .Some(t) => {
+                    let len = water.route_length_m(t.0)
+                    if id == "relation/2271425" { mut_dus = len; mut_dus_eff = t.1 }
+                    if id == "relation/13730103" { mut_riv = len; mut_riv_eff = t.1 }
+                }
+                .None => ()
+            }
+            if id == "relation/17766901" {
+                match water.loop_route_inset(poly.clone(), 12.0, 4.6) {
+                    .Some(t) => { mut_mon = water.route_length_m(t.0); mut_mon_eff = t.1 }
+                    .None => ()
+                }
+            }
+            bi += 1u64
+        }
+        assert w17bd3_close(mut_dus, 979.4, 1.0) && w17bd3_close(mut_dus_eff, 12.0, 0.01)
+        assert w17bd3_close(mut_riv, 2056.3, 1.0) && w17bd3_close(mut_riv_eff, 12.0, 0.01)
+        assert w17bd3_close(mut_mon, 2331.4, 1.0) && w17bd3_close(mut_mon_eff, 9.0, 0.01)
+        assert !mut_lake_some
+    }
+}
+
+// KI-W17-10: the bake water mask — every veg cell whose centre lies inside a
+// baked water polygon is classed `water` with `trees_per_ha 0`, every cell
+// carries `water_frac`, and the site.json counts record the bake.
+test "w17bd3 veg water mask: chicago_lake water-centred cells carry no trees" {
+    provide { std.sys.Host } {
+        let lc = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_lake".clone())
+        let .Loaded { bundle } = lc else { assert false; return }
+        let site = std.sys.Fs.read_text("../tests/fixtures/loc/chicago_lake/site.json")?
+        assert site.contains("\"veg_water_cells\": 55".clone())
+        assert site.contains("\"tree_points_dropped_in_water\": 0".clone())
+        assert site.contains("\"tree_points\": 10424".clone())
+        let vg = bundle.veg.clone()
+        assert vg.cells.len() == 400u64
+        let mut_water_cells = 0u64
+        let mut_bad = 0u64
+        let mut_wet = 0u64
+        let iz = 0u64
+        while iz < vg.nz.to_u64() {
+            let ix = 0u64
+            while ix < vg.nx.to_u64() {
+                let c = vg.cells[iz * vg.nx.to_u64() + ix].clone()
+                let cx = vg.origin_x + (ix.to_f64() + 0.5) * vg.cell_m
+                let cz = vg.origin_z + (iz.to_f64() + 0.5) * vg.cell_m
+                let mut_inside = false
+                for b in bundle.water.bodies.view_of() {
+                    for p in b.polys.view_of() {
+                        let ext = Vec.with_capacity<water.Pt>(p.exterior.len())
+                        for q in p.exterior.view_of() { ext.push(water.Pt { x: q.x, z: q.z }) }
+                        let holes = Vec.with_capacity<Vec<water.Pt>>(p.holes.len())
+                        for h in p.holes.view_of() {
+                            let hr = Vec.with_capacity<water.Pt>(h.len())
+                            for q in h.view_of() { hr.push(water.Pt { x: q.x, z: q.z }) }
+                            holes.push(hr)
+                        }
+                        if water.point_in_poly(water.Poly { exterior: ext, holes: holes }, cx, cz) {
+                            mut_inside = true
+                        }
+                    }
+                }
+                if mut_inside {
+                    mut_water_cells += 1u64
+                    if c.dominant_class != "water".clone() || c.trees_per_ha != 0.0 {
+                        mut_bad += 1u64
+                    }
+                }
+                if c.trees_per_ha > 0.0 { mut_wet += 1u64 }
+                ix += 1u64
+            }
+            iz += 1u64
+        }
+        assert mut_water_cells == 55u64
+        assert mut_bad == 0u64
+        // The 55 water cells no longer carry implied trees (819.9 removed):
+        // 262 cells are at trees_per_ha 0 after the mask (was 207).
+        let mut_zero = 0u64
+        for c in vg.cells.view_of() {
+            if c.trees_per_ha == 0.0 { mut_zero += 1u64 }
+        }
+        assert mut_zero == 262u64
+    }
+}
+
+// weather v0.3.1: `site_info("chicago_lake")` resolves, the station is KMDW
+// (no fallback), the time-match picks the KMDW fixture at its instant, and the
+// synthetic snow fixture resolves by name on the lakefront site (KI-W17-19/22).
+test "w17bd3 weather v0.3.1: chicago_lake site_info, station chain, time-match, snow fixture" {
+    provide { std.sys.Host } {
+        let si = match weather.site_info("chicago_lake".clone()) {
+            .Some(s) => s,
+            .None => { assert false; return }
+        }
+        assert w17bd3_close(si.lat, 41.887, 1e-6) && w17bd3_close(si.lon, -87.605, 1e-6)
+        assert w17bd3_close(si.elev_m, 185.0, 1e-6)
+        let chain = weather.station_chain_for_site("chicago_lake".clone())
+        assert chain.len() == 1u64 && chain[0u64] == "KMDW".clone()
+        let fdir = "../tests/fixtures/weather".clone()
+        // Time-match: 2026-12-28 11:53Z is the KMDW 281153Z fixture instant.
+        let w = sky.data.weather_for_obs_in(2461402.9951388887, "chicago_lake".clone(), "/nonexistent-w17bd3".clone(), false, fdir.clone())
+        assert w.kind is .Obs && w.status == "clouds: 50 % SCT 25000 ft, FEW 1800 ft (METAR KMDW 281153Z)".clone()
+        // No KMDW fixture at the snow instant → none (the snow fixture is KORD).
+        let none = sky.data.weather_for_obs_in(2461402.0770833334, "chicago_lake".clone(), "/nonexistent-w17bd3".clone(), false, fdir.clone())
+        assert none.kind is .None
+        // The name path resolves the synthetic snow fixture on chicago_lake.
+        let snow = sky.data.resolve_weather_fixture_in("snow_kord_271351Z".clone(), "chicago_lake".clone(), fdir.clone())
+        assert snow.kind is .Obs && snow.status == "clouds: 100 % OVC 2000 ft (METAR KORD 271351Z)".clone()
+        assert w17bd3_close(snow.occ, 0.55, 1e-6)
+        // The app's fixture-name set is the library's six-name const.
+        assert sky.data.WEATHER_FIXTURE_NAMES.len() == 6u64
+        assert sky.data.weather_fixture_name("snow_kord_271351Z".clone())
+    }
+}
+
+// KI-W17-14 + KI-W17-28: a runtime site switch to chicago_lake carries the
+// water bodies and the hero wiring (registry → mask → status suffix).
+test "w17bd3 runtime site switch to chicago_lake: water + heroes + status suffix" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let assets = sky.data.load_assets("../data/assets")?
+        let td = std.r#test.TempDir.with_prefix("w17bd3switch")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = sky.app.DataConfig { store_dir: td.path().clone(), fixtures_dir: .None, allow_network: false }
+        let app = sky.app.new_app(sky.model.State.default(sky.app.DEFAULT_JD), assets, 1280.0, 880.0)
+        app.cfg = cfg.clone()
+        app.ground_gpu.heroes_on = true
+        sky.app.apply_observer(mut app, w17bd3_obs(41.887, -87.605))
+        assert app.ground_site_key == "bundled:chicago_lake".clone()
+        assert app.loc_on && app.loc_buildings == 155u64
+        assert app.ground_gpu.loc_water.len() == 10u64
+        assert app.ground_gpu.loc_heroes_n == 6u64
+        assert app.ground_gpu.loc_heroes.len() == 6u64
+        assert app.status_osm.contains("water: 10 bodies (level 175.8 m)".clone())
+        assert app.status_osm.ends_with(" · heroes: 6".clone())
+    }
+}

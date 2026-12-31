@@ -80,12 +80,12 @@ priv fn w17p5_way(cls: str, pts: [f64], oneway: bool, width_m: f64) -> sky.gpu.O
     sky.gpu.OsmRoadPath { class: cls.clone(), points_xz: v, width_m: width_m, oneway: oneway }
 }
 
-test "w17p5 pins: traffic 0.1.0, weather 0.3.0, gpu3d 0.37.0; P5 library API" {
+test "w17p5 pins: traffic 0.1.0, weather 0.3.1, gpu3d 0.37.0; P5 library API" {
     provide { std.sys.Host } {
         let tr = std.sys.Fs.read_text("../plasma/traffic/package.blood")?
         assert std.text.contains(tr, "version: \"0.1.0\"".clone())
         let we = std.sys.Fs.read_text("../plasma/weather/package.blood")?
-        assert std.text.contains(we, "version: \"0.3.0\"".clone())
+        assert std.text.contains(we, "version: \"0.3.1\"".clone())
         let g3 = std.sys.Fs.read_text("../plasma/gpu3d/package.blood")?
         assert std.text.contains(g3, "version: \"0.37.0\"".clone())
         // Submodule wiring: `plasma/traffic` is a member of the workspace (the
@@ -184,14 +184,15 @@ test "w17p5 chicago_lake bundle: traffic_build edges, cars, boats" {
         assert tb.edges > 0u64
         assert tb.cars == 40u64
         assert tb.schedule.agents.len() == 40u64
-        assert tb.boat_count >= 1u64
+        assert tb.boat_count == 4u64
         assert tb.boats.len() == tb.boat_count
         // Deterministic: a second build with the same inputs matches exactly.
         let tb2 = sky.gpu.traffic_build(roads.view_of(), wlist.view_of(), sky.gpu.TRAFFIC_SEED, 40u64, 4u64)
         assert tb2.edges == tb.edges && tb2.cars == tb.cars && tb2.boat_count == tb.boat_count
-        // The inset ladder is the reason boats exist on this bundle: `water`
-        // v0.2.0 `loop_route` refuses every body at the contracted 12 m inset
-        // (KI-W17-16), so the 6 m / 3 m fallbacks pick up DuSable Harbor.
+        // `water` v0.3.0 `loop_route` now succeeds at the contracted 12 m inset
+        // on the real OSM rings (DuSable 12 m, Monroe 9 m, Chicago River 12 m),
+        // so the strict 12 m pass finds 3 boats and the ladder adds Chicago
+        // Harbor Lock (6 m fallback) = 4 (KI-W17-16).
         let bodies = Vec.with_capacity<water.Body>(wlist.len())
         let wi = 0u64
         while wi < wlist.len() {
@@ -200,21 +201,24 @@ test "w17p5 chicago_lake bundle: traffic_build edges, cars, boats" {
             wi += 1u64
         }
         let strict = traffic.boats_from_water(bodies.view_of(), sky.gpu.TRAFFIC_SEED, sky.gpu.BOAT_INSET_M, sky.gpu.BOAT_MIN_AREA_M2, 4u64)
-        assert strict.len() == 0u64
-        assert tb.boat_count == 1u64
+        assert strict.len() == 3u64
         assert tb.boats[0u64].route.length_m > 4.0
         // Every boat loop vertex stays inside a water body (traffic.Route is
         // flat xz, so test each point with `water.water_at`).
-        let br = tb.boats[0u64].route.clone()
-        let bad = 0u64
-        let qi = 0u64
-        while qi < br.pts_xz.len() / 2u64 {
-            if water.water_at(bodies.view_of(), br.pts_xz[qi * 2u64], br.pts_xz[qi * 2u64 + 1u64]).is_none() {
-                bad += 1u64
+        let bi = 0u64
+        while bi < tb.boats.len() {
+            let br = tb.boats[bi].route.clone()
+            let bad = 0u64
+            let qi = 0u64
+            while qi < br.pts_xz.len() / 2u64 {
+                if water.water_at(bodies.view_of(), br.pts_xz[qi * 2u64], br.pts_xz[qi * 2u64 + 1u64]).is_none() {
+                    bad += 1u64
+                }
+                qi += 1u64
             }
-            qi += 1u64
+            assert bad == 0u64
+            bi += 1u64
         }
-        assert bad == 0u64
         // Every scheduled car sits on a finite pose with a right-hand lane offset.
         let sched = tb.schedule.clone()
         let p0 = traffic.schedule_pose(sched.clone(), 0u64, 0u64)
