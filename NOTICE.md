@@ -106,9 +106,23 @@ and terrain from local data and committed fixtures:
   The synthetic test cities (`tests/fixtures/phase13/osm_city.json`,
   `tests/fixtures/phase16/golden_osm.json`) are generated layouts authored for
   this project — not surveyed real-world footprints — placed on the real DEM.
+- **OpenFreeMap / OpenMapTiles live vector tiles — OSM data, ODbL 1.0 (Wave 17 P1).**
+  The on-demand city path (`SKY_CITY_TILES=on`, `plasma/vectile` + `plasma/maptile`
+  v0.3) fetches z14 **MVT vector tiles** from `https://tiles.openfreemap.org/planet`
+  — **OpenFreeMap** (<https://openfreemap.org/>, MIT tooling), serving the
+  **OpenMapTiles** schema (© OpenMapTiles, <https://www.openmaptiles.org/>) over
+  **OpenStreetMap** data (© OpenStreetMap contributors, ODbL 1.0). Required
+  attribution line, as published by OpenFreeMap: "OpenFreeMap © OpenMapTiles Data
+  from OpenStreetMap". The decoded features feed buildings, roads, landuse and water
+  for a site with no baked bundle. Tiles are cached content-addressed per pinned
+  edition (`20261227_080001_pt` default) and are **not redistributed**: the
+  `vectile`/`maptile` test tile (`tests/fixtures/chicago_z14_4203_6089.pbf`,
+  downloaded by `plasma/vectile/scripts/gen_fixtures.py`) is local-only
+  (`.git/info/exclude`) and no tile bytes are committed. The four phase23
+  `tiles_*` captures are renders derived from those live tiles.
 - **Overture Maps Buildings — ODbL 1.0.** Building records (class/subtype,
-  height, `num_floors`, footprint polygons, building parts) in the four
-  location bundles (`tests/fixtures/loc/{chicago,chicago_res,chicago_ind,golden}/buildings.json`)
+  height, `num_floors`, footprint polygons, building parts) in the five
+  location bundles (`tests/fixtures/loc/{chicago,chicago_lake,chicago_res,chicago_ind,golden}/buildings.json`)
   come from **Overture Maps Foundation**, `theme=buildings` release
   **2026-12-16.0**: "Contains data from Overture Maps Foundation, Buildings
   theme, release 2026-12-16.0 (ODbL-1.0). © Overture Maps Foundation, 2025."
@@ -131,8 +145,8 @@ and terrain from local data and committed fixtures:
   (AWS Terrain Tiles, `s3.amazonaws.com/elevation-tiles-prod/terrarium/<z>/<x>/<y>.png`),
   which aggregate **SRTM**, 3DEP, GMTED and national elevation datasets; see
   the Mapzen Terrain Tiles documentation and the individual source licences
-  (public domain / CC BY 4.0). Zoom-14 tiles covering the four site fixtures
-  are committed under `tests/fixtures/dem/{chicago,chicago_res,chicago_ind,golden}/`
+  (public domain / CC BY 4.0). Zoom-14 tiles covering the five site fixtures
+  are committed under `tests/fixtures/dem/{chicago,chicago_lake,chicago_res,chicago_ind,golden}/`
   (provenance in `tests/fixtures/dem/NOTES.md`).
 - **Terrain materials — Poly Haven, CC0 1.0.** The terrain material tiles
   (`data/assets/terrain_materials/`, build-time only — the 512² scanned
@@ -218,6 +232,18 @@ and terrain from local data and committed fixtures:
   are used; no live weather data is bundled — only these recorded samples.
   The 256² terrain/ground detail tiles and the recorded fixtures are the only
   weather-adjacent assets shipped.
+- **EUBUCCO heights — deferred, NOT used.** No EUBUCCO data is shipped, baked or
+  fetched: Wave 17 plan §10 **Q7** defers it until a European site exists (no such site is
+  baked). The planned path is `tools/loc_bake/extract_eubucco.py` → heights / subtype
+  enrichment into `buildings.json`, merged under the existing Overture precedence in
+  `typology` v0.2.0 (`heights.blood`: ≥40 % footprint coverage, median, ×1.2 floor-count
+  correction). **When** that lands, EUBUCCO (EUropean BUilding stock Characteristics in a
+  Common and Open database, v0.1, <https://eubucco.com>) is **ODbL 1.0** (with two
+  regional exceptions that must be filtered out by `geometry_source` for a purely-ODbL
+  merge: Prague CC-BY-SA, Abruzzo CC-BY-NC) and needs its own attribution line here plus
+  a share-alike note on the derived bundle (as for Overture). Until then EUBUCCO is not
+  attributed as used. Decision recorded in `packaging/NOTES.md` § "Wave 17 bench summary —
+  P6 polish decisions".
 - **GlobalBuildingAtlas (GBA), NC data, and licensed imagery — none shipped.**
   No GlobalBuildingAtlas data is shipped in the app, the DMG or the test
   fixtures. GBA.Height and GBA.LoD1 are licensed **CC BY-NC 4.0
@@ -243,4 +269,67 @@ and terrain from local data and committed fixtures:
   `data/assets/about_icon.png` 256² downscale) is an original AI-generated
   image made for this project (`packaging/NOTES.md` records the model, prompt
   and finalization script).
+
+## Wave 17 additions — source → what it feeds
+
+Every data source drawn on by Wave 17 (city tiles through traffic / boats / snow), and
+what it actually feeds. Sources not used are named as deferred, never as used.
+
+| Source | Licence | Feeds | Shipped as |
+|---|---|---|---|
+| OpenStreetMap (Overpass) | ODbL 1.0 | buildings, roads, water polygons (`chicago_lake` `water.json`), trees and landuse tags, `osm_tags` | per-site bundles in `tests/fixtures/loc/<site>/` + `data/assets/osm_tags/`, bundled in `Contents/Resources/data/` |
+| Overture Maps Buildings 2026-12-16.0 | ODbL 1.0 | building class/subtype, `height`, `num_floors`, footprint rings, `building_part` rows (podium/tower/wing) | `tests/fixtures/loc/<site>/buildings.json`, `data/assets/overture/<site>/{buildings,parts}.geojson` |
+| Mapzen terrarium DEM (SRTM/3DEP/GMTED) | public domain / CC BY 4.0 per source | terrain heightfield, site datum, building seat, water level | `tests/fixtures/dem/<site>/` z14 tiles (committed), 16 tiles for `chicago_lake` |
+| ESA WorldCover 10 m 2020 v100 | CC BY 4.0 | vegetation `class_fracs` / `dominant_class` / `trees_per_ha` → flora placement | `tests/fixtures/loc/<site>/veg_density.json` |
+| OpenFreeMap / OpenMapTiles (live z14 MVT) | OSM data ODbL 1.0 (attribution: "OpenFreeMap © OpenMapTiles Data from OpenStreetMap") | on-demand city buildings / roads / landuse / water when no bundle is within 50 km | cached per pinned edition in the app store; no tile bytes committed |
+| city-3d heuristics (`danimarindev/city-3d` @ `4e144b9`) | MIT | height inference, tile seam join/slice, terrain-seated building base, hero discovery | adapted into `plasma/typology`, `plasma/vectile`, `plasma/maptile`, `plasma/terrain`, `plasma/landmark` (see the section below) |
+| Overture `attach.json` / `osm_tags` (Wave 16, re-used) | ODbL 1.0 / ODbL 1.0 | hero discovery scoring, roof `roof:shape` / colour tags | `data/assets/overture`, `data/assets/osm_tags` |
+| **EUBUCCO** | ODbL 1.0 | **not used** — deferred until a European site exists (Q7) | — |
+| **PMTiles** offline archives | — | **not used** — no consumer; live tiles are content-addressed in the `cache` store | — |
+| NOAA/NWS METAR + Open-Meteo, plus the synthetic `snow_kord_271351Z` QA pair | public domain / CC BY 4.0 / authored for this project | snow intensity (`SKY_SNOW`), cloud decks | `tests/fixtures/weather/`, bundled in `Contents/Resources/data/weather/` |
+
+The traffic layer draws **no third-party data**: cars, boats and flakes are generated by
+the author's own `plasma/traffic` v0.1.0 and `plasma/weather` v0.3.0 libraries from the
+site's own road graph and water bodies.
+
+## city-3d — urban heuristics and data pipeline (MIT)
+
+Wave 17 ports heuristics, not art, from
+[danimarindev/city-3d](https://github.com/danimarindev/city-3d) at commit `4e144b9`:
+neighbourhood height inference and the EUBUCCO merge policy (`plasma/typology/src/heights.blood`),
+OpenMapTiles `render_height` guessed-height rule (`plasma/maptile/src/omt.blood`),
+tile seam joining / border slicing (`plasma/vectile/src/join.blood`),
+terrain-seated building bases (`plasma/terrain/src/building_base.blood`) and hero
+discovery (`plasma/landmark/scripts/discover.py`, from `tools/landmarks/fetch.py` and
+`expand.ts`). Each file carries its own attribution header. city-3d's rendering, mesh
+generation, binary model format and catalogue are **not** used, and no city-3d code,
+data or asset is bundled in the app or the DMG.
+
+Required Notice: Copyright (c) city-3d contributors
+(<https://github.com/danimarindev/city-3d>), licensed under the MIT License
+(<https://opensource.org/licenses/MIT>).
+
+```
+MIT License
+
+Copyright (c) city-3d contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 

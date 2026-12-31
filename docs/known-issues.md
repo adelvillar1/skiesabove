@@ -1567,21 +1567,28 @@ snow step are only exercised by the unit tests (`cars_frame(0) == cars_frame(180
 `snow_frame(6.0)` vs `snow_frame(12.0)`). The rebuild path itself is in place,
 so wiring a clock is a `ground_prepare` change plus a monotonic time source.
 
-## KI-W17-18 — snow only builds when the resolved weather condition is snowing, and no committed snow weather fixture exists (open, found 2026-12-31, T5.5)
+## KI-W17-18 — snow only builds when the resolved weather condition is snowing, and only the synthetic snow fixture reaches it (open, found 2026-12-31, T5.5; stale clause corrected 2026-12-31, P6)
 
 `snow_intensity` is `weather.snow_intensity_for(app.weather_now.condition)`
 when the WEATHER layer (`Layers.clouds`) is on and `weather_mode != "off"`,
 else 0 (`packages/sky.app/src/state.blood:2944`). With `SKY_OFFLINE=1`
 `weather_for_obs_in` returns `weather.view_offline()` (condition `.Unknown` →
-intensity 0), and the five committed weather fixtures under
-`tests/fixtures/weather/` are `clear` / `sct` / `bkn` / `ovc` — none carries
-snow, so **no committed fixture can produce `snow_flakes > 0`**. The T5.5
-render proof therefore used a scratch-only fixture pair
-(`~/.hermes/cache/scratch/w17/t55/weather/snow_kord_271351Z.{metar.txt,openmeteo.json}`,
-METAR `KORD 271351Z 36006KT 1/2SM SN OVC020`) via `SKY_WEATHER=fixture:snow_kord_271351Z`
-+ `SKY_WEATHER_DIR`, which gave `snow_flakes 4000` on `chicago` (day and
-night). A committed snow fixture under `tests/fixtures/weather/` (plus a
-`qa_traffic.script`) is the follow-up.
+intensity 0), and the five recorded fixtures under `tests/fixtures/weather/`
+are `clear` / `sct` / `bkn` / `ovc` — none carries snow, so **no recorded
+fixture can produce `snow_flakes > 0`**. The one snowing fixture is the
+**synthetic** pair `tests/fixtures/weather/snow_kord_271351Z.{metar.txt,openmeteo.json}`
+(METAR `KORD 271351Z 36006KT 1/2SM SN OVC020`, hand-written and labelled
+synthetic in `tests/fixtures/weather/NOTES.md`), committed in T5.6 and shipped
+in the 1.11.0 bundle — so the earlier "no committed snow fixture exists" clause
+was already stale: `SKY_WEATHER=fixture:snow_kord_271351Z` alone gives
+`snow_flakes 4000` on `chicago` (day and night, `qa_traffic.script` 12/12). The
+two **remaining** limits are **KI-W17-22** (`weather.WEATHER_FIXTURE_NAMES`,
+`plasma/weather/src/weather.blood:27`, is a fixed 5-name const, so the
+time-match / `auto` weather path can never select the snow fixture) and the
+weather lib's **KI-13** (`plasma/weather/docs/known-issues.md:134`: `Condition`
+has no heavy-snow variant, so the snow intensity multiplier is 1.0 at most).
+A real recorded snow METAR + Open-Meteo pair would still be the cleaner
+evidence for the recorded-fixture family.
 
 ## KI-W17-19 — `weather.site_info` has no `chicago_lake`, so the lakefront site resolves no weather (open, found 2026-12-31, T5.5)
 
@@ -1693,5 +1700,38 @@ was green the whole time — it gates the manifest against disk, and nothing gat
 tables in the `NOTES.md` files (`tests/fixtures/phase16/NOTES.md:155-158`). The three cells and the
 `qa_about.script` row (493 B, sha `3d61d3f1…` after the 1.11.0 edit) were corrected in T5.7 from
 `tests/fixtures/captures.json`; the class (prose tables drift silently) is unfixed — a cheap
-`notes-table` verb in `captures.py` that parses the `| file | bytes | sha |` rows of a NOTES.md
-table and compares them to the manifest would close it.
+`notes-table` verb in `captures.py` that parses the
+`| file | bytes | sha |` rows of a NOTES.md table and compares them to the manifest would close it.
+
+## KI-W17-25 — the HDR bench steady line always reports `ao=off` on renderer v2: it prints the SSAO pass flag, not the G-buffer AO (open, found 2026-12-31, P6/T6.4)
+
+`packages/sky.app/src/main.blood:1907` prints `ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}`
+and `ao_gpu_ms=${sky.gpu.fixed1(ao_ms)}`, both taken from the **SSAO / pre-pass** AO
+(`sky_hdr.blood:1818` `mut_ao_ran`, set at `:1876`). Renderer v2 does not run that pass — its
+deferred ambient is the G-buffer path (`sky_hdr.blood:1231` `gb_want`,
+`sky_hdr.blood:2493` `AoPass.compute_gb`, which sets `gb_ao_ran` at `:2517` and `gb_ao_ms` at
+`:2518`). Every steady line of the P6 bench therefore reads
+`ao=off ... ao_gpu_ms=0.0 ... prepass_gpu_ms=0.0` even though the deferred AO is running
+(`ao_kind gb`, `gb_ambient_on on`, `gb_ao_ms 0.4661` in the T6.2 QA probe at HEAD), so **the
+perf bench cannot show the AO cost at all** and a bench-driven AO regression check is
+impossible. Found while grepping the bench rows for AO numbers in P6 (the cited AO numbers
+came from `tests/fixtures/phase22/NOTES.md` and the QA counter instead). Fix: add
+`gb_ao_ran`, `gb_ao_ms` and `ao_kind` to the steady line in `main.blood:1907` (the QA path
+already exposes them).
+
+## KI-W17-26 — the site-count prose still says "four sites" after `chicago_lake` became the fifth bundle (open, found 2026-12-31, P6/T6.4)
+
+The P3 lakefront site added a fifth `tests/fixtures/loc/chicago_lake/` bundle (and a fifth
+`tests/fixtures/dem/chicago_lake/` tile set, a fifth `data/landmarks/` registry, a fifth
+`Contents/Resources/data/sites/` dir), but the Wave 11-era prose was never re-scoped:
+`tests/fixtures/loc/NOTES.md:3` ("Committed location bundles for the four sites"), `:32`, `:111`,
+`:127`; the same sentence in all five per-site `SOURCES.md:22` ("null on every building at all
+four sites"); `tests/fixtures/dem/NOTES.md:3` ("for the four sites"); `tools/loc_bake/README.md:114`
+("all four sites"); `tests/fixtures/phase17/NOTES.md:966,1028`; `docs/known-issues.md:1179`
+("the four baked …"). Some of these are defensible as historical statements about the Wave 11
+bake (4 sites then), others read as current fact. `NOTICE.md` said "the four location bundles" /
+"the four site fixtures" and was corrected in this pass to five; the fixture NOTES were left
+alone because they are per-release provenance records and the next `tools/loc_bake` re-bake of
+`chicago_lake` will rewrite its own `SOURCES.md`. Fix: either re-scope the prose to "the Wave 11
+four sites" or re-generate the fixtures NOTES with the site list derived from `tools/loc_bake/
+sites.py` (`SITES`), and gate it (same class as **KI-W17-24** — prose counts/pins drift silently).
