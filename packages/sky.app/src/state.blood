@@ -708,7 +708,15 @@ pub fn apply_loc_site(
                 }
                 app.state.observer = sky.model.Observer { name: nm, lat_deg: st.lat, lon_deg: st.lon, zone: zone }
             }
-            apply_loc_bundle(mut app, bundle, loc_site, mode, ov_x, ov_z, ov_on, Option<str>.None)
+            // Wave 17 P6 burndown (KI-W17-7): a site read from the packaged
+            // bundle's `data/sites` is labelled `bundle`, not `fixture` (repo
+            // mode keeps `fixture` — byte-identical QA scripts/captures).
+            let mode_eff = if mode is sky.data.DataSrc.Fixture && sites_bundled() {
+                sky.data.DataSrc.Bundled
+            } else {
+                mode
+            }
+            apply_loc_bundle(mut app, bundle, loc_site, mode_eff, ov_x, ov_z, ov_on, Option<str>.None)
         }
         .Failed { error } => {
             let _ = error
@@ -1272,6 +1280,9 @@ pub fn apply_tick(mut app: AppState, now_ns: u64) {
         if app.views.open {
             let _ = app.views.advance(clamped)
         }
+        // Wave 17 P6 burndown (KI-W17-17): `SKY_ANIM=on` advances traffic_t /
+        // snow_t on the same playback tick (default off — no change to captures).
+        sky.gpu.anim_advance(mut app.ground_gpu, clamped)
     }
 }
 
@@ -1451,7 +1462,8 @@ pub fn rebuild_ground_for_site(mut app: AppState, cfg: DataConfig) -> bool needs
                     app.loc_on = true
                     app.loc_site = site.clone()
                     app.loc_buildings = n
-                    app.loc_status = "${sky.data.loc_status(n, bundle.veg.cells.len(), site.clone(), sky.data.DataSrc.Fixture)} · ${summary}"
+                    let status_mode = if sites_bundled() { sky.data.DataSrc.Bundled } else { sky.data.DataSrc.Fixture }
+                    app.loc_status = "${sky.data.loc_status(n, bundle.veg.cells.len(), site.clone(), status_mode)} · ${summary}"
                     app.status_osm = app.loc_status.clone()
                     app.osm = OsmLoad.Idle
                     buildings_line = "buildings: ${n} (${site})"

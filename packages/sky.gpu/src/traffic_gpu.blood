@@ -29,6 +29,36 @@ pub const TRAFFIC_CLASS_SERVICE: u8 = 5u8
 pub const TRAFFIC_CLASS_UNCLASSIFIED: u8 = 6u8
 pub const TRAFFIC_CLASS_FOOTWAY: u8 = 7u8
 
+/// Wave 17 P6 burndown (KI-W17-17): advance the traffic loop clock by `dt`
+/// seconds, wrapping at `traffic.LOOP_S` (180 s). Negative `dt` is treated as 0.
+pub fn anim_traffic_t(t: f64, dt: f64) -> f64 {
+    let loop_s = traffic.LOOP_S
+    let t0 = if t < 0.0 { 0.0 } else { t }
+    let step = if dt < 0.0 { 0.0 } else { dt }
+    let n = t0 + step
+    let wrapped = n - loop_s * std.f64.floor(n / loop_s)
+    if wrapped >= loop_s { 0.0 } else if wrapped < 0.0 { 0.0 } else { wrapped }
+}
+
+/// Wave 17 P6 burndown (KI-W17-17): advance the snow fall clock (monotonic,
+/// negative `dt` treated as 0).
+pub fn anim_snow_t(t: f64, dt: f64) -> f64 {
+    let t0 = if t < 0.0 { 0.0 } else { t }
+    let step = if dt < 0.0 { 0.0 } else { dt }
+    t0 + step
+}
+
+/// Wave 17 P6 burndown (KI-W17-17): the playback-tick advance when `SKY_ANIM`
+/// is on. `traffic_t` wraps 180 s, `snow_t` is monotonic; `ground_prepare`
+/// rebuilds + re-uploads the traffic/snow frame when either field changes.
+pub fn anim_advance(mut g: GroundGpu, dt: f64) {
+    if dt <= 0.0 || !g.anim_on {
+        return
+    }
+    g.traffic_t = anim_traffic_t(g.traffic_t, dt)
+    g.snow_t = anim_snow_t(g.snow_t, dt)
+}
+
 /// Deterministic schedule seed for the app's traffic build (any fixed value:
 /// the schedule must reproduce byte-identically across runs).
 pub const TRAFFIC_SEED: u64 = 0x5A17C0DEu64

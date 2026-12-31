@@ -7,6 +7,8 @@ scripts/gen_captures_manifest.py). Policy:
 
 Commands:
   check    [--json]                 hash pass: every manifest row vs disk + untracked PNGs
+  tables   [--json]                 NOTES.md capture tables (`| `name.png` | bytes | `sha` |`)
+                                    vs manifest bytes + sha prefix (KI-W17-24)
   affected --change-tags a,b [--json]
           or --change-src FILE      rows whose tags intersect the change set
   guard    --change-tags a,b [--sample N] [--json]
@@ -188,6 +190,98 @@ def cmd_check(root, as_json):
             print("captures check: OK (%d rows match disk bytes+sha256, no untracked PNGs)" % rep["rows"])
         else:
             print("captures check: FAIL (%d problems)" % rep["problems"])
+    return 0 if rep["ok"] else 1
+
+
+# ---------------------------------------------------------------------------
+# tables (KI-W17-24: gate the human-readable NOTES capture tables)
+# ---------------------------------------------------------------------------
+
+NOTES_TABLE_ROW_RE = re.compile(
+    r"^\s*\|\s*`([^`]+\.png)`\s*\|\s*([0-9,]+)(?:\s*[ui](?:8|16|32|64|128))?\s*\|\s*`([0-9a-f]+)`")
+
+
+def notes_files(root):
+    """tests/fixtures/**/NOTES.md (repo-relative sorted)."""
+    fx = fixtures_dir(root)
+    out = []
+    for dirpath, dirnames, filenames in os.walk(fx):
+        dirnames[:] = [d for d in dirnames if d != ".git"]
+        if "NOTES.md" in filenames:
+            full = os.path.join(dirpath, "NOTES.md")
+            out.append(os.path.relpath(full, root).replace(os.sep, "/"))
+    return sorted(out)
+
+
+def tables_report(root):
+    """Compare `| `name.png` | bytes | `sha`` rows in NOTES.md to the manifest.
+
+    A row's file is resolved relative to its NOTES.md directory, then
+    `tests/fixtures/`, then the repo root; rows whose file is not a manifest
+    row (data tiles, texture rings, scripts) are skipped.
+    """
+    m = load_manifest(root)
+    rows = {r["path"]: r for r in m["rows"]}
+    mismatched = []
+    checked = 0
+    skipped = 0
+    files = notes_files(root)
+    for rel in files:
+        dir_rel = os.path.dirname(rel)
+        with open(os.path.join(root, rel), "r", encoding="utf-8") as f:
+            for lineno, line in enumerate(f, 1):
+                mm = NOTES_TABLE_ROW_RE.match(line)
+                if not mm:
+                    continue
+                name = mm.group(1)
+                nbytes = int(mm.group(2).replace(",", ""))
+                sha = mm.group(3)
+                cands = [
+                    os.path.normpath(os.path.join(dir_rel, name)).replace(os.sep, "/"),
+                    "tests/fixtures/" + name.lstrip("/"),
+                    name,
+                ]
+                hit = None
+                for c in cands:
+                    if c in rows:
+                        hit = c
+                        break
+                if hit is None:
+                    skipped += 1
+                    continue
+                r = rows[hit]
+                checked += 1
+                if nbytes != r["bytes"] or not r["sha256"].startswith(sha):
+                    mismatched.append({
+                        "notes": rel, "line": lineno, "name": name, "path": hit,
+                        "notes_bytes": nbytes, "manifest_bytes": r["bytes"],
+                        "notes_sha": sha, "manifest_sha": r["sha256"],
+                    })
+    return {
+        "ok": not mismatched,
+        "notes_files": len(files),
+        "checked": checked,
+        "skipped": skipped,
+        "mismatched": mismatched,
+        "problems": len(mismatched),
+    }
+
+
+def cmd_tables(root, as_json):
+    rep = tables_report(root)
+    if as_json:
+        print(json.dumps(rep, indent=2, sort_keys=True))
+    else:
+        for d in rep["mismatched"]:
+            print("  NOTES MISMATCH: %s:%d `%s` -> %s (notes %d B %s…, manifest %d B %s…)" % (
+                d["notes"], d["line"], d["name"], d["path"],
+                d["notes_bytes"], d["notes_sha"][:16],
+                d["manifest_bytes"], d["manifest_sha"][:16]))
+        if rep["ok"]:
+            print("notes tables: OK (%d rows checked, %d non-manifest rows skipped, %d NOTES files)" % (
+                rep["checked"], rep["skipped"], rep["notes_files"]))
+        else:
+            print("notes tables: FAIL (%d mismatched rows)" % rep["problems"])
     return 0 if rep["ok"] else 1
 
 
@@ -433,23 +527,48 @@ def compute_pin_maps(rows, rows_to_update):
 
 
 def apply_pin_rewrites(root, files, sha_map, bytes_map):
-    """Replace old sha/bytes pins in files. Returns (per_file, totals, replaced_values)."""
+    """Replace old sha/bytes pins in files. Returns (per_file, totals, replaced_values).
+
+    KI-W17-23: in NOTES.md only markdown table rows naming a `.png` in
+    backticks are rewritten (historical closeout prose is never touched); in
+    `.blood` pin literals the whole file is rewritten as before. Byte values
+    are replaced as whole tokens, slicing the matched text by the formatted
+    token (comma form included) so `944,213` -> `944,379`, not `9443793`.
+    """
+    row_re = re.compile(r"^\s*\|.*`[^`]+\.png`.*\|\s*$")
     sha_pat = {}
     for old in sha_map:
         sha_pat[old] = re.compile(r"(?<![0-9a-f])" + re.escape(old) + r"(?![0-9a-f])")
     byte_pats = {}
     suffix = r"(?:[ui](?:8|16|32|64|128))?"
     for old in bytes_map:
-        pats = [("bytes", re.compile(
+        pats = [("bytes", str(old), re.compile(
             r"(?<![A-Za-z0-9_,])" + re.escape(str(old)) + suffix + r"(?![0-9A-Za-z_])"))]
         if old >= 1000:
-            pats.append(("bytes_comma", re.compile(
+            pats.append(("bytes_comma", _comma(old), re.compile(
                 r"(?<![A-Za-z0-9_,])" + re.escape(_comma(old)) + suffix + r"(?![0-9A-Za-z_])")))
         byte_pats[old] = pats
     per_file = {}
     totals = {"sha256": 0, "bytes": 0, "bytes_comma": 0, "files_changed": 0}
     replaced_sha = set()
     replaced_bytes = set()
+
+    def rewrite_text(text, counts):
+        for old, new in sha_map.items():
+            text, n = sha_pat[old].subn(new, text)
+            if n:
+                counts["sha256"] += n
+                replaced_sha.add(old)
+        for old, new in bytes_map.items():
+            for kind, token, pat in byte_pats[old]:
+                nv = _comma(new) if kind == "bytes_comma" else str(new)
+                text, n = pat.subn(
+                    lambda m, nv=nv, tok=token: nv + m.group(0)[len(tok):], text)
+                if n:
+                    counts[kind] += n
+                    replaced_bytes.add(old)
+        return text
+
     contents = {}
     for rel in files:
         full = os.path.join(root, rel)
@@ -459,21 +578,19 @@ def apply_pin_rewrites(root, files, sha_map, bytes_map):
             text = f.read()
         orig = text
         counts = {"sha256": 0, "bytes": 0, "bytes_comma": 0}
-        # 64-char sha first, then decimal bytes.
-        for old, new in sha_map.items():
-            text, n = sha_pat[old].subn(new, text)
-            if n:
-                counts["sha256"] += n
-                replaced_sha.add(old)
-        for old, new in bytes_map.items():
-            for kind, pat in byte_pats[old]:
-                old_s = str(old)
-                new_s = str(new)
-                text, n = pat.subn(
-                    lambda m, nv=new_s, ol=old_s: nv + m.group(0)[len(ol):], text)
-                if n:
-                    counts[kind] += n
-                    replaced_bytes.add(old)
+        if rel.endswith(".md"):
+            # NOTES.md: only manifest-style table rows (PNG filename in
+            # backticks) are rewritten; prose lines are history and stay as-is.
+            out_lines = []
+            for line in text.splitlines(keepends=True):
+                if row_re.match(line):
+                    out_lines.append(rewrite_text(line, counts))
+                else:
+                    out_lines.append(line)
+            text = "".join(out_lines)
+        else:
+            # 64-char sha first, then decimal bytes (pin literals in .blood).
+            text = rewrite_text(text, counts)
         if text != orig:
             contents[rel] = text
             per_file[rel] = counts
@@ -937,6 +1054,53 @@ def run_selftest():
         except ValueError:
             ok_unknown = True
         check("unknown change tag rejected", ok_unknown)
+        # 13. KI-W17-23: repin rewrites NOTES table rows only (prose untouched)
+        # and replaces comma-form bytes by the whole token (no trailing digit).
+        tmp2 = tempfile.mkdtemp(prefix="captures-selftest-row-")
+        try:
+            os.makedirs(os.path.join(tmp2, "tests", "fixtures", "phaseB"), exist_ok=True)
+            old_data = b"P" * 1234
+            new_data = b"Q" * 5678
+            _write(tmp2, "tests/fixtures/phaseB/p.png", old_data)
+            old_sha = sha256_bytes(old_data)
+            notes_text = (
+                "# phaseB\n"
+                "History: the 1,234 B build had sha " + old_sha + " (prose stays).\n"
+                "| File | Bytes | sha256 |\n"
+                "| `p.png` | 1,234 | `" + old_sha + "` |\n"
+            )
+            with open(os.path.join(tmp2, "tests", "fixtures", "phaseB", "NOTES.md"), "w", encoding="utf-8") as f:
+                f.write(notes_text)
+            save_manifest(tmp2, {
+                "schema": "skiesabove-captures/1", "generated_by": "selftest",
+                "vocabulary": ["terrain"],
+                "rows": [{"path": "tests/fixtures/phaseB/p.png", "bytes": len(old_data),
+                          "sha256": old_sha, "phase": "phaseB", "tags": ["terrain"],
+                          "command": None, "notes": "tests/fixtures/phaseB/NOTES.md"}],
+            })
+            _write(tmp2, "tests/fixtures/phaseB/p.png", new_data)
+            new_sha = sha256_bytes(new_data)
+            code, rr2 = repin_execute(tmp2, ["terrain"])
+            notes2 = open(os.path.join(tmp2, "tests", "fixtures", "phaseB", "NOTES.md"), encoding="utf-8").read()
+            check("repin rewrites comma-form bytes as a whole token (no trailing digit)",
+                  code == 0 and "| `p.png` | 5,678 | `" + new_sha + "` |" in notes2
+                  and "5,6783" not in notes2 and "56783" not in notes2)
+            check("repin leaves NOTES prose lines untouched (only table rows rewrite)",
+                  ("History: the 1,234 B build had sha " + old_sha + " (prose stays).") in notes2)
+            # 14. KI-W17-24: tables_report passes on the matching row, flags a stale byte cell.
+            tr = tables_report(tmp2)
+            check("tables check passes when NOTES row matches manifest",
+                  tr["ok"] and tr["checked"] == 1 and tr["problems"] == 0)
+            stale = notes2.replace("5,678", "5,999")
+            with open(os.path.join(tmp2, "tests", "fixtures", "phaseB", "NOTES.md"), "w", encoding="utf-8") as f:
+                f.write(stale)
+            tr2 = tables_report(tmp2)
+            check("tables check flags a stale NOTES byte cell",
+                  (not tr2["ok"]) and len(tr2["mismatched"]) == 1
+                  and tr2["mismatched"][0]["notes_bytes"] == 5999
+                  and tr2["mismatched"][0]["manifest_bytes"] == 5678)
+        finally:
+            shutil.rmtree(tmp2, ignore_errors=True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -970,6 +1134,9 @@ def main(argv):
     pc = sub.add_parser("check", help="verify manifest rows against disk")
     pc.add_argument("--json", action="store_true")
 
+    pt = sub.add_parser("tables", help="verify NOTES.md capture tables against the manifest")
+    pt.add_argument("--json", action="store_true")
+
     pa = sub.add_parser("affected", help="rows whose tags intersect the change set")
     pa.add_argument("--change-tags", default="")
     pa.add_argument("--change-src", default="")
@@ -1001,6 +1168,8 @@ def main(argv):
     try:
         if args.cmd == "check":
             return cmd_check(root, args.json)
+        if args.cmd == "tables":
+            return cmd_tables(root, args.json)
         if args.cmd == "affected":
             tags = resolve_tags(root, args)
             if not tags:

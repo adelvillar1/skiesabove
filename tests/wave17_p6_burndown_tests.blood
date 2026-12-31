@@ -1,0 +1,71 @@
+// Wave 17 P6 KI burndown tests (2026-12-31): KI-W17-7 (`DataSrc.Bundled`),
+// KI-W17-8 (picker selftest skip guard), KI-W17-17 (SKY_ANIM clock helpers),
+// KI-W17-23/24 (captures.py row-only repin + NOTES tables gate) and KI-W17-25
+// (bench steady line exposes the G-buffer AO counters).
+
+namespace sky.tests
+
+test "w17p6 KI-W17-7 DataSrc.Bundled: name bundle, status line, fixture unchanged" {
+    assert sky.data.DataSrc.name(sky.data.DataSrc.Bundled) == "bundle"
+    assert sky.data.loc_status(192u64, 400u64, "chicago".clone(), sky.data.DataSrc.Bundled) == "loc: 192 buildings, 400 cells (chicago, bundle)"
+    assert sky.data.loc_status(155u64, 400u64, "chicago_lake".clone(), sky.data.DataSrc.Bundled) == "loc: 155 buildings, 400 cells (chicago_lake, bundle)"
+    // Repo mode stays `fixture` (every repo-mode QA script/capture pin).
+    assert sky.data.loc_status(192u64, 400u64, "chicago".clone(), sky.data.DataSrc.Fixture) == "loc: 192 buildings, 400 cells (chicago, fixture)"
+    assert sky.data.DataSrc.name(sky.data.DataSrc.Fixture) == "fixture"
+    // Bundled is not an SKY_DATA_SRC value.
+    assert sky.data.parse_data_src("bundle".clone()) is .None
+    assert sky.data.default_data_src() == sky.data.DataSrc.Fixture
+}
+
+test "w17p6 KI-W17-8 picker selftest skip guard: empty fixtures skip, seeded runs" {
+    assert sky.app.picker_selftest_skip_tiles(0u64, 0u64)
+    assert sky.app.picker_selftest_skip_tiles(12u64, 0u64)
+    assert sky.app.picker_selftest_skip_tiles(0u64, 6u64)
+    assert !sky.app.picker_selftest_skip_tiles(12u64, 6u64)
+}
+
+test "w17p6 KI-W17-17 SKY_ANIM clocks: traffic wraps 180 s, snow monotonic, gate off holds" {
+    // Traffic loop wraps at 180 s.
+    assert std.f64.abs(sky.gpu.anim_traffic_t(179.5, 1.0) - 0.5) < 1.0e-9
+    assert std.f64.abs(sky.gpu.anim_traffic_t(10.0, 0.5) - 10.5) < 1.0e-9
+    assert std.f64.abs(sky.gpu.anim_traffic_t(10.0, 180.0) - 10.0) < 1.0e-9
+    assert std.f64.abs(sky.gpu.anim_traffic_t(5.0, -1.0) - 5.0) < 1.0e-9
+    // Snow clock is monotonic (no 180 s wrap).
+    assert std.f64.abs(sky.gpu.anim_snow_t(6.0, 0.5) - 6.5) < 1.0e-9
+    assert std.f64.abs(sky.gpu.anim_snow_t(179.5, 1.0) - 180.5) < 1.0e-9
+    assert std.f64.abs(sky.gpu.anim_snow_t(6.0, -1.0) - 6.0) < 1.0e-9
+    // Gate default OFF: anim_advance is a no-op; ON advances both clocks.
+    let g = sky.gpu.ground_gpu_new()
+    assert !g.anim_on
+    g.traffic_t = 10.0
+    g.snow_t = 6.0
+    sky.gpu.anim_advance(mut g, 0.5)
+    assert g.traffic_t == 10.0 && g.snow_t == 6.0
+    g.anim_on = true
+    sky.gpu.anim_advance(mut g, 0.5)
+    assert std.f64.abs(g.traffic_t - 10.5) < 1.0e-9
+    assert std.f64.abs(g.snow_t - 6.5) < 1.0e-9
+    g.traffic_t = 179.8
+    sky.gpu.anim_advance(mut g, 0.5)
+    assert std.f64.abs(g.traffic_t - 0.3) < 1.0e-9
+    assert std.f64.abs(g.snow_t - 7.0) < 1.0e-9
+}
+
+test "w17p6 KI-W17-23/24 captures.py has the row-only repin + tables gate; KI-W17-25 bench line" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let tool = std.sys.Fs.read_text("../scripts/captures.py")?
+        assert tool.contains("def tables_report")
+        assert tool.contains("def cmd_tables")
+        assert tool.contains("NOTES_TABLE_ROW_RE")
+        assert tool.contains("row_re = re.compile")
+        assert tool.contains("def apply_pin_rewrites")
+        assert tool.contains("bytes_comma")
+        let main = std.sys.Fs.read_text("../packages/sky.app/src/main.blood")?
+        assert main.contains("ao_kind=")
+        assert main.contains("gb_ao_ran=")
+        assert main.contains("gb_ao_ms=")
+        let state = std.sys.Fs.read_text("../packages/sky.app/src/state.blood")?
+        assert state.contains("sky.gpu.anim_advance")
+        assert state.contains("DataSrc.Bundled")
+    }
+}

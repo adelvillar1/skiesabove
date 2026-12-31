@@ -151,6 +151,7 @@ traffic/boats/snow rows).
 | `SKY_SNOW_N=<n>` | Base flake count, default **4000**, clamped `0..20000`. |
 | `SKY_TRAFFIC_T=<s>` | Seconds into the 180 s traffic loop, default **10.0** (static captures build one frame; a change rebuilds the CPU frame + re-uploads the batches). |
 | `SKY_SNOW_T=<s>` | Seconds of snow fall, default **6.0** (advanced in ≤ 0.5 s `snow_advance` chunks). |
+| `SKY_ANIM=on\|1\|true` | Wave 17 P6 burndown (KI-W17-17), default **off**: when on, the 33 ms playback tick (and QA `advance <dt_s>`) advances `traffic_t` (wrap at 180 s) and `snow_t` (monotonic) by the elapsed dt, so `ground_prepare` rebuilds + re-uploads the traffic/snow frames per step; off keeps every capture a single static frame (byte-identical). |
 
 Night (rendered Sun altitude below −4°) adds two lamp bars per car (warm white ahead
 `2.25 m`, red behind, `0.20 × 0.16 × 1.30 m` at 0.55 m) and a red emissive trail ribbon per car
@@ -160,7 +161,8 @@ terrain.height_at + 0.10` (2 cm above the road ribbon). QA counters (add `expect
 QA script): `traffic_edges`, `traffic_cars`, `traffic_boats`, `snow_flakes`, `traffic_tris`.
 Limits: `docs/known-issues.md` KI-W17-16 (`water` v0.2.0 `loop_route` rejects real shoreline rings
 at the 12 m inset — boat insets fall back to 6 m / 3 m, `chicago_lake` yields 1 boat), KI-W17-17
-(no animation loop: `traffic_t` / `snow_t` are static per build), KI-W17-18 (snow needs a snowing
+(animation is opt-in via `SKY_ANIM=on`; default off keeps `traffic_t` / `snow_t` static per build),
+KI-W17-18 (snow needs a snowing
 weather condition; the only snow fixture is the synthetic `snow_kord_271351Z` — see KI-W17-22),
 KI-W17-19 (`weather.site_info` has no `chicago_lake`, so the lakefront site resolves no weather →
 `snow_flakes 0`), KI-W17-20 (the traffic layer draws in the ground pass only — no planar-mirror
@@ -216,15 +218,16 @@ ones:
 - **KI-W17-21** — the 4,000-flake snow point cloud blows the p95 gate (+2.6 ms day / +3.3 ms
   night min at the P6 re-measure, +1.3 / +1.2 ms GPU median); its bench table is annotated
   NOT QUALIFIED.
-- **KI-W17-17** — traffic and snow are static frames (no animation clock); **KI-W17-20** —
-  they draw in the ground pass only: no mirror reflection, no car shadows, snow points never
+- **KI-W17-17** — resolved 2026-12-31: `SKY_ANIM=on` advances `traffic_t` / `snow_t` on the
+  playback tick (default off, documented in the env table); **KI-W17-20** —
+  the traffic layer draws in the ground pass only: no mirror reflection, no car shadows, snow points never
   depth-test.
-- **KI-W17-3** (the HUD picker cannot offer `chicago_lake`), **KI-W17-7** (`status_osm` says
-  `fixture` for DMG-bundle data), **KI-W17-19** (`weather.site_info` has no `chicago_lake`, so
+- **KI-W17-3** (the HUD picker cannot offer `chicago_lake`), **KI-W17-19**
+  (`weather.site_info` has no `chicago_lake`, so
   no snow there), **KI-W17-22** (`WEATHER_FIXTURE_NAMES` is a fixed 5-name const — the snow
   fixture is reachable only by name).
-- **KI-W17-25** — the HDR bench steady line prints the SSAO flag (`ao=off`) on renderer v2
-  instead of the G-buffer AO, so AO cost never shows up in a bench.
+- `status_osm` labels DMG-bundle data `bundle` since 2026-12-31 (KI-W17-7 resolved); the HDR bench
+  steady line reports `ao_kind` / `gb_ao_ran` / `gb_ao_ms` (KI-W17-25 resolved).
 - Live-tile cities still drop footprint holes and have no landcover ground dressing yet
   (KI-W17-1); trees can stand in harbour cells (KI-W17-10).
 - EUBUCCO heights and offline tile archives are **deferred**, not implemented (see the P6
