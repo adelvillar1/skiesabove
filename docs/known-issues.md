@@ -1241,6 +1241,19 @@ hides the water plane behind it.
   water at once). Options: carve/bias the DEM under water bodies at bake time (`tools/loc_bake` /
   plasma `dem`), give the water draw a depth bias in the ground pass, or clip each water polygon
   against the DEM `height < level_m` contour before meshing.
+- **Re-measured 2026-12-31 (KI-W17-9 fix) against the CORRECT Lake Michigan polygon** (218 pts,
+  2,294,051 m²; the old ~57 % was measured on the bogus bowtie, which covered the Loop and Grant
+  Park — land where the DEM is above the datum by construction). 10 m grid over the ±900 m bake
+  square, plane 175.8 m (`~/.hermes/cache/scratch/w17/t39fix/probe_water_fix.py`): water samples
+  **25,295**, DEM ≥ plane (water hidden) **207 = 0.8 %**, DEM < plane (visible) **25,088 =
+  99.2 %**; Lake Michigan alone 21,030 samples, hidden 109 = **0.5 %**. The 207 hidden samples sit
+  on the inland fringes — Chicago River 58, Lake Michigan 109, the small lake ways 28, Monroe
+  Harbor 7, Ogden Slip 5 — with DEM 175.8–177.0 m (0.2–1.2 m above the plane), i.e. the terrarium
+  DEM is simply not carved by the lake at its west/inland edge. So the occlusion is a
+  shoreline-fringe effect, not a 57 % blanket: the plane is visible over ~99 % of the real lake at
+  this site and this KI is a narrow residual, not the reason the water read badly. (The T3.8
+  capture framing was still re-picked for the real shoreline — see
+  `tests/fixtures/phase24/NOTES.md`.)
 
 ## KI-W17-7 — `status_osm` labels a site loaded from the DMG bundle `fixture` (open, found 2026-12-31, T3.9)
 
@@ -1281,3 +1294,75 @@ gives selftest **98/98 ×2**.
 Not fixed in T3.9 (pre-existing, unrelated to the 1.9.0 bump): either guard the picker step on
 `tiles.len() > 0` (report a SKIP line instead of trapping) or document `SKY_QA=selftest` as
 repo-only at the `main.blood` dispatch.
+
+## KI-W17-9 — the baked Lake Michigan polygon was a bowtie over the Loop (resolved 2026-12-31, found T3.9 closeout review)
+
+The owner looked at `tests/fixtures/phase24/lake_day.png` and asked why buildings stood over the
+water. Root cause, in the bake:
+
+1. `tools/loc_bake/extract_osm.py` QUERY ended with `out body geom({s},{w},{n},{e})`, so Overpass
+   **bbox-clips relation member geometry** to the 945 m square and writes `null` for every vertex
+   outside it. `relation/1205149` (Lake Michigan) has 1,231 members (743 outer / 488 inner); the
+   raw extract kept **737 non-null points and 62 nulls** for it, and **1,202 of the 1,231 members
+   carry no geometry at all** (probe `~/.hermes/cache/scratch/w17/t39fix/probe_old_raw.py`).
+2. `build_bundles.relation_rings` (`tools/loc_bake/build_bundles.py:114`) dropped the nulls and
+   stitched pieces by exact endpoint match → **one unclosed 471-point polyline** as "outer ring".
+   (It also stripped the closing vertex of every closed member way, so 24 closed river islands and
+   229 Lake Michigan inner ways came out as "unclosed" chains — the same defect class, silently
+   re-closed by the next step.)
+3. `build_bundles.build_water` (`:696`) ran `_clip_rect` (Sutherland–Hodgman) on that polyline;
+   SH closes the open path implicitly and the chords it adds cut across the city → a
+   self-intersecting polygon written to `water.json`.
+
+Measured before (probe `~/.hermes/cache/scratch/w17/t39fix/probe_water_fix.py`): Lake Michigan =
+219 pts, **1,135,936 m²**, bbox x[-945, 535]; point tests had the Loop (−600, 200), Navy Pier
+(450, −520) and the origin *inside* the lake and open water at (500, 100) *outside*; **155 of 157**
+building centroids tested inside Lake Michigan; the ring covered 34.4 % of the ±900 m square.
+It was visible because the terrarium DEM around the lakefront is flat ~175.21 m while the water
+plane sits at 175.8 m, so the bowtie's mesh stood above the ground under the buildings.
+
+Fixed in this commit (data/bake only, no app render change):
+- `extract_osm.py`: main query asks for `nw["natural"~water|bay]` (ways/nodes are not clipped the
+  same way) and a **second query** fetches the water relations with `out body geom` (no bbox);
+  its elements are merged into the extract (dedupe by type/id, full geometry replaces the clipped
+  element) and recorded in `meta["water_relations"]` (`endpoint/query/bytes/seconds/osm3s/
+  merged_added/merged_replaced`), so a re-bake is reproducible. `--merge-water-relations <file>`
+  re-applies a saved response to an existing `raw/<site>/osm.json`. Committed-script check: a live
+  run of the new query returned the same 4 relations with identical geometry signatures
+  (`~/.hermes/cache/scratch/w17/t39fix/probe_live_fetch.py`, 4,483,316 B, 1.77 s, osm-api.de).
+- `build_bundles.py`: `relation_rings` keeps the closing vertex of closed member ways; `build_water`
+  refuses any ring that is still **unclosed after stitching** (`_ring_closed`) or **self-crossing
+  after clipping** (`ring_self_intersects`), printing
+  `build_water: <type>/<id> skipped malformed rings: inner_open=229, …` instead of writing it.
+  (A closure-only test is what catches this defect; the strict-collinear variant was rejected
+  because SH clipping legitimately leaves segments walking the clip edge twice.)
+
+Measured after: Lake Michigan = **218 pts, 2,294,051 m²**, bbox x[-868, 945]; origin inside, Loop
+(−600, 200) outside, Navy Pier (450, −520) outside, open lake NE (400, −800) / E (500, 100) inside;
+only **2 of 157** building centroids inside water (the 15 m² pier structure `0e31708a…` at
+(439.5, −317.4) and the 170 m² boathouse `4e93c337…` at (−108.2, −599.7) — real over-water
+footprints, both on DEM 175.21). Chicago River 156 pts / 126,615 m² / **6 holes** and Monroe Harbor
+136 pts / 267,552 m² / 1 hole came back with the `relation_rings` fix (they had been dropped as
+"unclosed"). `buildings.json` / `veg_density.json` / `roads.json` are byte-identical to the
+pre-fix bake; app counters moved 653/1354/1354 = 3,361 → 650/1352/1352 = **3,354** water tris and
+`ground_tris` 230,571 → **230,564**. The four phase24 captures were re-rendered at a new framing
+(`tests/fixtures/phase24/NOTES.md`). KI-W17-6 was re-measured against the real polygon (0.8 %
+DEM-occluded, was ~57 % on the bowtie).
+
+## KI-W17-10 — veg cells inside water carry trees (trees stand in the harbour basin) (open, found 2026-12-31, KI-W17-9 fix)
+
+While choosing the phase24 framing, a shore-side view (`SKY_CAPTURE_VIEW_X=-660
+SKY_CAPTURE_VIEW_Z=100 SKY_CAPTURE_YAW=90`) showed trees standing in the DuSable Harbor basin.
+Not an OSM point problem: **0 of 10,424** `tree_points` fall inside a water polygon (10 m probe
+`~/.hermes/cache/scratch/w17/t39fix/probe_veg_water.py`). It is the 250 m veg grid: **19 of the 64
+veg cells** within ±900 m whose centre lies inside a water polygon carry `trees_per_ha > 0`
+(820 implied trees; e.g. cell (−375, −625) `trees_per_ha` 16.64 with class fractions built 0.43 /
+water 0.26 / grass 0.24 — a mixed land/water cell), because `build_bundles.build_veg`
+(`tools/loc_bake/build_bundles.py:748`) rasterises WorldCover + OSM land cover with no water mask
+and the app scatters trees over the whole cell. Pre-existing for every site with water; the
+shipped phase24 framing (view 0,0 yaw 340) does not show it.
+
+Not fixed here (out of scope for the polygon fix, and the fix is a mesh change or a bake mask):
+options — zero `trees_per_ha` in cells whose water fraction exceeds a threshold, mask scattered
+trees against the water polygons in `sky.gpu` tree scatter, or scatter from `tree_points` only
+over water-adjacent cells.

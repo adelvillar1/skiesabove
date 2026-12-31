@@ -353,11 +353,14 @@ put(["phase23/qa_city_tiles.png"], DAY_GROUND + CITY_TILES + ["kerbs", "markings
 # --- Wave 17 P3 T3.8: lakefront water captures (phase24) --------------------
 # `chicago_lake` (900 m bake at 41.8870,-87.6050): 10 water bodies at lake
 # level 175.8 m drawn by the T3.7 ground-pass water renderer (surface + bank +
-# foam, `SKY_WATER` gate default ON). The framing (view -520,600, yaw 0, pitch
-# -8, eye 30 m) puts the open lake N/NW in frame; the day/dusk/night rows carry
-# the new `water` tag, and `lake_day_wateroff.png` is the `SKY_WATER=off` A/B
-# of the same view (tagged `water` too: it renders the same site, the gate A/B
-# must move together when the water look changes).
+# foam, `SKY_WATER` gate default ON). Framing (view 0,0, yaw 340, pitch -8,
+# eye 30 m) is the post-KI-W17-9 recapture: the site centre 0,0 is in Lake
+# Michigan and the view looks NNW across open water at Navy Pier, its
+# breakwater + lighthouse and the Streeterville towers on the real shore (the
+# old -520,600 view stood on land the bogus bowtie polygon had flooded). The
+# day/dusk/night rows carry the new `water` tag, and `lake_day_wateroff.png`
+# is the `SKY_WATER=off` A/B of the same view (tagged `water` too: it renders
+# the same site, the gate A/B must move together when the water look changes).
 W17_WATER = ["water"]
 put(["phase24/lake_day.png", "phase24/lake_day_wateroff.png"], SITE_DAY + W17_WATER)
 put(["phase24/lake_dusk.png"], SITE_NIGHT + W17_WATER)
@@ -488,12 +491,14 @@ def p20(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
 
 
 P3_OSM = "SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase3 SKY_LAYERS=osm,horizon "
-# Wave 17 P3 T3.8 lakefront framing: view -520,600 (open lake N/NW), yaw 0,
+# Wave 17 P3 T3.8 lakefront framing (KI-W17-9 recapture): view 0,0 (the site
+# centre is in Lake Michigan), yaw 340 (NNW) across open water to Navy Pier,
+# its breakwater + lighthouse and the Streeterville towers on the real shore;
 # pitch -8, eye 30 m; SKY_LOD_NEAR/MID equal the loc defaults (pinned as
 # phase17/18/23 do). `extra` carries `SKY_WATER=off ` for the gate A/B.
 P24_BASE = ("SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_SITE=chicago_lake SKY_LAYERS=osm "
-            "SKY_STATUS=off SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=-520 "
-            "SKY_CAPTURE_VIEW_Z=600 SKY_CAPTURE_YAW=0 SKY_CAPTURE_PITCH=-8 SKY_CAPTURE_EYE_Y=30 "
+            "SKY_STATUS=off SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=0 "
+            "SKY_CAPTURE_VIEW_Z=0 SKY_CAPTURE_YAW=340 SKY_CAPTURE_PITCH=-8 SKY_CAPTURE_EYE_Y=30 "
             "SKY_CAPTURE_JD=%s %sSKY_CAPTURE_PNG=tests/fixtures/phase24/%s $APP")
 
 

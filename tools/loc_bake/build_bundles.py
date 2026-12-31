@@ -112,17 +112,23 @@ def is_closed(geom):
 
 
 def relation_rings(el):
-    """Multipolygon relation -> (outer_rings, hole_rings) as [(lon,lat)] lists."""
+    """Multipolygon relation -> (outer_rings, hole_rings) as [(lon,lat)] lists.
+
+    A member way that is already closed KEEPS its closing vertex (first == last)
+    so `stitch` sees it as a complete ring; open member arcs are stitched by
+    exact endpoint match. Stripping the closing repeat (as this did before
+    KI-W17-9) turned every closed member way into an "unclosed" chain that only
+    `_clip_rect`'s implicit closure ever re-closed — the same implicit closure
+    that turned the bbox-clipped Lake Michigan polyline into a bowtie. A chain
+    still open after stitching is not a ring and `build_water` refuses it."""
     outers, inners = [], []
     for m in el.get("members", []):
         g = m.get("geometry")
         if not g or len(g) < 2:
             continue
         pts = [(p["lon"], p["lat"]) for p in g if p]
-        if not pts:
+        if len(pts) < 2:
             continue
-        if pts[0] == pts[-1]:
-            pts = pts[:-1]
         (outers if m.get("role") == "outer" else inners).append(pts)
     # stitch open outer pieces (rare; closed member ways already complete)
     def stitch(pieces):
@@ -693,12 +699,73 @@ def _ring_area(ring):
     return abs(acc) * 0.5
 
 
+def _ring_closed(ring):
+    """A stitched multipolygon ring is only a ring when it closes on itself."""
+    return len(ring) >= 4 and ring[0] == ring[-1]
+
+
+def _seg_cross(a, b, c, d):
+    """Proper crossing of segments ab and cd: their orientations are strictly
+    opposite on both sides. Touching endpoints and collinear runs are NOT
+    reported — Sutherland-Hodgman clipping legitimately leaves the clipped ring
+    walking along the clip edges more than once, so collinear overlap is a
+    clipping artifact, not a malformed ring."""
+    def orient(p, q, r):
+        v = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+        if abs(v) < 1e-9:
+            return 0
+        return 1 if v > 0 else -1
+    o1, o2 = orient(a, b, c), orient(a, b, d)
+    o3, o4 = orient(c, d, a), orient(c, d, b)
+    return bool(o1 and o2 and o3 and o4 and o1 != o2 and o3 != o4)
+
+
+def ring_self_intersects(ring):
+    """True when a closed (x, z) ring crosses itself (non-adjacent segments)."""
+    n = len(ring)
+    if n < 4:
+        return False
+    if ring[0] == ring[-1]:
+        n -= 1
+        ring = ring[:n]
+    segs = [(ring[i], ring[(i + 1) % n]) for i in range(n)]
+    for i in range(n):
+        a, b = segs[i]
+        for j in range(i + 1, n):
+            if j == i + 1 or (i == 0 and j == n - 1):
+                continue                      # adjacent segments share a vertex
+            c, d = segs[j]
+            if _seg_cross(a, b, c, d):
+                return True
+    return False
+
+
+def _water_ring_ok(el, role, ring, skipped):
+    """Guard an OSM water ring before it is clipped and written (KI-W17-9).
+
+    `extract_osm`'s first query ended with `out body geom(bbox)`, so Overpass
+    bbox-clipped relation member geometry: nulls were dropped and `relation_rings`
+    stitched the surviving pieces into ONE unclosed polyline, which `_clip_rect`
+    then closed implicitly — a self-intersecting bowtie over the city. An unclosed
+    ring is refused here instead of being written to water.json."""
+    if _ring_closed(ring):
+        return True
+    skipped[role + "_open"] += 1
+    if role == "outer":
+        print("build_water: %s/%s OUTER ring NOT CLOSED (%d pts, first != last) — skipped: "
+              "malformed relation geometry (re-fetch water relations with `out body geom` "
+              "and no bbox)" % (el.get("type"), el.get("id"), len(ring)), flush=True)
+    return False
+
+
 def build_water(site, osm):
     """Water bodies for a site bundle from the Overpass extract: closed ways and
     multipolygon relations tagged natural=water / waterway=riverbank /
     natural=bay, projected to local metres, clipped to the site square
     (radius * 1.05) and dropped below WATER_MIN_AREA_M2. Writes bodies with a
-    body-level `level_m` (site lake level; None elsewhere)."""
+    body-level `level_m` (site lake level; None elsewhere). Malformed relation
+    rings — unclosed after stitching, or self-crossing once clipped — are
+    skipped with a printed warning (KI-W17-9)."""
     r = sites.site_radius(site)
     level = WATER_LEVEL_M.get(site)
     half = r * 1.05
@@ -726,15 +793,32 @@ def build_water(site, osm):
         elif el.get("type") == "relation":
             outers, inners = relation_rings(el)
             hole_rings = []
+            skipped = {"inner_open": 0, "inner_cross": 0, "outer_open": 0, "outer_cross": 0}
             for h in inners:
+                if not _water_ring_ok(el, "inner", h, skipped):
+                    continue
                 hr = _clip_rect(project_ring(site, h), half)
+                if len(hr) >= 3 and ring_self_intersects(hr):
+                    skipped["inner_cross"] += 1
+                    continue
                 if len(hr) >= 3 and _ring_area(hr) >= WATER_MIN_AREA_M2:
                     hole_rings.append([[round(x, 2), round(z, 2)] for x, z in hr])
             for o in outers:
+                if not _water_ring_ok(el, "outer", o, skipped):
+                    continue
                 orr = _clip_rect(project_ring(site, o), half)
+                if len(orr) >= 3 and ring_self_intersects(orr):
+                    skipped["outer_cross"] += 1
+                    print("build_water: %s/%s OUTER ring SELF-CROSSES after clip (%d pts) — skipped"
+                          % (el.get("type"), el.get("id"), len(orr)), flush=True)
+                    continue
                 if len(orr) >= 3 and _ring_area(orr) >= WATER_MIN_AREA_M2:
                     polys.append({"exterior": [[round(x, 2), round(z, 2)] for x, z in orr],
                                   "holes": hole_rings})
+            if any(skipped.values()):
+                print("build_water: %s/%s skipped malformed rings: %s"
+                      % (el.get("type"), el.get("id"),
+                         ", ".join("%s=%d" % (k, v) for k, v in sorted(skipped.items()) if v)), flush=True)
         if polys:
             bodies.append({"id": "%s/%s" % (el.get("type"), el.get("id")), "class": cls,
                            "name": tg.get("name"), "level_m": level, "polys": polys})
@@ -1183,6 +1267,9 @@ def main():
             "overture_query": ov_raw["query"],
             "overpass_endpoint": osm_meta.get("endpoint"),
             "overpass_query": osm_meta.get("query"),
+            # Wave 17 P3 fix: the second query (water relations, full member
+            # geometry, no bbox) — recorded so the re-bake is reproducible.
+            "overpass_water_relations": osm_meta.get("water_relations"),
             "overpass_timestamp": (osm_meta.get("osm3s") or {}).get("timestamp_osm_base"),
             "overpass_fetched_at": osm_meta.get("fetched_at"),
             "overpass_bytes": osm_meta.get("bytes"),
