@@ -43,18 +43,20 @@ pub fn parse_data_src(raw: str) -> Option<DataSrc> {
     .None
 }
 
-/// The four baked site names (`chicago`, `chicago_res`, `chicago_ind`, `golden`).
-pub fn loc_sites() -> [str; 4] {
-    ["chicago", "chicago_res", "chicago_ind", "golden"]
+/// The five baked site names (`chicago`, `chicago_res`, `chicago_ind`,
+/// `golden`, `chicago_lake` — the Wave 17 P3 lakefront bake).
+pub fn loc_sites() -> [str; 5] {
+    ["chicago", "chicago_res", "chicago_ind", "golden", "chicago_lake"]
 }
 
 /// True when `raw` names a baked site.
 pub fn is_loc_site(raw: str) -> bool {
     raw == "chicago" || raw == "chicago_res" || raw == "chicago_ind" || raw == "golden"
+        || raw == "chicago_lake"
 }
 
 /// Parses `SKY_SITE` for location data: `.Some(name)` when `raw` is one of the
-/// four baked sites, `.None` otherwise (the caller keeps the default site).
+/// five baked sites, `.None` otherwise (the caller keeps the default site).
 pub fn parse_sky_site(raw: str) -> Option<str> {
     if is_loc_site(raw) {
         return .Some(raw.clone())
@@ -199,14 +201,51 @@ pub struct LocRoad {
     pub points_xz: Vec<f64>
 }
 
+/// One water polygon from `water.json`: exterior ring plus holes, in local
+/// metres (same frame as `LocBuilding.footprint` / `LocRoad.points_xz`).
+@derive(Eq)
+pub struct LocWaterPoly {
+    pub exterior: Vec<LocPoint>
+    pub holes: Vec<Vec<LocPoint>>
+}
+
+/// One water body from `water.json` (Wave 17 P3 bake): OSM id (`way/<id>` or
+/// `relation/<id>`), OpenMapTiles water class, optional name (`.None` when the
+/// JSON carries `null`), surface height above the bundle datum (m) and its
+/// polygons.
+@derive(Eq)
+pub struct LocWaterBody {
+    pub id: str
+    pub class: str
+    pub name: Option<str>
+    pub level_m: f64
+    pub polys: Vec<LocWaterPoly>
+}
+
+/// The site's water set (`water.json`): the body datum and the bodies. Empty
+/// (`loc_water_empty()`) for sites baked without water.
+@derive(Eq)
+pub struct LocWater {
+    pub level_m: f64
+    pub bodies: Vec<LocWaterBody>
+}
+
+/// Empty water set (`level_m` 0.0, no bodies) — what `water.json`-less sites
+/// load and what tests construct literals with.
+pub fn loc_water_empty() -> LocWater {
+    LocWater { level_m: 0.0, bodies: Vec.new<LocWaterBody>() }
+}
+
 /// One site bundle: `site.json` + `buildings.json` + `veg_density.json` (+
-/// optional `roads.json`; empty `roads` when the file is absent).
+/// optional `roads.json` / `water.json`; empty `roads` / `water` when the file
+/// is absent).
 @derive(Eq)
 pub struct LocBundle {
     pub site: LocSite
     pub buildings: Vec<LocBuilding>
     pub veg: VegGrid
     pub roads: Vec<LocRoad>
+    pub water: LocWater
 }
 
 /// Clean failure reasons for a missing/invalid bundle directory.
@@ -534,6 +573,82 @@ pub fn parse_loc_roads_json(text: str) -> Vec<LocRoad> fails { std.json.Bad } {
     out
 }
 
+/// Parses `water.json` (Wave 17 P3 bake): the site `level_m` and the `bodies[]`
+/// array (`id`, `class`, optional `name` — JSON `null` → `.None`, `level_m`,
+/// `polys[]` with `exterior` and optional `holes` rings of `[x, z]` pairs).
+/// `site`, `counts` and `min_area_m2` are skipped, as are unknown fields.
+pub fn parse_loc_water_json(text: str) -> LocWater fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes)
+    let level_m = 0.0
+    let bodies = Vec.with_capacity<LocWaterBody>(16u64)
+    let more = true
+    while more {
+        let f_opt = root.next_field()?
+        if f_opt is .Some(f) {
+            let k = f.key_str()?
+            if k == "level_m" {
+                level_m = f.value.as_f64()?
+            } else if k == "bodies" {
+                let cur = f.value
+                let more_b = true
+                while more_b {
+                    let nb = cur.next_elem()?
+                    if nb is .Some(b) {
+                        let polys = Vec.with_capacity<LocWaterPoly>(2u64)
+                        let polys_opt = b.opt_field("polys")?
+                        if polys_opt is .Some(pc0) {
+                            let pc = pc0
+                            let more_p = true
+                            while more_p {
+                                let np = pc.next_elem()?
+                                if np is .Some(poly) {
+                                    let ext = Vec.with_capacity<LocPoint>(32u64)
+                                    let ext_opt = poly.opt_field("exterior")?
+                                    if ext_opt is .Some(ec0) {
+                                        let ec = ec0
+                                        ext = parse_ring(mut ec)?
+                                    }
+                                    let holes = Vec.with_capacity<Vec<LocPoint>>(2u64)
+                                    let holes_opt = poly.opt_field("holes")?
+                                    if holes_opt is .Some(hc0) {
+                                        let hc = hc0
+                                        let more_h = true
+                                        while more_h {
+                                            let nh = hc.next_elem()?
+                                            if nh is .Some(hring0) {
+                                                let hring = hring0
+                                                holes.push(parse_ring(mut hring)?)
+                                            } else {
+                                                more_h = false
+                                            }
+                                        }
+                                    }
+                                    polys.push(LocWaterPoly { exterior: ext, holes: holes })
+                                } else {
+                                    more_p = false
+                                }
+                            }
+                        }
+                        bodies.push(LocWaterBody {
+                            id: s_or(b, "id", "")?,
+                            class: s_or(b, "class", "")?,
+                            name: b.opt_str("name")?,
+                            level_m: b.opt_f64("level_m")? ?? level_m,
+                            polys: polys
+                        })
+                    } else {
+                        more_b = false
+                    }
+                }
+            }
+        } else {
+            more = false
+        }
+    }
+    LocWater { level_m: level_m, bodies: bodies }
+}
+
 /// Loads one site bundle from `<fixtures_dir>/<site>/`: reads `site.json`,
 /// `buildings.json` and `veg_density.json`, parses them and returns the
 /// `LocBundle`. Missing directory/file and malformed JSON come back as a typed
@@ -586,7 +701,20 @@ pub fn load_loc_dir(dir: str) -> LocLoad needs { std.sys.Fs } {
             Vec.new<LocRoad>()
         }
     }
-    LocLoad.Loaded { bundle: LocBundle { site: site, buildings: buildings, veg: veg, roads: roads } }
+    let water: LocWater = {
+        let wp = std.path.join(dir.clone(), "water.json".clone())
+        let we = std.sys.Fs.exists(wp.clone()) ?? false
+        if we {
+            let w_text = try { std.sys.Fs.read_text(wp.clone())? } catch {
+                std.sys.IoError { .. } => "{}".clone(),
+                std.Malformed { .. } => "{}".clone()
+            }
+            try { parse_loc_water_json(w_text)? } catch { std.json.Bad { .. } => loc_water_empty() }
+        } else {
+            loc_water_empty()
+        }
+    }
+    LocLoad.Loaded { bundle: LocBundle { site: site, buildings: buildings, veg: veg, roads: roads, water: water } }
 }
 
 /// Loads the committed fixture bundle for `site` from `<fixtures_dir>/<site>`.
@@ -619,7 +747,7 @@ pub fn seed_loc_fixtures(store_dir: str, fixtures_dir: str) -> LocSeed needs { s
             continue
         }
         let site_files = 0u64
-        for name in ["site.json", "buildings.json", "veg_density.json", "roads.json", "SOURCES.md"] {
+        for name in ["site.json", "buildings.json", "veg_density.json", "roads.json", "water.json", "SOURCES.md"] {
             let src = std.path.join(src_dir.clone(), name.clone())
             let ok = std.sys.Fs.exists(src.clone()) ?? false
             if !ok {

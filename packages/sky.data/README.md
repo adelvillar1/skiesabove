@@ -301,7 +301,7 @@ pub enum DataSrc { Fixture, Live, Off }              // SKY_DATA_SRC=fixture|liv
 pub fn DataSrc.name(mode: DataSrc) -> str
 pub fn default_data_src() -> DataSrc                 // Fixture
 pub fn parse_data_src(raw: str) -> Option<DataSrc>
-pub fn loc_sites() -> [str; 4]                       // chicago | chicago_res | chicago_ind | golden
+pub fn loc_sites() -> [str; 5]                       // chicago | chicago_res | chicago_ind | golden | chicago_lake
 pub fn is_loc_site(raw: str) -> bool
 pub fn parse_sky_site(raw: str) -> Option<str>
 pub struct LocPoint { x: f64, z: f64 }               // local metres, x east, z south
@@ -316,13 +316,19 @@ pub struct VegCell { cell, ix, iz, trees_per_ha, veg_fraction, dominant_class,
 pub struct VegGrid { cell_m, origin_x, origin_z, nx, nz, cells: Vec<VegCell> }
 pub struct LocSite { name, lat, lon, radius_m, dem_zoom, frame, buildings, building_parts,
                      veg_cells, tree_points, dem_tiles, bake_tool, overture_release, ran_at }
-pub struct LocBundle { site: LocSite, buildings: Vec<LocBuilding>, veg: VegGrid }
+pub struct LocBundle { site: LocSite, buildings: Vec<LocBuilding>, veg: VegGrid,
+                       roads: Vec<LocRoad>, water: LocWater }
 pub enum LocError { MissingDir { path }, MissingFile { path }, BadJson { path } }
 pub fn LocError.message(e: LocError) -> str
 pub enum LocLoad { Loaded { bundle: LocBundle }, Failed { error: LocError } }
 pub fn parse_loc_site_json(text: str) -> LocSite fails { std.json.Bad }
 pub fn parse_loc_buildings_json(text: str) -> Vec<LocBuilding> fails { std.json.Bad }
 pub fn parse_loc_veg_json(text: str) -> VegGrid fails { std.json.Bad }
+pub struct LocWaterPoly { exterior: Vec<LocPoint>, holes: Vec<Vec<LocPoint>> }
+pub struct LocWaterBody { id, class, name: Option<str>, level_m: f64, polys: Vec<LocWaterPoly> }
+pub struct LocWater { level_m: f64, bodies: Vec<LocWaterBody> }
+pub fn loc_water_empty() -> LocWater
+pub fn parse_loc_water_json(text: str) -> LocWater fails { std.json.Bad }
 pub fn load_loc_dir(dir: str) -> LocLoad needs { std.sys.Fs }
 pub fn load_loc(fixtures_dir: str, site: str) -> LocLoad needs { std.sys.Fs }
 pub struct LocSeed { sites: u64, files: u64, bytes: u64 }

@@ -1,0 +1,165 @@
+// Wave 17 P3 / T3.7 tests — `sky.data` water.json loader + `chicago_lake` site
+// registration and the `sky.gpu` water ground-mesh builder (surface + bank +
+// foam). Fixture-backed (the git-excluded `tests/fixtures/loc/chicago_lake`
+// bundle); the four pre-lakefront sites must keep loading with no water.
+
+priv fn w17p3w_close(a: f64, b: f64, eps: f64) -> bool {
+    std.f64.abs(a - b) <= eps
+}
+
+test "w17p3 water.json parses 10 bodies at level 175.8 with holes and a null name" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("../tests/fixtures/loc/chicago_lake/water.json")?
+        let w = sky.data.parse_loc_water_json(text)?
+        assert w.bodies.len() == 10u64
+        assert w17p3w_close(w.level_m, 175.8, 1.0e-9)
+        let mut_lm_found = false
+        let mut_lm_polys = 0u64
+        let mut_lm_ext = 0u64
+        let mut_river_holes = 0u64
+        let mut_river_class = "".clone()
+        let mut_null_names = 0u64
+        let mut_all_level_ok = true
+        for b in w.bodies.view_of() {
+            if !w17p3w_close(b.level_m, 175.8, 1.0e-9) {
+                mut_all_level_ok = false
+            }
+            match b.name.clone() {
+                .Some(n) => {
+                    if n == "Lake Michigan" {
+                        mut_lm_found = true
+                        mut_lm_polys = b.polys.len()
+                        mut_lm_ext = b.polys[0u64].exterior.len()
+                    }
+                }
+                .None => { mut_null_names += 1u64 }
+            }
+            if b.id == "relation/13730103" {
+                mut_river_class = b.class.clone()
+                mut_river_holes = b.polys[0u64].holes.len()
+            }
+        }
+        assert mut_lm_found
+        assert mut_lm_polys == 1u64 && mut_lm_ext == 219u64
+        assert mut_river_holes == 6u64 && mut_river_class == "river"
+        // 4 bodies carry `name: null` (way/363236831, way/427537785,
+        // way/427537788, way/768590229) plus the unnamed Chicago River.
+        assert mut_null_names == 5u64
+        assert mut_all_level_ok
+        // empty input -> empty water set.
+        let e = sky.data.parse_loc_water_json("{}".clone())?
+        assert e.bodies.len() == 0u64 && e.level_m == 0.0
+        let empty = sky.data.loc_water_empty()
+        assert empty.bodies.len() == 0u64 && empty.level_m == 0.0
+    }
+}
+
+test "w17p3 chicago_lake is a loc site; the four old names and paris unchanged" {
+    provide { std.sys.Host } {
+        assert sky.data.is_loc_site("chicago_lake".clone())
+        assert sky.data.parse_sky_site("chicago_lake".clone()) == .Some("chicago_lake".clone())
+        let sites = sky.data.loc_sites()
+        assert sites.len() == 5u64
+        assert sites[4u64] == "chicago_lake"
+        assert sky.data.is_loc_site("chicago".clone())
+        assert sky.data.is_loc_site("chicago_res".clone())
+        assert sky.data.is_loc_site("chicago_ind".clone())
+        assert sky.data.is_loc_site("golden".clone())
+        assert !sky.data.is_loc_site("paris".clone())
+        assert sky.data.parse_sky_site("paris".clone()) == .None
+        assert sky.data.parse_sky_site("chicago".clone()) == .Some("chicago".clone())
+    }
+}
+
+test "w17p3 load_loc: chicago_lake carries 10 water bodies, chicago carries none" {
+    provide { std.sys.Host } {
+        let ll = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_lake".clone())
+        let .Loaded { bundle: lake } = ll else { assert false; return }
+        assert lake.water.bodies.len() == 10u64
+        assert w17p3w_close(lake.water.level_m, 175.8, 1.0e-9)
+        let lc = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago".clone())
+        let .Loaded { bundle: chi } = lc else { assert false; return }
+        assert chi.water.bodies.len() == 0u64
+        assert chi.buildings.len() > 0u64
+    }
+}
+
+test "w17p3 build_water_ground: surface/bank/foam meshes, datum offset, level_m" {
+    provide { std.sys.Host } {
+        let ll = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_lake".clone())
+        let .Loaded { bundle: lake } = ll else { assert false; return }
+        let wb = sky.gpu.loc_water_from(lake.water.clone())
+        assert wb.len() == 10u64
+        let wg = sky.gpu.build_water_ground(wb.view_of(), 175.21)
+        assert wg.bodies == 10u64
+        assert wg.polys == 10u64
+        assert wg.surface_tris > 0u64
+        assert wg.bank_tris > 0u64
+        assert wg.foam_tris > 0u64
+        assert w17p3w_close(wg.level_m, 175.8, 1.0e-9)
+        // First body surface vertex y = GROUND_Y + (175.8 - 175.21) (+0 eps).
+        let expect_y = sky.gpu.GROUND_Y + (175.8 - 175.21)
+        assert std.f64.abs(wg.surface.positions[1u64].to_f64() - expect_y) <= 0.01
+        // Foam band sits 0.02 m above the surface; the bank strip rises to
+        // local + WATER_BANK_RIM_M (its shoreline row starts 0.15 m submerged).
+        let surf_y = wg.surface.positions[1u64].to_f64()
+        let foam_min = 1.0e9
+        let foam_n = wg.foam.positions.len() / 3u64
+        let fi = 0u64
+        while fi < foam_n {
+            let fy = wg.foam.positions[fi * 3u64 + 1u64].to_f64()
+            if fy < foam_min { foam_min = fy }
+            fi += 1u64
+        }
+        assert foam_min > surf_y
+        assert foam_min <= surf_y + 0.05
+        let bank_max = -1.0e9
+        let bank_n = wg.bank.positions.len() / 3u64
+        let bi = 0u64
+        while bi < bank_n {
+            let by = wg.bank.positions[bi * 3u64 + 1u64].to_f64()
+            if by > bank_max { bank_max = by }
+            bi += 1u64
+        }
+        assert bank_max > surf_y + 0.30
+        assert bank_max <= surf_y + sky.gpu.WATER_BANK_RIM_M + 0.01
+        // Empty input -> no meshes, zero counters.
+        let none = sky.gpu.build_water_ground(Vec.new<sky.gpu.WaterBodyRec>().view_of(), 175.21)
+        assert none.surface_tris == 0u64 && none.bank_tris == 0u64 && none.foam_tris == 0u64
+        assert none.bodies == 0u64 && none.polys == 0u64
+    }
+}
+
+test "w17p3 loc_water_shift moves exterior and hole points by (vx, vz)" {
+    let ext = Vec.with_capacity<water.Pt>(4u64)
+    ext.push(water.Pt { x: 0.0, z: 0.0 })
+    ext.push(water.Pt { x: 10.0, z: 0.0 })
+    ext.push(water.Pt { x: 10.0, z: 10.0 })
+    ext.push(water.Pt { x: 0.0, z: 10.0 })
+    let hole = Vec.with_capacity<water.Pt>(3u64)
+    hole.push(water.Pt { x: 2.0, z: 2.0 })
+    hole.push(water.Pt { x: 4.0, z: 2.0 })
+    hole.push(water.Pt { x: 3.0, z: 4.0 })
+    let holes = Vec.with_capacity<Vec<water.Pt>>(1u64)
+    holes.push(hole)
+    let polys = Vec.with_capacity<water.Poly>(1u64)
+    polys.push(water.Poly { exterior: ext, holes: holes })
+    let wb = Vec.with_capacity<sky.gpu.WaterBodyRec>(1u64)
+    wb.push(sky.gpu.WaterBodyRec { level_m: 175.8, polys: polys })
+    sky.gpu.loc_water_shift(mut wb, 3.0, 5.0)
+    let p = wb[0u64].polys[0u64]
+    assert w17p3w_close(p.exterior[0u64].x, -3.0, 1.0e-12)
+    assert w17p3w_close(p.exterior[0u64].z, -5.0, 1.0e-12)
+    assert w17p3w_close(p.exterior[2u64].x, 7.0, 1.0e-12)
+    assert w17p3w_close(p.exterior[2u64].z, 5.0, 1.0e-12)
+    assert p.holes.len() == 1u64
+    assert w17p3w_close(p.holes[0u64][0u64].x, -1.0, 1.0e-12)
+    assert w17p3w_close(p.holes[0u64][0u64].z, -3.0, 1.0e-12)
+    assert wb[0u64].level_m == 175.8
+    // loc_water_from drops bodies with no polygons.
+    let lw = sky.data.LocWater {
+        level_m: 10.0,
+        bodies: Vec.with_capacity<sky.data.LocWaterBody>(0u64)
+    }
+    assert sky.gpu.loc_water_from(lw).len() == 0u64
+}

@@ -1,0 +1,182 @@
+/// Wave 17 P3 / T3.7: water ground meshes for the ground pass (scope A).
+///
+/// Converts the `sky.data.LocWater` site bundle records into `water.Poly`
+/// sets, shifts them into the observer view frame (same `(vx, vz)` as
+/// `loc_shift_bldgs` / the road paths) and builds the three draw layers with
+/// the shipped `water` v0.2.0 mesh builders: flat surface, sloped bank ring and
+/// shore foam band. Positions are converted into the ground-pass `MeshBuf`
+/// convention (`GROUND_Y` added to every y) and the three layers are
+/// concatenated across bodies with the index bases offset.
+///
+/// No GPU calls here (`ground_gpu.blood` owns upload, draw and release).
+namespace sky.gpu
+
+/// One water body ready for `build_water_ground`: its absolute surface height
+/// (metres above the bundle datum) and its polygons.
+pub struct WaterBodyRec {
+    pub level_m: f64
+    pub polys: Vec<water.Poly>
+}
+
+/// Converts a loaded `sky.data.LocWater` into `WaterBodyRec` records (same
+/// order → deterministic). Bodies with no polygons are dropped; an empty
+/// `LocWater` yields an empty list (the four pre-lakefront sites).
+pub fn loc_water_from(w: sky.data.LocWater) -> Vec<WaterBodyRec> {
+    let out = Vec.with_capacity<WaterBodyRec>(w.bodies.len())
+    for b in w.bodies.view_of() {
+        if b.polys.len() == 0u64 {
+            continue
+        }
+        let polys = Vec.with_capacity<water.Poly>(b.polys.len())
+        for p in b.polys.view_of() {
+            let ext = Vec.with_capacity<water.Pt>(p.exterior.len())
+            for pt in p.exterior.view_of() {
+                ext.push(water.Pt { x: pt.x, z: pt.z })
+            }
+            let holes = Vec.with_capacity<Vec<water.Pt>>(p.holes.len())
+            for h in p.holes.view_of() {
+                let ring = Vec.with_capacity<water.Pt>(h.len())
+                for pt in h.view_of() {
+                    ring.push(water.Pt { x: pt.x, z: pt.z })
+                }
+                holes.push(ring)
+            }
+            polys.push(water.Poly { exterior: ext, holes: holes })
+        }
+        out.push(WaterBodyRec { level_m: b.level_m, polys: polys })
+    }
+    out
+}
+
+/// Re-centres water bodies on the observer viewpoint (`site.json` `view`):
+/// subtracts `(vx, vz)` from every exterior and hole point of every polygon
+/// (the same shift `loc_shift_bldgs` applies to footprints and the road paths
+/// get in `sky.app.apply_loc_bundle`). In place, like `loc_shift_bldgs`.
+pub fn loc_water_shift(mut w: Vec<WaterBodyRec>, vx: f64, vz: f64) -> () {
+    for b in mut w {
+        for p in mut b.polys {
+            let i = 0u64
+            while i < p.exterior.len() {
+                p.exterior[i].x = p.exterior[i].x - vx
+                p.exterior[i].z = p.exterior[i].z - vz
+                i += 1u64
+            }
+            let h = 0u64
+            while h < p.holes.len() {
+                let j = 0u64
+                while j < p.holes[h].len() {
+                    p.holes[h][j].x = p.holes[h][j].x - vx
+                    p.holes[h][j].z = p.holes[h][j].z - vz
+                    j += 1u64
+                }
+                h += 1u64
+            }
+        }
+    }
+    let _ = w
+}
+
+/// Bank ring height above the local water surface (m): the `water` lib bank
+/// strip rises from `level - 0.15` at the shoreline to `rim_m` this far inland.
+pub const WATER_BANK_RIM_M: f64 = 0.35
+/// Per-body lift (m) in body order (`index * eps`) so two bodies at the same
+/// level (Chicago River vs. the harbour basins) do not z-fight where their
+/// polygons overlap.
+pub const WATER_LEVEL_EPS_M: f64 = 0.0005
+
+/// Built water layers for the ground pass: the three `MeshBuf`s (world-local
+/// metres, `GROUND_Y` added to y), their triangle counts and the summary
+/// counters the QA expects read.
+pub struct WaterGround {
+    pub surface: MeshBuf
+    pub bank: MeshBuf
+    pub foam: MeshBuf
+    pub surface_tris: u64
+    pub bank_tris: u64
+    pub foam_tris: u64
+    pub bodies: u64
+    pub polys: u64
+    pub level_m: f64
+}
+
+pub fn WaterGround.empty() -> WaterGround {
+    WaterGround {
+        surface: MeshBuf.new(),
+        bank: MeshBuf.new(),
+        foam: MeshBuf.new(),
+        surface_tris: 0u64,
+        bank_tris: 0u64,
+        foam_tris: 0u64,
+        bodies: 0u64,
+        polys: 0u64,
+        level_m: 0.0
+    }
+}
+
+/// Appends one `water.WaterMesh` to a ground-pass `MeshBuf`: every position y
+/// gets `GROUND_Y` added and every index is offset by the running vertex base.
+/// Returns the triangles appended.
+priv fn append_water_mesh(mut mb: MeshBuf, wm: water.WaterMesh) -> u64 {
+    let base = (mb.positions.len() / 3u64).to_u32()
+    let y_off = GROUND_Y.to_f32()
+    let nv = wm.positions.len() / 3u64
+    let i = 0u64
+    while i < nv {
+        mb.positions.push(wm.positions[i * 3u64])
+        mb.positions.push(wm.positions[i * 3u64 + 1u64] + y_off)
+        mb.positions.push(wm.positions[i * 3u64 + 2u64])
+        i += 1u64
+    }
+    for n in wm.normals.view_of() {
+        mb.normals.push(n)
+    }
+    for u in wm.uvs.view_of() {
+        mb.uvs.push(u)
+    }
+    for v in wm.indices.view_of() {
+        mb.indices.push((v.to_u64() + base.to_u64()).to_u32())
+    }
+    wm.tris
+}
+
+/// Builds the three water layers for `bodies` against `datum_abs_m` (the DEM
+/// height at the observer origin, absolute metres): the local surface height
+/// of body `i` is `body.level_m - datum_abs_m + i * WATER_LEVEL_EPS_M`. The
+/// `water` lib builds the flat surface (normals up, world-metre UVs), the bank
+/// strip up to `local + WATER_BANK_RIM_M` and the `FOAM_WIDTH_M` foam band.
+/// `level_m` is the maximum absolute body level (0.0 for no bodies).
+pub fn build_water_ground(bodies: [WaterBodyRec], datum_abs_m: f64) -> WaterGround {
+    let wg = WaterGround.empty()
+    let mut_level = 0.0
+    let mut_polys = 0u64
+    let idx = 0u64
+    while idx < bodies.len() {
+        let b = bodies[idx].clone()
+        let local = b.level_m - datum_abs_m + idx.to_f64() * WATER_LEVEL_EPS_M
+        if b.level_m > mut_level {
+            mut_level = b.level_m
+        }
+        mut_polys += b.polys.len()
+        let sm = water.surface_mesh(b.polys.clone(), local)
+        let bm = water.bank_strip_mesh(b.polys.clone(), local, local + WATER_BANK_RIM_M)
+        let fm = water.foam_band_mesh(b.polys.clone(), local, water.FOAM_WIDTH_M)
+        let st = append_water_mesh(mut wg.surface, sm)
+        let bt = append_water_mesh(mut wg.bank, bm)
+        let ft = append_water_mesh(mut wg.foam, fm)
+        wg.surface_tris += st
+        wg.bank_tris += bt
+        wg.foam_tris += ft
+        idx += 1u64
+    }
+    WaterGround {
+        surface: wg.surface,
+        bank: wg.bank,
+        foam: wg.foam,
+        surface_tris: wg.surface_tris,
+        bank_tris: wg.bank_tris,
+        foam_tris: wg.foam_tris,
+        bodies: bodies.len(),
+        polys: mut_polys,
+        level_m: mut_level
+    }
+}
