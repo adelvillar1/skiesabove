@@ -425,6 +425,23 @@ pub struct GroundGpu {
     pub pavement_tex: Option<gpu3d.Texture>,
     pub pavement_tex_bytes: u64,
     pub pavement_tris: u64
+    /// Wave 17 P3 T3.7 water draw (scope A, `SKY_WATER=off` gate): the site's
+    /// water bodies in the observer view frame (`sky.gpu.WaterBodyRec`), the
+    /// three ground-pass water meshes (flat surface, bank strip, shore foam
+    /// band) plus their albedo tiles, and the QA counters.
+    pub water_on: bool,
+    pub loc_water: Vec<WaterBodyRec>,
+    pub water_surface_mesh: Option<gpu3d.Mesh>,
+    pub water_bank_mesh: Option<gpu3d.Mesh>,
+    pub water_foam_mesh: Option<gpu3d.Mesh>,
+    pub water_tex: Option<gpu3d.Texture>,
+    pub water_foam_tex: Option<gpu3d.Texture>,
+    pub water_surface_tris: u64,
+    pub water_bank_tris: u64,
+    pub water_foam_tris: u64,
+    pub water_bodies: u64,
+    pub water_polys: u64,
+    pub water_level_m: f64
     pub standin_groups: Vec<FacadeGroupGpu>
     pub standin_styles: Vec<OsmStyleInfo>
     pub osm_styles: Vec<OsmStyleInfo>
@@ -1038,6 +1055,19 @@ pub fn ground_gpu_new() -> GroundGpu {
         pavement_tex: .None,
         pavement_tex_bytes: 0u64,
         pavement_tris: 0u64,
+        water_on: true,
+        loc_water: Vec.new<WaterBodyRec>(),
+        water_surface_mesh: .None,
+        water_bank_mesh: .None,
+        water_foam_mesh: .None,
+        water_tex: .None,
+        water_foam_tex: .None,
+        water_surface_tris: 0u64,
+        water_bank_tris: 0u64,
+        water_foam_tris: 0u64,
+        water_bodies: 0u64,
+        water_polys: 0u64,
+        water_level_m: 0.0,
         standin_groups: Vec.new<FacadeGroupGpu>(),
         standin_styles: Vec.new<OsmStyleInfo>(),
         osm_styles: Vec.new<OsmStyleInfo>(),
@@ -1598,6 +1628,11 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
             release_tex(g.pavement_tex, c)
             g.pavement_mesh = .None
             g.pavement_tex = .None
+            release_water_meshes(mut g, c)
+            release_tex(g.water_tex, c)
+            release_tex(g.water_foam_tex, c)
+            g.water_tex = .None
+            g.water_foam_tex = .None
             g.flora_atlases = none_textures(FLORA_ATLAS_SLOTS)
             g.flora_barks = none_textures(FLORA_BARK_SLOTS)
             g.flora_bark_normals = none_textures(FLORA_BARK_SLOTS)
@@ -1731,6 +1766,17 @@ pub fn ground_release(mut g: GroundGpu, mut window: ui.Window) -> bool needs { g
     g.pavement_tex = .None
     g.pavement_tris = 0u64
     g.pavement_tex_bytes = 0u64
+    g.water_surface_mesh = .None
+    g.water_bank_mesh = .None
+    g.water_foam_mesh = .None
+    g.water_tex = .None
+    g.water_foam_tex = .None
+    g.water_surface_tris = 0u64
+    g.water_bank_tris = 0u64
+    g.water_foam_tris = 0u64
+    g.water_bodies = 0u64
+    g.water_polys = 0u64
+    g.water_level_m = 0.0
     g.flora_tiles_png = 0u64
     g.flora_tex_bytes = 0u64
     g.flora_build_ms = 0.0
@@ -1823,6 +1869,23 @@ priv fn release_mesh(m_opt: Option<gpu3d.Mesh>, ctx: gpu3d.GpuContext) -> () nee
     }
 }
 
+/// Wave 17 P3 T3.7: releases the three water ground meshes (surface, bank
+/// strip, foam band) and zeroes the water counters.
+priv fn release_water_meshes(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { gpu3d.GpuMetal } {
+    release_mesh(g.water_surface_mesh, ctx)
+    release_mesh(g.water_bank_mesh, ctx)
+    release_mesh(g.water_foam_mesh, ctx)
+    g.water_surface_mesh = .None
+    g.water_bank_mesh = .None
+    g.water_foam_mesh = .None
+    g.water_surface_tris = 0u64
+    g.water_bank_tris = 0u64
+    g.water_foam_tris = 0u64
+    g.water_bodies = 0u64
+    g.water_polys = 0u64
+    g.water_level_m = 0.0
+}
+
 /// Ensures the one-time base textures are uploaded (Wave 9 Phase 2b: the old
 /// ground disc/ridge-ring/DEM-horizon meshes are retired — terrain chunks
 /// replace them; only the storefront spill gradient remains here).
@@ -1848,6 +1911,18 @@ priv fn ensure_base(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> bool needs { gpu
             g.pavement_tex = .Some(t)
             g.pavement_tex_bytes = pv.w * pv.h * 4u64
         }
+        .None => return false
+    }
+    // Wave 17 P3 T3.7: deep-water albedo tile (128² sRGB) + shore foam tile
+    // (64² sRGB) for the ground-pass water draw (`draw_water`).
+    let wt = build_water_texture()
+    match upload_tex_mip(ctx, wt, true, true) {
+        .Some(t) => g.water_tex = .Some(t),
+        .None => return false
+    }
+    let wft = build_water_foam_texture()
+    match upload_tex_mip(ctx, wft, true, true) {
+        .Some(t) => g.water_foam_tex = .Some(t),
         .None => return false
     }
     g.tex_ms = (tt1 - tt0).to_f64() / 1_000_000.0
@@ -4074,6 +4149,7 @@ priv fn ensure_osm(
         .None => ()
     }
     g.pavement_tris = 0u64
+    release_water_meshes(mut g, ctx)
     release_ribbons(mut g, ctx)
     reset_road_counters(mut g)
     g.building_count = 0u64
@@ -4427,6 +4503,46 @@ priv fn apply_osm_ground(
         match upload_mesh(ctx, pav_mb) {
             .Some(m) => g.pavement_mesh = .Some(m),
             .None => return false
+        }
+    }
+    // Wave 17 P3 T3.7 (scope A): water ground meshes (surface + bank strip +
+    // shore foam band). Datum is the absolute DEM height at the observer
+    // origin (the shifted `terrain_hf` has `height_at(0, 0) == 0`), so a
+    // body's local surface y is `level_m - datum`. `SKY_WATER=off` or no
+    // water data leaves the meshes `.None` and the counters zero, so the four
+    // pre-lakefront sites stay byte-identical.
+    if g.water_on && g.loc_water.len() > 0u64 {
+        let datum = match g.terrain_hf_abs {
+            .Some(a) => terrain.height_at(a, 0.0, 0.0),
+            .None => 0.0
+        }
+        let wg = build_water_ground(g.loc_water.view_of(), datum)
+        g.water_surface_tris = wg.surface_tris
+        g.water_bank_tris = wg.bank_tris
+        g.water_foam_tris = wg.foam_tris
+        g.water_bodies = wg.bodies
+        g.water_polys = wg.polys
+        g.water_level_m = wg.level_m
+        let wsurf = wg.surface
+        let wbank = wg.bank
+        let wfoam = wg.foam
+        if wg.surface_tris > 0u64 {
+            match upload_mesh(ctx, wsurf) {
+                .Some(m) => g.water_surface_mesh = .Some(m),
+                .None => return false
+            }
+        }
+        if wg.bank_tris > 0u64 {
+            match upload_mesh(ctx, wbank) {
+                .Some(m) => g.water_bank_mesh = .Some(m),
+                .None => return false
+            }
+        }
+        if wg.foam_tris > 0u64 {
+            match upload_mesh(ctx, wfoam) {
+                .Some(m) => g.water_foam_mesh = .Some(m),
+                .None => return false
+            }
         }
     }
     // Wave 15 A.2/A.7 / Wave 16 A-IId: keep the sign mesh CPU copy for the
@@ -4911,6 +5027,17 @@ pub fn ground_forget(mut g: GroundGpu) {
     g.pavement_tex = .None
     g.pavement_tris = 0u64
     g.pavement_tex_bytes = 0u64
+    g.water_surface_mesh = .None
+    g.water_bank_mesh = .None
+    g.water_foam_mesh = .None
+    g.water_tex = .None
+    g.water_foam_tex = .None
+    g.water_surface_tris = 0u64
+    g.water_bank_tris = 0u64
+    g.water_foam_tris = 0u64
+    g.water_bodies = 0u64
+    g.water_polys = 0u64
+    g.water_level_m = 0.0
     g.flora_tiles_png = 0u64
     g.flora_tex_bytes = 0u64
     g.flora_build_ms = 0.0
@@ -5062,6 +5189,7 @@ pub fn ground_site_reset(mut g: GroundGpu, ctx: gpu3d.GpuContext) -> () needs { 
         .None => ()
     }
     g.pavement_tris = 0u64
+    release_water_meshes(mut g, ctx)
     release_ribbons(mut g, ctx)
     reset_road_counters(mut g)
     g.building_count = 0u64
@@ -6637,6 +6765,97 @@ priv fn draw_pavement(
     }
 }
 
+/// Wave 17 P3 T3.7 water draw (scope A): the flat water surface (deep-water
+/// albedo tile, roughness 0.06, specular 0.55, env_reflect 1.0 — the sky and
+/// the env face set reflected in the surface; no planar mirror pass), the
+/// sloped bank strip (wet, roughness 0.75, env_reflect 0.15, green-grey tint)
+/// and the shore foam band (near-white tile, roughness 0.90). Draw order:
+/// surface → bank → foam. All three tints are scaled by the same `gk` night
+/// dimmer the terrain uses (`0.10 + 0.90 * day_amt * dim`, 1.0 at day): the
+/// ground rig's night-boosted `floor` (1.8 × (0.90, 0.95, 0.87)) would
+/// otherwise light the water at near-day strength after dark, which read as a
+/// glowing cyan sheet. Returns the triangles submitted (0 when a mesh or its
+/// texture is missing).
+pub const WATER_ROUGHNESS: f32 = 0.06f32
+pub const WATER_SPECULAR: f32 = 0.55f32
+pub const WATER_ENV_REFLECT: f32 = 1.0f32
+pub const WATER_BANK_ROUGHNESS: f32 = 0.75f32
+pub const WATER_BANK_SPECULAR: f32 = 0.18f32
+pub const WATER_BANK_ENV_REFLECT: f32 = 0.15f32
+pub const WATER_FOAM_ROUGHNESS: f32 = 0.90f32
+pub const WATER_FOAM_SPECULAR: f32 = 0.05f32
+pub const WATER_FOAM_ENV_REFLECT: f32 = 0.05f32
+
+priv fn draw_water_layer(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    mesh_opt: Option<gpu3d.Mesh>,
+    tex_opt: Option<gpu3d.Texture>,
+    tris_n: u64,
+    roughness: f32,
+    specular: f32,
+    env_reflect: f32,
+    tint: [f32; 3],
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    shadows_on: bool,
+    ao: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    match mesh_opt {
+        .Some(m) => match tex_opt {
+            .Some(tex) => {
+                let o = gpu3d.MeshOpts.default()
+                o.albedo = .Some(tex)
+                o.roughness = roughness
+                o.specular = specular
+                o.env_reflect = env_reflect
+                o.tint = tint
+                o.sun_dir = sun_dir
+                o.sun_color = light.sun_color
+                o.ambient = add_rgb(light.ambient, light.floor)
+                o.hemi = .Some(hemi)
+                o.fog = .Some(fog)
+                o.receive_shadow = shadows_on
+                o.cull_back = false
+                o.ao = ao
+                rt.draw_mesh(m, cam, o)?
+                tris_n
+            }
+            .None => 0u64
+        }
+        .None => 0u64
+    }
+}
+
+priv fn draw_water(
+    rt: gpu3d.RenderTarget,
+    cam: gpu3d.Camera,
+    surface_mesh: Option<gpu3d.Mesh>,
+    bank_mesh: Option<gpu3d.Mesh>,
+    foam_mesh: Option<gpu3d.Mesh>,
+    surface_tris: u64,
+    bank_tris: u64,
+    foam_tris: u64,
+    water_tex: Option<gpu3d.Texture>,
+    foam_tex: Option<gpu3d.Texture>,
+    light: GroundLight,
+    hemi: gpu3d.Hemi,
+    fog: gpu3d.Fog,
+    sun_dir: geom.Vec3,
+    shadows_on: bool,
+    ao: bool
+) -> u64 needs { gpu3d.GpuMetal } fails { gpu3d.GpuError } {
+    let tris = 0u64
+    // Same night dimmer as `draw_terrain` (1.0 at day, 0.10 after dark).
+    let gk = (0.10 + 0.90 * light.day_amt * light.dim).to_f32()
+    tris += draw_water_layer(rt, cam, surface_mesh, water_tex, surface_tris, WATER_ROUGHNESS, WATER_SPECULAR, WATER_ENV_REFLECT, [gk, gk, gk], light, hemi, fog, sun_dir, shadows_on, ao)?
+    tris += draw_water_layer(rt, cam, bank_mesh, water_tex, bank_tris, WATER_BANK_ROUGHNESS, WATER_BANK_SPECULAR, WATER_BANK_ENV_REFLECT, [0.72f32 * gk, 0.78f32 * gk, 0.72f32 * gk], light, hemi, fog, sun_dir, shadows_on, ao)?
+    tris += draw_water_layer(rt, cam, foam_mesh, foam_tex, foam_tris, WATER_FOAM_ROUGHNESS, WATER_FOAM_SPECULAR, WATER_FOAM_ENV_REFLECT, [0.95f32 * gk, 0.97f32 * gk, 1.0f32 * gk], light, hemi, fog, sun_dir, shadows_on, ao)?
+    tris
+}
+
 /// Wave 9 Phase 2b: draws the five terrain chunk rings with material v2
 /// (mipmapped sRGB albedo + linear tangent normal map, scalar roughness
 /// 0.88, specular 0.04, env_reflect 0.03), the three-light rig + twilight
@@ -7758,8 +7977,11 @@ pub fn ground_pump(
             }
             let ktex: Option<gpu3d.Texture> = match g.road_kerb_albedo { .Some(t) => .Some(t), .None => g.kerb_tex }
             tris += draw_kerb_sidewalk(rt, cam, g.kerb_mesh, ktex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, shadows_on, false)?
-            let _ = draw_pavement(rt, cam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, shadows_on, false)?
+            let _ = draw_pavement(rt, cam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, shadows_on, false)?;
             tris += g.pavement_tris
+            if g.water_on {
+                tris += draw_water(rt, cam, g.water_surface_mesh, g.water_bank_mesh, g.water_foam_mesh, g.water_surface_tris, g.water_bank_tris, g.water_foam_tris, g.water_tex, g.water_foam_tex, light, hemi, fog, sun_dir, shadows_on, false)?
+            }
             if g.facade_styles.len() > 0u64 {
                 let sp = SPILL_STRENGTH * light.lit.to_f32()
                 if !g.spills_off && g.spills.len() > 0u64 && sp > 0.0 {
@@ -8458,8 +8680,11 @@ pub fn ground_draw_prepared(
             }
             let ktex: Option<gpu3d.Texture> = match g.road_kerb_albedo { .Some(t) => .Some(t), .None => g.kerb_tex }
             tris += draw_kerb_sidewalk(rt, cam, g.kerb_mesh, ktex, g.kerb_tris, g.sidewalk_mesh, g.pavement_tex, g.sidewalk_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
-            let _ = draw_pavement(rt, cam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, shadows_on, ao)?
+            let _ = draw_pavement(rt, cam, g.pavement_mesh, g.pavement_tex, g.pavement_tris, light, hemi, fog, sun_dir, shadows_on, ao)?;
             tris += g.pavement_tris
+            if g.water_on {
+                tris += draw_water(rt, cam, g.water_surface_mesh, g.water_bank_mesh, g.water_foam_mesh, g.water_surface_tris, g.water_bank_tris, g.water_foam_tris, g.water_tex, g.water_foam_tex, light, hemi, fog, sun_dir, shadows_on, ao)?
+            }
             g.cpu_roads_ms = (std.perf.now_ns() - rd0).to_f64() / 1_000_000.0
             mut_fc0 = std.perf.now_ns()
             if g.facade_styles.len() > 0u64 {

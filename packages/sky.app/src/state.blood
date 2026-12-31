@@ -633,7 +633,7 @@ pub fn load_osm_data(mut app: AppState, cfg: DataConfig) -> () needs { std.sys.F
 }
 
 /// Wave 11 Phase 5: loads the committed location bundle for `site`
-/// (`tests/fixtures/loc/<site>`) when `SKY_SITE` names one of the four baked
+/// (`tests/fixtures/loc/<site>`) when `SKY_SITE` names one of the five baked
 /// sites and `SKY_DATA_SRC` is not `off`. Sets the observer from `site.json`,
 /// resolves the bundle into flat-ring `sky.gpu.LocBldg` records on the ground
 /// pass and writes the status line (`loc: <n> buildings (<site>, fixture)` +
@@ -645,6 +645,18 @@ pub fn env_flag_on(name: str) -> bool needs { std.sys.Env } {
         .Some(v) => v != "off" && v != "0" && v != "false" && v != "no",
         .None => true
     }
+}
+
+/// One-decimal water-level label for the status line (`175.8` → `175.8`,
+/// `176.0` → `176.0`) — a `fixed1` mirror of `sky.data.site_coord_label`'s
+/// `fixed4`, so the level never prints a raw float expansion.
+pub fn loc_level_label(level_m: f64) -> str {
+    let scaled = std.f64.round(level_m * 10.0)
+    let neg = scaled < 0.0
+    let a = std.f64.abs(scaled).to_u64()
+    let whole = a / 10u64
+    let frac = a % 10u64
+    if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
 }
 
 pub fn apply_loc_site(
@@ -689,6 +701,8 @@ pub fn apply_loc_site(
                     "Chicago (residential)".clone()
                 } else if loc_site == "chicago_ind" {
                     "Chicago (industrial)".clone()
+                } else if loc_site == "chicago_lake" {
+                    "Chicago lakefront".clone()
                 } else {
                     "Chicago".clone()
                 }
@@ -845,11 +859,25 @@ pub fn apply_loc_bundle(
     app.loc_on = true
     app.loc_site = loc_site.clone()
     app.loc_buildings = n
+    // Wave 17 P3 T3.7: water bodies for the ground pass, shifted into the
+    // observer frame with the same `(vx, vz)` as the footprints and road
+    // paths. The four pre-lakefront bundles have no water (empty list → the
+    // ground pass leaves the water meshes `.None`).
+    let wb = sky.gpu.loc_water_from(bundle.water.clone())
+    if use_view {
+        sky.gpu.loc_water_shift(mut wb, vx, vz)
+    }
+    app.ground_gpu.loc_water = wb
     let base_line = match status_prefix.clone() {
         .Some(prefix) => "${prefix} · ${summary}",
         .None => "${sky.data.loc_status(n, bundle.veg.cells.len(), loc_site.clone(), mode)} · ${summary}",
     }
-    app.loc_status = base_line
+    let full_line = if bundle.water.bodies.len() > 0u64 {
+        "${base_line} · water: ${bundle.water.bodies.len()} bodies (level ${loc_level_label(bundle.water.level_m)} m)"
+    } else {
+        base_line
+    }
+    app.loc_status = full_line
     app.status_osm = app.loc_status.clone()
     // Wave 11 Phase 6: vegetation density grid from `veg_density.json`
     // (20×20 cells of 250 m → terrain.DensityGrid) for the real-site

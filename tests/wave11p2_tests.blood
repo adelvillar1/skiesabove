@@ -244,12 +244,13 @@ test "w11p2 loc loader: missing dir / missing file clean errors, off mode + stat
     }
 }
 
-test "w11p2 loc loader: seed_loc_fixtures copies the four bundles into the store and they reload" {
+test "w11p2 loc loader: seed_loc_fixtures copies the five bundles into the store and they reload" {
     provide { std.sys.Host } {
         let store = "../.blood/w11p2_seed_store".clone()
         let _ = try { std.sys.Fs.remove_tree(store.clone())?; true } catch { std.sys.IoError { .. } => false }
         let seed = sky.data.seed_loc_fixtures(store.clone(), "../tests/fixtures/loc".clone())
-        assert seed.sites == 4u64 && seed.files == 20u64 && seed.bytes > 2_000_000u64
+        // Wave 17 P3 T3.7: five bundles (chicago_lake adds water.json → 26 files).
+        assert seed.sites == 5u64 && seed.files == 26u64 && seed.bytes > 2_000_000u64
         let seeded_dir = std.path.join(store.clone(), "loc".clone())
         let lr = sky.data.load_loc_dir(std.path.join(seeded_dir.clone(), "chicago_res".clone()))
         let .Loaded { bundle: r } = lr else { assert false; return }
@@ -257,6 +258,10 @@ test "w11p2 loc loader: seed_loc_fixtures copies the four bundles into the store
         let lg = sky.data.load_loc_dir(std.path.join(seeded_dir.clone(), "golden".clone()))
         let .Loaded { bundle: g } = lg else { assert false; return }
         assert g.site.name == "golden" && g.buildings.len() == 233u64
+        // chicago_lake: the seeded water.json reloads with all ten bodies.
+        let ll = sky.data.load_loc_dir(std.path.join(seeded_dir.clone(), "chicago_lake".clone()))
+        let .Loaded { bundle: lk } = ll else { assert false; return }
+        assert lk.site.name == "chicago_lake" && lk.water.bodies.len() == 10u64
         // Re-seed is idempotent (same counts).
         let seed2 = sky.data.seed_loc_fixtures(store.clone(), "../tests/fixtures/loc".clone())
         assert seed2.sites == seed.sites && seed2.files == seed.files && seed2.bytes == seed.bytes

@@ -1178,3 +1178,45 @@ to the archetype prior); `osmgeo.wall_colour_of`/`roof_colour_of` are not yet co
 renderer (no per-building colour channel); OMT vector tiles carry no `roof:shape`/material tags so
 `bldgtags` applies to OSM-tag enrichment only; no dedicated phase24 visual capture (the four baked
 sites have only flat/gabled roofs, so nothing renders differently until richer tagged data lands).
+
+## KI-W17-3 — `chicago_lake` is a bundled loc site the HUD site selector cannot offer (open, found 2026-12-31, T3.7)
+
+Found while wiring `SKY_SITE=chicago_lake` (`sky.data.loc_sites()` now returns five sites and
+`sky.data.is_loc_site("chicago_lake")` is true). `sky.model.parse_site_choice`
+(`packages/sky.model/src/sky.model.blood:409-417`) still knows only `auto | synthetic | chicago |
+chicago_res | chicago_ind | golden` and `resolve_site`'s pins are four-site, so:
+
+- `SKY_SITE=chicago_lake` resolves only through the fallback added in
+  `packages/sky.app/src/main.blood:451-460` (unknown choice → `sky.data.is_loc_site` keeps it as a
+  loc site). It loads, but `app.site_choice`/`site_effective` carry the raw string `chicago_lake`.
+- The HUD SITE panel (`packages/sky.hud/src/draw.blood:550` → `draw_site_panel`) lists fixed codes,
+  so the lakefront site cannot be picked interactively and `auto` (nearest bundle) never resolves
+  to it — a `Chicago lakefront` chip needs a `SiteChoice` variant plus its observer pin.
+
+Not fixed in T3.7 (the plan pins `sky.model.resolve_site` untouched). Fix in T3.8/T3.9 or a later
+wave: add the variant + `name()` + `site_choice_observer` row, then re-anchor the selector tests.
+
+## KI-W17-4 — `water.surface_mesh` ignores polygon holes: islands render as water (open, found 2026-12-31, T3.7, library side)
+
+`plasma/water` v0.2.0 `surface_mesh` (`plasma/water/src/mesh.blood:121-148`) ear-clips each polygon's
+`exterior` ring only and documents "holes are skipped; the caller can drop or handle them". The
+baked `chicago_lake` `water.json` carries holes on real bodies — Chicago River (`relation/13730103`)
+6 holes, Monroe Harbor 1 — so the T3.7 ground-pass surface draws water **over** the river's islands
+and the harbour breakwater footprints (the `bank_strip_mesh`/`foam_band_mesh` rings are exterior-only
+too, so the shoreline there has no foam/bank). Visible only up close on those two bodies.
+
+Options when the library takes it: stitch holes into the surface triangulation (constrained
+ear-clipping), or subtract the hole rings from the bank/foam insets; alternatively the bake could
+emit hole bodies as exclusion polygons the app skips. No app-side workaround in T3.7.
+
+## KI-W17-5 — ground-draw custom materials get the night-boosted `floor` at full strength unless tinted (resolved in T3.7, recorded for future materials)
+
+`ground_floor(day_amt)` (`packages/sky.gpu/src/ground.blood:2161-2166`) returns
+`GROUND_FLOOR_RGB = (0.90, 0.95, 0.87)` × 1.8 at night, and `draw_water`/`draw_pavement`-style
+materials pass `ambient = add_rgb(light.ambient, light.floor)`. The terrain and road draws scale the
+whole material by `gk = 0.10 + 0.90 * day_amt * dim` (`tint`), which removes ~90 % of that floor
+after dark. The T3.7 water draw initially used `tint = [1, 1, 1]` and the night capture came out as
+a glowing cyan sheet (water box mean RGB `(14.5, 100.5, 136.4)` vs dark land `(7.3, 18.5, 15.7)`;
+`light_sun_rgb` = 0 and `SKY_ENV=off` both proved it was the floor, not sun or env). Fixed in
+`draw_water` by scaling all three layer tints by `gk` → night water `(0.0, 12.9, 26.5)`.
+Rule for any new ground-pass material: multiply the tint by `gk` or the water/mesh glows at night.

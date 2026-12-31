@@ -448,6 +448,16 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
         .None => {
             mut_choice = choice_raw.clone()
             mut_effective = "synthetic".clone()
+            // Wave 17 P3 T3.7: a baked loc site that `sky.model`'s selector
+            // table does not know (`chicago_lake`) still resolves through the
+            // location-data path — `sky.data.is_loc_site` is the authority for
+            // the bundle side, `sky.model.resolve_site`'s four-site pins stay
+            // untouched. Unknown names keep the synthetic fallback.
+            if sky.data.is_loc_site(choice_raw.clone()) {
+                mut_effective = choice_raw.clone()
+                mut_site_arg = choice_raw.clone()
+                mut_dem_site = choice_raw.clone()
+            }
         }
     }
     let site = mut_dem_site.clone()
@@ -776,6 +786,13 @@ priv fn prepare_app(jd: f64, move assets: sky.data.Assets, w: f32, h: f32, cfg: 
     }
     app.ground_gpu.detail_on = match std.sys.Env.var_non_empty("SKY_DETAIL") {
         .Some(v) => v != "off",
+        .None => true
+    }
+    // Wave 17 P3 T3.7: water draw gate (`SKY_WATER=on|off`, default ON). Only
+    // sites whose bundle carries `water.json` bodies build any water meshes,
+    // so the four pre-lakefront sites are unaffected.
+    app.ground_gpu.water_on = match std.sys.Env.var_non_empty("SKY_WATER") {
+        .Some(v) => v != "off" && v != "0" && v != "false" && v != "no",
         .None => true
     }
     // Wave 13 Phase A (D11a): glass upper env scale A/B hook
