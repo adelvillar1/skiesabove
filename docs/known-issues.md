@@ -1241,3 +1241,43 @@ hides the water plane behind it.
   water at once). Options: carve/bias the DEM under water bodies at bake time (`tools/loc_bake` /
   plasma `dem`), give the water draw a depth bias in the ground pass, or clip each water polygon
   against the DEM `height < level_m` contour before meshing.
+
+## KI-W17-7 — `status_osm` labels a site loaded from the DMG bundle `fixture` (open, found 2026-12-31, T3.9)
+
+While verifying the 1.9.0 DMG bundle (`chicago_lake` added as the fifth bundled site) the
+`status_osm` loc line read `loc: 192 buildings, 400 cells (chicago, fixture)` for the default
+bundled `chicago` and `(chicago_lake, fixture)` for the lakefront site — from the copied-out
+bundle, where there is no `tests/fixtures` tree at all.
+
+Cause: `sky.data.DataSrc` (`packages/sky.data/src/loc.blood:13-24`) has only `Fixture | Live | Off`
+and the app resolves a bundled loc site through the same `Fixture` value
+(`sky.data.loc_status` at `packages/sky.data/src/loc.blood:781`), so the word in the line is about
+the *loader*, not the data source. `site_effective`/`status_site` (`site: chicago (bundled)`) and
+`ground_site_kind bundled` are correct — only this one summary line is misleading.
+
+Found by running `tests/fixtures/phase24/qa_lake.script` against the copied-out 1.9.0 bundle
+(18/19: the single fail is this word, `(chicago_lake, bundled)` expected vs `fixture` got). Not
+fixed in T3.9: it is a pre-existing label for all five bundled sites (repo-mode QA scripts assert
+the `fixture` wording, `qa_lake.script` included), so changing it means a `DataSrc.Bundled`
+variant + re-pinning every script that asserts the loc line. Options: add the variant, or print
+`bundled`/`fixture` from `ground_site_kind` at the call site.
+
+## KI-W17-8 — `SKY_QA=selftest` traps in a packaged bundle (missing picker tile fixtures) (open, found 2026-12-31, T3.9)
+
+Running `SKY_QA=selftest` against the copied-out 1.9.0 DMG bundle
+(`SkiesAbove.app/Contents/MacOS/SkiesAbove`, cwd `Contents/Resources`) dies with:
+
+```
+blood trap: bounds_check in sky.app:sky.app.st_picker at packages/sky.app/src/selftest.blood:1261:
+  index 0 out of bounds for len 0
+```
+
+`st_picker` step 3 (drag pan) indexes `dr.picker.tiles[0u64]`
+(`packages/sky.app/src/selftest.blood:1261,1264`), which is empty unless the phase5 tile fixture
+cache is seeded — the selftest is a **repo-mode harness** (fixtures under `tests/fixtures/`,
+`plasma/` sources) and the bundle ships neither. Repo-mode runs are unaffected: `verify_fresh.sh`
+gives selftest **98/98 ×2**.
+
+Not fixed in T3.9 (pre-existing, unrelated to the 1.9.0 bump): either guard the picker step on
+`tiles.len() > 0` (report a SKIP line instead of trapping) or document `SKY_QA=selftest` as
+repo-only at the `main.blood` dispatch.
