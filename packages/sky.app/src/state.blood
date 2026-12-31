@@ -819,17 +819,48 @@ pub fn apply_loc_bundle(
     // in `enrich_rows_from` so off reproduces the pre-enrichment bytes.
     let asset_site = if loc_site == "chicago" { "chicago_loop".clone() } else { loc_site.clone() }
     let sload = sky.data.load_structures(assets_dir(), asset_site, st.lat, st.lon)
+    let tags_on = env_flag_on("SKY_OSM_TAGS")
+    let parts_on = env_flag_on("SKY_OVERTURE_PARTS")
+    let sign_on = env_flag_on("SKY_SIGN_WORDS")
     if sload.ok {
-        let tags_on = env_flag_on("SKY_OSM_TAGS")
-        let parts_on = env_flag_on("SKY_OVERTURE_PARTS")
-        let sign_on = env_flag_on("SKY_SIGN_WORDS")
-        let rows = sky.gpu.enrich_rows_from(sload, tags_on, parts_on, sign_on)
+        let rows = sky.gpu.enrich_rows_from(sload.clone(), tags_on, parts_on, sign_on)
         if rows.len() > 0u64 {
             let matched = sky.gpu.loc_apply_enrich(mut bldgs, rows.view_of())
             app.ground_gpu.loc_enrich = rows
             app.ground_gpu.enrich_loaded = matched > 0u64
         }
     }
+    // Wave 17 P4 T4.4: hero-building registry (`data/landmarks/<site>/
+    // heroes.json`, `SKY_HEROES` gate, default OFF). With the gate off the
+    // hero list stays empty and no mark, mask filter or status suffix runs,
+    // so the pre-hero bytes are untouched.
+    let heroes_on = app.ground_gpu.heroes_on
+    let hload = sky.data.load_landmarks(landmarks_dir(), loc_site.clone())
+    let heroes = if heroes_on && hload.ok {
+        hload.heroes.clone()
+    } else {
+        Vec.new<landmark.HeroRecord>()
+    }
+    if heroes_on && use_view && heroes.len() > 0u64 {
+        let _ = sky.gpu.loc_heroes_shift(mut heroes, vx, vz)
+    }
+    if heroes_on && heroes.len() > 0u64 {
+        // Mark heroes by OSM ref (structures attach / osm tag rows) and, for a
+        // hero whose refs match no building, by footprint/centre containment.
+        let marks0 = sky.gpu.hero_marks_from(sload.clone(), heroes.view_of(), heroes_on)
+        let marks1 = sky.gpu.hero_marks_by_footprint(bldgs.view_of(), heroes.view_of(), heroes_on)
+        let marks = Vec.with_capacity<sky.gpu.HeroMark>(marks0.len() + marks1.len())
+        for m in marks0.view_of() { marks.push(m.clone()) }
+        for m in marks1.view_of() { marks.push(m.clone()) }
+        let _ = sky.gpu.apply_hero_marks(mut bldgs, marks.view_of(), heroes_on)
+        let _ = sky.gpu.apply_hero_sign_words(mut bldgs, marks.view_of(), heroes_on, sign_on)
+        // Mask suppression: generic buildings under a hero footprint are
+        // dropped (the hero replaces them), except the hero's own building.
+        let mask = landmark.mask_new(heroes.view_of(), landmark.MASK_MARGIN_M)
+        let _dropped = sky.gpu.filter_hero_masked_bldgs(mut bldgs, mask, heroes.view_of())
+    }
+    app.ground_gpu.loc_heroes = heroes
+    app.ground_gpu.loc_heroes_n = app.ground_gpu.loc_heroes.len()
     // Wave 12 Phase 5a: soft tree-gating density table (landuse prior
     // from the bundle buildings, restored to the bundle grid frame by
     // adding back the observer view offset).
@@ -876,6 +907,13 @@ pub fn apply_loc_bundle(
         "${base_line} · water: ${bundle.water.bodies.len()} bodies (level ${loc_level_label(bundle.water.level_m)} m)"
     } else {
         base_line
+    }
+    // Wave 17 P4 T4.4: hero count suffix, only when the gate is on AND the
+    // site's registry actually loaded heroes.
+    let full_line = if heroes_on && app.ground_gpu.loc_heroes_n > 0u64 {
+        "${full_line} · ${landmark.hero_status(app.ground_gpu.loc_heroes_n)}"
+    } else {
+        full_line
     }
     app.loc_status = full_line
     app.status_osm = app.loc_status.clone()
@@ -2322,6 +2360,25 @@ pub fn assets_dir() -> str needs { std.sys.Env, std.sys.Fs } {
                 "../data/assets".clone()
             } else {
                 "data/assets".clone()
+            }
+        }
+    }
+}
+
+/// Wave 17 P4 T4.4: hero-building landmark registry root — `SKY_LANDMARKS_DIR`
+/// override, else `data/landmarks` / `../data/landmarks` (bundle or repo
+/// checkout), else `data/landmarks` (resolved on the `assets_dir()` pattern;
+/// `data/landmarks/<site>/heroes.json` is the registry the loader reads).
+pub fn landmarks_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var_non_empty("SKY_LANDMARKS_DIR") {
+        .Some(d) => d,
+        .None => {
+            if std.sys.Fs.exists("data/landmarks".clone()) ?? false {
+                "data/landmarks".clone()
+            } else if std.sys.Fs.exists("../data/landmarks".clone()) ?? false {
+                "../data/landmarks".clone()
+            } else {
+                "data/landmarks".clone()
             }
         }
     }

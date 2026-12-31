@@ -1,0 +1,312 @@
+/// Wave 17 P4 T4.4/T4.5: hero-building marks, footprint-mask suppression and
+/// hero record view shifting.
+///
+/// The registry (`data/landmarks/<site>/heroes.json`, `sky.data.load_landmarks`)
+/// is in the bundle's local metres frame; `apply_loc_bundle` shifts it into the
+/// observer frame with `loc_heroes_shift` (same `(vx, vz)` as the building
+/// rings and road paths) and then matches heroes to scene buildings:
+///
+///   1. **OSM ref** (`hero_marks_from`) — a hero's `osm_refs` (the parser
+///      defaults this to `[osm]`) are matched against the structures
+///      enrichment (`StructuresLoad.parts.buildings[].osm_id` → the Overture
+///      building id, else `StructuresLoad.osm.buildings[].osm_id`). The mark
+///      carries both keys, so `apply_hero_marks` matches a `LocBldg` by
+///      Overture `id` (`mark.id`) or by `osm_id` (`mark.osm_id`, filled from
+///      the bundle `buildings.json` — the route that covers `chicago_lake`,
+///      which has no structures assets at all).
+///   2. **Footprint / centre** (`hero_marks_by_footprint`) — fallback for a
+///      hero whose refs match no building in the bundle: the hero mask cell
+///      (`landmark.mask_new(heroes, 0.0)` = the hero footprint's bounding box,
+///      `landmark.mask_contains`) is tested against a building's ring
+///      centroid (`landmark.ring_centroid`). Conservative by construction —
+///      the cell is the footprint bbox, so a neighbour in a concave notch is
+///      also inside it — and only ever applied to heroes with no OSM match.
+///
+/// Measured on the committed extract: the OSM-ref route alone matches 33/33
+/// chicago, 6/6 chicago_lake (by `LocBldg.osm_id`) and 3/3 golden heroes.
+namespace sky.gpu
+
+/// One hero mark: a hero matched to a scene building. `id` is the Overture
+/// building id when the structures attach rows resolved one ("" when the hero
+/// was matched by OSM id only), `osm_id` the matched OSM ref ("" when the
+/// match came from the footprint fallback), `extras` the hero extras words
+/// (`facade.hero_extras_for` vocabulary).
+pub struct HeroMark {
+    pub id: str
+    pub osm_id: str
+    pub name: str
+    pub tier: u64
+    pub extras: Vec<str>
+}
+
+/// True when `osm_id` is one of the hero's OSM refs (`osm` or `osm_refs`).
+pub fn hero_covers_osm(h: landmark.HeroRecord, osm_id: str) -> bool {
+    if osm_id.len() == 0u64 { return false }
+    if h.osm == osm_id { return true }
+    for r in h.osm_refs.view_of() {
+        if r == osm_id { return true }
+    }
+    false
+}
+
+/// Overture building id for an OSM ref from the structures attach rows ("" if
+/// the ref has no attach row).
+priv fn attach_id_for_osm(load: sky.data.StructuresLoad, osm_id: str) -> str {
+    for b in load.parts.buildings.view_of() {
+        if b.osm_id == osm_id && b.id.len() > 0u64 {
+            return b.id.clone()
+        }
+    }
+    "".clone()
+}
+
+/// True when the structures load carries `osm_id` at all (attach or tag rows).
+priv fn structures_have_osm(load: sky.data.StructuresLoad, osm_id: str) -> bool {
+    for b in load.parts.buildings.view_of() {
+        if b.osm_id == osm_id { return true }
+    }
+    for b in load.osm.buildings.view_of() {
+        if b.osm_id == osm_id { return true }
+    }
+    false
+}
+
+/// One mark per hero matched by OSM ref against the structures enrichment.
+/// `heroes_on = false` → empty (the gate-off path is a no-op). A hero whose
+/// refs match nothing in `load` produces no mark here; see
+/// `hero_marks_by_footprint`.
+pub fn hero_marks_from(load: sky.data.StructuresLoad, heroes: [landmark.HeroRecord], heroes_on: bool) -> Vec<HeroMark> {
+    let out = Vec.with_capacity<HeroMark>(heroes.len())
+    if !heroes_on || heroes.len() == 0u64 {
+        return out
+    }
+    for h0 in heroes {
+        let h = h0.clone()
+        // `osm_refs` defaults to `[osm]` in the parser; check `osm` too so a
+        // hand-built record with only `osm` set still matches.
+        let mut_hit = "".clone()
+        if h.osm.len() > 0u64 && structures_have_osm(load.clone(), h.osm.clone()) {
+            mut_hit = h.osm.clone()
+        }
+        if mut_hit.len() == 0u64 {
+            for r in h.osm_refs.view_of() {
+                if structures_have_osm(load.clone(), r.clone()) {
+                    mut_hit = r.clone()
+                    break
+                }
+            }
+        }
+        if mut_hit.len() > 0u64 {
+            out.push(HeroMark {
+                id: attach_id_for_osm(load.clone(), mut_hit.clone()),
+                osm_id: mut_hit,
+                name: h.name.clone(),
+                tier: h.tier,
+                extras: h.extras.clone()
+            })
+        }
+    }
+    out
+}
+
+/// Hero index whose mask cell contains `(x, z)`; `.None` when outside every
+/// cell. Thin wrapper over `landmark.mask_contains` (kept here so the app has
+/// one import surface for the hero path).
+pub fn hero_cell_at(mask: landmark.FootprintMask, x: f64, z: f64) -> Option<u64> {
+    landmark.mask_contains(mask, x, z)
+}
+
+/// Flat `[x0, z0, …]` ring → `landmark.Pt` ring for the landmark helpers.
+pub fn hero_ring_pts(ring: [f64]) -> Vec<landmark.Pt> {
+    let n = ring.len() / 2u64
+    let out = Vec.with_capacity<landmark.Pt>(n)
+    let i = 0u64
+    while i < n {
+        out.push(landmark.Pt { x: ring[i * 2u64], z: ring[i * 2u64 + 1u64] })
+        i += 1u64
+    }
+    out
+}
+
+/// Footprint/centre fallback marks: for every building whose ring centroid
+/// falls inside a hero mask cell (`landmark.mask_new(heroes, 0.0)` +
+/// `mask_contains`) **and** whose hero is not already covered by the OSM-ref
+/// route (no building in `bldgs` carries one of that hero's refs), emit a mark
+/// keyed by the building id. Deterministic: building order, first matching
+/// cell. `heroes_on = false` → empty.
+pub fn hero_marks_by_footprint(bldgs: [LocBldg], heroes: [landmark.HeroRecord], heroes_on: bool) -> Vec<HeroMark> {
+    let out = Vec.with_capacity<HeroMark>(heroes.len())
+    if !heroes_on || heroes.len() == 0u64 || bldgs.len() == 0u64 {
+        return out
+    }
+    let mask = landmark.mask_new(heroes, 0.0)
+    // Hero indices already matched by osm id against the bundle buildings.
+    let covered = Vec.with_capacity<bool>(heroes.len())
+    for h0 in heroes {
+        let h = h0.clone()
+        let mut_found = false
+        for b in bldgs {
+            if hero_covers_osm(h.clone(), b.osm_id.clone()) {
+                mut_found = true
+                break
+            }
+        }
+        covered.push(mut_found)
+    }
+    for b in bldgs {
+        let ring = hero_ring_pts(b.ring.view_of())
+        if ring.len() < 3u64 { continue }
+        let c = landmark.ring_centroid(ring.view_of())
+        let hit = landmark.mask_contains(mask.clone(), c.0, c.1)
+        if hit is .Some(idx) {
+            let i = idx
+            if i < heroes.len() && !covered[i] {
+                let h = heroes[i].clone()
+                out.push(HeroMark {
+                    id: b.id.clone(),
+                    osm_id: b.osm_id.clone(),
+                    name: h.name.clone(),
+                    tier: h.tier,
+                    extras: h.extras.clone()
+                })
+            }
+        }
+    }
+    out
+}
+
+/// Marks the matching `LocBldg`s as heroes: sets `enrich.hero`,
+/// `enrich.hero_tier` and `enrich.hero_extras` (creating a neutral
+/// `LocEnrich` — tag height 0, roof code 99, class 0, no parts — when the
+/// building has no attach row, so a hero matched by footprint or by
+/// `osm_id` only still carries its hero data; a neutral `LocEnrich` changes
+/// nothing else in `loc_resolve_all`). Matching: `mark.osm_id` against
+/// `b.osm_id` and `mark.id` against `b.id`; the first matching mark wins.
+/// Returns how many buildings were marked. `heroes_on = false` → 0, untouched.
+pub fn apply_hero_marks(mut bldgs: Vec<LocBldg>, marks: [HeroMark], heroes_on: bool) -> u64 {
+    let n = 0u64
+    if !heroes_on || marks.len() == 0u64 {
+        return n
+    }
+    for b in mut bldgs {
+        for m in marks {
+            let by_osm = m.osm_id.len() > 0u64 && b.osm_id.len() > 0u64 && b.osm_id == m.osm_id
+            let by_id = m.id.len() > 0u64 && b.id == m.id
+            if by_osm || by_id {
+                if b.enrich is .Some(e) {
+                    let ee = e.clone()
+                    ee.hero = true
+                    ee.hero_tier = m.tier
+                    ee.hero_extras = m.extras.clone()
+                    b.enrich = .Some(ee)
+                } else {
+                    b.enrich = .Some(LocEnrich {
+                        tag_height_m: 0.0,
+                        tag_height_src: 0u8,
+                        attach_height_m: 0.0,
+                        roof_code: 99u64,
+                        tclass: 0u8,
+                        sign_word: "".clone(),
+                        sign_cell: -1i64,
+                        parts: Vec.new<EnrichPart>(),
+                        hero: true,
+                        hero_tier: m.tier,
+                        hero_extras: m.extras.clone()
+                    })
+                }
+                n += 1u64
+                break
+            }
+        }
+    }
+    n
+}
+
+/// Hero name as the building's sign word: when the hero gate and the sign
+/// word escape (`SKY_SIGN_WORDS`) are both on, a marked building takes the
+/// hero name as `sign_word` (the hero name wins over the attach row's /
+/// tag-policy word) and `sign_cell = facade.sign_cell_for_word(name)`.
+///
+/// The v0.11 sign atlas carries 15 fixed words (`BAKERY`, `COFFEE`, …,
+/// `FRANKLIN`), so a real hero name (`"Chicago Board of Trade Building"`) has
+/// no cell: `sign_cell_for_word` returns -1 and the existing fallback path
+/// (`loc_build_one_kit_s` skips `recell_sign_uvs`) keeps the kit's default
+/// board — see KI-W17-11. Returns how many buildings took a hero sign word.
+pub fn apply_hero_sign_words(mut bldgs: Vec<LocBldg>, marks: [HeroMark], heroes_on: bool, sign_on: bool) -> u64 {
+    let n = 0u64
+    if !heroes_on || !sign_on || marks.len() == 0u64 {
+        return n
+    }
+    for b in mut bldgs {
+        for m in marks {
+            let by_osm = m.osm_id.len() > 0u64 && b.osm_id.len() > 0u64 && b.osm_id == m.osm_id
+            let by_id = m.id.len() > 0u64 && b.id == m.id
+            if (by_osm || by_id) && m.name.len() > 0u64 {
+                if b.enrich is .Some(e) {
+                    let ee = e.clone()
+                    ee.sign_word = m.name.clone()
+                    ee.sign_cell = facade.sign_cell_for_word(m.name.clone())
+                    b.enrich = .Some(ee)
+                    n += 1u64
+                }
+                break
+            }
+        }
+    }
+    n
+}
+
+/// True when `b` is a hero's own building: its OSM id is in a hero's refs, or
+/// it is already marked (`enrich.hero`). Such a building is never dropped by
+/// the hero mask.
+pub fn hero_is_own_bldg(b: LocBldg, heroes: [landmark.HeroRecord]) -> bool {
+    if b.enrich is .Some(e) {
+        if e.hero { return true }
+    }
+    for h0 in heroes {
+        if hero_covers_osm(h0.clone(), b.osm_id.clone()) { return true }
+    }
+    false
+}
+
+/// Drops the generic buildings a hero replaces: a building whose ring centroid
+/// is suppressed by `mask` (`landmark.mask_suppresses_ring`) — i.e. it sits
+/// under a hero footprint — **unless** it is that hero's own building
+/// (`hero_is_own_bldg`: OSM ref in a hero's refs, or already marked). Returns
+/// the dropped count; the survivors keep their order.
+pub fn filter_hero_masked_bldgs(mut bldgs: Vec<LocBldg>, mask: landmark.FootprintMask, heroes: [landmark.HeroRecord]) -> u64 {
+    let dropped = 0u64
+    let kept = Vec.with_capacity<LocBldg>(bldgs.len())
+    for b in mut bldgs {
+        let ring = hero_ring_pts(b.ring.view_of())
+        let mut_sup = false
+        if ring.len() >= 3u64 {
+            mut_sup = landmark.mask_suppresses_ring(mask.clone(), ring.view_of())
+        }
+        if mut_sup && !hero_is_own_bldg(b.clone(), heroes) {
+            dropped += 1u64
+        } else {
+            kept.push(b.clone())
+        }
+    }
+    let _ = std.mem.replace(mut bldgs, kept)
+    dropped
+}
+
+/// Shifts hero records into the observer frame: subtracts `(vx, vz)` from
+/// each hero's `(x, z)` and from every footprint point (the same shift
+/// `loc_shift_bldgs` applies to the building rings and `apply_loc_bundle` to
+/// the road paths). In place; returns how many heroes were shifted.
+pub fn loc_heroes_shift(mut heroes: Vec<landmark.HeroRecord>, vx: f64, vz: f64) -> u64 {
+    let n = 0u64
+    for h in mut heroes {
+        h.x = h.x - vx
+        h.z = h.z - vz
+        for p in mut h.footprint {
+            p.x = p.x - vx
+            p.z = p.z - vz
+        }
+        n += 1u64
+    }
+    n
+}
