@@ -12,8 +12,15 @@
 > `98abccd60ec5d759241718e799c4456aee36f0b0f85d5b351c803f823ef73bca` (mounted plist 1.9.0,
 > codesign ok; `chicago_lake` bundled as the 5th site); tests **398/398**; selftest 98/98 ×2;
 > matrix 6/6; captures manifest **180 rows** (`water` tag, phase24 day/dusk/night + wateroff).
-> Open KIs: W17-1, W17-2, W17-3, W17-4, W17-6, W17-7, W17-8, W17-10 (W17-5, W17-9 resolved).
-> Next phase: **P4 landmarks** (`landmark` v0.1 + `facade` v0.13 → app 1.10.0).
+> Open KIs: W17-1, W17-2, W17-3, W17-4, W17-6, W17-7, W17-8, W17-10, W17-11, W17-12, W17-14
+> (W17-5, W17-9, W17-13, W17-15 resolved).
+>
+> **P4 (hero buildings) also closed 2026-12-31 — app 1.10.0**: `landmark` v0.2.0 + `facade`
+> v0.13.0 (`ROOF_DOME`/`ROOF_ONION`, `HeroExtras`, `BespokePart`), `data/landmarks/<site>/heroes.json`
+> (chicago 33 heroes), `SKY_HEROES` default on, phase25 hero captures, manifest 183 rows / 57
+> vocab, tests 408/408, DMG `dist/SkiesAbove-1.10.0.dmg` 148,044,306 B sha256
+> `872d4b04073965873a08a50097cb9ad20b2c74fd040184d9a7e36ed1dd05c04a` (bundles `data/landmarks`,
+> KI-W17-15 resolved). Next phase: **P5** traffic/boats/snow (app 1.11.0).
 
 Forward-looking handoff for the next session. Read this after `README.md` / `docs/known-issues.md`;
 the authoritative plan and detailed log are in
