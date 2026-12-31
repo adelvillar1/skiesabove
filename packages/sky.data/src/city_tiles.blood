@@ -365,9 +365,25 @@ pub fn bundle_from_tile_pieces(pieces: Vec<TilePiece>, opts: TileCityOpts) -> (L
             let mapped = omt_road_class(r.class.clone())
             if mapped is .Some(cls) {
                 let lc = lane_class_of(cls.clone())
-                let rect_r = vectile.Rect { x0: 0.0, y0: 0.0, x1: extent.to_f64(), y1: extent.to_f64() }
+                // Roads are clipped to this tile's rect intersected with the
+                // coverage square around the observer (radius + 60 m): tiles
+                // span ~1.8 km, far more than the requested window, and every
+                // extra road costs road-network build time and draw cost.
+                let ex_r = extent.to_f64()
+                let m_per_unit = tw / ex_r
+                let half_u = limit_m / m_per_unit
+                let gcx = fx * ex_r
+                let gcy = fy * ex_r
+                let ox = tx.to_f64() * ex_r
+                let oy = ty.to_f64() * ex_r
+                let rx0 = std.f64.max(0.0, gcx - half_u - ox)
+                let ry0 = std.f64.max(0.0, gcy - half_u - oy)
+                let rx1 = std.f64.min(ex_r, gcx + half_u - ox)
+                let ry1 = std.f64.min(ex_r, gcy + half_u - oy)
+                let rect_r = vectile.Rect { x0: rx0, y0: ry0, x1: rx1, y1: ry1 }
                 let li = 0u64
-                while li < r.lines.len() {
+                let rect_nonempty = rx1 > rx0 && ry1 > ry0
+                while li < r.lines.len() && rect_nonempty {
                     let line = r.lines[li].clone()
                     let runs = vectile.clip_polyline(line.view_of(), rect_r)
                     let qi = 0u64

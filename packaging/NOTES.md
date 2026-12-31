@@ -617,3 +617,20 @@ Adds OpenFreeMap city tiles for any location. Submodule pins: `vectile` v0.1.2 (
 `maptile` v0.3.1, `tiles` v0.2.0, `net` v0.3.0, `terrain` v0.9.2. New capture rows phase23
 (5: Chicago Loop day/dusk/night, Barcelona day, `qa_city_tiles.png`); manifest 176 rows.
 Release artifact 1.7.0 DMG build is the remaining closeout step.
+
+## Release artifact — 1.7.0 (Wave 17 P1, 2026-12-31)
+
+- **DMG:** `dist/SkiesAbove-1.7.0.dmg` **147,394,019 B** (≤ 175 MB) sha256
+  `e33b601b097a72a2cf5140299ae2b441814d99c66fba2abf225f638bbb598bb7` (`scripts/package_dmg.sh 1.7.0`).
+- **Mounted check:** `CFBundleShortVersionString` = `1.7.0`; `codesign --verify --deep --strict` ok.
+- **Content:** OpenFreeMap city tiles (vectile v0.1.2, maptile v0.3.1, tiles v0.2.0, net v0.3.0,
+  terrain v0.9.2); app 1.7.0 (about card, selftest, package_dmg default, qa_about expect).
+- **Verify:** tests **388/388**; `verify_fresh.sh` pass (`VERIFY_RC=0`: selftest 98/98 ×2, gate
+  tools 38/38 + 11/11, all QA phases green, golden matrix pass); captures check OK (176 rows).
+- **Perf (Loop tile city, `SKY_TILE_AT=41.877292,-87.624198`, 1× 1280×880 headless bench):**
+  first frame 1.66–1.88 s (ground build 1.42–1.68 s); steady p95 wall 33.0 / 34.0 / 38.9 ms
+  (day/dusk/night), GPU p95 7.0 / 9.5 / 11.4 ms. Bundled Chicago reference: first 0.88–0.99 s,
+  p95 wall 17.3–32.6 ms, GPU p95 5.5–9.0 ms. Wall p95 is over the 16.7 ms 1× gate (open perf
+  issue; road runs 6130 → 2060 after clipping roads to the coverage square; remaining cost is
+  more detailed near-band buildings + road mesh). 2× not re-measured after the road clip.
+

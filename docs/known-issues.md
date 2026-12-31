@@ -1147,6 +1147,16 @@ Barcelona 1762 buildings (5806 pruned by caps) / 5349 roads.
 Known limits (carried to P2+): landcover/landuse decoded but not yet dressed on ground; empty
 vegetation grid (no tile trees); footprint holes dropped (`LocBuilding.footprint` exterior only —
 a viewpoint inside a courtyard hole is inside that block); DEM for tile cities comes from the
-`SKY_SITE`-named fixture dir or `SKY_TERRAIN_DEM=live`, otherwise procedural fallback; first frame
-(ground build + probes bake) ~22 s headless on the Loop tile city, steady-state perf bench pending;
-version bump to 1.7.0, DMG and `verify_fresh.sh` closeout pending.
+`SKY_SITE`-named fixture dir or `SKY_TERRAIN_DEM=live`, otherwise procedural fallback.
+
+**1.7.0 closeout (2026-12-31):** version bump 1.7.0 (about card, selftest, `package_dmg.sh`
+default, `qa_about`), About re-capture (`about_hud.png` 944,377 B sha `f5a2d758…`), captures
+re-rendered after road clipping (manifest 176 rows), `verify_fresh.sh` pass (388/388 tests,
+selftest 98/98 ×2, all QA phases, golden matrix), DMG `dist/SkiesAbove-1.7.0.dmg` 147,394,019 B
+sha `e33b601b…` (mounted: plist 1.7.0, codesign ok). Roads are now clipped to the coverage
+square (Loop: 6130 → 2060 road runs; first frame 22 s → 1.7 s).
+
+**Open perf gap (W17-PERF):** steady-state wall p95 on the Loop tile city is 33–39 ms at 1×
+(GPU p95 7–11 ms; bundled Chicago reference 17–33 ms wall / 5.5–9 ms GPU). Over the 16.7 ms 1×
+wall gate; not yet measured at 2× after the road clip. Main driver: near-band detailed
+buildings (473 vs 192 bundled) + road mesh ground CPU pass (~14 ms).
