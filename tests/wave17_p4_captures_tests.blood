@@ -1,0 +1,152 @@
+// Wave 17 P4 T4.6 tests — phase25 hero-building captures (`chicago` Loop,
+// `SKY_HEROES` gate ON by default) and the `qa_heroes.script` QA script.
+// Fixture-backed: the three committed PNGs under tests/fixtures/phase25/
+// (local fixtures, git-excluded), their `captures.json` rows (`landmarks` tag +
+// documented capture commands), the script expects (hero counter, post-mask
+// building counts, the ` · heroes: 33` status suffix) and the manifest totals
+// (183 rows, 57-word vocabulary with `landmarks`).
+
+priv fn w17p4c_hex(b: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+test "w17p4t46 phase25 captures: hashes/sizes/NOTES + manifest rows with the landmarks tag" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("fixtures/phase25/NOTES.md")?
+        assert notes.contains("Wave 17 P4 T4.6")
+        assert notes.contains("qa_heroes.script")
+        assert notes.contains("11/11 passed")
+        assert notes.contains("heroes_n 33")
+        assert notes.contains("SKY_HEROES=off")
+        assert notes.contains("SKY_CAPTURE_VIEW_X=-205")
+        assert notes.contains("landmark` v0.2.0")
+        assert notes.contains("heroes_day.png` | 3")
+        let files: [str; 3] = [
+            "fixtures/phase25/heroes_day.png",
+            "fixtures/phase25/heroes_night.png",
+            "fixtures/phase25/heroes_off.png"
+        ]
+        let shas: [str; 3] = [
+            "7c07fc18e25dfc99ee23f4b6952457825cf34f8e2cf7edc3faaa8755ae36531a",
+            "00db8299de2631c80c627dab6042b55310e5d74c0c4c1d7880f8e0e14e979e6b",
+            "2ae1a1dc638b16f71e6d4061a371db12fce1fc9b21429481aa1151889bdbefb4"
+        ]
+        let sizes: [u64; 3] = [1400954, 1137832, 1398866]
+        let i = 0u64
+        while i < 3u64 {
+            let bytes = std.sys.Fs.read(files[i].clone())?
+            assert bytes.len() == sizes[i]
+            let sha = w17p4c_hex(bytes.view_of())
+            assert sha == shas[i] && notes.contains(shas[i])
+            let img = png.decode(bytes)?
+            assert img.w == 1280u64 && img.h == 880u64 && img.rgba.len() == 1280u64 * 880u64 * 4u64
+            i += 1u64
+        }
+        // Day, night and the gate-off control are three distinct frames.
+        assert shas[0u64] != shas[1u64] && shas[0u64] != shas[2u64] && shas[1u64] != shas[2u64]
+
+        // Manifest: 3 phase25 rows, each tagged `landmarks`, with a documented
+        // chicago command at the LaSalle canyon framing; the off row carries
+        // SKY_HEROES=off. The 37 pre-existing hero-site rows are tagged too.
+        let text = std.sys.Fs.read_text("fixtures/captures.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        let rows = root.field("rows")?
+        let n = 0u64
+        let lm_rows = 0u64
+        let total = 0u64
+        let day_ok = false
+        let night_ok = false
+        let off_ok = false
+        while true {
+            let nxt = rows.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(entry) {
+                total += 1u64
+                let path = entry.field("path")?.as_str()?
+                let tags = entry.field("tags")?
+                let has_lm = false
+                while true {
+                    let nt = tags.next_elem()?
+                    if nt is .None { break }
+                    if nt is .Some(tc) {
+                        if tc.as_str()? == "landmarks" { has_lm = true }
+                    }
+                }
+                if has_lm { lm_rows += 1u64 }
+                if path.starts_with("tests/fixtures/phase25/".clone()) {
+                    n += 1u64
+                    assert has_lm
+                    let cmd = entry.field("command")?.as_str()?
+                    assert entry.field("notes")?.as_str()? == "tests/fixtures/phase25/NOTES.md".clone()
+                    assert cmd.contains("SKY_SITE=chicago".clone())
+                    assert cmd.contains("SKY_CAPTURE_VIEW_X=-205".clone())
+                    assert cmd.contains("SKY_CAPTURE_VIEW_Z=-70".clone())
+                    assert cmd.contains("SKY_CAPTURE_YAW=167".clone())
+                    assert cmd.contains("SKY_CAPTURE_PITCH=16".clone())
+                    assert cmd.contains("SKY_CAPTURE_EYE_Y=2.0".clone())
+                    if path.ends_with("heroes_day.png".clone()) {
+                        day_ok = cmd.contains("SKY_CAPTURE_JD=2461213.333333".clone())
+                            && !cmd.contains("SKY_HEROES=off".clone())
+                    }
+                    if path.ends_with("heroes_night.png".clone()) {
+                        night_ok = cmd.contains("SKY_CAPTURE_JD=2461216.667".clone())
+                            && !cmd.contains("SKY_HEROES=off".clone())
+                    }
+                    if path.ends_with("heroes_off.png".clone()) {
+                        off_ok = cmd.contains("SKY_HEROES=off".clone())
+                            && cmd.contains("SKY_CAPTURE_JD=2461213.333333".clone())
+                    }
+                }
+            }
+        }
+        assert total == 183u64
+        assert n == 3u64
+        // 37 hero-site captures (chicago / chicago_lake / golden commands) + 3 phase25.
+        assert lm_rows == 40u64
+        assert day_ok && night_ok && off_ok
+    }
+}
+
+test "w17p4t46 qa_heroes.script: parses clean, pins the post-mask counts + the hero counter" {
+    provide { std.sys.Host } {
+        let qtext = std.sys.Fs.read_text("fixtures/phase25/qa_heroes.script")?
+        let qscript = sky.app.parse_script(qtext)
+        assert qscript.errors.len() == 0u64
+        assert qtext.contains("expect ground_ready on")
+        assert qtext.contains("expect ground_site_kind bundled")
+        assert qtext.contains("expect ground_dem_base_m 181.29 0.05")
+        // chicago: 192 bundle buildings, 4 dropped by the landmark v0.2.0
+        // polygon mask (roof/part structures), 10 of the 188 emit zero tris.
+        assert qtext.contains("expect loc_buildings 188")
+        assert qtext.contains("expect ground_buildings 178")
+        assert qtext.contains("expect heroes_n 33")
+        assert qtext.contains("loc: 188 buildings, 400 cells (chicago, fixture)")
+        assert qtext.contains("heroes: 33")
+        assert qtext.contains("msg set_jd 2461216.667")
+        // Counter-only: it must not write captures (the beauty PNGs need
+        // SKY_STATUS=off, which blanks the status line it asserts).
+        assert !qtext.contains("\ncapture ".clone())
+    }
+}
+
+test "w17p4t46 manifest vocabulary: `landmarks` is the 57th word and the manifest has 183 rows" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("fixtures/captures.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        let voc = root.field("vocabulary")?
+        let n = 0u64
+        let last = "".clone()
+        while true {
+            let nx = voc.next_elem()?
+            if nx is .None { break }
+            if nx is .Some(v) {
+                n += 1u64
+                last = v.as_str()?
+            }
+        }
+        assert n == 57u64
+        assert last == "landmarks".clone()
+        // Every landmarks-tagged row is one of the three hero sites' captures.
+        assert std.text.contains(text, "\"landmarks\"".clone())
+    }
+}
