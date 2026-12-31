@@ -94,16 +94,21 @@ def project_ring(site, ll_ring):
 # --------------------------------------------------------------- osm parse ---
 def osm_way_ring(geom):
     """Overpass `out geom` way -> list of (lon, lat); drops a closing repeat."""
-    pts = [(g["lon"], g["lat"]) for g in geom]
+    if not geom:
+        return []
+    pts = [(g["lon"], g["lat"]) for g in geom if g is not None]
     if len(pts) > 1 and pts[0] == pts[-1]:
         pts = pts[:-1]
     return pts
 
 
 def is_closed(geom):
-    if len(geom) < 4:
+    if not geom:
         return False
-    return geom[0]["lat"] == geom[-1]["lat"] and geom[0]["lon"] == geom[-1]["lon"]
+    geo = [g for g in geom if g]
+    if len(geo) < 4:
+        return False
+    return geo[0]["lat"] == geo[-1]["lat"] and geo[0]["lon"] == geo[-1]["lon"]
 
 
 def relation_rings(el):
@@ -113,7 +118,9 @@ def relation_rings(el):
         g = m.get("geometry")
         if not g or len(g) < 2:
             continue
-        pts = [(p["lon"], p["lat"]) for p in g]
+        pts = [(p["lon"], p["lat"]) for p in g if p]
+        if not pts:
+            continue
         if pts[0] == pts[-1]:
             pts = pts[:-1]
         (outers if m.get("role") == "outer" else inners).append(pts)
@@ -203,7 +210,7 @@ def veg_class_from_tags(tg):
 def load_osm(site):
     d = json.load(open(os.path.join(sites.RAW, site, "osm.json")))
     els = d["data"]["elements"]
-    b = {"buildings": [], "trees": [], "tree_rows": [], "hedges": [], "veg_polys": [], "landuse_polys": []}
+    b = {"buildings": [], "trees": [], "tree_rows": [], "hedges": [], "veg_polys": [], "landuse_polys": [], "water": []}
     for e in els:
         tg = e.get("tags", {})
         t = e["type"]
@@ -221,6 +228,8 @@ def load_osm(site):
             if t == "way" and e.get("geometry"):
                 b["hedges"].append(e)
             continue
+        if tg.get("natural") in ("water", "bay") or tg.get("waterway") == "riverbank":
+            b["water"].append(e)
         if "landuse" in tg:
             b["landuse_polys"].append(e)
         vc = veg_class_from_tags(tg)
@@ -291,7 +300,7 @@ def build_buildings(site, osm, osm_meta):
     claimed = set()
     records = []
     claimed_by_ref = {}
-    disc_r = sites.RADIUS_M
+    disc_r = sites.site_radius(site)
     n_before = 0
     for r in raw_b["rows"]:
         polys = wkb.parse(r["wkb"])
@@ -633,6 +642,109 @@ def assign_part_kinds(records):
 
 
 # ------------------------------------------------------------------ veg grid -
+# Wave 17 P3: lakefront surface level per site (metres above the local datums;
+# Chicago lakefront = 175.8 m IGLD) and small-water cutoff (matches plasma water
+# MIN_AREA_M2).
+WATER_LEVEL_M = {"chicago_lake": 175.8}
+WATER_MIN_AREA_M2 = 4.0
+
+
+def _clip_rect(ring, half):
+    """Sutherland-Hodgman clip of an (x, z) ring to the square [-half, half]^2."""
+    def clip(pts, inside, cross):
+        out = []
+        if not pts:
+            return out
+        prev = pts[-1]
+        pin = inside(prev)
+        for p in pts:
+            pin2 = inside(p)
+            if pin2:
+                if not pin:
+                    out.append(cross(prev, p))
+                out.append(p)
+            elif pin:
+                out.append(cross(prev, p))
+            prev, pin = p, pin2
+        return out
+    def cross_v(a, b, x):
+        t = (x - a[0]) / (b[0] - a[0])
+        return (x, a[1] + t * (b[1] - a[1]))
+    def cross_h(a, b, z):
+        t = (z - a[1]) / (b[1] - a[1])
+        return (a[0] + t * (b[0] - a[0]), z)
+    cur = list(ring)
+    cur = clip(cur, lambda p: p[0] >= -half, lambda a, b: cross_v(a, b, -half))
+    cur = clip(cur, lambda p: p[0] <= half, lambda a, b: cross_v(a, b, half))
+    cur = clip(cur, lambda p: p[1] >= -half, lambda a, b: cross_h(a, b, -half))
+    cur = clip(cur, lambda p: p[1] <= half, lambda a, b: cross_h(a, b, half))
+    return cur
+
+
+def _ring_area(ring):
+    n = len(ring)
+    if n < 3:
+        return 0.0
+    acc = 0.0
+    for i in range(n):
+        x0, z0 = ring[i]
+        x1, z1 = ring[(i + 1) % n]
+        acc += x0 * z1 - x1 * z0
+    return abs(acc) * 0.5
+
+
+def build_water(site, osm):
+    """Water bodies for a site bundle from the Overpass extract: closed ways and
+    multipolygon relations tagged natural=water / waterway=riverbank /
+    natural=bay, projected to local metres, clipped to the site square
+    (radius * 1.05) and dropped below WATER_MIN_AREA_M2. Writes bodies with a
+    body-level `level_m` (site lake level; None elsewhere)."""
+    r = sites.site_radius(site)
+    level = WATER_LEVEL_M.get(site)
+    half = r * 1.05
+    bodies = []
+    for el in osm.get("water", []):
+        tg = el.get("tags") or {}
+        cls = None
+        if tg.get("natural") == "water":
+            cls = tg.get("water") or "lake"
+        elif tg.get("waterway") == "riverbank":
+            cls = "riverbank"
+        elif tg.get("natural") == "bay":
+            cls = "bay"
+        if cls is None:
+            continue
+        polys = []
+        if el.get("type") == "way":
+            g = el.get("geometry") or []
+            g = [pt for pt in g if pt]
+            if len(g) >= 4 and g[0]["lat"] == g[-1]["lat"] and g[0]["lon"] == g[-1]["lon"]:
+                ring = project_ring(site, [(pt["lon"], pt["lat"]) for pt in g[:-1]])
+                ring = _clip_rect(ring, half)
+                if len(ring) >= 3 and _ring_area(ring) >= WATER_MIN_AREA_M2:
+                    polys.append({"exterior": [[round(x, 2), round(z, 2)] for x, z in ring], "holes": []})
+        elif el.get("type") == "relation":
+            outers, inners = relation_rings(el)
+            hole_rings = []
+            for h in inners:
+                hr = _clip_rect(project_ring(site, h), half)
+                if len(hr) >= 3 and _ring_area(hr) >= WATER_MIN_AREA_M2:
+                    hole_rings.append([[round(x, 2), round(z, 2)] for x, z in hr])
+            for o in outers:
+                orr = _clip_rect(project_ring(site, o), half)
+                if len(orr) >= 3 and _ring_area(orr) >= WATER_MIN_AREA_M2:
+                    polys.append({"exterior": [[round(x, 2), round(z, 2)] for x, z in orr],
+                                  "holes": hole_rings})
+        if polys:
+            bodies.append({"id": "%s/%s" % (el.get("type"), el.get("id")), "class": cls,
+                           "name": tg.get("name"), "level_m": level, "polys": polys})
+    return {"site": site, "level_m": level, "min_area_m2": WATER_MIN_AREA_M2,
+            "bodies": bodies,
+            "counts": {"bodies": len(bodies),
+                       "polygons": sum(len(b["polys"]) for b in bodies),
+                       "by_class": {c: sum(1 for b in bodies if b["class"] == c) for c in sorted({b["class"] for b in bodies})}}}
+
+
 def build_veg(site, osm, wc_raw):
     half = sites.HALF_EXTENT_M
     grid = [[None] * SUB_N for _ in range(SUB_N)]   # [sz][sx] -> class key
@@ -986,6 +1098,12 @@ def main():
         veg, vstats = build_veg(site, osm, wc_raw)
         t_veg = time.time() - t0
 
+        # Wave 17 P3: water bodies (chicago_lake; empty for sites whose raw
+        # Overpass extract predates the water query).
+        t0 = time.time()
+        water_bundle = build_water(site, osm)
+        t_water = time.time() - t0
+
         outdir = sites.out_dir(site)
         bpath = os.path.join(outdir, "buildings.json")
         vpath = os.path.join(outdir, "veg_density.json")
@@ -997,9 +1115,12 @@ def main():
         rpath = os.path.join(outdir, "roads.json")
         if roads_bundle is not None:
             json.dump(roads_bundle, open(rpath, "w"), separators=(",", ":"))
+        wpath = os.path.join(outdir, "water.json")
+        if water_bundle["counts"]["bodies"] > 0:
+            json.dump(water_bundle, open(wpath, "w"), separators=(",", ":"))
         view = pick_view(records, roads_bundle["roads"] if roads_bundle is not None else [])
         site_json = {
-            "name": site, "lat": c["lat"], "lon": c["lon"], "radius_m": sites.RADIUS_M,
+            "name": site, "lat": c["lat"], "lon": c["lon"], "radius_m": sites.site_radius(site),
             "dem_zoom": sites.DEM_ZOOM, "frame": "osmgeo",
             "bake": {
                 "tool": sites.TOOL_VERSION,
@@ -1022,14 +1143,17 @@ def main():
                 "dem_tiles": dem_raw["count"],
                 "roads": roads_counts["roads"],
                 "road_classes": roads_counts["by_class"],
+                "water_bodies": water_bundle["counts"]["bodies"],
+                "water_polygons": water_bundle["counts"]["polygons"],
+                "water_level_m": water_bundle["level_m"],
             },
             "view": view,
         }
         json.dump(site_json, open(opath, "w"), indent=1)
-        s, w, n, e = sites.site_bbox_lonlat(site, sites.RADIUS_M)
+        s, w, n, e = sites.site_bbox_lonlat(site, sites.site_radius(site))
         open(spath, "w").write(SOURCES_MD.format(
             title="Skies Above — location data", site=site, lat=c["lat"], lon=c["lon"],
-            radius=sites.RADIUS_M, cell=sites.CELL_M, half=sites.HALF_EXTENT_M,
+            radius=sites.site_radius(site), cell=sites.CELL_M, half=sites.HALF_EXTENT_M,
             ran_at=site_json["bake"]["ran_at"], tool=sites.TOOL_VERSION, release=sites.OVERTURE_RELEASE,
             ov_license="ODbL-1.0", bbox="[%.5f, %.5f, %.5f, %.5f]" % (s, w, n, e),
             n_ov=len(records), n_parts=sum(len(r["parts"]) for r in records),
@@ -1070,10 +1194,12 @@ def main():
             "raw_sha256": raw_sha,
             "bundle_sha256": {"buildings.json": sha256_file(bpath), "veg_density.json": sha256_file(vpath),
                               "site.json": sha256_file(opath),
-                              **({"roads.json": sha256_file(rpath)} if roads_bundle is not None else {})},
+                              **({"roads.json": sha256_file(rpath)} if roads_bundle is not None else {}),
+                              **({"water.json": sha256_file(wpath)} if os.path.exists(wpath) else {})},
             "bundle_bytes": {"buildings.json": os.path.getsize(bpath), "veg_density.json": os.path.getsize(vpath),
                              "site.json": os.path.getsize(opath), "SOURCES.md": os.path.getsize(spath),
-                             **({"roads.json": os.path.getsize(rpath)} if roads_bundle is not None else {})},
+                             **({"roads.json": os.path.getsize(rpath)} if roads_bundle is not None else {}),
+                             **({"water.json": os.path.getsize(wpath)} if os.path.exists(wpath) else {})},
             "build_seconds": {"buildings": round(t_bld, 2), "veg": round(t_veg, 2)},
         }
         report["sites"][site] = {
@@ -1092,7 +1218,7 @@ def main():
     # ---- totals (measured, not estimated) ---------------------------------
     tot = {"overture_extract_s": 0.0, "overpass_s": 0.0, "worldcover_s": 0.0,
            "dem_census_s": 0.0, "build_s": 0.0, "gba_validation_s": 0.0,
-           "bundle_bytes": {"buildings.json": 0, "veg_density.json": 0, "site.json": 0, "SOURCES.md": 0, "roads.json": 0},
+           "bundle_bytes": {"buildings.json": 0, "veg_density.json": 0, "site.json": 0, "SOURCES.md": 0, "roads.json": 0, "water.json": 0},
            "raw_extract_bytes": {"osm.json": 0, "overture_buildings.json": 0, "overture_parts.json": 0,
                                  "worldcover_cells.json": 0, "dem_tiles.json": 0, "roads.json": 0}}
     for site, m in manifest["sites"].items():

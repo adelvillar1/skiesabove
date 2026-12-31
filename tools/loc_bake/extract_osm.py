@@ -43,14 +43,17 @@ QUERY = """[out:json][timeout:{timeout}];
   nwr["landuse"]({s},{w},{n},{e});
   nwr["landcover"~"{lc}"]({s},{w},{n},{e});
   nwr["leisure"~"{leisure}"]({s},{w},{n},{e});
+  nwr["natural"="water"](around:{r},{lat},{lon});
+  nwr["natural"="bay"](around:{r},{lat},{lon});
+  way["waterway"="riverbank"](around:{r},{lat},{lon});
 );
-out tags geom;"""
+out body geom({s},{w},{n},{e});"""
 
 
 def build_query(site, timeout=180):
     c = sites.SITES[site]
     s, w, n, e = sites.site_bbox_lonlat(site, sites.HALF_EXTENT_M)
-    return QUERY.format(timeout=timeout, r=int(sites.RADIUS_M), lat=c["lat"], lon=c["lon"],
+    return QUERY.format(timeout=timeout, r=int(sites.site_radius(site)), lat=c["lat"], lon=c["lon"],
                         s="%.6f" % s, w="%.6f" % w, n="%.6f" % n, e="%.6f" % e,
                         veg=VEG_CLASSES, lc=LANDCOVER, leisure=LEISURE)
 

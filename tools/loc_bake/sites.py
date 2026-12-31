@@ -28,9 +28,17 @@ SITES = {
     "chicago_res": {"lat": 41.9680, "lon": -87.6750},
     "chicago_ind": {"lat": 41.83070, "lon": -87.71857},
     "golden":      {"lat": 39.7555, "lon": -105.2211},
+    # Wave 17 P3: lakefront site (Lake Michigan / Burnham Park harbour, radius 900 m,
+    # lake surface level 175.8 m IGLD).
+    "chicago_lake": {"lat": 41.8870, "lon": -87.6050, "radius_m": 900.0},
 }
 
 RADIUS_M = 350.0            # building disc per site (plan D14)
+
+
+def site_radius(site):
+    """Building disc radius for a site (default RADIUS_M; SITES may override)."""
+    return float(SITES[site].get("radius_m", RADIUS_M))
 HALF_EXTENT_M = 2500.0      # DEM area / veg grid extent: +-2.5 km square
 CELL_M = 250.0              # veg grid cell size
 SUB_M = 25.0                # OSM polygon rasterisation subcell (10 x 10 per cell)
@@ -49,6 +57,7 @@ ESA_TILES = {
     "chicago_res": "ESA_WorldCover_10m_2020_v100_N39W090_Map.tif",
     "chicago_ind": "ESA_WorldCover_10m_2020_v100_N39W090_Map.tif",
     "golden": "ESA_WorldCover_10m_2020_v100_N39W108_Map.tif",
+    "chicago_lake": "ESA_WorldCover_10m_2020_v100_N39W090_Map.tif",
 }
 
 DEM_ZOOM = 14

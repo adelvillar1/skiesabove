@@ -105,7 +105,7 @@ def main():
     only = sys.argv[1:] or list(sites.SITES)
     for site in only:
         c = sites.SITES[site]
-        s, w, n, e = sites.site_bbox_lonlat(site, sites.RADIUS_M)
+        s, w, n, e = sites.site_bbox_lonlat(site, sites.site_radius(site))
         raw = sites.raw_dir(site)
 
         t0 = time.time()
