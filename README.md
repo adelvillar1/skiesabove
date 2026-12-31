@@ -106,7 +106,8 @@ Cars on the site's road graph (`traffic` v0.1.0, `gpu3d` v0.37.0 instanced boxes
 boats on the water bodies and a snow particle field (`weather` v0.3.0 `src/snow.blood`), all in the
 ground pass. **Every gate is OFF by default** — with `SKY_CARS`, `SKY_BOATS` and `SKY_SNOW` unset
 nothing is built, uploaded or drawn and the pre-traffic scene is reproduced byte-for-byte (no
-capture moves; manifest stays at 183 rows).
+pre-traffic capture moves; the manifest grew to 187 rows only because T5.6 added the four phase26
+traffic/boats/snow rows).
 
 | Env | Meaning |
 |---|---|
@@ -128,7 +129,18 @@ QA script): `traffic_edges`, `traffic_cars`, `traffic_boats`, `snow_flakes`, `tr
 Limits: `docs/known-issues.md` KI-W17-16 (`water` v0.2.0 `loop_route` rejects real shoreline rings
 at the 12 m inset — boat insets fall back to 6 m / 3 m, `chicago_lake` yields 1 boat), KI-W17-17
 (no animation loop: `traffic_t` / `snow_t` are static per build), KI-W17-18 (snow needs a snowing
-weather condition and no committed snow weather fixture exists), KI-W17-19 (`weather.site_info`
-has no `chicago_lake`, so the lakefront site resolves no weather → `snow_flakes 0`) and KI-W17-20
-(the traffic layer draws in the ground pass only — no planar-mirror reflection, and the gpu3d
-point cloud never depth-tests, so flakes can draw over buildings).
+weather condition; the only snow fixture is the synthetic `snow_kord_271351Z` — see KI-W17-22),
+KI-W17-19 (`weather.site_info` has no `chicago_lake`, so the lakefront site resolves no weather →
+`snow_flakes 0`), KI-W17-20 (the traffic layer draws in the ground pass only — no planar-mirror
+reflection, and the gpu3d point cloud never depth-tests, so flakes can draw over buildings),
+KI-W17-21 (the 4000-flake snow point cloud costs +1.5 ms median GPU / +3–5 ms p95 wall over the
+gates-off frame — over the 0.5 ms gate; cars are inside noise) and KI-W17-22 (the committed snow
+fixture is not in `WEATHER_FIXTURE_NAMES`, so only `SKY_WEATHER=fixture:<name>` reaches it).
+
+QA (T5.6): `tests/fixtures/phase26/qa_traffic.script` (12/12, `chicago` — `traffic_edges 308`,
+`traffic_cars 40`, `traffic_boats 0`, `snow_flakes 4000`, `traffic_tris 480` day / `2160` night)
+and `tests/fixtures/phase26/qa_boats.script` (10/10, `chicago_lake` — `traffic_edges 1`,
+`traffic_cars 40`, `traffic_boats 1`, `snow_flakes 0`, `traffic_tris 504` day / `2184` night),
+plus the four phase26 captures (`traffic_day`, `traffic_night`, `boats_lake_day`,
+`snow_chicago_day` — tags `traffic` / `boats` / `snow`, manifest 187 rows / 60 words) and the
+bench in `tests/fixtures/phase26/NOTES.md`.

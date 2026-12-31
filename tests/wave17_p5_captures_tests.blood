@@ -1,0 +1,201 @@
+// Wave 17 P5 T5.6 tests — phase26 traffic / boats / snow captures (`chicago`,
+// `chicago_lake`, with the `SKY_CARS` / `SKY_BOATS` / `SKY_SNOW` gates ON via
+// env — all three are OFF by default) and the two QA scripts.
+// Fixture-backed: the four committed PNGs under tests/fixtures/phase26/ (local
+// fixtures, git-excluded), their `captures.json` rows (`traffic` / `boats` /
+// `snow` tags + documented capture commands), the script expects (car / boat /
+// flake / tri counters, day and night) and the manifest totals (187 rows,
+// 60-word vocabulary with `traffic`, `boats`, `snow`).
+
+priv fn w17p5c_hex(b: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(b))
+}
+
+test "w17p5t56 phase26 captures: hashes/sizes/NOTES + manifest rows with traffic/boats/snow tags" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("fixtures/phase26/NOTES.md")?
+        assert notes.contains("Wave 17 P5 T5.6")
+        assert notes.contains("qa_traffic.script")
+        assert notes.contains("qa_boats.script")
+        assert notes.contains("12/12 passed")
+        assert notes.contains("10/10 passed")
+        assert notes.contains("traffic_edges 308")
+        assert notes.contains("traffic_tris 2160")
+        assert notes.contains("traffic_tris 2184")
+        assert notes.contains("snow_flakes 4000")
+        assert notes.contains("SKY_CAPTURE_VIEW_X=42")
+        assert notes.contains("SKY_SNOW=on SKY_SNOW_N=4000")
+        assert notes.contains("SKY_WEATHER=fixture:snow_kord_271351Z")
+        // The snow fixture provenance is labelled synthetic in the notes.
+        assert notes.contains("synthetic")
+        assert notes.contains("KI-W17-21")
+        let files: [str; 4] = [
+            "fixtures/phase26/traffic_day.png",
+            "fixtures/phase26/traffic_night.png",
+            "fixtures/phase26/boats_lake_day.png",
+            "fixtures/phase26/snow_chicago_day.png"
+        ]
+        let shas: [str; 4] = [
+            "d2a65cc919d163d903f5402540b2bb34d8db38ad2dabb41bc71af27a2c94412b",
+            "9c5c53765823a51e59ce7732e6e51c88e3371fd94d59a267363e865adcdaa57e",
+            "396bb3b4c7745cdb3ead3860d637d52cc4eb1ca99abe69909cd7f26492cc723e",
+            "262cc97832615fc18e44202de6e3fb39448efe55bdc333e467d25992aa660683"
+        ]
+        let sizes: [u64; 4] = [2004005, 1493745, 1371461, 1420751]
+        let i = 0u64
+        while i < 4u64 {
+            let bytes = std.sys.Fs.read(files[i].clone())?
+            assert bytes.len() == sizes[i]
+            let sha = w17p5c_hex(bytes.view_of())
+            assert sha == shas[i] && notes.contains(shas[i])
+            let img = png.decode(bytes)?
+            assert img.w == 1280u64 && img.h == 880u64 && img.rgba.len() == 1280u64 * 880u64 * 4u64
+            i += 1u64
+        }
+        // Four distinct frames (day/night differ, boat + snow rows differ).
+        assert shas[0u64] != shas[1u64] && shas[0u64] != shas[2u64] && shas[0u64] != shas[3u64]
+        assert shas[1u64] != shas[2u64] && shas[1u64] != shas[3u64] && shas[2u64] != shas[3u64]
+
+        // Manifest: 187 rows, 4 phase26 rows, each carrying its own tag and a
+        // documented command with the gate it turns on.
+        let text = std.sys.Fs.read_text("fixtures/captures.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        let rows = root.field("rows")?
+        let total = 0u64
+        let n = 0u64
+        let traffic_rows = 0u64
+        let boats_rows = 0u64
+        let snow_rows = 0u64
+        let all_ok = true
+        while true {
+            let nxt = rows.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(entry) {
+                total += 1u64
+                let path = entry.field("path")?.as_str()?
+                let tags = entry.field("tags")?
+                let has_traffic = false
+                let has_boats = false
+                let has_snow = false
+                while true {
+                    let nt = tags.next_elem()?
+                    if nt is .None { break }
+                    if nt is .Some(tc) {
+                        let t = tc.as_str()?
+                        if t == "traffic" { has_traffic = true }
+                        if t == "boats" { has_boats = true }
+                        if t == "snow" { has_snow = true }
+                    }
+                }
+                if has_traffic { traffic_rows += 1u64 }
+                if has_boats { boats_rows += 1u64 }
+                if has_snow { snow_rows += 1u64 }
+                if path.starts_with("tests/fixtures/phase26/".clone()) {
+                    n += 1u64
+                    let cmd = entry.field("command")?.as_str()?
+                    if entry.field("notes")?.as_str()? != "tests/fixtures/phase26/NOTES.md".clone() {
+                        all_ok = false
+                    }
+                    if path.ends_with("traffic_day.png".clone()) {
+                        if !(has_traffic && cmd.contains("SKY_CARS=on SKY_CARS_N=120".clone())
+                            && cmd.contains("SKY_SITE=chicago ".clone())
+                            && cmd.contains("SKY_CAPTURE_JD=2461213.333333".clone())
+                            && cmd.contains("SKY_CAPTURE_VIEW_X=42".clone())
+                            && cmd.contains("SKY_CAPTURE_EYE_Y=55".clone())) { all_ok = false }
+                    }
+                    if path.ends_with("traffic_night.png".clone()) {
+                        if !(has_traffic && cmd.contains("SKY_CARS=on SKY_CARS_N=120".clone())
+                            && cmd.contains("SKY_CAPTURE_JD=2461216.667".clone())) { all_ok = false }
+                    }
+                    if path.ends_with("boats_lake_day.png".clone()) {
+                        if !(has_boats && cmd.contains("SKY_BOATS=on SKY_BOATS_N=4".clone())
+                            && cmd.contains("SKY_SITE=chicago_lake ".clone())
+                            && cmd.contains("SKY_CARS=on SKY_CARS_N=40".clone())
+                            && cmd.contains("SKY_CAPTURE_VIEW_X=-638".clone())) { all_ok = false }
+                    }
+                    if path.ends_with("snow_chicago_day.png".clone()) {
+                        if !(has_snow && cmd.contains("SKY_SNOW=on SKY_SNOW_N=4000".clone())
+                            && cmd.contains("SKY_WEATHER=fixture:snow_kord_271351Z".clone())
+                            && cmd.contains("SKY_CAPTURE_VIEW_X=-205".clone())
+                            && cmd.contains("SKY_CAPTURE_EYE_Y=2.0".clone())) { all_ok = false }
+                    }
+                }
+            }
+        }
+        assert total == 187u64
+        assert n == 4u64
+        // The three new tags are used by the phase26 rows only.
+        assert traffic_rows == 2u64
+        assert boats_rows == 1u64
+        assert snow_rows == 1u64
+        assert all_ok
+    }
+}
+
+test "w17p5t56 manifest vocabulary: traffic/boats/snow are the 58th-60th words" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("fixtures/captures.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        let voc = root.field("vocabulary")?
+        let n = 0u64
+        let w57 = "".clone()
+        let w58 = "".clone()
+        let w59 = "".clone()
+        let w60 = "".clone()
+        while true {
+            let nx = voc.next_elem()?
+            if nx is .None { break }
+            if nx is .Some(v) {
+                n += 1u64
+                if n == 57u64 { w57 = v.as_str()? }
+                if n == 58u64 { w58 = v.as_str()? }
+                if n == 59u64 { w59 = v.as_str()? }
+                if n == 60u64 { w60 = v.as_str()? }
+            }
+        }
+        assert n == 60u64
+        assert w57 == "landmarks".clone()
+        assert w58 == "traffic".clone()
+        assert w59 == "boats".clone()
+        assert w60 == "snow".clone()
+    }
+}
+
+test "w17p5t56 qa scripts: parse clean and pin the car / boat / flake / tri counters" {
+    provide { std.sys.Host } {
+        let ttext = std.sys.Fs.read_text("fixtures/phase26/qa_traffic.script")?
+        let tscript = sky.app.parse_script(ttext)
+        assert tscript.errors.len() == 0u64
+        // chicago, 40 cars on the 308-edge graph, 4000 flakes from the
+        // synthetic `.Snow` fixture; night adds two lamp batches + trails.
+        assert ttext.contains("expect ground_ready on")
+        assert ttext.contains("expect traffic_edges 308")
+        assert ttext.contains("expect traffic_cars 40")
+        assert ttext.contains("expect traffic_boats 0")
+        assert ttext.contains("expect snow_flakes 4000")
+        assert ttext.contains("expect traffic_tris 480")
+        assert ttext.contains("expect traffic_tris 2160")
+        assert ttext.contains("msg set_jd 2461216.667")
+        assert ttext.contains("SKY_WEATHER=fixture:snow_kord_271351Z")
+        assert ttext.contains("SKY_CARS=on SKY_CARS_N=40")
+        assert ttext.contains("SKY_SNOW=on SKY_SNOW_N=4000")
+        assert !ttext.contains("\ncapture ".clone())
+
+        let btext = std.sys.Fs.read_text("fixtures/phase26/qa_boats.script")?
+        let bscript = sky.app.parse_script(btext)
+        assert bscript.errors.len() == 0u64
+        // chicago_lake: 1 road edge, 1 boat (DuSable Harbor, KI-W17-16), 0
+        // flakes (no lakefront weather site, KI-W17-19); night 2160 + 24.
+        assert btext.contains("expect ground_ready on")
+        assert btext.contains("expect traffic_edges 1")
+        assert btext.contains("expect traffic_cars 40")
+        assert btext.contains("expect traffic_boats 1")
+        assert btext.contains("expect snow_flakes 0")
+        assert btext.contains("expect traffic_tris 504")
+        assert btext.contains("expect traffic_tris 2184")
+        assert btext.contains("msg set_jd 2461216.667")
+        assert btext.contains("SKY_BOATS=on SKY_BOATS_N=4")
+        assert btext.contains("SKY_SITE=chicago_lake")
+        assert !btext.contains("\ncapture ".clone())
+    }
+}

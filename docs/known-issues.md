@@ -1610,3 +1610,49 @@ quads never depth-test or write depth"), so the snow cloud draws over
 buildings and terrain when the camera is inside or behind a tower — visible in
 the T5.5 probe render with the camera at `(0, 0)` eye 80 m inside the Loop
 (flakes over the glass walls).
+
+## KI-W17-21 — the snow point cloud blows the p95 frame-time gate: +4.9 ms day / +3.2 ms night (open, found 2026-12-31, T5.6)
+
+`SKY_HDR_BENCH=1 SKY_BENCH_FRAMES=30` on `chicago`, 3 runs per arm alternating
+OFF vs ON (`SKY_CARS=on SKY_CARS_N=120 SKY_SNOW=on SKY_SNOW_N=4000
+SKY_WEATHER=fixture:snow_kord_271351Z`), fresh store per run
+(`tests/fixtures/phase26/NOTES.md` bench table):
+
+| Phase | p95 min OFF / ON | Δ min | p95 median OFF / ON | Δ median | p50 GPU OFF / ON |
+|---|---|---|---|---|---|
+| day | 17.4 / 22.3 | **+4.9 ms** | 19.6 / 25.5 | +5.9 ms | 3.6 / 5.1 |
+| night | 18.5 / 21.7 | **+3.2 ms** | 19.7 / 23.7 | +4.0 ms | 4.0 / 5.5 |
+
+The T5.6 gate was **p95 delta ≤ 0.5 ms → FAIL** (an order of magnitude over).
+`tris` deltas are exactly the traffic geometry (day +1,440 = 120 × 12, night
++6,480 = 1440 + 2880 lamp bars + 2160 trails, matching the `traffic_tris`
+counter), and the attribution arms put the cost on the **snow**, not the cars:
+cars only (120) — median wall 16.4 / p95 17.8 / median GPU 3.6 = OFF inside
+noise; the snow weather fixture alone (gate off) — median GPU 4.1; snow only
+(4000 flakes) — median GPU 5.1, p95 28.1. Source: the 4000-flake non-additive
+blended point field (`weather.snow_init` points → `gpu3d` point cloud, drawn in
+the ground pass, `packages/sky.gpu/src/traffic_gpu.blood` `snow_frame`). Host
+was **loaded** (`load1` 2.60–3.45, above the < 2.0 quiet gate), so the wall
+p50 numbers are annotated NOT QUALIFIED as a budget table — the +1.5 ms GPU
+median delta in both phases is the load-independent signal. Candidate fixes:
+cheaper blending/attenuation in the snow point shader, a lower default
+`SKY_SNOW_N` (4000 → 1500?), or an LOD falloff so distant flakes are dropped.
+
+## KI-W17-22 — `WEATHER_FIXTURE_NAMES` is a fixed 5-name const, so the committed snow fixture is unreachable by the time-match path (open, found 2026-12-31, T5.6)
+
+T5.6 committed a synthetic snow fixture pair
+(`tests/fixtures/weather/snow_kord_271351Z.{metar.txt,openmeteo.json}`, labelled
+synthetic in `tests/fixtures/weather/NOTES.md`) so `SKY_WEATHER=fixture:snow_kord_271351Z`
+works without `SKY_WEATHER_DIR` — that name-based path (`sky.app.weather_resolve`
+→ `sky.data.resolve_weather_fixture_in`, `packages/sky.app/src/state.blood:517`)
+loads the pair directly and does give `snow_flakes 4000` on `chicago`
+(`tests/fixtures/phase26/qa_traffic.script`, 12/12). But the **time-match /
+auto** path scans only `weather.WEATHER_FIXTURE_NAMES`
+(`plasma/weather/src/weather.blood:27-33`), a fixed `[str; 5]` of the five
+recorded pairs, so `weather_for_obs_in` / `weather_for_obs` (`SKY_WEATHER=fixture`
+with no name, `auto`) can never select the snow fixture even when the observer
+JD is inside its ±6 h window. `tests/wave12weather_tests.blood:22` pins the
+const at 5 names. Fix is a `plasma/weather` change (const 5 → 6, or a directory
+scan), not edited in T5.6. Also makes the T5.5 wording of **KI-W17-18**
+("no committed snow weather fixture exists") stale — the fixture now exists,
+only the auto path cannot see it.
