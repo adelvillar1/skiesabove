@@ -813,3 +813,103 @@ Release artifact 1.7.0 DMG build is the remaining closeout step.
   **app-side and named as a follow-up for `landmark` v0.3.0:** the hero↔building matching and the
   view shift (`packages/sky.gpu/src/heroes.blood:78,137,300`) — it is registry logic over
   `HeroRecord` + a building list and has no GPU dependency.
+
+## Release artifact — 1.11.0 (Wave 17 P5, 2026-12-31)
+
+- **DMG:** `dist/SkiesAbove-1.11.0.dmg` **148,065,744 B** (≤ 175 MB gate; `du` 141 MiB) sha256
+  `02e39225c0cd4ff164a695bbbcd664692b5dc8971ab7afd5c05c9801202304f7`
+  (`scripts/package_dmg.sh 1.11.0`, default `VERSION` bumped); mounted:
+  `CFBundleShortVersionString` = `CFBundleVersion` = `1.11.0`, `codesign --verify --deep --strict`
+  ok (`valid on disk` + `satisfies its Designated Requirement`), `hdiutil verify` VALID, the 5 sites
+  present (`chicago`, `chicago_ind`, `chicago_lake`, `chicago_res`, `golden`), the mounted
+  `Contents/Resources/data/sites/chicago_lake/water.json` is still the fixed file — 14,660 B
+  `f2bdc14f7d810c73b2d22cabaf7b7d77009a538953aef9aed80e8d28271f0a20`,
+  `Contents/Resources/data/landmarks/` holds the five site dirs with `heroes.json`, and
+  `Contents/Resources/data/weather/` now ships **six** fixture pairs: the five recorded ones plus
+  `snow_kord_271351Z.{metar.txt,openmeteo.json}`. 1.10.0 was 148,044,306 B `872d4b04…`.
+- **Snow fixture in the bundle (no repeat of KI-W17-15):** `scripts/package_dmg.sh` copied five
+  named weather fixtures; `snow_kord_271351Z` is now the sixth (`package_dmg.sh:97-104`, commented as
+  a **synthetic QA fixture** — the packaged app can show the snow field with
+  `SKY_WEATHER=fixture:snow_kord_271351Z`). Bundle-mode probes on a copy of the mounted `.app`
+  (cwd `Contents/Resources`, `SKY_OFFLINE=1 SKY_SITE=chicago SKY_LAYERS=osm SKY_QA_HUD=off`,
+  scratch store): **gates on** (`SKY_CARS=on SKY_CARS_N=40 SKY_SNOW=on SKY_SNOW_N=4000
+  SKY_WEATHER=fixture:snow_kord_271351Z`) **6/6** — `ground_ready on`, `traffic_edges 308`,
+  `traffic_cars 40`, `traffic_boats 0`, `snow_flakes 4000`, `traffic_tris 480`; **gates off**
+  (no gate env) **6/6** — `traffic_edges 0`, `traffic_cars 0`, `traffic_boats 0`, `snow_flakes 0`,
+  `traffic_tris 0`.
+- **Content:** app **1.11.0** (`sky.hud.APP_VERSION` + doc, `selftest`, `package_dmg.sh` default
+  `VERSION` + header comment, `qa_about.script` expect, the `wave10p7`/`wave12p6`/`wave15` pins).
+  Libraries: **`traffic` v0.1.0** (new repo `plasma-traffic`, `60c29c6`; `graph_from_ways`,
+  `schedule_new` seeded 180 s loop on 0.25 s steps, `boats_from_water`, **21 tests**), **`weather`
+  v0.3.0** (`61f6969`; `src/snow.blood` — `SnowParams`/`SnowField`/`snow_init`/`snow_advance`/
+  `snow_intensity_for`/`snow_positions`/`snow_pack_points`, **40 tests**, plasma KI-13/14) and
+  **`gpu3d` v0.37.0** (`5c471a8`; `streak_ribbon` + `instance_batch_add_box`/`add_car`, **248
+  tests**, KI-121..123). Pinned in the app at `47768f6`.
+- **P5 facts:** cars on the site road graph (`traffic` v0.1.0) — `chicago` builds **308** road-graph
+  edges → 40 cars × 12 tris = `traffic_tris 480` day, 2,160 night (480 + 2 × 40 × 12 lamp bars +
+  40 × 18 trail ribbons); boats (`traffic.boats_from_water` over `water.json` bodies, inset ladder
+  12 → 6 → 3 m, 24 tris each) — `chicago_lake` yields **1** (DuSable Harbor, **KI-W17-16**), 504
+  day / 2,184 night; snow (`weather` v0.3.0 snow field) drawn as a non-additive attenuated point
+  cloud, flake count `round(SKY_SNOW_N × snow_intensity_for(condition))` — **the synthetic fixture
+  is the only snowing fixture** (`tests/fixtures/weather/snow_kord_271351Z.metar.txt`,
+  `… 1/2SM SN OVC020 …`, hand-written, labelled synthetic in `tests/fixtures/weather/NOTES.md`;
+  `SKY_WEATHER=fixture:snow_kord_271351Z` is the only path that reaches it — **KI-W17-22**), and the
+  A/B is **4000 vs 0** flakes (fixture + `SKY_SNOW=on` → `snow_flakes 4000`; gates off or a
+  non-snowing day → `0`). Gates `SKY_CARS` / `SKY_BOATS` / `SKY_SNOW` are **OFF by default**;
+  counts `SKY_CARS_N` 40 / `SKY_BOATS_N` 4 / `SKY_SNOW_N` 4000, `SKY_TRAFFIC_T` 10.0,
+  `SKY_SNOW_T` 6.0; QA counters `traffic_edges`, `traffic_cars`, `traffic_boats`, `snow_flakes`,
+  `traffic_tris`. Night (rendered Sun altitude < −4°) adds the lamp bars + trail ribbons.
+- **phase26 captures** (tags `traffic` / `boats` / `snow`, manifest **187 rows / 60 vocab**):
+  `traffic_day.png` 2,004,005 B `d2a65cc9…`, `traffic_night.png` 1,493,745 B `9c5c5376…`,
+  `boats_lake_day.png` 1,371,461 B `396bb3b4…`, `snow_chicago_day.png` 1,420,751 B `262cc978…`;
+  vision **4 / 4 / 3 / 2** (cars read as boxes on the asphalt; night lamps + trails attached; the
+  boat sits on the water at the lake level but hugs the bank — KI-W17-16 — among trees standing in
+  the basin, KI-W17-10; snow reads only as an overcast sky + ~1 px specks at 4,000 flakes —
+  KI-W17-20). `qa_traffic.script` **12/12**, `qa_boats.script` **10/10**.
+- **Bench (p95 gate, `SKY_HDR_BENCH=1`, 1280×880, 3 runs/arm ABBA, `chicago`):** tris ON/OFF
+  **500,984 / 499,544** day (+1,440 = 120 cars × 12) and **506,056 / 499,576** night (+6,480);
+  day p95 max OFF 22.0 / ON 37.2, p95 **min 17.4 → 22.3 (+4.9 ms)**, **median 19.6 → 25.5
+  (+5.9 ms)**; night p95 **min 18.5 → 21.7 (+3.2 ms)**, median 19.7 → 23.7 (+4.0 ms);
+  GPU p50 **3.6 → 5.1 (+1.5 ms)** day, **4.0 → 5.5 (+1.5 ms)** night. Attribution: cars-only
+  (120 cars, 1,440 tris) inside noise; the cost is the **snow point cloud + the snow-condition
+  sky** (snow-only median wall 19.0 / p95 28.1 / GPU 5.1; weather-fixture-only gate-off 19.1–19.9).
+  Host load1 **2.60–3.45** → the table is annotated **NOT QUALIFIED** (not a budget table), but the
+  load-independent GPU median is over the 0.5 ms target too. **Gate: FAIL → KI-W17-21** (open).
+- **About re-capture (about tag; the only capture that moved for this bump):** `qa_about.script`
+  **6/6** (`about_version Version 1.11.0`); `tests/fixtures/phase16/about_hud.png` 944,213 B
+  `24dfff3e…` → **944,379 B**
+  `51733fb97b874f0e6c06ac276d871b0c4321e579e7849d96d3690b2bcdd73214`; vision read confirms
+  `Skies Above` / `Version 1.11.0` with all 9 attribution lines inside the card, unclipped.
+- **Verify:** tests **419/419** (`--release`); `verify_fresh.sh` exit 0 (check ok, tests 419/419,
+  captures check OK **187 rows**, selftest 98/98 ×2, gate tool selftests 38/38 + 11/11, all QA
+  script runs incl. phase24 21/21, phase25 11/11, phase26 12/12 + 10/10, golden matrix 6/6);
+  `captures.py check` OK 187 rows / **60 vocab**; `guard --change-tags about` PASS 1 affected,
+  186/186 unchanged.
+- **Open KIs:** W17-1, W17-2, W17-3, W17-4, W17-6, W17-7, W17-8, W17-10, W17-11, W17-12, W17-14,
+  **W17-16** (`water` v0.2.0 `loop_route` refuses every real shoreline ring at the 12 m boat inset →
+  the fallback ladder yields 1 boat on `chicago_lake`), **W17-17** (no animation loop — traffic and
+  snow are static frames), **W17-18** (snow needs a snowing weather condition; its "no committed
+  snow fixture" clause is stale, see W17-22), **W17-19** (`weather.site_info` has no `chicago_lake`),
+  **W17-20** (ground pass only: no mirror reflection, no car shadows, snow points never depth-test),
+  **W17-21** (snow point cloud blows the p95 gate: +4.9 ms day / +3.2 ms night min, +1.5 ms GPU
+  median), **W17-22** (`WEATHER_FIXTURE_NAMES` is a fixed 5-name const in
+  `plasma/weather/src/weather.blood:27` — the snow fixture is reachable only by
+  `SKY_WEATHER=fixture:snow_kord_271351Z`), **W17-23** (new: `captures.py repin` pin rewrite is
+  blanket over NOTES prose and leaves a trailing digit on comma-form bytes — the 1.10.0 repin had
+  clobbered the P3 About line, restored here), **W17-24** (new: the phase16 NOTES capture-table byte
+  column had drifted from the manifest on three rows and nothing gates prose tables).
+  Resolved: W17-5, W17-9, W17-13, W17-15.
+- **Library-first audit:** everything reusable in the P5 layer is library-side — the road graph, the
+  180 s/0.25 s seeded schedule and the boat loop routes are `plasma/traffic` v0.1.0
+  (`graph_from_ways`, `schedule_new`, `schedule_pose`, `boats_from_water`); the snow field state
+  (seeded positions, drift/sway, respawn, condition intensity, packing) is `plasma/weather` v0.3.0
+  `src/snow.blood`; the streak-ribbon quads and the instanced box/car batch builders are
+  `plasma/gpu3d` v0.37.0 (`streak_ribbon`, `instance_batch_add_box`, `add_car`). The app only maps
+  its own data into those shapes and draws them: `sky.gpu/traffic_gpu.blood` (road paths → `Way`,
+  water bodies → `water.Body`, car/boat geometry, the `GroundGpu` counters and the night lamp/trail
+  batch) and the `ground_gpu` hooks. **Still app-side, named as follow-ups:** the road-class /
+  width mapping and the boat **inset ladder** (`BOAT_INSET_FALLBACKS` 12/6/3 m) plus the car/boat
+  box dimensions (`4.4 × 1.8 × 1.45`, `6.5 × 1.9`) are traffic/streetscape rules that belong in
+  `traffic` v0.2.0; the snow **point packing** (`snow_pack_points` → `gpu3d` point batch) and the
+  attenuation/size curves belong in `weather`; and the night lamp/trail batch layout belongs in
+  `gpu3d` (it is geometry, not site data).

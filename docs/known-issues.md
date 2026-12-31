@@ -1656,3 +1656,42 @@ const at 5 names. Fix is a `plasma/weather` change (const 5 → 6, or a director
 scan), not edited in T5.6. Also makes the T5.5 wording of **KI-W17-18**
 ("no committed snow weather fixture exists") stale — the fixture now exists,
 only the auto path cannot see it.
+
+## KI-W17-23 — `captures.py repin` pin rewrite is blanket over prose and leaves a trailing digit on comma-form bytes (open, found 2026-12-31, T5.7)
+
+`apply_pin_rewrites` (`scripts/captures.py:435-484`) rewrites the old 64-char sha256 and the old
+decimal byte count **everywhere** in `tests/**/*.blood` and `tests/fixtures/**/NOTES.md`, not just in
+the table row of the capture that moved. Two symptoms, both seen in T5.7:
+
+1. **Historical closeout prose is clobbered.** `tests/fixtures/phase16/NOTES.md` § "Wave 17 P3
+   closeout — About re-capture for 1.9.0" described the 1.9.0 PNG as `9442135 B` /
+   `24dfff3e31ab…` — which is the **1.10.0** sha and byte count. The 1.10.0 repin replaced the
+   1.9.0 pin (`a02bc4067e5ada5e72bd36b30008d53f61fbaccff2e3f552ef8be56b610418f1` / `944305`, the
+   values pinned in `tests/wave12p6_capture_tests.blood` at commit `30d9770`) inside the P3 section
+   as well as in the table row. The T5.7 repin did the same to the P4 section's `24dfff3e…` /
+   `944,213` before it was reverted by hand. Any reader who trusts a NOTES section as the record of
+   that release gets the next release's hash.
+2. **Comma-form byte replacement keeps one trailing character.** `scripts/captures.py:472-473`
+   slices `m.group(0)[len(ol):]` with `ol = str(old)` (no comma) while the matched text for the
+   `bytes_comma` pattern contains the comma, so `944,213` → `944379` + the stray `3` =
+   `9443793 B` (and `944,305` → `9442135` in the P3 line). The rewritten number is not a valid
+   byte count, which is how symptom 1 became visible.
+
+In T5.7 the NOTES file was restored from a pre-repin copy and the historical P3 line was corrected
+to the true 1.9.0 values (sourced from the `30d9770` test pin), with the P5 section written by hand;
+the tool was **not** edited. Fix direction: restrict the rewrite to the manifest-driven table row
+(the row whose filename label matches the updated capture) or require a per-file allow list, and
+slice the comma-form match by the matched length (keep `m.group(0)[-1:]` for a trailing unit suffix
+instead of `m.group(0)[len(str(old)):]`).
+
+## KI-W17-24 — `tests/fixtures/phase16/NOTES.md` capture table byte column had drifted from the manifest and no gate checks it (open, found 2026-12-31, T5.7)
+
+Three rows of the phase16 capture table carried wrong byte counts with correct sha256s:
+`trees_closeup.png` said 1,362,406 B (disk/manifest **1,361,621**), `sky_clouds.png` said 1,254,468 B
+(**967,753**), `terrain_dem_hills.png` said 1,254,017 B (**1,505,024**). `scripts/captures.py check`
+was green the whole time — it gates the manifest against disk, and nothing gates the human-readable
+tables in the `NOTES.md` files (`tests/fixtures/phase16/NOTES.md:155-158`). The three cells and the
+`qa_about.script` row (493 B, sha `3d61d3f1…` after the 1.11.0 edit) were corrected in T5.7 from
+`tests/fixtures/captures.json`; the class (prose tables drift silently) is unfixed — a cheap
+`notes-table` verb in `captures.py` that parses the `| file | bytes | sha |` rows of a NOTES.md
+table and compares them to the manifest would close it.
