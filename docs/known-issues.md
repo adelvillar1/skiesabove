@@ -1574,7 +1574,8 @@ the site, `loc_heroes_shift` into the observer frame (`sx, sz`), `hero_marks_fro
 `chicago` now gives **188** `loc_buildings` / **178** rendered (was 192 / 179) and
 `buildings: 188 (chicago)`; `golden` (3 hero records) stays 233; `qa_location.script` 39/39,
 `qa_site.script` 84/84, `qa_bundle_site.script` 41/41 against the copied-out bundle
-(`qa_bundle_site`/`qa_site` expects updated 192 → 188). `loc_switch_golden.png` moved 1,507,437 B
+(`qa_bundle_site`/`qa_site` expects updated 192 → 188; `tests/fixtures/phase19/qa_p4.script` golden-switch `loc_tris`
+13,135 → **13,617** (+482: the 3 golden heroes get their hero marks on the switch) → 24/24). `loc_switch_golden.png` moved 1,507,437 B
 `26d841f3…` → 1,507,472 B `e9095279…` (row repinned, vision re-read clean); `loc_switch_res.png`
 unchanged. Test `w17bd3 runtime site switch to chicago_lake: water + heroes + status suffix`.
 Also closed the sibling gap **KI-W17-28** (water wiring on the same path).
