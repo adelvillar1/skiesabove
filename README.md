@@ -91,11 +91,11 @@ pre-hero scene (`phase25/heroes_off.png` is that A/B of `heroes_day.png`). The m
 chicago 33 (4 roof parts masked, 192 → 188 built / 178 rendered), chicago_lake 6 (157 → 155 /
 144), golden 3 (233 → 233), chicago_res 0, chicago_ind 0.
 Limits: `docs/known-issues.md` KI-W17-11 (hero names have no sign-atlas cell), KI-W17-12 (no
-committed record carries `extras`, so no spire/dome/colonnade geometry builds on real data yet),
+committed record carries `extras`, so no spire/dome/colonnade geometry builds on real data yet) and
 KI-W17-14 (the hero registry, marks and mask only run on the boot site load — a runtime site
-switch through `rebuild_ground_for_site` renders the pre-hero scene) and KI-W17-15 (the DMG does
-not bundle `data/landmarks/`, so the packaged app renders the pre-hero scene; repo mode is what
-the captures and QA prove). KI-W17-13 (the v0.1.0 bbox mask dropping the TransUnion Building
-beside the Board of Trade) is resolved by `landmark` v0.2.0.
+switch through `rebuild_ground_for_site` renders the pre-hero scene). KI-W17-13 (the v0.1.0 bbox
+mask dropping the TransUnion Building beside the Board of Trade) is resolved by `landmark` v0.2.0,
+and KI-W17-15 (the DMG not bundling `data/landmarks/`) is resolved — the 1.10.0 bundle ships the
+five site registries and passes `qa_heroes.script` 11/11 (`heroes_n=33`).
 QA: `tests/fixtures/phase25/qa_heroes.script` (11/11, `chicago`) plus the three phase25 captures
 above; `qa_lake.script` (21/21) carries the two `heroes_n 6` expects for `chicago_lake`.

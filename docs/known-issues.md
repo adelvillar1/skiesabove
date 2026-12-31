@@ -1470,7 +1470,7 @@ Not fixed here: it is an app wiring change (`rebuild_ground_for_site` must mirro
 `apply_loc_bundle` hero block), outside the T4.6 brief; recorded so the T4.7 closeout does not
 claim heroes work on a runtime site switch.
 
-## KI-W17-15 — the DMG bundle ships no `data/landmarks/` registry, so the released app renders the pre-hero scene (open, found 2026-12-31, T4.7)
+## KI-W17-15 — the DMG bundle ships no `data/landmarks/` registry, so the released app renders the pre-hero scene (resolved 2026-12-31, T4.7 fix)
 
 `scripts/package_dmg.sh` copies `data/assets`, `data/gpu`, `data/art` (`:56,72-73`) and
 `data/sites`, `data/dem`, `data/weather`, `data/fixtures/phase3` (`:79-98`) into
@@ -1492,8 +1492,20 @@ scratch QA script `expect heroes_n 0` / `expect status_osm PROBE` →
 nothing in the shipped app. In repo mode the same site gives `heroes_n 33`, `loc_buildings 188`
 (`tests/fixtures/phase25/qa_heroes.script`, 11/11).
 
-Not fixed in T4.7 (the closeout brief scopes the DMG to the 5 sites + `water.json`; adding
-`data/landmarks/` changes the artifact's bytes/sha and is a packaging decision): the fix is a
+Not fixed in the first T4.7 pass (the closeout brief scoped the DMG to the 5 sites + `water.json`;
+adding `data/landmarks/` changes the artifact's bytes/sha): the fix is a
 `cp -R "$ROOT/data/landmarks" "$APP/Contents/Resources/data/landmarks"` in `package_dmg.sh`
 (~45 KB, no size-gate impact) plus a bundle-mode QA probe (`heroes_n 33` from the bundle),
 then a DMG rebuild.
+
+**Resolution (2026-12-31, post-closeout fix):** `scripts/package_dmg.sh` now copies
+`data/landmarks` next to `data/gpu` / `data/art` (header comment updated). DMG rebuilt:
+`dist/SkiesAbove-1.10.0.dmg` **148,044,306 B** sha256
+`872d4b04073965873a08a50097cb9ad20b2c74fd040184d9a7e36ed1dd05c04a` (was 148,115,015 B
+`abe5e3b5…`), mounted plist 1.10.0, `codesign --verify --deep --strict` ok; mounted
+`Contents/Resources/data/landmarks/` holds the five site dirs (`chicago`, `chicago_ind`,
+`chicago_lake`, `chicago_res`, `golden`) with `heroes.json`. Bundle-mode probe on the
+copied-out app (cwd `Contents/Resources`, `SKY_OFFLINE=1 SKY_SITE=chicago SKY_LAYERS=osm
+SKY_QA_HUD=off SKY_STORE_DIR=$(mktemp -d)`): `tests/fixtures/phase25/qa_heroes.script` →
+**11/11 passed**, `heroes_n=33` (day and night). The packaged 1.10.0 app now runs the hero
+path.

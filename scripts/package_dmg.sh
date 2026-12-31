@@ -13,7 +13,8 @@
 #   data/weather/ (the 5 recorded fixture pairs + SOURCES.md + raw/)
 #   data/fixtures/phase3/ (overpass_chicago.json + terrain/ runtime only —
 #     not the 1.1 MB capture PNG or NOTES)
-# plus data/assets, data/gpu, data/art and NOTICE.md (README is not bundled).
+# plus data/assets, data/gpu, data/art, data/landmarks (hero registry, Wave 17
+# P4) and NOTICE.md (README is not bundled).
 #
 # Outputs: build/package/SkiesAbove.app, dist/SkiesAbove-<version>.dmg
 set -euo pipefail
@@ -71,6 +72,10 @@ if [ -f "$ROOT/data/assets/bcn_manifest.tsv" ]; then
 fi
 cp -R "$ROOT/data/gpu" "$APP/Contents/Resources/data/gpu"
 cp -R "$ROOT/data/art" "$APP/Contents/Resources/data/art"
+# Wave 17 P4 (KI-W17-15): the hero registry `data/landmarks/<site>/heroes.json`
+# must ship with the bundle or the packaged app renders the pre-hero scene
+# (sky.data.load_landmarks resolves `data/landmarks` against the Resources cwd).
+cp -R "$ROOT/data/landmarks" "$APP/Contents/Resources/data/landmarks"
 
 # Wave 12 Phase 6: real-data sites, DEM tiles, weather fixtures, phase3 runtime
 echo "== bundling real data (sites, dem, weather, fixtures/phase3)"

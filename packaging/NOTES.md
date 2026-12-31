@@ -737,21 +737,24 @@ Release artifact 1.7.0 DMG build is the remaining closeout step.
 
 ## Release artifact — 1.10.0 (Wave 17 P4, 2026-12-31)
 
-- **DMG:** `dist/SkiesAbove-1.10.0.dmg` **148,115,015 B** (≤ 175 MB gate; `du` 141 MiB) sha256
-  `abe5e3b550784217445608e63d9c3a2181c1cf1a3f8d19c18272acdf26a7378a`
-  (`scripts/package_dmg.sh 1.10.0`); mounted: `CFBundleShortVersionString` = `CFBundleVersion` =
+- **DMG:** `dist/SkiesAbove-1.10.0.dmg` **148,044,306 B** (≤ 175 MB gate; `du` 141 MiB) sha256
+  `872d4b04073965873a08a50097cb9ad20b2c74fd040184d9a7e36ed1dd05c04a`
+  (`scripts/package_dmg.sh 1.10.0`, rebuilt after the KI-W17-15 fix — it now bundles
+  `data/landmarks`; the first closeout artifact was 148,115,015 B `abe5e3b5…`); mounted:
+  `CFBundleShortVersionString` = `CFBundleVersion` =
   `1.10.0`, `codesign --verify --deep --strict` ok (`valid on disk` + `satisfies its Designated
   Requirement`), `hdiutil verify` VALID, the 5 sites present (`chicago`, `chicago_ind`,
-  `chicago_lake`, `chicago_res`, `golden`) and the mounted
+  `chicago_lake`, `chicago_res`, `golden`), the mounted
   `Contents/Resources/data/sites/chicago_lake/water.json` is still the fixed file — 14,660 B
-  `f2bdc14f7d810c73b2d22cabaf7b7d77009a538953aef9aed80e8d28271f0a20`. 1.9.0 was 148,015,750 B
-  `98abccd6…`.
-- **Bundle gap — KI-W17-15 (new, open):** `package_dmg.sh` never copies `data/landmarks/`, so the
-  shipped bundle carries **no hero registry**: a probe against the copied-out bundle
-  (`SKY_OFFLINE=1 SKY_SITE=chicago SKY_LAYERS=osm SKY_QA_HUD=off`, cwd `Contents/Resources`) reads
-  `heroes_n=0` and `status_osm` = `loc: 192 buildings, 400 cells (chicago, fixture) · from_data
-  98.4% · archetypes … · roofs …` — no ` · heroes: 33` suffix, i.e. the pre-mask, pre-hero scene.
-  The hero path is proven in repo mode only (`qa_heroes.script` 11/11).
+  `f2bdc14f7d810c73b2d22cabaf7b7d77009a538953aef9aed80e8d28271f0a20`, and
+  `Contents/Resources/data/landmarks/` holds the five site dirs with `heroes.json`. 1.9.0 was
+  148,015,750 B `98abccd6…`.
+- **Bundle gap — KI-W17-15 (found in T4.7, RESOLVED in the post-closeout fix):** the first
+  1.10.0 build never copied `data/landmarks/`, so the shipped bundle read `heroes_n=0` and the
+  pre-mask `loc: 192 buildings` line (no ` · heroes: 33`). Fixed in `package_dmg.sh`; bundle-mode
+  probe on the rebuilt artifact (`SKY_OFFLINE=1 SKY_SITE=chicago SKY_LAYERS=osm SKY_QA_HUD=off`,
+  cwd `Contents/Resources`): `tests/fixtures/phase25/qa_heroes.script` **11/11**, `heroes_n=33`
+  day and night.
 - **Content:** app **1.10.0** (`sky.hud.APP_VERSION` + doc, `selftest`, `package_dmg.sh` default
   `VERSION` + header comment, `qa_about.script` expect, the `wave10p7`/`wave12p6`/`wave15` pins).
   Libraries: **`facade` v0.13.0** (`3d40e93`; `ROOF_DOME`/`ROOF_ONION`, `src/hero.blood`
