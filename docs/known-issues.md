@@ -1133,7 +1133,9 @@ items are **not implemented yet** (tracked here so nothing is implied done).
   pkg/ui 0.0.28 smooth discrete wheel scrolling, std.f32.pow f64 fast path;
   binary 6,822,272 B (≈98 KB smaller).
 
-## KI-W17-1 — Wave 17 P1 city tiles (app 1.7.0 candidate)
+**Wave 17 KI status (2026-12-31 burndown round 1):** **12 open / 5 accepted / 10 resolved** of 27 — open: W17-1, 2, 3, 4, 10, 14, 16, 19, 21, 22, 26, 27; accepted: W17-6, 11, 12, 18, 20; resolved: W17-5, 7, 8, 9, 13, 15, 17, 23, 24, 25. (Next: lib round — water v0.3.0 → W17-4/16, weather v0.3.1 → W17-19/22, bake veg-over-water → W17-10, snow p95 → W17-21 — then the 1.12.0 closeout.)
+
+## KI-W17-1 — Wave 17 P1 city tiles (open, found 2026-12-31, P1; app 1.7.0 candidate)
 
 OpenFreeMap / OpenMapTiles z14 city tiles for any location (new plasma `vectile` v0.1.2,
 `maptile` v0.3.1 `omt.blood` city decoding, `tiles` v0.2.0 `source_edition`/`backoff_delay_ms`/
@@ -1161,7 +1163,14 @@ square (Loop: 6130 → 2060 road runs; first frame 22 s → 1.7 s).
 wall gate; not yet measured at 2× after the road clip. Main driver: near-band detailed
 buildings (473 vs 192 bundled) + road mesh ground CPU pass (~14 ms).
 
-## KI-W17-2 — Wave 17 P2 buildings vocabulary + roof forms (app 1.8.0)
+**Burndown 2026-12-31 (1.11.0):** still open. The 1× Loop wall p95 remains 33–39 ms (README §Limits;
+P6 bench summary in `packaging/NOTES.md`; EUBUCCO heights / PMTiles archive deferred there as the
+tile-city options). Not attacked in P3–P6. The carried limits are also unchanged at 1.11.0:
+landcover/landuse decoded but not dressed on the ground, empty tile vegetation grid (no tile
+trees), exterior-only footprints (holes dropped), DEM from the `SKY_SITE`-named fixture dir or
+`SKY_TERRAIN_DEM=live`, else procedural fallback.
+
+## KI-W17-2 — Wave 17 P2 buildings vocabulary + roof forms (open, found 2026-12-31, P2; app 1.8.0)
 
 Library work: `facade` v0.12.0 (gambrel, saltbox, skillion, half-hip, pyramid, cone, spire OBB
 meshers; `roof_id`/`roof_name`; complex-footprint fallback list extended; far LOD keeps the
@@ -1178,6 +1187,14 @@ to the archetype prior); `osmgeo.wall_colour_of`/`roof_colour_of` are not yet co
 renderer (no per-building colour channel); OMT vector tiles carry no `roof:shape`/material tags so
 `bldgtags` applies to OSM-tag enrichment only; no dedicated phase24 visual capture (the four baked
 sites have only flat/gabled roofs, so nothing renders differently until richer tagged data lands).
+
+**Burndown 2026-12-31 (1.11.0):** still open — none of the follow-ups landed in P3–P6. Verified at
+HEAD: `typology.guess_height` is exercised only by `tests/wave17_p2_tests.blood` (no runtime call
+in `packages/`); `osmgeo.wall_colour_of`/`roof_colour_of` still have no renderer consumer (no
+per-building colour channel); OMT vector tiles still carry no roof-shape/material tags so
+`bldgtags` applies to OSM-tag enrichment only. The "no dedicated phase24 visual capture" sub-item
+is superseded by P3–P5 (phase24 water, phase25 heroes, phase26 traffic/boats/snow); the four
+baked sites still have only flat/gabled roofs.
 
 ## KI-W17-3 — `chicago_lake` is a bundled loc site the HUD site selector cannot offer (open, found 2026-12-31, T3.7)
 
@@ -1196,6 +1213,13 @@ chicago_res | chicago_ind | golden` and `resolve_site`'s pins are four-site, so:
 Not fixed in T3.7 (the plan pins `sky.model.resolve_site` untouched). Fix in T3.8/T3.9 or a later
 wave: add the variant + `name()` + `site_choice_observer` row, then re-anchor the selector tests.
 
+**Burndown 2026-12-31:** still open. Not attempted in the burndown round: adding
+`SiteChoice.ChicagoLake` + `name()` + a `Chicago lakefront` chip changes the HUD SITE panel
+layout, which ripples into the site-selector QA expects (`tests/fixtures/phase18/qa_site.script`
+84/84, `qa_bundle_site.script` 41/41) and the HUD captures that show the SITE panel; the selector
+pins/captures belong with the 1.12.0 closeout or the lib round. Fix remains: model variant +
+observer pin + chip + re-anchor `sky.model.resolve_site`'s four-site pins.
+
 ## KI-W17-4 — `water.surface_mesh` ignores polygon holes: islands render as water (open, found 2026-12-31, T3.7, library side)
 
 `plasma/water` v0.2.0 `surface_mesh` (`plasma/water/src/mesh.blood:121-148`) ear-clips each polygon's
@@ -1209,6 +1233,9 @@ Options when the library takes it: stitch holes into the surface triangulation (
 ear-clipping), or subtract the hole rings from the bank/foam insets; alternatively the bake could
 emit hole bodies as exclusion polygons the app skips. No app-side workaround in T3.7.
 
+**Burndown 2026-12-31:** still open — library round (planned `water` v0.3.0 holes/inset work,
+alongside KI-W17-16). No app-side change in this round.
+
 ## KI-W17-5 — ground-draw custom materials get the night-boosted `floor` at full strength unless tinted (resolved in T3.7, recorded for future materials)
 
 `ground_floor(day_amt)` (`packages/sky.gpu/src/ground.blood:2161-2166`) returns
@@ -1221,7 +1248,7 @@ a glowing cyan sheet (water box mean RGB `(14.5, 100.5, 136.4)` vs dark land `(7
 `draw_water` by scaling all three layer tints by `gk` → night water `(0.0, 12.9, 26.5)`.
 Rule for any new ground-pass material: multiply the tint by `gk` or the water/mesh glows at night.
 
-## KI-W17-6 — the DEM occludes the flat water plane wherever shore terrain rises above the lake datum (open, found 2026-12-31, T3.8)
+## KI-W17-6 — the DEM occludes the flat water plane wherever shore terrain rises above the lake datum (accepted, found 2026-12-31, T3.8)
 
 The T3.7 ground-pass water is a **flat horizontal sheet** at the absolute lake level:
 `sky.gpu.build_water_ground` places each body at local `y = level_m - datum_abs_m`
@@ -1255,7 +1282,14 @@ hides the water plane behind it.
   capture framing was still re-picked for the real shoreline — see
   `tests/fixtures/phase24/NOTES.md`.)
 
-## KI-W17-7 — `status_osm` labels a site loaded from the DMG bundle `fixture` (open, found 2026-12-31, T3.9)
+**Burndown 2026-12-31:** accepted. The re-measure stands at **0.8 %** of water samples
+(207/25,295; Lake Michigan 109 = 0.5 %): the terrarium z14 DEM is not carved by the lake at the
+inland fringe (DEM 175.8–177.0 m over a 175.8 m plane). Measured, a residual not a blanket, and no
+cheap app-side fix (a flat plane cannot sit below the shore and above the water at once).
+Trigger: a bake that carves/biases the DEM under water bodies (`tools/loc_bake` / plasma `dem`) or
+a ground-pass water draw depth bias.
+
+## KI-W17-7 — `status_osm` labels a site loaded from the DMG bundle `fixture` (resolved 2026-12-31, found 2026-12-31, T3.9)
 
 While verifying the 1.9.0 DMG bundle (`chicago_lake` added as the fifth bundled site) the
 `status_osm` loc line read `loc: 192 buildings, 400 cells (chicago, fixture)` for the default
@@ -1275,7 +1309,18 @@ the `fixture` wording, `qa_lake.script` included), so changing it means a `DataS
 variant + re-pinning every script that asserts the loc line. Options: add the variant, or print
 `bundled`/`fixture` from `ground_site_kind` at the call site.
 
-## KI-W17-8 — `SKY_QA=selftest` traps in a packaged bundle (missing picker tile fixtures) (open, found 2026-12-31, T3.9)
+**Resolution (2026-12-31, burndown):** added `sky.data.DataSrc.Bundled` (`DataSrc.name` →
+`bundle`; `parse_data_src` still rejects `bundle`, so `SKY_DATA_SRC` stays `fixture|live|off`).
+`sky.app.apply_loc_site` maps a `Fixture` load to `Bundled` when `sites_bundled()` (the packaged
+`data/sites` signal) and `rebuild_ground_for_site`'s bundled branch does the same, so a DMG-bundle
+site prints `(chicago, bundle)` / `(chicago_lake, bundle)`; repo mode (`tests/fixtures/loc`, no
+`data/sites`) stays `fixture` — every repo-mode QA expect (`qa_lake.script`, `qa_heroes.script`)
+and capture is unchanged. Unit test in `tests/wave17_p6_burndown_tests.blood` (name, `loc_status`,
+parse, fixture unchanged). Bundle probe on a scratch copy of `build/package/SkiesAbove.app` with
+the new release binary: `bundle_status.script` 4/4, status line
+`loc: 188 buildings, 400 cells (chicago, bundle) · … · heroes: 33`.
+
+## KI-W17-8 — `SKY_QA=selftest` traps in a packaged bundle (missing picker tile fixtures) (resolved 2026-12-31, found 2026-12-31, T3.9)
 
 Running `SKY_QA=selftest` against the copied-out 1.9.0 DMG bundle
 (`SkiesAbove.app/Contents/MacOS/SkiesAbove`, cwd `Contents/Resources`) dies with:
@@ -1294,6 +1339,18 @@ gives selftest **98/98 ×2**.
 Not fixed in T3.9 (pre-existing, unrelated to the 1.9.0 bump): either guard the picker step on
 `tiles.len() > 0` (report a SKIP line instead of trapping) or document `SKY_QA=selftest` as
 repo-only at the `main.blood` dispatch.
+
+**Resolution (2026-12-31, burndown):** added
+`sky.app.picker_selftest_skip_tiles(tile_expected, tiles_loaded)`; `st_picker` opens the picker
+first and when no phase-5 tile fixture was seeded (or zero tiles loaded) adds one passing
+`picker tile checks skipped (no tile fixtures)` check and skips steps 1–4 (the `tiles[0]`
+drag-pan asserts and the 6-tile expects); search / saved / cancel / apply / offline / helper
+steps still run. Repo-mode selftest count is unchanged (98/98 ×2). Unit test for the empty and
+loaded cases in `tests/wave17_p6_burndown_tests.blood`. Bundle probe: `SKY_QA=selftest` on the
+scratch copy of `build/package/SkiesAbove.app` (new release binary) completes without a trap,
+**92/95 passed** with `ok 62 picker tile checks skipped (no tile fixtures)`; the three remaining
+fails are fixture-less checks (picker search fixture, picker tile-release queue, locate IP
+fixture) — no `tests/fixtures`/`plasma` trees in a bundle, not traps.
 
 ## KI-W17-9 — the baked Lake Michigan polygon was a bowtie over the Loop (resolved 2026-12-31, found T3.9 closeout review)
 
@@ -1367,7 +1424,11 @@ options — zero `trees_per_ha` in cells whose water fraction exceeds a threshol
 trees against the water polygons in `sky.gpu` tree scatter, or scatter from `tree_points` only
 over water-adjacent cells.
 
-## KI-W17-11 — a hero name cannot render as a sign word (v0.11 atlas carries 15 fixed words, exact match) (open, found 2026-12-31, T4.4/T4.5)
+**Burndown 2026-12-31:** still open — planned bake fix (veg-over-water mask in
+`tools/loc_bake/build_bundles.build_veg` or the tree scatter mask) in the lib/bake round. The
+shipped phase24 framing still does not show it.
+
+## KI-W17-11 — a hero name cannot render as a sign word (v0.11 atlas carries 15 fixed words, exact match) (accepted, found 2026-12-31, T4.4/T4.5)
 
 `plasma/facade/src/signs.blood:476` (`SIGN_WORDS`, `SIGN_WORD_COUNT = 15`) is a fixed atlas —
 `BAKERY`, `COFFEE`, `BOOKS`, `BRIDGEHOUSE`, `BANK`, `MONROE`, `LASALLE`, `WACKER`, `COLLEGE`,
@@ -1388,7 +1449,12 @@ so either a token-match rule in `sign_cell_for_word` or a hero-name atlas extens
 up those five. Not done here: the atlas is baked art (`data/assets/facade_kits`, 15 cells) and
 inventing a 16th cell is a bake, not an edit.
 
-## KI-W17-12 — every committed hero record has `extras: []`, so hero extras geometry never builds on real data (open, found 2026-12-31, T4.5)
+**Burndown 2026-12-31:** accepted, with trigger. Unchanged: 0 of 42 hero names match an atlas
+word exactly, 5 match as a token (BANK / EXCHANGE / LASALLE / MONROE). Trigger: a dynamic or
+hero-name sign atlas (or a token-match rule if the owner accepts a shared atlas cell for those
+five); the atlas is baked art, not a cheap app edit.
+
+## KI-W17-12 — every committed hero record has `extras: []`, so hero extras geometry never builds on real data (accepted, found 2026-12-31, T4.5)
 
 `plasma/landmark/scripts/discover.py` derives `extras` from `roof:shape` (`dome` / `onion` /
 `spire`) and from `building:columns` / `colonnade`, and none of the five site extracts carries
@@ -1401,7 +1467,12 @@ recapture will show the hero LOD band, the mask suppression and the ` · heroes:
 override list (name → extras) in `data/landmarks/<site>/heroes.json`, or reading `roof:shape`
 from a wider source than the 350 m Overpass extract.
 
-## KI-W17-13 — the hero footprint mask uses the footprint BOUNDING BOX, so a concave hero block drops its neighbours (RESOLVED 2026-12-31 by `landmark` v0.2.0; found 2026-12-31, T4.6)
+**Burndown 2026-12-31:** accepted, with trigger. All 42 committed hero records still carry
+`extras: []`, so the extras path stays exercised only by the synthetic spire test. Trigger: an
+owner-curated `extras` override list per site, or OSM-sourced `roof:shape`/`building:columns`
+tags on the hero records.
+
+## KI-W17-13 — the hero footprint mask uses the footprint BOUNDING BOX, so a concave hero block drops its neighbours (resolved 2026-12-31 by `landmark` v0.2.0; found 2026-12-31, T4.6)
 
 `landmark.mask_new` (`plasma/landmark/src/mask.blood:28`) reduces every hero to the
 **axis-aligned bounding box** of its `footprint` ring (`ring_bbox`, margin `MASK_MARGIN_M` = 2 m)
@@ -1469,6 +1540,10 @@ same reason, so they are not tagged `landmarks`.
 Not fixed here: it is an app wiring change (`rebuild_ground_for_site` must mirror the
 `apply_loc_bundle` hero block), outside the T4.6 brief; recorded so the T4.7 closeout does not
 claim heroes work on a runtime site switch.
+
+**Burndown 2026-12-31:** still open (backlog). `rebuild_ground_for_site` still has no hero call
+(registry, marks, mask, suffix); the boot path is correct (`qa_heroes.script` 11/11). No change in
+this round.
 
 ## KI-W17-15 — the DMG bundle ships no `data/landmarks/` registry, so the released app renders the pre-hero scene (resolved 2026-12-31, T4.7 fix)
 
@@ -1554,7 +1629,10 @@ reversal test with a proper self-intersection / inset-clamp (or offer
 `loop_route_clamped(poly, inset, speed, min_edge_m)`), and `traffic` v0.2.0
 could take a candidate-inset list. `plasma/*` was not edited in T5.5.
 
-## KI-W17-17 — traffic and snow are static frames: no animation loop (open, found 2026-12-31, T5.5)
+**Burndown 2026-12-31:** still open — library round (`water` v0.3.0 inset clamp/self-intersection
+fix planned there, alongside KI-W17-4). The app-side 12 → 6 → 3 m inset ladder stays.
+
+## KI-W17-17 — traffic and snow are static frames: no animation loop (resolved 2026-12-31, found 2026-12-31, T5.5)
 
 `GroundGpu.traffic_t` / `snow_t` are read once (`prepare_app`, from
 `SKY_TRAFFIC_T` / `SKY_SNOW_T`) and `sky.gpu.traffic_frame_refresh`
@@ -1567,7 +1645,19 @@ snow step are only exercised by the unit tests (`cars_frame(0) == cars_frame(180
 `snow_frame(6.0)` vs `snow_frame(12.0)`). The rebuild path itself is in place,
 so wiring a clock is a `ground_prepare` change plus a monotonic time source.
 
-## KI-W17-18 — snow only builds when the resolved weather condition is snowing, and only the synthetic snow fixture reaches it (open, found 2026-12-31, T5.5; stale clause corrected 2026-12-31, P6)
+**Resolution (2026-12-31, burndown):** added `SKY_ANIM=on|1|true` (default **off**;
+`GroundGpu.anim_on`, parsed in `prepare_app` next to the traffic gates). `sky.gpu.anim_advance`
+is called from `sky.app.apply_tick` — the 33 ms playback tick and the QA `msg advance <dt_s>`
+path — and when the gate is on advances `traffic_t` via `anim_traffic_t` (wraps at
+`traffic.LOOP_S` 180 s) and `snow_t` via `anim_snow_t` (monotonic); `traffic_frame_refresh` then
+rebuilds + re-uploads when either changes. Gate off is a no-op (captures byte-identical). Unit
+tests in `tests/wave17_p6_burndown_tests.blood` (wrap at 180, snow monotonic, gate off holds).
+QA probes `traffic_t` / `snow_t` added to `qa.blood`; scratch `anim_on.script` (`SKY_ANIM=on`,
+`msg advance 0.5`): 7/7, `traffic_t 10.0 → 10.1 → 10.2`, `snow_t 6.0 → 6.1 → 6.2`; gate-off
+`anim_off.script`: 5/5, clocks stay `10.0` / `6.0`. README env row + maintenance skill table
+updated.
+
+## KI-W17-18 — snow only builds when the resolved weather condition is snowing, and only the synthetic snow fixture reaches it (accepted, found 2026-12-31, T5.5; stale clause corrected 2026-12-31, P6)
 
 `snow_intensity` is `weather.snow_intensity_for(app.weather_now.condition)`
 when the WEATHER layer (`Layers.clouds`) is on and `weather_mode != "off"`,
@@ -1590,6 +1680,12 @@ has no heavy-snow variant, so the snow intensity multiplier is 1.0 at most).
 A real recorded snow METAR + Open-Meteo pair would still be the cleaner
 evidence for the recorded-fixture family.
 
+**Burndown 2026-12-31:** accepted (by design). The stale "no committed snow fixture" clause is
+fixed; the synthetic `snow_kord_271351Z` pair exists and ships in 1.11.0. Remaining limits are
+KI-W17-22 (`WEATHER_FIXTURE_NAMES` fixed at 5 names — snow fixture reachable only by name) and
+the weather lib's KI-13 (no heavy-snow `Condition` variant, multiplier 1.0 at most). Trigger: a
+recorded snow METAR + Open-Meteo pair and the weather v0.3.1 fixture-name fix.
+
 ## KI-W17-19 — `weather.site_info` has no `chicago_lake`, so the lakefront site resolves no weather (open, found 2026-12-31, T5.5)
 
 `weather.site_info` (`plasma/weather/src/weather.blood:409`) lists `chicago`,
@@ -1604,7 +1700,10 @@ while `chicago` with the same env gives `4000`. Pre-existing since the
 lakefront site landed in P3; the fix is a `chicago_lake` row in the weather
 lib's site table (`plasma/weather`, not edited in T5.5).
 
-## KI-W17-20 — the traffic layer draws in the ground pass only: no planar-mirror reflection, no car shadows, and the snow points never depth-test (open, found 2026-12-31, T5.5)
+**Burndown 2026-12-31:** still open — library round (weather v0.3.1 adds the `chicago_lake` row
+to `weather.site_info`, planned alongside KI-W17-22). No app-side change in this round.
+
+## KI-W17-20 — the traffic layer draws in the ground pass only: no planar-mirror reflection, no car shadows, and the snow points never depth-test (accepted, found 2026-12-31, T5.5)
 
 `sky.gpu.traffic_draw` is called from `ground_draw_prepared` / `ground_pump`
 right after the water draw (`packages/sky.gpu/src/ground_gpu.blood`), i.e. it
@@ -1617,6 +1716,12 @@ quads never depth-test or write depth"), so the snow cloud draws over
 buildings and terrain when the camera is inside or behind a tower — visible in
 the T5.5 probe render with the camera at `(0, 0)` eye 80 m inside the Loop
 (flakes over the glass walls).
+
+**Burndown 2026-12-31:** accepted, with trigger. Unchanged at 1.11.0: traffic draws in the ground
+pass only (no planar mirror reflection, no car shadows) and gpu3d points never depth-test, so
+flakes can draw over buildings. Triggers: a planar-mirror sub-pass entry for traffic, a shadow
+cast flag on the car instances, and a depth-tested snow path in `gpu3d` (or an app-side depth
+offset/occlusion pass). None is a cheap app-side edit.
 
 ## KI-W17-21 — the snow point cloud blows the p95 frame-time gate: +4.9 ms day / +3.2 ms night (open, found 2026-12-31, T5.6)
 
@@ -1645,6 +1750,10 @@ median delta in both phases is the load-independent signal. Candidate fixes:
 cheaper blending/attenuation in the snow point shader, a lower default
 `SKY_SNOW_N` (4000 → 1500?), or an LOD falloff so distant flakes are dropped.
 
+**Burndown 2026-12-31:** still open — planned snow-p95 work in the lib round. The P6 re-measure
+(+2.6 ms day / +3.3 ms night p95 min, +1.3 / +1.2 ms GPU median; bench NOT QUALIFIED) stands and
+the 0.5 ms gate is still FAIL; no default or shader change in this round.
+
 ## KI-W17-22 — `WEATHER_FIXTURE_NAMES` is a fixed 5-name const, so the committed snow fixture is unreachable by the time-match path (open, found 2026-12-31, T5.6)
 
 T5.6 committed a synthetic snow fixture pair
@@ -1664,7 +1773,10 @@ scan), not edited in T5.6. Also makes the T5.5 wording of **KI-W17-18**
 ("no committed snow weather fixture exists") stale — the fixture now exists,
 only the auto path cannot see it.
 
-## KI-W17-23 — `captures.py repin` pin rewrite is blanket over prose and leaves a trailing digit on comma-form bytes (open, found 2026-12-31, T5.7)
+**Burndown 2026-12-31:** still open — library round (weather v0.3.1 `WEATHER_FIXTURE_NAMES`
+5 → 6 or a directory scan, planned alongside KI-W17-19). No app-side change in this round.
+
+## KI-W17-23 — `captures.py repin` pin rewrite is blanket over prose and leaves a trailing digit on comma-form bytes (resolved 2026-12-31, found 2026-12-31, T5.7)
 
 `apply_pin_rewrites` (`scripts/captures.py:435-484`) rewrites the old 64-char sha256 and the old
 decimal byte count **everywhere** in `tests/**/*.blood` and `tests/fixtures/**/NOTES.md`, not just in
@@ -1691,7 +1803,18 @@ the tool was **not** edited. Fix direction: restrict the rewrite to the manifest
 slice the comma-form match by the matched length (keep `m.group(0)[-1:]` for a trailing unit suffix
 instead of `m.group(0)[len(str(old)):]`).
 
-## KI-W17-24 — `tests/fixtures/phase16/NOTES.md` capture table byte column had drifted from the manifest and no gate checks it (open, found 2026-12-31, T5.7)
+**Resolution (2026-12-31, burndown):** `apply_pin_rewrites` in `scripts/captures.py` now
+rewrites NOTES.md only on markdown table rows naming a `.png` in backticks
+(`row_re = ^\s*\|.*`[^`]+\.png`.*\|\s*$`), so narrative prose lines are never touched; `.blood`
+pin literals still rewrite whole-file. Byte replacement slices the match by the formatted token
+(comma form included) and writes the comma-formatted new value for `bytes_comma`, so
+`944,213 → 944,379` (never `9443793`). `captures.py selftest` 26 → 30 checks (comma whole-token
+rewrite, prose untouched, tables pass/flag). Synthetic-copy proof in scratch
+(`repin_synthetic_probe.py`: a NOTES with a historical prose line `944,213 B` + sha and a table
+row): repin exit 0, table row `944,379` + new sha, prose line kept verbatim, no trailing-digit
+`9443793`). No real NOTES were re-pinned (nothing to repin).
+
+## KI-W17-24 — `tests/fixtures/phase16/NOTES.md` capture table byte column had drifted from the manifest and no gate checks it (resolved 2026-12-31, found 2026-12-31, T5.7)
 
 Three rows of the phase16 capture table carried wrong byte counts with correct sha256s:
 `trees_closeup.png` said 1,362,406 B (disk/manifest **1,361,621**), `sky_clouds.png` said 1,254,468 B
@@ -1703,7 +1826,18 @@ tables in the `NOTES.md` files (`tests/fixtures/phase16/NOTES.md:155-158`). The 
 `notes-table` verb in `captures.py` that parses the
 `| file | bytes | sha |` rows of a NOTES.md table and compares them to the manifest would close it.
 
-## KI-W17-25 — the HDR bench steady line always reports `ao=off` on renderer v2: it prints the SSAO pass flag, not the G-buffer AO (open, found 2026-12-31, P6/T6.4)
+**Resolution (2026-12-31, burndown):** added `scripts/captures.py tables` (`tables_report` /
+`cmd_tables`): parses every `tests/fixtures/**/NOTES.md` table row `| `name.png` | bytes |
+`sha` |` (name resolved relative to the NOTES dir, then `tests/fixtures/`, then repo root), asserts
+bytes + sha prefix against `captures.json`, and skips rows whose file is not in the manifest
+(data tiles / scripts: 31 rows). Wired into `verify_fresh.sh` right after the `captures.py
+check` line. Run at HEAD: `notes tables: OK (252 rows checked, 31 non-manifest rows skipped, 30
+NOTES files)`. Found and fixed one stale cell **by hand** (not repin):
+`tests/fixtures/phase18/NOTES.md:844` `planets_zoom.png` bytes `148,342` → `160,371` (sha already
+matched). Selftest checks for tables pass/stale row added (30/30); tool guard in
+`tests/wave17_p6_burndown_tests.blood`.
+
+## KI-W17-25 — the HDR bench steady line always reports `ao=off` on renderer v2: it prints the SSAO pass flag, not the G-buffer AO (resolved 2026-12-31, found 2026-12-31, P6/T6.4)
 
 `packages/sky.app/src/main.blood:1907` prints `ao=${if app.sky_gpu.ao_ran { "on" } else { "off" }}`
 and `ao_gpu_ms=${sky.gpu.fixed1(ao_ms)}`, both taken from the **SSAO / pre-pass** AO
@@ -1718,6 +1852,16 @@ impossible. Found while grepping the bench rows for AO numbers in P6 (the cited 
 came from `tests/fixtures/phase22/NOTES.md` and the QA counter instead). Fix: add
 `gb_ao_ran`, `gb_ao_ms` and `ao_kind` to the steady line in `main.blood:1907` (the QA path
 already exposes them).
+
+**Resolution (2026-12-31, burndown):** one-line report fix in
+`packages/sky.app/src/main.blood:1907`: the steady line now also prints `ao_kind=` (`off` when
+`!ao_enabled`, else `gb` when `gb_target_on`, else `ssao`), `gb_ao_ran=` and
+`gb_ao_ms=${fixed1(gb_ao_ms)}`; the legacy `ao=` / `ao_gpu_ms=` fields stay for the SSAO path.
+Corrected reading: on renderer v2 with AO on the steady line reports `ao_kind=gb gb_ao_ran=on`
+with the real G-buffer AO time (the T6.2 QA probe measured `gb_ao_ms 0.4661` on
+`qa_renderer_day`), not `ao=off`. No render change; guard assertions in
+`tests/wave17_p6_burndown_tests.blood`. The P6 bench rows themselves were not re-run in this
+round.
 
 ## KI-W17-26 — the site-count prose still says "four sites" after `chicago_lake` became the fifth bundle (open, found 2026-12-31, P6/T6.4)
 
@@ -1735,3 +1879,22 @@ alone because they are per-release provenance records and the next `tools/loc_ba
 `chicago_lake` will rewrite its own `SOURCES.md`. Fix: either re-scope the prose to "the Wave 11
 four sites" or re-generate the fixtures NOTES with the site list derived from `tools/loc_bake/
 sites.py` (`SITES`), and gate it (same class as **KI-W17-24** — prose counts/pins drift silently).
+
+**Burndown 2026-12-31:** still open (backlog/docs): the fixture NOTES/SOURCES prose still says
+"four sites"; left untouched this round (per-release provenance records; the next
+`tools/loc_bake` re-bake of `chicago_lake` rewrites its own `SOURCES.md`).
+
+## KI-W17-27 — `SKY_QA=selftest` in a packaged bundle still reports three fixture-less failures after the picker trap is fixed (open, found 2026-12-31, burndown round 1)
+
+Found while probing the KI-W17-8 fix on a scratch copy of `build/package/SkiesAbove.app` with the
+new release binary (cwd `Contents/Resources`, `SKY_QA=selftest`): the run now completes without
+trapping (the `picker tile checks skipped (no tile fixtures)` line is emitted) but reports
+**92/95**. The three failures are all missing repo fixtures, not product defects:
+`picker search fixture and pick` (`results=0`, no `plasma/geocode/tests/fixtures/search_chicago.json`),
+`picker apply and modal gate` (`queue=0`, the check expects `picker_release.len() >= 6` from
+released tile batches with no tiles loaded) and `locate fixture applies observer zone stamp`
+(`status "network location: offline — pick a city, or use PICK ON MAP"`, no `ip_locate_sample.json`).
+Repo mode is unchanged (98/98 ×2). Fix options: skip those checks on the same empty-fixture guard
+`picker_selftest_skip_tiles` now models, ship tiny stub fixtures in the bundle, or document
+`SKY_QA=selftest` as repo-only. Not fixed in the burndown round (the brief scoped W17-8 to the
+trap).
