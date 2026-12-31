@@ -734,3 +734,79 @@ Release artifact 1.7.0 DMG build is the remaining closeout step.
   (12 m ripple tile scale, `water_gpu.blood:90`) and `WATER_BANK_RIM_M` (0.35 m,
   `water_gpu.blood:81`) are app constants describing `water` lib geometry — `water` v0.3.0 should
   own them plus the hole-aware meshing (**KI-W17-4**).
+
+## Release artifact — 1.10.0 (Wave 17 P4, 2026-12-31)
+
+- **DMG:** `dist/SkiesAbove-1.10.0.dmg` **148,115,015 B** (≤ 175 MB gate; `du` 141 MiB) sha256
+  `abe5e3b550784217445608e63d9c3a2181c1cf1a3f8d19c18272acdf26a7378a`
+  (`scripts/package_dmg.sh 1.10.0`); mounted: `CFBundleShortVersionString` = `CFBundleVersion` =
+  `1.10.0`, `codesign --verify --deep --strict` ok (`valid on disk` + `satisfies its Designated
+  Requirement`), `hdiutil verify` VALID, the 5 sites present (`chicago`, `chicago_ind`,
+  `chicago_lake`, `chicago_res`, `golden`) and the mounted
+  `Contents/Resources/data/sites/chicago_lake/water.json` is still the fixed file — 14,660 B
+  `f2bdc14f7d810c73b2d22cabaf7b7d77009a538953aef9aed80e8d28271f0a20`. 1.9.0 was 148,015,750 B
+  `98abccd6…`.
+- **Bundle gap — KI-W17-15 (new, open):** `package_dmg.sh` never copies `data/landmarks/`, so the
+  shipped bundle carries **no hero registry**: a probe against the copied-out bundle
+  (`SKY_OFFLINE=1 SKY_SITE=chicago SKY_LAYERS=osm SKY_QA_HUD=off`, cwd `Contents/Resources`) reads
+  `heroes_n=0` and `status_osm` = `loc: 192 buildings, 400 cells (chicago, fixture) · from_data
+  98.4% · archetypes … · roofs …` — no ` · heroes: 33` suffix, i.e. the pre-mask, pre-hero scene.
+  The hero path is proven in repo mode only (`qa_heroes.script` 11/11).
+- **Content:** app **1.10.0** (`sky.hud.APP_VERSION` + doc, `selftest`, `package_dmg.sh` default
+  `VERSION` + header comment, `qa_about.script` expect, the `wave10p7`/`wave12p6`/`wave15` pins).
+  Libraries: **`facade` v0.13.0** (`3d40e93`; `ROOF_DOME`/`ROOF_ONION`, `src/hero.blood`
+  `HeroExtras`/`hero_extras_for`/`add_hero_extras`, `BespokePart`/`add_bespoke_parts`, **149
+  tests**, plasma KI-68/69) and **`landmark` v0.2.0** (`78a0bcd`; `HeroRecord`/`parse_heroes_json`,
+  Jev-ready scoring, select/dedupe, polygon `FootprintMask` (even-odd ring + `MASK_MARGIN_M` 2 m
+  band), `sort_triangle_budget`, `scripts/discover.py` with the city-3d MIT attribution, **17
+  tests**).
+- **Hero facts (Wave 17 P4):** registry `data/landmarks/<site>/heroes.json` — chicago **33**,
+  chicago_lake **6**, golden **3**, chicago_res **0**, chicago_ind **0**. `SKY_HEROES` **default ON**
+  since T4.6 (unset/`on`/`1`/`true` = on; `off`/`0`/`false` = off) and read **before**
+  `apply_loc_site`; `sky.data.load_landmarks` reads the registry, `sky.gpu` marks by OSM ref
+  (`hero_marks_from`, fallback `hero_marks_by_footprint`), drops replaced generic buildings
+  (`filter_hero_masked_bldgs` over `landmark.mask_new`), builds heroes at `facade.LOD_NEAR` and
+  appends ` · heroes: N` to `status_osm`. Mask counts (v0.2.0 polygon mask): **chicago 192 bundle →
+  188 built (4 masked roof/part buildings: Citadel Center roof, The National Building roof, a
+  Metcalfe sliver, a John Marshall sliver) / 178 rendered**, **golden 233 → 233 (0 drops)**,
+  **chicago_lake 157 → 155 / 144**. The earlier v0.1.0 bounding-box mask gave chicago 182 and
+  dropped the 102 m TransUnion Building (`way/73723924`) in the notch of the Board of Trade
+  footprint — fixed by v0.2.0 (**KI-W17-13 resolved**).
+- **phase25 captures** (LaSalle canyon: view `-205,-70`, yaw 167, pitch 16, fov 62, eye 2.0, BoT
+  141 m ahead centred, 1280×880, `SKY_HEROES` default): `heroes_day.png` **1,400,954 B**
+  `7c07fc18e25dfc99ee23f4b6952457825cf34f8e2cf7edc3faaa8755ae36531a`, `heroes_night.png`
+  **1,137,832 B** `00db8299de2631c80c627dab6042b55310e5d74c0c4c1d7880f8e0e14e979e6b`,
+  `heroes_off.png` (`SKY_HEROES=off` A/B, byte-identical across the mask fix) **1,398,866 B**
+  `2ae1a1dc638b16f71e6d4061a371db12fce1fc9b21429481aa1151889bdbefb4`; vision **3/5** on all three
+  (canyon coherent, hero walls carry visibly finer `LOD_NEAR` panes; the Board of Trade does not
+  read as the named landmark — no roof form/extras, KI-W17-12). `qa_heroes.script` **11/11**,
+  `qa_lake.script` **21/21** (19 + 2 `heroes_n 6` expects).
+- **About re-capture (about tag; the only capture that moved for this bump):** `qa_about.script`
+  **6/6** (`about_version Version 1.10.0`); `tests/fixtures/phase16/about_hud.png` 944,305 B
+  `a02bc406…` → **944,213 B**
+  `24dfff3e31ab0d9c2e86f81320d021b53d422e47ed3d19249f2704fccaa40226`; vision read confirms
+  `Skies Above` / `Version 1.10.0` with all 9 attribution lines inside the card, unclipped.
+- **Verify:** tests **408/408** (`--release`); `verify_fresh.sh` exit 0 (check ok, tests 408/408,
+  captures check OK **183 rows**, selftest 98/98 ×2, gate tool selftests 38/38 + 11/11, all QA
+  script runs incl. phase24 21/21 and phase25 11/11, golden matrix 6/6); `captures.py check` OK 183
+  rows / **57 vocab** (`landmarks` the 57th word, 40 rows tagged, 33 recaptured hero-site rows
+  changed); `guard --change-tags about` PASS 1 affected, 182/182 unchanged.
+- **Open KIs:** W17-1 (Loop tile 1× wall p95 33–39 ms), W17-2 (roof/wall follow-ups), W17-3 (HUD
+  selector cannot offer `chicago_lake`), W17-4 (`water.surface_mesh` ignores holes), W17-6
+  (0.8 % DEM occlusion of the water plane), W17-7 (`status_osm` says `fixture` for DMG-bundle
+  data), W17-8 (`SKY_QA=selftest` traps in a bundle), W17-10 (trees in water cells), **W17-11**
+  (15-word sign atlas cannot render hero names), **W17-12** (real heroes carry `extras: []` — no
+  `roof:shape` tags in the extracts, the extras path is proven only by tests), **W17-14**
+  (`rebuild_ground_for_site` does not apply heroes: a runtime site switch renders the pre-hero
+  scene), **W17-15** (new: the DMG does not bundle `data/landmarks/`). Resolved: W17-5, W17-9,
+  **W17-13** (bbox → polygon mask).
+- **Library-first audit:** every reusable hero rule is library-side — the registry (rule, scoring,
+  dedupe, polygon mask, triangle budget, `discover.py`) is `plasma/landmark` v0.2.0 and the hero
+  geometry (`ROOF_DOME`/`ROOF_ONION`, `HeroExtras`, `BespokePart`) is `plasma/facade` v0.13.0. The
+  app only loads the data (`sky.data.load_landmarks`), marks and masks against its own building
+  records (`sky.gpu/heroes.blood`: `hero_marks_from`, `hero_marks_by_footprint`,
+  `filter_hero_masked_bldgs`, `loc_heroes_shift`), forces `LOD_NEAR` and calls
+  `facade.add_hero_extras` (`sky.gpu/loc_city.blood`), and wires state/gate (`sky.app`). Still
+  **app-side and named as a follow-up for `landmark` v0.3.0:** the hero↔building matching and the
+  view shift (`packages/sky.gpu/src/heroes.blood:78,137,300`) — it is registry logic over
+  `HeroRecord` + a building list and has no GPU dependency.

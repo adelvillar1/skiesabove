@@ -1469,3 +1469,31 @@ same reason, so they are not tagged `landmarks`.
 Not fixed here: it is an app wiring change (`rebuild_ground_for_site` must mirror the
 `apply_loc_bundle` hero block), outside the T4.6 brief; recorded so the T4.7 closeout does not
 claim heroes work on a runtime site switch.
+
+## KI-W17-15 — the DMG bundle ships no `data/landmarks/` registry, so the released app renders the pre-hero scene (open, found 2026-12-31, T4.7)
+
+`scripts/package_dmg.sh` copies `data/assets`, `data/gpu`, `data/art` (`:56,72-73`) and
+`data/sites`, `data/dem`, `data/weather`, `data/fixtures/phase3` (`:79-98`) into
+`Contents/Resources/data` — it never copies `data/landmarks/`. The loader resolves the registry
+root at runtime (`packages/sky.app/src/state.blood:2372` `landmarks_dir()`: `SKY_LANDMARKS_DIR`,
+else `data/landmarks` / `../data/landmarks` relative to the Resources cwd, else `data/landmarks`),
+so in a packaged bundle `sky.data.load_landmarks` (`packages/sky.data/src/landmarks.blood:34`)
+finds no file and returns an empty registry.
+
+Measured on the mounted `dist/SkiesAbove-1.10.0.dmg`:
+`Contents/Resources/data/` = `art assets dem fixtures gpu sites weather` — **no `landmarks`**
+(`ls: …/data/landmarks: No such file or directory`). Probe against the copied-out
+`build/package/SkiesAbove.app` (cwd `Contents/Resources`):
+`SKY_OFFLINE=1 SKY_SITE=chicago SKY_LAYERS=osm SKY_QA_HUD=off SKY_STORE_DIR=$(mktemp -d)` with a
+scratch QA script `expect heroes_n 0` / `expect status_osm PROBE` →
+`ok: heroes_n=0` and
+`status_osm = "loc: 192 buildings, 400 cells (chicago, fixture) · from_data 98.4% · archetypes … · roofs …"`
+— the pre-mask 192 buildings and **no ` · heroes: 33` suffix**, i.e. `SKY_HEROES` default ON does
+nothing in the shipped app. In repo mode the same site gives `heroes_n 33`, `loc_buildings 188`
+(`tests/fixtures/phase25/qa_heroes.script`, 11/11).
+
+Not fixed in T4.7 (the closeout brief scopes the DMG to the 5 sites + `water.json`; adding
+`data/landmarks/` changes the artifact's bytes/sha and is a packaging decision): the fix is a
+`cp -R "$ROOT/data/landmarks" "$APP/Contents/Resources/data/landmarks"` in `package_dmg.sh`
+(~45 KB, no size-gate impact) plus a bundle-mode QA probe (`heroes_n 33` from the bundle),
+then a DMG rebuild.
