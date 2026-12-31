@@ -41,7 +41,7 @@ VOCAB = [
     "terrain", "flora", "trees", "sward", "shrubs", "roads", "kerbs", "materials", "tone",
     "markings", "decals", "bcn", "dem", "sites", "hud", "panels", "chips", "about", "toggles",
     "sheets", "envelope", "matrix", "golden", "sunface", "planar", "rt", "ambient",
-    "city-tiles", "water", "landmarks",
+    "city-tiles", "water", "landmarks", "traffic", "boats", "snow",
 ]
 
 # Data PNGs under tests/fixtures/ that are runtime fixture tiles, not captures.
@@ -378,6 +378,23 @@ put(["phase24/lake_night.png"], SITE_NIGHT + W17_WATER)
 W17_LANDMARKS = ["landmarks"]
 put(["phase25/heroes_day.png", "phase25/heroes_off.png"], SITE_DAY + W17_LANDMARKS)
 put(["phase25/heroes_night.png"], SITE_NIGHT + W17_LANDMARKS)
+# --- Wave 17 P5 T5.6: traffic / boats / snow captures (phase26) ------------
+# `chicago` day+night with the `SKY_CARS` gate ON (120 cars on the road graph):
+# view 42,-8 is the Dearborn/Jackson junction, eye 55 m, yaw 0 (north) down the
+# canyon, pitch -30 — the elevated street framing where the 4.4 m car boxes and
+# the night lamps/trails read (the T5.5 300 m overview leaves them 2-4 px).
+# `boats_lake_day.png` is `chicago_lake` with `SKY_BOATS` ON: view -638,281
+# looks north at the DuSable Harbor boat (t = 10 s pose) 23 m away, eye 6 m.
+# `snow_chicago_day.png` is the phase25 LaSalle canyon framing with the
+# `SKY_SNOW` gate ON and the synthetic snow weather fixture (`.Snow` →
+# intensity 1.0, 4000 flakes, overcast sky).
+W17_TRAFFIC = ["traffic"]
+W17_BOATS = ["boats"]
+W17_SNOW = ["snow"]
+put(["phase26/traffic_day.png"], SITE_DAY + W17_TRAFFIC)
+put(["phase26/traffic_night.png"], SITE_NIGHT + W17_TRAFFIC)
+put(["phase26/boats_lake_day.png"], SITE_DAY + W17_BOATS)
+put(["phase26/snow_chicago_day.png"], SITE_DAY + W17_SNOW)
 # Contact sheets (PIL composites, see phase22 NOTES; no single capture command).
 put(["phase22/sheets/aa_off_taa_ssaa.png"], ["sheets", "aa", "light-rig", "exposure", "facade", "terrain", "roads", "sites"])
 put(["phase22/sheets/glass_planar_rt_4way.png"], ["sheets", "glass", "planar", "rt", "ssr", "facade", "sites"])
@@ -531,6 +548,47 @@ P25_BASE = ("SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_SITE=chicago SKY_LAYER
 
 def p25(png, jd, extra=""):
     return P25_BASE % (jd, extra, png)
+
+
+# Wave 17 P5 T5.6 traffic/boats/snow framing. `chicago` traffic: view 42,-8 (the
+# Dearborn/Jackson junction) at eye 55 m, yaw 0 north down the canyon, pitch -30
+# — elevated Loop framing where the 4.4 m car boxes and the night lamps/trails
+# read. `extra` carries `SKY_CARS=on SKY_CARS_N=120 ` (120 agents on the 308
+# road-graph edges) or `SKY_SNOW=on SKY_SNOW_N=4000 SKY_WEATHER=fixture:... `.
+P26_TRAFFIC_BASE = ("SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_SITE=chicago SKY_LAYERS=osm "
+                    "SKY_STATUS=off SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=42 "
+                    "SKY_CAPTURE_VIEW_Z=-8 SKY_CAPTURE_YAW=0 SKY_CAPTURE_PITCH=-30 "
+                    "SKY_CAPTURE_FOV=62 SKY_CAPTURE_EYE_Y=55 SKY_CAPTURE_JD=%s %s"
+                    "SKY_CAPTURE_PNG=tests/fixtures/phase26/%s $APP")
+
+
+def p26t(png, jd, extra=""):
+    return P26_TRAFFIC_BASE % (jd, extra, png)
+
+
+# `boats_lake_day.png`: view -638,281 looks north at the DuSable Harbor boat
+# (the t = 10 s pose of the 3 m fallback inset loop, KI-W17-16), eye 6 m — 23 m
+# away, the closest framing where the hull + cabin boxes read on the water.
+P26_BOATS = ("SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_SITE=chicago_lake SKY_LAYERS=osm "
+             "SKY_STATUS=off SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=-638 "
+             "SKY_CAPTURE_VIEW_Z=281 SKY_CAPTURE_YAW=3 SKY_CAPTURE_PITCH=-6 SKY_CAPTURE_FOV=62 "
+             "SKY_CAPTURE_EYE_Y=6 SKY_CAPTURE_JD=%s SKY_BOATS=on SKY_BOATS_N=4 "
+             "SKY_CARS=on SKY_CARS_N=40 SKY_CAPTURE_PNG=tests/fixtures/phase26/%s $APP")
+
+
+def p26b(png, jd):
+    return P26_BOATS % (jd, png)
+
+
+# `snow_chicago_day.png`: the phase25 LaSalle canyon framing (view -205,-70 on
+# the South LaSalle roadway, yaw 167 down the canyon, pitch 16, fov 62, eye
+# 2.0 m) — street level, so the `.Snow` overcast sky fills the top of the frame
+# and the 1-px flakes read against the dark road and walls.
+P26_SNOW_BASE = P25_BASE.replace("tests/fixtures/phase25/", "tests/fixtures/phase26/")
+
+
+def p26s(png, jd, extra=""):
+    return P26_SNOW_BASE % (jd, extra, png)
 
 
 P18_RES = ("SKY_CAPTURE_VIEW_X=127.9 SKY_CAPTURE_VIEW_Z=111.0 SKY_CAPTURE_YAW=80 "
@@ -923,6 +981,18 @@ COMMANDS = {
     "phase25/heroes_day.png": p25("heroes_day.png", "2461213.333333"),
     "phase25/heroes_night.png": p25("heroes_night.png", "2461216.667"),
     "phase25/heroes_off.png": p25("heroes_off.png", "2461213.333333", "SKY_HEROES=off "),
+    # phase 26 — Wave 17 P5 T5.6 live traffic, boats and snow (SKY_CARS /
+    # SKY_BOATS / SKY_SNOW gates, all off by default)
+    "phase26/traffic_day.png": p26t("traffic_day.png", "2461213.333333",
+                                    "SKY_CARS=on SKY_CARS_N=120 "),
+    "phase26/traffic_night.png": p26t("traffic_night.png", "2461216.667",
+                                      "SKY_CARS=on SKY_CARS_N=120 "),
+    "phase26/boats_lake_day.png": p26b("boats_lake_day.png", "2461213.333333"),
+    # The snow row uses the phase25 LaSalle canyon framing (street level, eye
+    # 2.0 m): the only framing where the `.Snow` overcast sky and the flakes read.
+    "phase26/snow_chicago_day.png": p26s("snow_chicago_day.png", "2461213.333333",
+                                         "SKY_SNOW=on SKY_SNOW_N=4000 "
+                                         "SKY_WEATHER=fixture:snow_kord_271351Z "),
 }
 
 # Matrix baselines are produced by the golden matrix run (all six at once).
