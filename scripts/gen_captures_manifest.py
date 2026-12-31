@@ -41,7 +41,7 @@ VOCAB = [
     "terrain", "flora", "trees", "sward", "shrubs", "roads", "kerbs", "materials", "tone",
     "markings", "decals", "bcn", "dem", "sites", "hud", "panels", "chips", "about", "toggles",
     "sheets", "envelope", "matrix", "golden", "sunface", "planar", "rt", "ambient",
-    "city-tiles",
+    "city-tiles", "water",
 ]
 
 # Data PNGs under tests/fixtures/ that are runtime fixture tiles, not captures.
@@ -350,6 +350,18 @@ put(["phase23/tiles_chicago_dusk.png"], GH_GROUND + CITY_TILES + ["kerbs", "mark
 put(["phase23/tiles_chicago_night.png"], NIGHT_GROUND + CITY_TILES + ["kerbs", "markings", "ssr"])
 put(["phase23/tiles_barcelona_day.png"], DAY_GROUND + CITY_TILES + ["kerbs", "markings", "ssr"])
 put(["phase23/qa_city_tiles.png"], DAY_GROUND + CITY_TILES + ["kerbs", "markings", "ssr", "hud", "panels"])
+# --- Wave 17 P3 T3.8: lakefront water captures (phase24) --------------------
+# `chicago_lake` (900 m bake at 41.8870,-87.6050): 10 water bodies at lake
+# level 175.8 m drawn by the T3.7 ground-pass water renderer (surface + bank +
+# foam, `SKY_WATER` gate default ON). The framing (view -520,600, yaw 0, pitch
+# -8, eye 30 m) puts the open lake N/NW in frame; the day/dusk/night rows carry
+# the new `water` tag, and `lake_day_wateroff.png` is the `SKY_WATER=off` A/B
+# of the same view (tagged `water` too: it renders the same site, the gate A/B
+# must move together when the water look changes).
+W17_WATER = ["water"]
+put(["phase24/lake_day.png", "phase24/lake_day_wateroff.png"], SITE_DAY + W17_WATER)
+put(["phase24/lake_dusk.png"], SITE_NIGHT + W17_WATER)
+put(["phase24/lake_night.png"], SITE_NIGHT + W17_WATER)
 # Contact sheets (PIL composites, see phase22 NOTES; no single capture command).
 put(["phase22/sheets/aa_off_taa_ssaa.png"], ["sheets", "aa", "light-rig", "exposure", "facade", "terrain", "roads", "sites"])
 put(["phase22/sheets/glass_planar_rt_4way.png"], ["sheets", "glass", "planar", "rt", "ssr", "facade", "sites"])
@@ -476,6 +488,19 @@ def p20(png, site, vx, vz, yaw, pitch, fov, eye, jd, extra="", status_off=True):
 
 
 P3_OSM = "SKY_OFFLINE=1 SKY_DATA_FIXTURES=tests/fixtures/phase3 SKY_LAYERS=osm,horizon "
+# Wave 17 P3 T3.8 lakefront framing: view -520,600 (open lake N/NW), yaw 0,
+# pitch -8, eye 30 m; SKY_LOD_NEAR/MID equal the loc defaults (pinned as
+# phase17/18/23 do). `extra` carries `SKY_WATER=off ` for the gate A/B.
+P24_BASE = ("SKY_OFFLINE=1 SKY_STORE_DIR=$(mktemp -d) SKY_SITE=chicago_lake SKY_LAYERS=osm "
+            "SKY_STATUS=off SKY_LOD_NEAR=130 SKY_LOD_MID=400 SKY_CAPTURE_VIEW_X=-520 "
+            "SKY_CAPTURE_VIEW_Z=600 SKY_CAPTURE_YAW=0 SKY_CAPTURE_PITCH=-8 SKY_CAPTURE_EYE_Y=30 "
+            "SKY_CAPTURE_JD=%s %sSKY_CAPTURE_PNG=tests/fixtures/phase24/%s $APP")
+
+
+def p24(png, jd, extra=""):
+    return P24_BASE % (jd, extra, png)
+
+
 P18_RES = ("SKY_CAPTURE_VIEW_X=127.9 SKY_CAPTURE_VIEW_Z=111.0 SKY_CAPTURE_YAW=80 "
            "SKY_CAPTURE_PITCH=6 SKY_CAPTURE_FOV=62 SKY_CAPTURE_EYE_Y=2.4 ")
 
@@ -856,6 +881,11 @@ COMMANDS = {
     "phase23/qa_city_tiles.png": qa(
         "tests/fixtures/phase23/qa_city_tiles.script",
         "SKY_OFFLINE=1 SKY_CITY_TILES=on SKY_TILE_AT=41.877292,-87.624198 SKY_LAYERS=osm SKY_QA_HUD=off "),
+    # phase 24 — Wave 17 P3 T3.8 lakefront water (chicago_lake, SKY_WATER gate)
+    "phase24/lake_day.png": p24("lake_day.png", "2461213.333333"),
+    "phase24/lake_dusk.png": p24("lake_dusk.png", "2461213.576388889"),
+    "phase24/lake_night.png": p24("lake_night.png", "2461216.667"),
+    "phase24/lake_day_wateroff.png": p24("lake_day_wateroff.png", "2461213.333333", "SKY_WATER=off "),
 }
 
 # Matrix baselines are produced by the golden matrix run (all six at once).

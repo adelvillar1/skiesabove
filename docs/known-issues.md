@@ -1220,3 +1220,24 @@ a glowing cyan sheet (water box mean RGB `(14.5, 100.5, 136.4)` vs dark land `(7
 `light_sun_rgb` = 0 and `SKY_ENV=off` both proved it was the floor, not sun or env). Fixed in
 `draw_water` by scaling all three layer tints by `gk` → night water `(0.0, 12.9, 26.5)`.
 Rule for any new ground-pass material: multiply the tint by `gk` or the water/mesh glows at night.
+
+## KI-W17-6 — the DEM occludes the flat water plane wherever shore terrain rises above the lake datum (open, found 2026-12-31, T3.8)
+
+The T3.7 ground-pass water is a **flat horizontal sheet** at the absolute lake level:
+`sky.gpu.build_water_ground` places each body at local `y = level_m - datum_abs_m`
+(`packages/sky.gpu/src/water_gpu.blood:171`; datum = `terrain.height_at(terrain_hf_abs, 0, 0)`
+from `packages/sky.gpu/src/ground_gpu.blood:4516-4519`, 175.207 m at `chicago_lake` → local
++0.593 m). The terrain is drawn depth-tested over it, so any DEM cell whose height is ≥ 175.8 m
+hides the water plane behind it.
+
+- Measured in the T3.7 scratch probe (`~/.hermes/cache/scratch/w17/t37_dem.py`): over a sample of
+  the Lake Michigan polygon the plane is hidden by the DEM for **~57 %** of sample points and
+  visible only where DEM < 175.8 m (**43 %**). The baked terrarium z14 DEM has 11.98 m relief
+  around a 175.21 m centre and is not carved by the lake.
+- Observed again in T3.8: at the bundle origin view the visible lake is a thin sliver, which is
+  why the phase24 framing (`SKY_CAPTURE_VIEW_X=-520 SKY_CAPTURE_VIEW_Z=600`, open lake N/NW) was
+  needed to get a real water read (`tests/fixtures/phase24/NOTES.md`).
+- Not fixed in T3.7/T3.8 (no app-side change can put the plane below the shore and above the
+  water at once). Options: carve/bias the DEM under water bodies at bake time (`tools/loc_bake` /
+  plasma `dem`), give the water draw a depth bias in the ground pass, or clip each water polygon
+  against the DEM `height < level_m` contour before meshing.

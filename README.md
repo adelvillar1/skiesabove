@@ -10,7 +10,7 @@ The Skies Above shows the real sky from where you stand: stars to magnitude 5.5,
 - **Constellations** — 89 art cards (`data/art/cards/*.card.webp`) posed to measured star geometry, plus the ART sky projection.
 - **Deep sky** — Galaxy Atlas and Milky Way view cards, baked and animated on the GPU.
 - **Solar System** — heliocentric overview with real positions at the current epoch and stated scale compromises.
-- **Ground** — procedural terrain, facade kits, road network and flora on OSM/DEM tiles at named sites (Chicago, Golden, synthetic loop, and any picked location).
+- **Ground** — procedural terrain, facade kits, road network, flora and water (lakefront `chicago_lake` site: 10 water bodies at 175.8 m — surface, bank and shore foam, `SKY_WATER=on|off`, default on) on OSM/DEM tiles at named sites (Chicago, Golden, synthetic loop, and any picked location).
 - **HUD** — facing dial and altitude strip, observer picker with map, time dock, layer drawer, sky-state panel, settings card (anti-aliasing TAA / SSAA 2×, AO, shadows, grade, planar reflections, sign spill).
 - **Renderer** — Metal via `gpu3d`: renderer v2 (single-sample HDR + TAA v3, optional SSAA 2× / MSAA 4×), deferred ambient, depth-equal road decals, BCn texture pipeline.
 
