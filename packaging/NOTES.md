@@ -654,11 +654,16 @@ Release artifact 1.7.0 DMG build is the remaining closeout step.
 
 ## Release artifact — 1.9.0 (Wave 17 P3, 2026-12-31)
 
-- **DMG:** `dist/SkiesAbove-1.9.0.dmg` **148,015,297 B** (≤ 175 MB gate; 141 MiB on disk) sha256
-  `3f7af739fc4560bf8819f1e4263e3e4f0d37125bb5dd9a56ce121acbfa39f4f2`
-  (`scripts/package_dmg.sh 1.9.0`); mounted: `CFBundleShortVersionString` = `CFBundleVersion` =
-  `1.9.0`, `codesign --verify --deep --strict` ok (`valid on disk` + `satisfies its Designated
-  Requirement`), `hdiutil verify` ok. 1.8.0 was 147,422,929 B `08344077…`.
+- **DMG:** `dist/SkiesAbove-1.9.0.dmg` **148,015,750 B** (≤ 175 MB gate; 141 MiB on disk) sha256
+  `98abccd60ec5d759241718e799c4456aee36f0b0f85d5b351c803f823ef73bca`
+  (`scripts/package_dmg.sh 1.9.0`; **rebuilt 2026-12-31 on the corrected lake polygon** —
+  KI-W17-9); mounted: `CFBundleShortVersionString` = `CFBundleVersion` = `1.9.0`,
+  `codesign --verify --deep --strict` ok (`valid on disk` + `satisfies its Designated
+  Requirement`), `hdiutil verify` ok, and the mounted
+  `Contents/Resources/data/sites/chicago_lake/water.json` is the fixed file — 14,660 B
+  `f2bdc14f7d810c73b2d22cabaf7b7d77009a538953aef9aed80e8d28271f0a20`, byte-identical to the repo
+  bundle. The first 1.9.0 DMG (bowtie polygon) was 148,015,297 B `3f7af739…`; 1.8.0 was
+  147,422,929 B `08344077…`.
 - **Content:** app **1.9.0** (`sky.hud.APP_VERSION`, selftest, `package_dmg.sh` default,
   `qa_about` expect, the `wave10p7`/`wave12p6`/`wave15` pins); **lakefront site bundled**:
   `package_dmg.sh` now bundles a fifth site `chicago_lake` (site/buildings/roads/veg_density/
@@ -667,38 +672,58 @@ Release artifact 1.7.0 DMG build is the remaining closeout step.
   copied-out bundle: `qa_bundle_site.script` **41/41** (auto → bundled chicago unchanged);
   `qa_lake.script` **18/19** in bundle mode, the single fail being the loc-summary word
   (`(chicago_lake, bundled)` expected, `fixture` got) → **KI-W17-7** (pre-existing for all five
-  bundled sites); water counters identical to repo mode (10 bodies / 3,361 tris / datum 175.207).
+  bundled sites); water counters identical to repo mode (10 bodies / **3,354** tris / datum
+  175.207 — re-run against the rebuilt `build/package/SkiesAbove.app`: `qa_lake.script` **19/19**,
+  the loc line reading `(chicago_lake, fixture)` in this bundle, counters 650 + 1,352 + 1,352).
 - **Verify:** tests **398/398** (`--release`, no verdict cache); `verify_fresh.sh` exit 0 (fresh
   copy: check ok, tests 398/398, captures check OK **180 rows**, selftest 98/98 ×2, gate tool
   selftests 38/38 + 11/11, all **28 QA script runs** green (50/16/18/18/60/54/34/48/20/30/48/32/
   6/61/39/24 + phase18 27/29/21/21 + 84 + phase21 23/22/15 + phase22 4/6/11 + phase24 19/19,
   golden matrix 6/6);
-  `captures.py check` OK 180 rows / `guard --change-tags about` PASS 179/179.
-- **About re-capture (about tag, the only capture that moved):** `qa_about.script` **6/6**
+  `captures.py check` OK 180 rows / `guard --change-tags about` PASS 1 affected, 179/179 unchanged;
+  `guard --change-tags water` PASS 4 affected, 176/176 unchanged.
+- **About re-capture (about tag; the only capture that moved for the version bump — the four
+  phase24 water rows moved separately after the KI-W17-9 bake fix, see below):** `qa_about.script`
+  **6/6**
   (`about_version Version 1.9.0`); `tests/fixtures/phase16/about_hud.png` 944,449 B `0f902f81…`
   → **944,305 B** `a02bc4067e5ada5e72bd36b30008d53f61fbaccff2e3f552ef8be56b610418f1`. Frame diff
   vs 1.8.0: **43 px** in x 577–582 / y 341–349 (the `8` → `9` glyph), everything else
   byte-identical; vision read confirms `Skies Above` / `Version 1.9.0`.
-- **Water facts (Wave 17 P3, `chicago_lake`):** 10 water bodies at lake level **175.8 m**
-  (DEM datum 175.207 m → local **+0.593 m**); **surface 653 + bank 1,354 + foam 1,354 = 3,361**
-  water tris; draw gate `SKY_WATER=on|off` (default on). Phase24 captures (all 1280×880):
-  `lake_day.png` 867,332 B `b23c424e…`, `lake_dusk.png` 812,766 B `07f09b33…`,
-  `lake_night.png` 646,226 B `1f516e46…`, `lake_day_wateroff.png` 1,149,639 B `9f5af97b…`;
-  `qa_lake.script` **19/19**. Probes: water box mean RGB day ON (49.2, 116.6, 148.2) vs OFF
-  (119.5, 138.4, 105.1), 567,462 px = 50.4 % of frame changed; foam band ≥170 near-white
-  **2,043 px ON / 0 OFF**. Bench `SKY_HDR_BENCH=1`, 30 steady frames × 3 runs per arm, host
-  **loaded** (load1 2.82–3.07 → **NOT QUALIFIED** as a budget table): p95 min/median ON vs OFF
-  day **10.1/10.6 vs 9.9/10.0**, dusk 10.0/10.3 vs 10.1/10.8, night 10.2/10.6 vs 10.8/13.2;
-  day Δmin **+0.2 ms** meets the ≤ 0.5 ms water-cost target (dusk/night deltas negative = below
-  the loaded-host noise floor). Perf issue **KI-W17-1 stays open** (Loop tile city 1× wall p95
-  33–39 ms).
+- **Water facts (Wave 17 P3, `chicago_lake`; re-baked 2026-12-31, KI-W17-9):** 10 water bodies at
+  lake level **175.8 m** (DEM datum 175.207 m → local **+0.593 m**); **surface 650 + bank 1,352 +
+  foam 1,352 = 3,354** water tris, `ground_tris` **230,564** (was 653/1,354/1,354 = 3,361 and
+  230,571 on the bowtie polygon); draw gate `SKY_WATER=on|off` (default on). Lake Michigan is the
+  real **218-point / 2,294,051 m²** ring (was a 219-point, 1,135,936 m² bowtie with 155 of 157
+  building centroids "inside" the water); Chicago River 156 pts / 6 holes, Monroe Harbor 136 pts /
+  1 hole, DuSable Harbor 73,219 m². Phase24 captures (all 1280×880, framing `VIEW_X=0 VIEW_Z=0
+  YAW=340 PITCH=-8 EYE_Y=30`): `lake_day.png` **805,237 B** `00b2dbd1…`, `lake_dusk.png`
+  **772,996 B** `d50369c3…`, `lake_night.png` **595,681 B** `855ad021…`, `lake_day_wateroff.png`
+  **1,125,631 B** `277a577b…` (was 867,332 `b23c424e…` / 812,766 `07f09b33…` / 646,226
+  `1f516e46…` / 1,149,639 `9f5af97b…` at the old `-520,600` view); `qa_lake.script` **19/19** with
+  the new expects. Probes: water box mean RGB day ON (63.9, 125.1, 152.5) vs OFF (131.0, 146.7,
+  109.4), 591,618 px = 52.5 % of frame changed; night ON (0.0, 12.2, 25.4) vs OFF (10.1, 21.1,
+  16.8), 50.5 %; foam band ≥210 near-white **1,286 px ON / 0 OFF** (day), 0 ON at night. Bench
+  `SKY_HDR_BENCH=1`, 30 steady frames × 3 runs per arm (measured on the pre-fix bake, not re-run:
+  7 tris fewer), host **loaded** (load1 2.82–3.07 → **NOT QUALIFIED** as a budget table): p95
+  min/median ON vs OFF day **10.1/10.6 vs 9.9/10.0**, dusk 10.0/10.3 vs 10.1/10.8, night 10.2/10.6
+  vs 10.8/13.2; day Δmin **+0.2 ms** meets the ≤ 0.5 ms water-cost target (dusk/night deltas
+  negative = below the loaded-host noise floor). Perf issue **KI-W17-1 stays open** (Loop tile city
+  1× wall p95 33–39 ms).
 - **Open KIs:** W17-1 (Loop tile perf, recorded not solved), W17-2 (roof/wall follow-ups),
   W17-3 (HUD selector cannot offer `chicago_lake`), W17-4 (`water.surface_mesh` ignores holes —
   river islands draw as water), W17-5 (resolved, recorded: custom ground materials need the `gk`
-  tint), W17-6 (DEM occludes the flat water plane where terrain ≥ 175.8 m, ~57 % of the Lake
-  Michigan polygon), **W17-7** (new: `status_osm` loc line says `fixture` for data loaded from
-  the DMG bundle), **W17-8** (new: `SKY_QA=selftest` traps in a packaged bundle — `st_picker`
-  indexes an empty tile list, repo-mode-only harness).
+  tint), W17-6 (DEM occludes the flat water plane where terrain ≥ 175.8 m — **re-measured on the
+  real polygon: 0.8 % of the water area hidden (207 of 25,295 10 m samples), Lake Michigan alone
+  0.5 %; the old ~57 % was measured on the bowtie**, residual is the un-carved inland fringe),
+  **W17-7** (new: `status_osm` loc line says `fixture` for data loaded from the DMG bundle),
+  **W17-8** (new: `SKY_QA=selftest` traps in a packaged bundle — `st_picker` indexes an empty tile
+  list, repo-mode-only harness), **W17-9** (resolved 2026-12-31: the baked Lake Michigan polygon
+  was a bowtie over the Loop — `out body geom(bbox)` clipped the relation geometry →
+  `relation_rings` stitched one unclosed 471-point polyline → `_clip_rect` closed it; fixed with a
+  full-geometry water-relation fetch + unclosed/self-crossing ring guard in `build_water`),
+  **W17-10** (new, open: 19 of the 64 veg cells within ±900 m whose centre is in a water polygon
+  carry `trees_per_ha > 0` — 820 implied trees — so trees stand in the harbour basin in a
+  shore-side framing; 0 of 10,424 OSM tree points are in water).
 - **Library-first audit:** the reusable water logic already lives library-side — `plasma/water`
   **v0.2.0** (`mesh.blood`: `surface_mesh`, `bank_strip_mesh`, `foam_band_mesh`, bank ring /
   foam factor), `plasma/dem` **v0.2.0** (`clean.blood` spike rejection), `plasma/terrain`
