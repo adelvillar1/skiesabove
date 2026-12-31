@@ -99,3 +99,36 @@ and KI-W17-15 (the DMG not bundling `data/landmarks/`) is resolved — the 1.10.
 five site registries and passes `qa_heroes.script` 11/11 (`heroes_n=33`).
 QA: `tests/fixtures/phase25/qa_heroes.script` (11/11, `chicago`) plus the three phase25 captures
 above; `qa_lake.script` (21/21) carries the two `heroes_n 6` expects for `chicago_lake`.
+
+### Live traffic, boats and snow (Wave 17 P5, T5.5)
+
+Cars on the site's road graph (`traffic` v0.1.0, `gpu3d` v0.37.0 instanced boxes + streak ribbons),
+boats on the water bodies and a snow particle field (`weather` v0.3.0 `src/snow.blood`), all in the
+ground pass. **Every gate is OFF by default** — with `SKY_CARS`, `SKY_BOATS` and `SKY_SNOW` unset
+nothing is built, uploaded or drawn and the pre-traffic scene is reproduced byte-for-byte (no
+capture moves; manifest stays at 183 rows).
+
+| Env | Meaning |
+|---|---|
+| `SKY_CARS=on\|1\|true` | Cars on the site road graph (default **off**): the seeded `traffic.schedule_new` schedule (40 agents, 0.25 s steps over a 180 s loop) drawn as 4.4 × 1.8 × 1.45 m instanced boxes seated on the terrain drape (`GROUND_Y + terrain.height_at`), lane offset right of the heading, per-car paint tint. |
+| `SKY_CARS_N=<n>` | Car count, default **40**, clamped `0..200`. |
+| `SKY_BOATS=on\|1\|true` | Boats on the site's `water.json` bodies (default **off**): 6.5 × 1.9 hull + cabin, loop route per body (12 m inset, 6 m / 3 m fallbacks — KI-W17-16), base at the lake local level (`GROUND_Y + 0.593` on `chicago_lake`). Needs water bodies: 0 boats on the four pre-lakefront sites. |
+| `SKY_BOATS_N=<n>` | Boat count, default **4**, clamped `0..12` (only bodies with a valid loop route produce one; `chicago_lake` yields **1** — DuSable Harbor). |
+| `SKY_SNOW=on\|1\|true` | Snow point field around the observer (default **off**): `weather.snow_init` flake count `round(SKY_SNOW_N × intensity)`, advanced in ≤ 0.5 s chunks, drawn as a non-additive attenuated point cloud. **Intensity comes from the resolved weather condition** (`weather.snow_intensity_for(app.weather_now.condition)`: `Snow` 1.0, `SnowGrains`/`SnowShowers` 0.6, everything else 0) and is 0 when the WEATHER layer or weather mode is off — so no flakes build unless the site is actually snowing. |
+| `SKY_SNOW_N=<n>` | Base flake count, default **4000**, clamped `0..20000`. |
+| `SKY_TRAFFIC_T=<s>` | Seconds into the 180 s traffic loop, default **10.0** (static captures build one frame; a change rebuilds the CPU frame + re-uploads the batches). |
+| `SKY_SNOW_T=<s>` | Seconds of snow fall, default **6.0** (advanced in ≤ 0.5 s `snow_advance` chunks). |
+
+Night (rendered Sun altitude below −4°) adds two lamp bars per car (warm white ahead
+`2.25 m`, red behind, `0.20 × 0.16 × 1.30 m` at 0.55 m) and a red emissive trail ribbon per car
+(10 samples 0.12 s apart back along the route, 0.8 m wide, 0.12 m above the terrain — 4 cm above
+the `ROAD_LIFT_M` 0.08 m road ribbon); day draws cars only. Car boxes sit at `GROUND_Y +
+terrain.height_at + 0.10` (2 cm above the road ribbon). QA counters (add `expect` lines to a
+QA script): `traffic_edges`, `traffic_cars`, `traffic_boats`, `snow_flakes`, `traffic_tris`.
+Limits: `docs/known-issues.md` KI-W17-16 (`water` v0.2.0 `loop_route` rejects real shoreline rings
+at the 12 m inset — boat insets fall back to 6 m / 3 m, `chicago_lake` yields 1 boat), KI-W17-17
+(no animation loop: `traffic_t` / `snow_t` are static per build), KI-W17-18 (snow needs a snowing
+weather condition and no committed snow weather fixture exists), KI-W17-19 (`weather.site_info`
+has no `chicago_lake`, so the lakefront site resolves no weather → `snow_flakes 0`) and KI-W17-20
+(the traffic layer draws in the ground pass only — no planar-mirror reflection, and the gpu3d
+point cloud never depth-tests, so flakes can draw over buildings).

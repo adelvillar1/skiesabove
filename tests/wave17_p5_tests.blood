@@ -1,0 +1,390 @@
+// Wave 17 P5 T5.5 tests — cars, boats and snow on the app side.
+//
+// Pins: `traffic` v0.1.0 (new submodule `plasma/traffic`), `weather` v0.3.0
+// (`src/snow.blood`), `gpu3d` v0.37.0 (`src/streak.blood`).
+// Covers: the app road-class → `traffic.Way.class` map, `traffic_ways_from`
+// (flat copy + optional shift) → `graph_from_ways`, `traffic_build` on the
+// real `chicago_lake` bundle (roads + water), the car frame (counts, finiteness,
+// 180 s loop closure, night lamps + trails), the snow frame (length, empty at
+// intensity 0, determinism) and the gates-off default (all counters 0).
+
+namespace sky.tests
+
+priv fn w17p5_finite(v: [f32]) -> bool {
+    let ok = true
+    let i = 0u64
+    while i < v.len() {
+        if !std.f32.is_finite(v[i]) {
+            ok = false
+        }
+        i += 1u64
+    }
+    ok
+}
+
+priv fn w17p5_same(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ok = true
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            ok = false
+        }
+        i += 1u64
+    }
+    ok
+}
+
+/// Flat heightfield (zero relief): `height_at` returns 0, so the car seat is
+/// exactly `GROUND_Y`.
+priv fn w17p5_flat_hf() -> terrain.Heightfield {
+    let p = terrain.HeightParams {
+        amplitude_m: 0.0,
+        detail_m: 0.0,
+        warp_m: 0.0,
+        ridge_mix: 0.0,
+        terrace_steps: 0u64,
+        erosion_passes: 0u64,
+        ..terrain.HeightParams.default()
+    }
+    terrain.heightfield_new(p, 0.0, 0.0, 8.0, 2u64)
+}
+
+/// The app's `apply_loc_bundle` road loop: drop footways, keep the rest as
+/// `OsmRoadPath` (observer-frame points as-is).
+priv fn w17p5_roads_of(bundle: sky.data.LocBundle) -> Vec<sky.gpu.OsmRoadPath> {
+    let out = Vec.with_capacity<sky.gpu.OsmRoadPath>(bundle.roads.len())
+    for r in bundle.roads.view_of() {
+        if r.class == "footway" {
+            continue
+        }
+        out.push(sky.gpu.OsmRoadPath {
+            class: r.class.clone(),
+            points_xz: r.points_xz.clone(),
+            width_m: r.width_m,
+            oneway: r.oneway
+        })
+    }
+    out
+}
+
+priv fn w17p5_way(cls: str, pts: [f64], oneway: bool, width_m: f64) -> sky.gpu.OsmRoadPath {
+    let v = Vec.with_capacity<f64>(pts.len())
+    let i = 0u64
+    while i < pts.len() {
+        v.push(pts[i])
+        i += 1u64
+    }
+    sky.gpu.OsmRoadPath { class: cls.clone(), points_xz: v, width_m: width_m, oneway: oneway }
+}
+
+test "w17p5 pins: traffic 0.1.0, weather 0.3.0, gpu3d 0.37.0; P5 library API" {
+    provide { std.sys.Host } {
+        let tr = std.sys.Fs.read_text("../plasma/traffic/package.blood")?
+        assert std.text.contains(tr, "version: \"0.1.0\"".clone())
+        let we = std.sys.Fs.read_text("../plasma/weather/package.blood")?
+        assert std.text.contains(we, "version: \"0.3.0\"".clone())
+        let g3 = std.sys.Fs.read_text("../plasma/gpu3d/package.blood")?
+        assert std.text.contains(g3, "version: \"0.37.0\"".clone())
+        // Submodule wiring: `plasma/traffic` is a member of the workspace (the
+        // `plasma/*` glob) and its relative URL matches the siblings.
+        let gm = std.sys.Fs.read_text("../.gitmodules")?
+        assert std.text.contains(gm, "plasma/traffic".clone())
+        assert std.text.contains(gm, "../plasma-traffic.git".clone())
+
+        // traffic: contract constants consumed by the app.
+        assert traffic.SNAP_M == 1.5
+        assert traffic.LOOP_S == 180.0 && traffic.STEP_S == 0.25
+        assert traffic.step_count(traffic.LOOP_S, traffic.STEP_S) == 720u64
+        assert traffic.PALETTE_SLOTS == 8u64
+        assert traffic.class_speed_mps(0u8) == 13.0 && traffic.class_speed_mps(7u8) == 0.0
+        assert traffic.class_speed_mps(sky.gpu.TRAFFIC_CLASS_SECONDARY) == 11.0
+        assert traffic.class_speed_mps(sky.gpu.TRAFFIC_CLASS_SERVICE) == 5.0
+        // weather: snow contract constants.
+        assert weather.SNOW_DEFAULT_COUNT == 4000u64
+        assert weather.SNOW_MAX_DT_S == 0.5
+        assert weather.snow_intensity_for(weather.Condition.Snow) == 1.0
+        assert weather.snow_intensity_for(weather.Condition.SnowShowers) == 0.6
+        assert weather.snow_intensity_for(weather.Condition.SnowGrains) == 0.6
+        assert weather.snow_intensity_for(weather.Condition.Rain) == 0.0
+        // gpu3d v0.37 streak/box primitives.
+        let sm = gpu3d.streak_ribbon(Vec.with_capacity<f64>(0u64).view_of(), Vec.with_capacity<f64>(0u64).view_of(), 0.0)
+        assert sm.tris == 0u64
+        let ib = gpu3d.instance_batch_new()
+        gpu3d.instance_batch_add_car(mut ib, 0.0, 0.0, 1.0, 4.4, 1.8, 1.45, 0.0, [1.0f32, 0.0f32, 0.0f32])
+        assert ib.len() == 20u64
+        assert gpu3d.instance_data_valid(ib.view_of())
+    }
+}
+
+test "w17p5 road class map: OSM highway tags → traffic lane classes 0..7" {
+    assert sky.gpu.traffic_class_code("primary".clone()) == 0u8
+    assert sky.gpu.traffic_class_code("trunk".clone()) == 0u8
+    assert sky.gpu.traffic_class_code("motorway".clone()) == 0u8
+    assert sky.gpu.traffic_class_code("primary_link".clone()) == 0u8
+    assert sky.gpu.traffic_class_code("secondary".clone()) == 1u8
+    assert sky.gpu.traffic_class_code("tertiary".clone()) == 2u8
+    assert sky.gpu.traffic_class_code("residential".clone()) == 3u8
+    assert sky.gpu.traffic_class_code("living_street".clone()) == 4u8
+    assert sky.gpu.traffic_class_code("service".clone()) == 5u8
+    assert sky.gpu.traffic_class_code("unclassified".clone()) == 6u8
+    assert sky.gpu.traffic_class_code("footway".clone()) == 7u8
+    assert sky.gpu.traffic_class_code("path".clone()) == 7u8
+    assert sky.gpu.traffic_class_code("pedestrian".clone()) == 7u8
+    assert sky.gpu.traffic_class_code("steps".clone()) == 7u8
+    // Unknown tags fall back to unclassified (6), never to a drivable fast lane.
+    assert sky.gpu.traffic_class_code("bus_guideway".clone()) == 6u8
+    assert sky.gpu.traffic_class_code("".clone()) == 6u8
+}
+
+test "w17p5 traffic_ways_from: flat copy, optional shift, graph_from_ways edges" {
+    // Two ways crossing at a shared vertex (0, 0) → one 4-way junction node.
+    let roads = Vec.with_capacity<sky.gpu.OsmRoadPath>(3u64)
+    roads.push(w17p5_way("secondary".clone(), [-50.0, 0.0, 0.0, 0.0, 50.0, 0.0], false, 11.0))
+    roads.push(w17p5_way("service".clone(), [0.0, -40.0, 0.0, 0.0, 0.0, 40.0], false, 5.0))
+    roads.push(w17p5_way("footway".clone(), [-10.0, -10.0, 10.0, 10.0], false, 0.0))
+    // No shift: the points are copied verbatim (the app already shifted them).
+    let ways = sky.gpu.traffic_ways_from(roads.view_of(), 100.0, 200.0, false)
+    assert ways.len() == 3u64
+    assert ways[0u64].class == 1u8 && ways[0u64].width_m == 11.0 && !ways[0u64].oneway
+    assert ways[0u64].points_xz.len() == 6u64
+    assert ways[0u64].points_xz[0u64] == -50.0 && ways[0u64].points_xz[2u64] == 0.0
+    assert ways[2u64].class == 7u8
+    // The graph: the footway is dropped (speed 0); the two drivable ways split
+    // at the shared centre vertex → 4 edges.
+    let g1 = traffic.graph_from_ways(ways, traffic.SNAP_M)
+    let (n1, e1) = traffic.graph_stats(g1.clone())
+    assert n1 == 5u64
+    assert e1 == 4u64
+    // `use_view = true` shifts by (vx, vz) itself (raw-bundle caller).
+    let ways_s = sky.gpu.traffic_ways_from(roads.view_of(), 10.0, -5.0, true)
+    assert ways_s[0u64].points_xz[0u64] == -60.0
+    assert ways_s[0u64].points_xz[1u64] == 5.0
+    // Empty input is safe.
+    let none = Vec.with_capacity<sky.gpu.OsmRoadPath>(0u64)
+    let gw = sky.gpu.traffic_ways_from(none.view_of(), 0.0, 0.0, false)
+    assert gw.len() == 0u64
+    let g0 = traffic.graph_from_ways(gw, traffic.SNAP_M)
+    let (n0, e0) = traffic.graph_stats(g0)
+    assert n0 == 0u64 && e0 == 0u64
+}
+
+test "w17p5 chicago_lake bundle: traffic_build edges, cars, boats" {
+    provide { std.sys.Host } {
+        let lc = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_lake".clone())
+        let .Loaded { bundle } = lc else { assert false; return }
+        let roads = w17p5_roads_of(bundle)
+        // 9 roads baked, 8 footways dropped by the app road filter → 1 service way.
+        assert roads.len() == 1u64
+        let wlist = sky.gpu.loc_water_from(bundle.water.clone())
+        assert wlist.len() == 10u64
+        let tb = sky.gpu.traffic_build(roads.view_of(), wlist.view_of(), sky.gpu.TRAFFIC_SEED, 40u64, 4u64)
+        assert tb.edges > 0u64
+        assert tb.cars == 40u64
+        assert tb.schedule.agents.len() == 40u64
+        assert tb.boat_count >= 1u64
+        assert tb.boats.len() == tb.boat_count
+        // Deterministic: a second build with the same inputs matches exactly.
+        let tb2 = sky.gpu.traffic_build(roads.view_of(), wlist.view_of(), sky.gpu.TRAFFIC_SEED, 40u64, 4u64)
+        assert tb2.edges == tb.edges && tb2.cars == tb.cars && tb2.boat_count == tb.boat_count
+        // The inset ladder is the reason boats exist on this bundle: `water`
+        // v0.2.0 `loop_route` refuses every body at the contracted 12 m inset
+        // (KI-W17-16), so the 6 m / 3 m fallbacks pick up DuSable Harbor.
+        let bodies = Vec.with_capacity<water.Body>(wlist.len())
+        let wi = 0u64
+        while wi < wlist.len() {
+            let w = wlist[wi].clone()
+            bodies.push(water.Body { id: wi + 1u64, kind: water.Kind.Unknown, level_m: w.level_m, polys: w.polys })
+            wi += 1u64
+        }
+        let strict = traffic.boats_from_water(bodies.view_of(), sky.gpu.TRAFFIC_SEED, sky.gpu.BOAT_INSET_M, sky.gpu.BOAT_MIN_AREA_M2, 4u64)
+        assert strict.len() == 0u64
+        assert tb.boat_count == 1u64
+        assert tb.boats[0u64].route.length_m > 4.0
+        // Every boat loop vertex stays inside a water body (traffic.Route is
+        // flat xz, so test each point with `water.water_at`).
+        let br = tb.boats[0u64].route.clone()
+        let bad = 0u64
+        let qi = 0u64
+        while qi < br.pts_xz.len() / 2u64 {
+            if water.water_at(bodies.view_of(), br.pts_xz[qi * 2u64], br.pts_xz[qi * 2u64 + 1u64]).is_none() {
+                bad += 1u64
+            }
+            qi += 1u64
+        }
+        assert bad == 0u64
+        // Every scheduled car sits on a finite pose with a right-hand lane offset.
+        let sched = tb.schedule.clone()
+        let p0 = traffic.schedule_pose(sched.clone(), 0u64, 0u64)
+        assert std.f64.is_finite(p0.x) && std.f64.is_finite(p0.z) && std.f64.is_finite(p0.heading_rad)
+        assert tb.schedule.agents[0u64].lane_offset_m >= 0.0
+        // 0 cars / 0 boats requests are respected.
+        let tb0 = sky.gpu.traffic_build(roads.view_of(), wlist.view_of(), sky.gpu.TRAFFIC_SEED, 0u64, 0u64)
+        assert tb0.cars == 0u64 && tb0.boat_count == 0u64 && tb0.schedule.agents.len() == 0u64
+    }
+}
+
+test "w17p5 cars_frame: counts, finiteness, 180 s loop, night lamps + trails" {
+    provide { std.sys.Host } {
+        let lc = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_lake".clone())
+        let .Loaded { bundle } = lc else { assert false; return }
+        let roads = w17p5_roads_of(bundle)
+        let wlist = sky.gpu.loc_water_from(bundle.water.clone())
+        let tb = sky.gpu.traffic_build(roads.view_of(), wlist.view_of(), sky.gpu.TRAFFIC_SEED, 8u64, 4u64)
+        let hf = w17p5_flat_hf()
+        let pal = sky.gpu.traffic_palette()
+        // Day, t = 0: 8 cars × 20 floats, finite, no lamps / trails.
+        let d0 = sky.gpu.cars_frame(tb.clone(), 0.0, false, hf.clone(), pal)
+        assert d0.batch.len() == 8u64 * 20u64
+        assert w17p5_finite(d0.batch.view_of())
+        assert d0.lights_front.len() == 0u64 && d0.lights_rear.len() == 0u64
+        assert d0.streaks.indices.len() == 0u64
+        assert !d0.night
+        // Day, t = 10 s: still 8 cars, and the poses differ from t = 0.
+        let d10 = sky.gpu.cars_frame(tb.clone(), 10.0, false, hf.clone(), pal)
+        assert d10.batch.len() == 8u64 * 20u64
+        assert w17p5_finite(d10.batch.view_of())
+        assert !w17p5_same(d0.batch.view_of(), d10.batch.view_of())
+        // Loop closure: t and t + 180 s are the same step → identical records.
+        let d180 = sky.gpu.cars_frame(tb.clone(), 180.0, false, hf.clone(), pal)
+        assert w17p5_same(d0.batch.view_of(), d180.batch.view_of())
+        // Night, t = 0: two lamp batches of 8 each + a trail ribbon per car.
+        let n0 = sky.gpu.cars_frame(tb.clone(), 0.0, true, hf.clone(), pal)
+        assert n0.night
+        assert n0.batch.len() == 8u64 * 20u64
+        assert n0.lights_front.len() == 8u64 * 20u64
+        assert n0.lights_rear.len() == 8u64 * 20u64
+        assert w17p5_finite(n0.lights_front.view_of()) && w17p5_finite(n0.lights_rear.view_of())
+        assert n0.streaks.indices.len() > 0u64
+        let streak_tris = n0.streaks.indices.len() / 3u64
+        assert streak_tris > 0u64
+        assert n0.streaks.positions.len() / 3u64 * 3u64 == n0.streaks.positions.len()
+        assert n0.streaks.normals.len() == n0.streaks.positions.len()
+        assert n0.streaks.uvs.len() == (n0.streaks.positions.len() / 3u64) * 2u64
+        // The car bodies are the same in the day and night frame at the same t.
+        assert w17p5_same(d0.batch.view_of(), n0.batch.view_of())
+        // A 0-car build yields empty batches and an empty ribbon.
+        let tb0 = sky.gpu.traffic_build(roads.view_of(), wlist.view_of(), sky.gpu.TRAFFIC_SEED, 0u64, 4u64)
+        let e0 = sky.gpu.cars_frame(tb0, 0.0, true, hf.clone(), pal)
+        assert e0.batch.len() == 0u64 && e0.lights_front.len() == 0u64 && e0.streaks.indices.len() == 0u64
+    }
+}
+
+test "w17p5 boats_frame + snow_frame: instance counts, snow length, intensity 0 → empty" {
+    provide { std.sys.Host } {
+        let lc = sky.data.load_loc("../tests/fixtures/loc".clone(), "chicago_lake".clone())
+        let .Loaded { bundle } = lc else { assert false; return }
+        let roads = w17p5_roads_of(bundle)
+        let wlist = sky.gpu.loc_water_from(bundle.water.clone())
+        let tb = sky.gpu.traffic_build(roads.view_of(), wlist.view_of(), sky.gpu.TRAFFIC_SEED, 4u64, 4u64)
+        assert tb.boat_count >= 1u64
+        let (br, bn) = sky.gpu.boats_frame(tb.clone(), 12.0, -1.007)
+        assert bn == tb.boat_count
+        assert br.len() == bn * 20u64
+        assert w17p5_finite(br.view_of())
+        // Boats move: t = 0 and t = 12 s differ.
+        let (br0, _) = sky.gpu.boats_frame(tb.clone(), 0.0, -1.007)
+        assert !w17p5_same(br0.view_of(), br.view_of())
+        // Snow: default params (4000 flakes), intensity 1.0 → 8 floats per flake.
+        let sp = weather.SnowParams.default()
+        let f1 = sky.gpu.snow_frame(sp.clone(), 6.0, 1.0)
+        assert f1.len() == 8u64 * 4000u64
+        assert w17p5_finite(f1.view_of())
+        // Deterministic: the same call reproduces the same bytes.
+        let f1b = sky.gpu.snow_frame(sp.clone(), 6.0, 1.0)
+        assert w17p5_same(f1.view_of(), f1b.view_of())
+        // Time advances the field.
+        let f1c = sky.gpu.snow_frame(sp.clone(), 12.0, 1.0)
+        assert !w17p5_same(f1.view_of(), f1c.view_of())
+        // Intensity 0 (no snow in the weather condition) → no flakes.
+        let f0 = sky.gpu.snow_frame(sp.clone(), 6.0, 0.0)
+        assert f0.len() == 0u64
+        // Light snow (0.6) scales the count: round(4000 * 0.6) = 2400.
+        let f6 = sky.gpu.snow_frame(sp.clone(), 6.0, 0.6)
+        assert f6.len() == 8u64 * 2400u64
+        // Intensity clamps above 1.
+        let f2 = sky.gpu.snow_frame(sp.clone(), 6.0, 2.0)
+        assert f2.len() == 8u64 * 4000u64
+        // A count of 0 in the params is always empty.
+        let sp0 = weather.SnowParams { count: 0u64, ..weather.SnowParams.default() }
+        assert sky.gpu.snow_frame(sp0, 6.0, 1.0).len() == 0u64
+    }
+}
+
+test "w17p5 gates default OFF: GroundGpu traffic counters 0 and no handles" {
+    let g = sky.gpu.ground_gpu_new()
+    assert !g.cars_on && !g.boats_on && !g.snow_on
+    assert g.traffic_edges == 0u64 && g.traffic_cars == 0u64 && g.traffic_boats == 0u64
+    assert g.snow_flakes == 0u64 && g.traffic_tris == 0u64
+    assert g.traffic.is_none()
+    assert g.cars_batch.is_none() && g.light_front_batch.is_none() && g.light_rear_batch.is_none()
+    assert g.trail_mesh.is_none() && g.boat_batch.is_none() && g.snow_cloud.is_none()
+    assert g.car_mesh_opt.is_none() && g.light_mesh_opt.is_none() && g.boat_mesh_opt.is_none()
+    // Defaults the env gates override: 40 cars, 4 boats, 4000 flakes, 10 s / 6 s.
+    assert g.traffic_cars_req == 40u64 && g.traffic_boats_req == 4u64
+    assert g.snow_base_n == 4000u64
+    assert g.traffic_t == 10.0 && g.snow_t == 6.0
+    assert g.snow_intensity == 0.0
+}
+
+test "w17p5 mesh builders: unit car box 12 tris, lamp box, boat hull + cabin 24 tris" {
+    let cm = sky.gpu.car_body_mesh()
+    assert cm.tris() == 12u64
+    // Flat-shaded boxes emit 3 vertices per triangle (no shared corners):
+    // 6 faces × 2 tris × 3 verts = 36 vertices = 108 position floats.
+    assert cm.positions.len() == 36u64 * 3u64
+    assert cm.normals.len() == cm.positions.len()
+    assert cm.uvs.len() == 36u64 * 2u64
+    assert cm.indices.len() == 36u64
+    // Unit instance box centred on the origin (x, y, z all ±0.5).
+    let mut_min = 1.0e9
+    let mut_max = -1.0e9
+    let i = 0u64
+    while i < cm.positions.len() {
+        let v = cm.positions[i].to_f64()
+        if v < mut_min { mut_min = v }
+        if v > mut_max { mut_max = v }
+        i += 1u64
+    }
+    assert mut_min == -0.5 && mut_max == 0.5
+    let lm = sky.gpu.car_light_mesh()
+    assert lm.tris() == 12u64
+    let bm = sky.gpu.boat_mesh()
+    assert bm.tris() == 24u64
+    // Hull length along x spans 6.5 m, base at y = 0, cabin tops out at 2.0 m.
+    let mut_xmin = 1.0e9
+    let mut_xmax = -1.0e9
+    let mut_ymin = 1.0e9
+    let mut_ymax = -1.0e9
+    let j = 0u64
+    while j < bm.positions.len() {
+        let x = bm.positions[j].to_f64()
+        let y = bm.positions[j + 1u64].to_f64()
+        if x < mut_xmin { mut_xmin = x }
+        if x > mut_xmax { mut_xmax = x }
+        if y < mut_ymin { mut_ymin = y }
+        if y > mut_ymax { mut_ymax = y }
+        j += 3u64
+    }
+    assert mut_xmin == -sky.gpu.BOAT_LENGTH_M * 0.5 && mut_xmax == sky.gpu.BOAT_LENGTH_M * 0.5
+    assert mut_ymin == 0.0
+    assert mut_ymax == sky.gpu.BOAT_HULL_M + sky.gpu.BOAT_CABIN_HEIGHT_M
+    // `streak_to_meshbuf` copies a ribbon 1:1.
+    let pts = Vec.with_capacity<f64>(8u64)
+    let k = 0u64
+    while k < 4u64 {
+        pts.push(k.to_f64() * 1.0)
+        pts.push(0.0)
+        k += 1u64
+    }
+    let wd = Vec.with_capacity<f64>(1u64)
+    wd.push(0.45)
+    let sm = gpu3d.streak_ribbon(pts.view_of(), wd.view_of(), 0.1)
+    let mb = sky.gpu.streak_to_meshbuf(sm.clone())
+    assert mb.tris() == sm.tris
+    assert mb.positions.len() == sm.positions.len()
+    assert mb.indices.len() == sm.indices.len()
+    assert mb.tris() > 0u64
+}

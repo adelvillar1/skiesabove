@@ -1509,3 +1509,104 @@ copied-out app (cwd `Contents/Resources`, `SKY_OFFLINE=1 SKY_SITE=chicago SKY_LA
 SKY_QA_HUD=off SKY_STORE_DIR=$(mktemp -d)`): `tests/fixtures/phase25/qa_heroes.script` →
 **11/11 passed**, `heroes_n=33` (day and night). The packaged 1.10.0 app now runs the hero
 path.
+
+## KI-W17-16 — `water` v0.2.0 `loop_route` refuses every real OSM shoreline ring at the 12 m boat inset (open, found 2026-12-31, T5.5)
+
+`traffic.boats_from_water` (`plasma/traffic/src/traffic.blood:818`) asks
+`water.loop_route(poly, inset_m, BOAT_SPEED_MPS)` for each body with
+`water.poly_area_m2 >= min_area_m2`. `water.loop_route`
+(`plasma/water/src/water.blood:338`) insets the exterior through `inset_ring`
+(`water.blood:203`) and then walks every edge with a **strict reversal test**
+(`water.blood:349-358`): if any inset edge points opposite to its source edge
+(`ox*ix + oz*iz < 0`) the loop is rejected as `.None`. Real OSM rings have
+vertices closer together than the inset and sharp concave corners (piers,
+breakwaters, harbour basins, the site-clipped Lake Michigan ring), so an inset
+of 12 m reverses at least one edge on essentially every body.
+
+Measured on the `chicago_lake` bundle (`sky.data.load_loc`, 10 bodies;
+`water.loop_route(poly, inset, 4.6)` per body, area in m²):
+
+| body | pts | area | 12 m | 8 m | 6 m | 4 m | 3 m | 2 m | 1 m |
+|---|---|---|---|---|---|---|---|---|---|
+| b1 | 13 | 6,123 | – | – | – | – | – | – | – |
+| b4 | 40 | 5,133 | – | – | – | – | – | – | – |
+| b6 Lake Michigan | 218 | 2,294,050 | – | – | – | – | – | – | – |
+| b7 DuSable Harbor | 30 | 73,219 | – | – | – | – | loop | loop | loop |
+| b8 Chicago River | 156 | 126,579 | – | – | – | – | – | – | – |
+| b9 Monroe Harbor | 136 | 265,797 | – | – | – | – | – | – | – |
+
+(`–` = `loop_route` returned `.None`.) A ring simplification (dropping points
+closer than 2 m / 4 m to the last kept point, same probe) only rescues the
+smaller basins at 3 m inset; the Lake Michigan loop then contains 2 route
+vertices that fall outside the water (`water.route_in_water` false).
+
+**App-side workaround shipped in T5.5:** `sky.gpu.boats_for_water`
+(`packages/sky.gpu/src/traffic_gpu.blood`) tries the contracted 12 m inset
+first and falls back through `BOAT_INSET_FALLBACKS = [12.0, 6.0, 3.0]`,
+merging boats with a route-geometry dedupe (`same_boat_route`, first point +
+length to 1 cm). On `chicago_lake` that yields **1 boat** (DuSable Harbor at
+3 m inset, 1,108 m loop) and 0 on the lake/river/Monroe; the 3 m loop hugs the
+shoreline. `traffic_edges 1` / `traffic_cars 40` / `traffic_boats 1` measured
+on the release binary.
+
+**Not fixed here (library):** `water` v0.3.0 should replace the per-edge
+reversal test with a proper self-intersection / inset-clamp (or offer
+`loop_route_clamped(poly, inset, speed, min_edge_m)`), and `traffic` v0.2.0
+could take a candidate-inset list. `plasma/*` was not edited in T5.5.
+
+## KI-W17-17 — traffic and snow are static frames: no animation loop (open, found 2026-12-31, T5.5)
+
+`GroundGpu.traffic_t` / `snow_t` are read once (`prepare_app`, from
+`SKY_TRAFFIC_T` / `SKY_SNOW_T`) and `sky.gpu.traffic_frame_refresh`
+(`packages/sky.gpu/src/ground_gpu.blood`) rebuilds the CPU frame + re-uploads
+the instance batches, the trail mesh and the snow cloud **only when those
+fields change** — so a capture builds exactly once and the app has no
+per-frame time advance: cars do not move, snow does not fall, between frames.
+There is no `SKY_ANIM`-style playback hook yet, and the 180 s loop / 0.5 s
+snow step are only exercised by the unit tests (`cars_frame(0) == cars_frame(180)`,
+`snow_frame(6.0)` vs `snow_frame(12.0)`). The rebuild path itself is in place,
+so wiring a clock is a `ground_prepare` change plus a monotonic time source.
+
+## KI-W17-18 — snow only builds when the resolved weather condition is snowing, and no committed snow weather fixture exists (open, found 2026-12-31, T5.5)
+
+`snow_intensity` is `weather.snow_intensity_for(app.weather_now.condition)`
+when the WEATHER layer (`Layers.clouds`) is on and `weather_mode != "off"`,
+else 0 (`packages/sky.app/src/state.blood:2944`). With `SKY_OFFLINE=1`
+`weather_for_obs_in` returns `weather.view_offline()` (condition `.Unknown` →
+intensity 0), and the five committed weather fixtures under
+`tests/fixtures/weather/` are `clear` / `sct` / `bkn` / `ovc` — none carries
+snow, so **no committed fixture can produce `snow_flakes > 0`**. The T5.5
+render proof therefore used a scratch-only fixture pair
+(`~/.hermes/cache/scratch/w17/t55/weather/snow_kord_271351Z.{metar.txt,openmeteo.json}`,
+METAR `KORD 271351Z 36006KT 1/2SM SN OVC020`) via `SKY_WEATHER=fixture:snow_kord_271351Z`
++ `SKY_WEATHER_DIR`, which gave `snow_flakes 4000` on `chicago` (day and
+night). A committed snow fixture under `tests/fixtures/weather/` (plus a
+`qa_traffic.script`) is the follow-up.
+
+## KI-W17-19 — `weather.site_info` has no `chicago_lake`, so the lakefront site resolves no weather (open, found 2026-12-31, T5.5)
+
+`weather.site_info` (`plasma/weather/src/weather.blood:409`) lists `chicago`,
+`chicago_res`, `chicago_ind`, `golden` only. `sky.data.weather_for_obs_in`
+returns `weather.view_none()` for an unknown site and
+`resolve_weather_fixture_in` returns `view_none()` the same way
+(`plasma/weather/src/weather.blood:316-320`), so on `chicago_lake` the
+condition is `.Unknown`, `snow_intensity == 0` and **no snow can ever build
+there** regardless of the gates — measured: `chicago_lake` with
+`SKY_SNOW=on SKY_WEATHER=fixture:snow_kord_271351Z` gives `snow_flakes 0`
+while `chicago` with the same env gives `4000`. Pre-existing since the
+lakefront site landed in P3; the fix is a `chicago_lake` row in the weather
+lib's site table (`plasma/weather`, not edited in T5.5).
+
+## KI-W17-20 — the traffic layer draws in the ground pass only: no planar-mirror reflection, no car shadows, and the snow points never depth-test (open, found 2026-12-31, T5.5)
+
+`sky.gpu.traffic_draw` is called from `ground_draw_prepared` / `ground_pump`
+right after the water draw (`packages/sky.gpu/src/ground_gpu.blood`), i.e. it
+is not part of the Wave 16 A-IIa planar mirror sub-pass, so cars / lamps /
+trails never appear in the glass reflections on the Loop towers; the car
+instances are also drawn with `cast_shadow` left `false` (default) so they
+cast no sun shadow and are absent from the shadow pass. Separately, gpu3d
+points never depth-test (`plasma/gpu3d/src/draw.blood:8`: "Points and affine
+quads never depth-test or write depth"), so the snow cloud draws over
+buildings and terrain when the camera is inside or behind a tower — visible in
+the T5.5 probe render with the camera at `(0, 0)` eye 80 m inside the Loop
+(flakes over the glass walls).
