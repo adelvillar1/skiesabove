@@ -1133,7 +1133,12 @@ items are **not implemented yet** (tracked here so nothing is implied done).
   pkg/ui 0.0.28 smooth discrete wheel scrolling, std.f32.pow f64 fast path;
   binary 6,822,272 B (≈98 KB smaller).
 
-**Wave 17 KI status (2026-12-31 burndown round 1):** **12 open / 5 accepted / 10 resolved** of 27 — open: W17-1, 2, 3, 4, 10, 14, 16, 19, 21, 22, 26, 27; accepted: W17-6, 11, 12, 18, 20; resolved: W17-5, 7, 8, 9, 13, 15, 17, 23, 24, 25. (Next: lib round — water v0.3.0 → W17-4/16, weather v0.3.1 → W17-19/22, bake veg-over-water → W17-10, snow p95 → W17-21 — then the 1.12.0 closeout.)
+**Wave 17 KI status (2026-12-31 burndown round 3):** **7 open / 5 accepted / 18 resolved** of 30 —
+open: W17-1, 2, 3, 21, 26, 29, 30; accepted: W17-6, 11, 12, 18, 20; resolved: W17-4, 5, 7, 8, 9,
+10, 13, 14, 15, 16, 17, 19, 22, 23, 24, 25, 27, 28. Round 3 closed W17-4/10/14/16/19/22/27 and
+filed W17-28 (resolved in-round), W17-29, W17-30. (Next: 1.12.0 closeout — DMG, README/NOTICE,
+version bump; W17-3 needs the `SiteChoice` variant + chip + QA/capture re-anchor; W17-21 needs a
+quiet host.)
 
 ## KI-W17-1 — Wave 17 P1 city tiles (open, found 2026-12-31, P1; app 1.7.0 candidate)
 
@@ -1220,7 +1225,14 @@ layout, which ripples into the site-selector QA expects (`tests/fixtures/phase18
 pins/captures belong with the 1.12.0 closeout or the lib round. Fix remains: model variant +
 observer pin + chip + re-anchor `sky.model.resolve_site`'s four-site pins.
 
-## KI-W17-4 — `water.surface_mesh` ignores polygon holes: islands render as water (open, found 2026-12-31, T3.7, library side)
+**Burndown 2026-12-31 (round 3):** still open, not attempted — the round-3 brief scoped it to
+"only if the QA/capture ripple is small"; adding the variant moves `parse_site_choice`'s four-site
+pins (`tests/wave12p*`), `sky.model.resolve_site`, the phase18 site-selector script (84 expects)
+and the SITE-panel captures (`site_chips`), which is more than a small ripple. Note the runtime
+route now works for the lake as of round 3: `SKY_SITE=chicago_lake` or an observer at 41.887,
+−87.605 switches to the bundle with water + heroes (KI-W17-14/28); only the HUD chip is missing.
+
+## KI-W17-4 — `water.surface_mesh` ignores polygon holes: islands render as water (resolved 2026-12-31, found 2026-12-31, T3.7, library side)
 
 `plasma/water` v0.2.0 `surface_mesh` (`plasma/water/src/mesh.blood:121-148`) ear-clips each polygon's
 `exterior` ring only and documents "holes are skipped; the caller can drop or handle them". The
@@ -1233,8 +1245,14 @@ Options when the library takes it: stitch holes into the surface triangulation (
 ear-clipping), or subtract the hole rings from the bank/foam insets; alternatively the bake could
 emit hole bodies as exclusion polygons the app skips. No app-side workaround in T3.7.
 
-**Burndown 2026-12-31:** still open — library round (planned `water` v0.3.0 holes/inset work,
-alongside KI-W17-16). No app-side change in this round.
+**Burndown 2026-12-31 (round 3):** **resolved** — `water` v0.3.0 (`plasma/water` tag `v0.3.0`,
+`230c52a`) cuts the holes: `poly_ring`/`triangulate_poly`/`surface_mesh` fold each hole ring into
+the triangulation (2 % area guard) and `bank_strip_mesh`/`foam_band_mesh` walk every shore loop
+(`shore_loops` = exterior + holes via `outset_ring`). `chicago_lake` QA: surface 650 → **766**,
+bank/foam 1,352 → **1,558** each, total 3,354 → **3,882** tris; `ground_tris` 230,480 →
+**231,008**. Phase24 rows re-rendered and vision-read (`lake_day.png`: the breakwater/island
+strip is land with foam edges, no water over it). Tests `w17bd3 water v0.3.0: hole-aware surface
+mesh + triangulate_poly`.
 
 ## KI-W17-5 — ground-draw custom materials get the night-boosted `floor` at full strength unless tinted (resolved in T3.7, recorded for future materials)
 
@@ -1406,7 +1424,7 @@ pre-fix bake; app counters moved 653/1354/1354 = 3,361 → 650/1352/1352 = **3,3
 (`tests/fixtures/phase24/NOTES.md`). KI-W17-6 was re-measured against the real polygon (0.8 %
 DEM-occluded, was ~57 % on the bowtie).
 
-## KI-W17-10 — veg cells inside water carry trees (trees stand in the harbour basin) (open, found 2026-12-31, KI-W17-9 fix)
+## KI-W17-10 — veg cells inside water carry trees (trees stand in the harbour basin) (resolved 2026-12-31, found 2026-12-31, KI-W17-9 fix)
 
 While choosing the phase24 framing, a shore-side view (`SKY_CAPTURE_VIEW_X=-660
 SKY_CAPTURE_VIEW_Z=100 SKY_CAPTURE_YAW=90`) showed trees standing in the DuSable Harbor basin.
@@ -1424,9 +1442,15 @@ options — zero `trees_per_ha` in cells whose water fraction exceeds a threshol
 trees against the water polygons in `sky.gpu` tree scatter, or scatter from `tree_points` only
 over water-adjacent cells.
 
-**Burndown 2026-12-31:** still open — planned bake fix (veg-over-water mask in
-`tools/loc_bake/build_bundles.build_veg` or the tree scatter mask) in the lib/bake round. The
-shipped phase24 framing still does not show it.
+**Burndown 2026-12-31 (round 3):** **resolved** — `tools/loc_bake/build_bundles.build_veg` now
+takes the baked `build_water` bodies (built before the veg grid) as a water mask: cells whose
+centre lies inside a water polygon get `dominant_class "water"`, `trees_per_ha 0` (the scatter's
+`veg_class_has_trees(water)` is already 0) and a new `water_frac` field; tree points and 5 m
+tree-row samples inside a water ring are dropped. `chicago_lake` re-baked offline: **55 water
+cells, 819.9 implied trees removed** (KI's 820 confirmed), 0 OSM points dropped; `buildings.json`
+/ `roads.json` / `water.json` byte-identical, `veg_density.json` 569,333 → 576,436 B. Test
+`w17bd3 veg water mask: chicago_lake water-centred cells carry no trees` (cell-centre vs
+`water.point_in_poly` invariant; 262 cells at trees_per_ha 0 after the mask).
 
 ## KI-W17-11 — a hero name cannot render as a sign word (v0.11 atlas carries 15 fixed words, exact match) (accepted, found 2026-12-31, T4.4/T4.5)
 
@@ -1518,7 +1542,7 @@ is back in the built set, as is its 91.1 m wing `way/1189225969`, the Bankers/So
 slivers and the `golden` residential neighbour (`golden` drops 2 → **0**, 233 buildings).
 The 40 `landmarks`-tagged captures were re-rendered against v0.2.0 and re-pinned.
 
-## KI-W17-14 — hero registry, marks and mask only run on the boot site load; a runtime site switch renders the pre-hero scene (open, found 2026-12-31, T4.6)
+## KI-W17-14 — hero registry, marks and mask only run on the boot site load; a runtime site switch renders the pre-hero scene (resolved 2026-12-31, found 2026-12-31, T4.6)
 
 `apply_loc_bundle` (`packages/sky.app/src/state.blood:790`) loads `heroes.json`
 (`sky.data.load_landmarks`), shifts it (`loc_heroes_shift`), marks buildings, applies the sign
@@ -1541,9 +1565,19 @@ Not fixed here: it is an app wiring change (`rebuild_ground_for_site` must mirro
 `apply_loc_bundle` hero block), outside the T4.6 brief; recorded so the T4.7 closeout does not
 claim heroes work on a runtime site switch.
 
-**Burndown 2026-12-31:** still open (backlog). `rebuild_ground_for_site` still has no hero call
-(registry, marks, mask, suffix); the boot path is correct (`qa_heroes.script` 11/11). No change in
-this round.
+**Burndown 2026-12-31 (round 3):** **resolved** — `rebuild_ground_for_site`
+(`packages/sky.app/src/state.blood:1429-1470`) now mirrors the boot block: `load_landmarks` for
+the site, `loc_heroes_shift` into the observer frame (`sx, sz`), `hero_marks_from` +
+`hero_marks_by_footprint` → `apply_hero_marks` / `apply_hero_sign_words`,
+`filter_hero_masked_bldgs` with `landmark.mask_new`, `loc_heroes` / `loc_heroes_n` set, and the
+` · heroes: N` status suffix. Gate off (`heroes_on` false) stays a no-op. Runtime switch to
+`chicago` now gives **188** `loc_buildings` / **178** rendered (was 192 / 179) and
+`buildings: 188 (chicago)`; `golden` (3 hero records) stays 233; `qa_location.script` 39/39,
+`qa_site.script` 84/84, `qa_bundle_site.script` 41/41 against the copied-out bundle
+(`qa_bundle_site`/`qa_site` expects updated 192 → 188). `loc_switch_golden.png` moved 1,507,437 B
+`26d841f3…` → 1,507,472 B `e9095279…` (row repinned, vision re-read clean); `loc_switch_res.png`
+unchanged. Test `w17bd3 runtime site switch to chicago_lake: water + heroes + status suffix`.
+Also closed the sibling gap **KI-W17-28** (water wiring on the same path).
 
 ## KI-W17-15 — the DMG bundle ships no `data/landmarks/` registry, so the released app renders the pre-hero scene (resolved 2026-12-31, T4.7 fix)
 
@@ -1585,7 +1619,7 @@ SKY_QA_HUD=off SKY_STORE_DIR=$(mktemp -d)`): `tests/fixtures/phase25/qa_heroes.s
 **11/11 passed**, `heroes_n=33` (day and night). The packaged 1.10.0 app now runs the hero
 path.
 
-## KI-W17-16 — `water` v0.2.0 `loop_route` refuses every real OSM shoreline ring at the 12 m boat inset (open, found 2026-12-31, T5.5)
+## KI-W17-16 — `water` v0.2.0 `loop_route` refuses every real OSM shoreline ring at the 12 m boat inset (resolved 2026-12-31, found 2026-12-31, T5.5)
 
 `traffic.boats_from_water` (`plasma/traffic/src/traffic.blood:818`) asks
 `water.loop_route(poly, inset_m, BOAT_SPEED_MPS)` for each body with
@@ -1629,8 +1663,17 @@ reversal test with a proper self-intersection / inset-clamp (or offer
 `loop_route_clamped(poly, inset, speed, min_edge_m)`), and `traffic` v0.2.0
 could take a candidate-inset list. `plasma/*` was not edited in T5.5.
 
-**Burndown 2026-12-31:** still open — library round (`water` v0.3.0 inset clamp/self-intersection
-fix planned there, alongside KI-W17-4). The app-side 12 → 6 → 3 m inset ladder stays.
+**Burndown 2026-12-31 (round 3):** **resolved** — `water` v0.3.0 adds
+`loop_route_inset(poly, inset_m, speed) -> Option<(Route, f64)>` (7-ratio fallback ladder
+`INSET_FALLBACK_STEPS = 7`, crossing/reversal cleaning); `loop_route` delegates to it. Real
+`chicago_lake` rings at inset 12 m: DuSable 979 m (eff 12), Chicago River 2,056 m (eff 12),
+Monroe 2,331 m (eff 9, needs the fallback), Lake Michigan / Ogden Slip still `.None` (lib KI-3;
+Monroe hole not respected, lib KI-4). `traffic.boats_from_water` now finds **3** boats at the
+strict 12 m pass and the app's 12 → 6 → 3 m ladder adds Chicago Harbor Lock at 6 m → **4 boats**
+(`traffic_boats 1 → 4`, `traffic_tris` 504/2,184 → **576/2,256**). The ladder stays (harmless
+for the fallback case). Test `w17bd3 water v0.3.0: robust inset loops on the chicago_lake
+bodies`; `w17p5 chicago_lake bundle` asserts strict = 3, total = 4, every boat route inside
+water.
 
 ## KI-W17-17 — traffic and snow are static frames: no animation loop (resolved 2026-12-31, found 2026-12-31, T5.5)
 
@@ -1686,7 +1729,7 @@ KI-W17-22 (`WEATHER_FIXTURE_NAMES` fixed at 5 names — snow fixture reachable o
 the weather lib's KI-13 (no heavy-snow `Condition` variant, multiplier 1.0 at most). Trigger: a
 recorded snow METAR + Open-Meteo pair and the weather v0.3.1 fixture-name fix.
 
-## KI-W17-19 — `weather.site_info` has no `chicago_lake`, so the lakefront site resolves no weather (open, found 2026-12-31, T5.5)
+## KI-W17-19 — `weather.site_info` has no `chicago_lake`, so the lakefront site resolves no weather (resolved 2026-12-31, found 2026-12-31, T5.5)
 
 `weather.site_info` (`plasma/weather/src/weather.blood:409`) lists `chicago`,
 `chicago_res`, `chicago_ind`, `golden` only. `sky.data.weather_for_obs_in`
@@ -1700,8 +1743,13 @@ while `chicago` with the same env gives `4000`. Pre-existing since the
 lakefront site landed in P3; the fix is a `chicago_lake` row in the weather
 lib's site table (`plasma/weather`, not edited in T5.5).
 
-**Burndown 2026-12-31:** still open — library round (weather v0.3.1 adds the `chicago_lake` row
-to `weather.site_info`, planned alongside KI-W17-22). No app-side change in this round.
+**Burndown 2026-12-31 (round 3):** **resolved** — `weather` v0.3.1 (`plasma/weather` tag `v0.3.1`,
+`61f09d3`) adds `site_info("chicago_lake") -> SiteInfo { lat 41.887, lon −87.605, elev_m 185.0 }`;
+`station_for_site("chicago_lake")` → **KMDW** (16.9 km vs KORD 28.2 km; no fallback station,
+see KI-W17-29). On the release binary `SKY_SITE=chicago_lake SKY_WEATHER=fixture:snow_kord_271351Z
+SKY_SNOW=on SKY_SNOW_N=100` gives `weather_state_kind obs` and `snow_flakes 100` (was `unavailable`
+/ 0); the auto path at 2026-12-28 11:53Z resolves the KMDW SCT fixture. Test
+`w17bd3 weather v0.3.1: chicago_lake site_info, station chain, time-match, snow fixture`.
 
 ## KI-W17-20 — the traffic layer draws in the ground pass only: no planar-mirror reflection, no car shadows, and the snow points never depth-test (accepted, found 2026-12-31, T5.5)
 
@@ -1750,11 +1798,17 @@ median delta in both phases is the load-independent signal. Candidate fixes:
 cheaper blending/attenuation in the snow point shader, a lower default
 `SKY_SNOW_N` (4000 → 1500?), or an LOD falloff so distant flakes are dropped.
 
-**Burndown 2026-12-31:** still open — planned snow-p95 work in the lib round. The P6 re-measure
-(+2.6 ms day / +3.3 ms night p95 min, +1.3 / +1.2 ms GPU median; bench NOT QUALIFIED) stands and
-the 0.5 ms gate is still FAIL; no default or shader change in this round.
+**Burndown 2026-12-31 (round 3):** still **open** — re-benched on this host (3 runs/arm, 30
+steady frames, fresh store, day + night, ABBA): OFF load1 2.25/2.71/2.73, ON 4000 2.47/2.60/2.68,
+ON 2000 2.59/2.70/2.62 — every arm **above the < 2.0 quiet gate → NOT QUALIFIED**. tris
++1,440 day / +6,480 night. p95 min: OFF 17.8 / 17.2 (day/night), ON 4000 20.2 / 18.9 (**+2.4 /
++1.7**), ON 2000 19.7 / 19.5 (**+1.9 / +2.3**); p95 median OFF 18.3 / 17.3 vs 4000 20.3 / 19.4
+and 2000 20.1 / 19.6; GPU p50 3.6 / 4.0 (OFF) → 5.1 / 5.5 (4000) → 4.8 / 5.5 (2000). Halving the
+count does not move the load-independent GPU delta (still +1.2–1.5 ms), so no default changed
+(`SKY_SNOW_N` stays 4000) and the 0.5 ms gate still FAILS; table in `packaging/NOTES.md`
+"Wave 17 KI burndown round 3". Needs a quiet host + a cheaper snow path (lib).
 
-## KI-W17-22 — `WEATHER_FIXTURE_NAMES` is a fixed 5-name const, so the committed snow fixture is unreachable by the time-match path (open, found 2026-12-31, T5.6)
+## KI-W17-22 — `WEATHER_FIXTURE_NAMES` is a fixed 5-name const, so the committed snow fixture is unreachable by the time-match path (resolved 2026-12-31, found 2026-12-31, T5.6)
 
 T5.6 committed a synthetic snow fixture pair
 (`tests/fixtures/weather/snow_kord_271351Z.{metar.txt,openmeteo.json}`, labelled
@@ -1773,8 +1827,15 @@ scan), not edited in T5.6. Also makes the T5.5 wording of **KI-W17-18**
 ("no committed snow weather fixture exists") stale — the fixture now exists,
 only the auto path cannot see it.
 
-**Burndown 2026-12-31:** still open — library round (weather v0.3.1 `WEATHER_FIXTURE_NAMES`
-5 → 6 or a directory scan, planned alongside KI-W17-19). No app-side change in this round.
+**Burndown 2026-12-31 (round 3):** **resolved** — `weather` v0.3.1 ships the six-name
+`WEATHER_FIXTURE_NAMES` (`snow_kord_271351Z` last) + `weather_fixture_name(name)`; the app's
+`packages/sky.data/src/weather.blood` now re-exports the library const
+(`pub const WEATHER_FIXTURE_NAMES: [str; 6] = weather.WEATHER_FIXTURE_NAMES`) plus a
+`weather_fixture_name` wrapper instead of keeping its own 5-name copy (`wave12weather_tests`
+pins len 6 / the lib const / the helper). Reachable **by name** on `chicago_lake` (see
+KI-W17-19); the time-match still cannot pick it: `chicago_lake`'s chain is KMDW-only and on
+`chicago_res` the KORD 271351Z instant ties with `ovc_kord_271351Z` (first name wins) — filed
+as **KI-W17-29** (library).
 
 ## KI-W17-23 — `captures.py repin` pin rewrite is blanket over prose and leaves a trailing digit on comma-form bytes (resolved 2026-12-31, found 2026-12-31, T5.7)
 
@@ -1884,7 +1945,16 @@ sites.py` (`SITES`), and gate it (same class as **KI-W17-24** — prose counts/p
 "four sites"; left untouched this round (per-release provenance records; the next
 `tools/loc_bake` re-bake of `chicago_lake` rewrites its own `SOURCES.md`).
 
-## KI-W17-27 — `SKY_QA=selftest` in a packaged bundle still reports three fixture-less failures after the picker trap is fixed (open, found 2026-12-31, burndown round 1)
+**Burndown 2026-12-31 (round 3):** still open — the phrase lives in the *generator template*
+(`tools/loc_bake/build_bundles.py` `SOURCES_MD` line 22) as well as in the four other committed
+`SOURCES.md`, `tests/fixtures/loc/NOTES.md:3,32,111,127`, `tests/fixtures/dem/NOTES.md:3` and
+`tools/loc_bake/README.md:114`. `tools/loc_bake/raw/` only holds `chicago_lake`, so editing the
+template without re-baking the other four sites would leave generated files disagreeing with
+their generator; the round-3 `chicago_lake` re-bake rewrote its own `SOURCES.md` from the same
+template (still "four sites"). Fix belongs with a full five-site re-bake (or a prose-only pass
+that also edits the template in the same commit).
+
+## KI-W17-27 — `SKY_QA=selftest` in a packaged bundle still reports three fixture-less failures after the picker trap is fixed (resolved 2026-12-31, found 2026-12-31, burndown round 1)
 
 Found while probing the KI-W17-8 fix on a scratch copy of `build/package/SkiesAbove.app` with the
 new release binary (cwd `Contents/Resources`, `SKY_QA=selftest`): the run now completes without
@@ -1898,3 +1968,68 @@ Repo mode is unchanged (98/98 ×2). Fix options: skip those checks on the same e
 `picker_selftest_skip_tiles` now models, ship tiny stub fixtures in the bundle, or document
 `SKY_QA=selftest` as repo-only. Not fixed in the burndown round (the brief scoped W17-8 to the
 trap).
+
+**Burndown 2026-12-31 (round 3):** **resolved** — `packages/sky.app/src/selftest.blood`:
+`st_picker` now computes `no_tile_fixtures = picker_selftest_skip_tiles(tile_expected,
+op.picker.tiles.len())` once; the search step emits `picker search fixture skipped (no search
+fixture)` when `search_seeded` is false and still checks the short/unknown error copy
+(`picker search error copy`); the apply check requires the `picker_release` queue only when tile
+fixtures loaded; `st_clock_locate` emits `locate fixture skipped (no ip_locate fixture)` when
+`ip_locate_sample.json` is absent (offline/failure copy still checked). Verified on a scratch
+copy of `build/package/SkiesAbove.app` with the round-3 release binary as
+`Contents/MacOS/SkiesAbove-bin`, cwd `Contents/Resources`: `SKY_QA=selftest` → **96/96 passed**
+(was 92/95; three skip lines, no failure). Repo mode unchanged: **98/98** (verify_fresh ×2).
+
+## KI-W17-28 — `rebuild_ground_for_site` never wires the baked water bodies: a runtime site switch to `chicago_lake` draws no water (resolved 2026-12-31, found 2026-12-31, burndown round 3)
+
+Sibling of **KI-W17-14** on the same path. `apply_loc_bundle`
+(`packages/sky.app/src/state.blood:903-909`) builds `sky.gpu.loc_water_from(bundle.water)` and sets
+`app.ground_gpu.loc_water` (and adds the ` · water: N bodies (level … m)` status suffix), but
+`rebuild_ground_for_site` (`state.blood:1373-1520`) had no water call at all: booting `synthetic`
+and switching the observer to `chicago_lake` (or `set_site`) left `loc_water` at whatever the boot
+site set (empty) and the status line without the water suffix, so the lakefront site showed no
+water after a runtime switch. Found while wiring the hero block for KI-W17-14 (the two gaps sit
+in the same function); not visible in the QA scripts because none of them switches to
+`chicago_lake` at runtime (`qa_lake`/`qa_boats` boot `SKY_SITE=chicago_lake`).
+
+**Resolution (2026-12-31, round 3):** `rebuild_ground_for_site` now mirrors the boot path —
+`loc_water_from(bundle.water)` → `loc_water_shift(mut wb, sx, sz)` → `app.ground_gpu.loc_water`,
+and the status line gets the water suffix before the hero suffix. Verified with a QA probe
+(`SKY_OFFLINE=1 SKY_LAYERS=osm SKY_QA_HUD=off SKY_QA_EYE_Y=30`, `msg set_observer 41.887 -87.605`):
+`loc_buildings 155`, `water_bodies 10`, `water_tris 3882` and the status line ending
+`· water: 10 bodies (level 175.8 m) · heroes: 6`. Unit test
+`w17bd3 runtime site switch to chicago_lake: water + heroes + status suffix`.
+
+## KI-W17-29 — `weather`: `chicago_lake` has no fallback station and the snow fixture ties the recorded KORD fixture at the same instant, so the time-match path can never pick snow (open, found 2026-12-31, burndown round 3, library side)
+
+Two library facts about the v0.3.1 weather tables found while verifying **KI-W17-22**:
+
+1. `station_fallback_for_site("chicago_lake")` (`plasma/weather/src/weather.blood:463-465`) returns
+   `""`, so `station_chain_for_site("chicago_lake")` is `[KMDW]` only. The lakefront site can
+   therefore only time-match a KMDW fixture (the recorded `sct_kmdw_281153Z` resolves at
+   2026-12-28 11:53Z), never the KORD snow fixture.
+2. `snow_kord_271351Z` and the recorded `ovc_kord_271351Z` share the METAR minute `271351Z`, so on
+   `chicago_res` (chain `KORD → KMDW`) `fixture_match` sees both at the same epoch; the take rule
+   (`abs_diff < abs_diff`, strict) keeps the first name in `WEATHER_FIXTURE_NAMES`, i.e.
+   `ovc_kord_271351Z`. Measured: `weather_for_obs_in(2461402.0770833334, "chicago_res", …, false)`
+   → `clouds: 100 % OVC 9000 ft (METAR KORD 271351Z)`, not the snow fixture.
+
+The snow fixture is still reachable by name (`SKY_WEATHER=fixture:snow_kord_271351Z` — the phase26
+snow capture and the bench use that), so nothing is broken in the app; the time-match path simply
+cannot select it. Fix (library, not edited here): a KORD fallback for `chicago_lake` and either a
+distinct observation minute for the synthetic snow fixture or a preference rule for non-recorded
+fixtures. `plasma/*` was not edited in round 3.
+
+## KI-W17-30 — a one-site `build_bundles.py <site>` run leaves `bake_manifest.json` and `validation/bake_report.json` listing only that site (open, found 2026-12-31, burndown round 3, tooling)
+
+`tools/loc_bake/build_bundles.py:1135` initialises `manifest = {… "sites": {}}` and `report =
+{… "sites": {}}` fresh on every run and dumps them over `tests/fixtures/loc/bake_manifest.json`
+and `tools/loc_bake/validation/bake_report.json` at the end, whatever `sys.argv[1:]` selected. The
+round-3 `python3 build_bundles.py chicago_lake` re-bake therefore left both files describing only
+`chicago_lake`, dropping the other four sites' manifest entries (site lat/lon, bbox, raw shas,
+bundle shas/bytes). Both files are local-only (`tests/fixtures/` is git-excluded; validation/ is
+scratch), and `tools/loc_bake/raw/` holds only `chicago_lake`, so the other four cannot be
+re-added without their raw extracts. Tests only assert `chicago_lake` is present
+(`wave17_p3_tests`), so nothing fails. Fix: merge into the existing manifest (or write
+`bake_manifest.<site>.json` when a subset is requested), or document that a partial run is a
+whole-manifest overwrite.

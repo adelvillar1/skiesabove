@@ -960,6 +960,48 @@ because `ao=` reports the SSAO/pre-pass pass (`sky_gpu.ao_ran`), which renderer 
 use — the deferred AO in v2 is the G-buffer path (`gb_ao_ran` / `gb_ao_ms`), which the HDR bench
 line never prints. So the bench cannot show the AO cost at all; filed as **KI-W17-25**.
 
+## Wave 17 KI burndown round 3 (2026-12-31) — bench re-run, lake water/boats, notes
+
+**Snow p95 gate re-bench (KI-W17-21).** Method repeated on this host: `SKY_HDR_BENCH=1
+SKY_BENCH_FRAMES=30`, 1280×880, `chicago`, day + dusk + night in one process per run,
+**3 runs per arm**, ABBA-interleaved, fresh `SKY_STORE_DIR` per run, `SKY_OFFLINE=1 SKY_SITE=chicago
+SKY_LAYERS=osm SKY_STATUS=off`; **OFF** = no gate env, **ON 4000** = `SKY_CARS=on SKY_CARS_N=120
+SKY_SNOW=on SKY_SNOW_N=4000 SKY_WEATHER=fixture:snow_kord_271351Z`, **ON 2000** = same with
+`SKY_SNOW_N=2000`. Host macOS 27.2.1, 10 CPUs; `sysctl -n vm.loadavg` read at the start of each
+arm. Raw log `~/.hermes/cache/scratch/w17/bd3/bench.txt` (script `bench.sh`, not committed).
+
+| Arm | run | load1 | tris day / night | day p50 / p95 wall | night p50 / p95 wall | day p50 GPU | night p50 GPU |
+|---|---|---|---|---|---|---|---|
+| OFF | 1 | 2.25 | 499544 / 499576 | 16.2 / 18.3 | 15.4 / 21.2 | 3.6 | 4.1 |
+| ON 4000 | 1 | 2.47 | 500984 / 506056 | 18.7 / 20.2 | 17.6 / 18.9 | 5.1 | 5.5 |
+| ON 2000 | 1 | 2.59 | 500984 / 506056 | 18.5 / 24.2 | 17.6 / 19.6 | 4.8 | 5.5 |
+| ON 2000 | 2 | 2.70 | 500984 / 506056 | 18.4 / 20.1 | 17.7 / 19.5 | 4.8 | 5.5 |
+| ON 4000 | 2 | 2.60 | 500984 / 506056 | 18.7 / 20.5 | 17.8 / 19.5 | 5.1 | 5.5 |
+| OFF | 2 | 2.71 | 499544 / 499576 | 16.3 / 17.8 | 15.6 / 17.3 | 3.6 | 4.0 |
+| OFF | 3 | 2.73 | 499544 / 499576 | 16.3 / 18.3 | 15.5 / 17.2 | 3.6 | 4.0 |
+| ON 4000 | 3 | 2.68 | 500984 / 506056 | 18.6 / 20.3 | 18.0 / 19.4 | 5.1 | 5.5 |
+| ON 2000 | 3 | 2.62 | 500984 / 506056 | 18.5 / 19.7 | 17.9 / 20.3 | 4.8 | 5.5 |
+
+| Phase | p95 min OFF | ON 4000 (Δ) | ON 2000 (Δ) | p95 med OFF / 4000 / 2000 | GPU p50 OFF / 4000 / 2000 |
+|---|---|---|---|---|---|
+| day | 17.8 | 20.2 (+2.4) | 19.7 (+1.9) | 18.3 / 20.3 / 20.1 | 3.6 / 5.1 / 4.8 |
+| night | 17.2 | 18.9 (+1.7) | 19.5 (+2.3) | 17.3 / 19.4 / 19.6 | 4.0 / 5.5 / 5.5 |
+
+`tris` deltas reproduce T5.6 exactly: day **+1,440**, night **+6,480**. **Verdict: NOT QUALIFIED**
+— every arm started at load1 **2.25–2.73**, above the < 2.0 quiet-host gate — and the gate still
+**FAILS**: the ≤ 0.5 ms p95 target is missed by +1.7…+2.4 ms on both counts, and the
+load-independent GPU p50 delta is +1.2–1.5 ms at 2000 as at 4000 (the snow **condition** + point
+pass costs the same at half the count; the 2000 arm is not a fix). **No default changed**
+(`SKY_SNOW_N` stays 4000); **KI-W17-21 stays open.**
+
+**Lake water + boats recapture (burndown round 3, `water` v0.3.0).** `chicago_lake` water meshes
+are hole-aware now: surface 650 → **766**, bank 1,352 → **1,558**, foam 1,352 → **1,558**, total
+3,354 → **3,882** tris; `ground_tris` 230,480 → **231,008**; boats 1 → **4** (DuSable 12 m, Monroe
+9 m, Chicago River 12 m, Chicago Harbor Lock 6 m fallback), `traffic_tris` 504/2,184 →
+**576/2,256**. Four phase24 rows + `phase26/boats_lake_day.png` re-rendered (the boats row
+reframed to `-631,86` for the new 979 m DuSable loop); the 1.11.0 DMG in `dist/` is **not**
+rebuilt here — that is the 1.12.0 closeout.
+
 ### P6 polish decisions (T6.1–T6.3, 2026-12-31)
 
 - **T6.1 — EUBUCCO heights: NOT adopted (deferred).** Per plan §10 **Q7** (owner: skip until a
