@@ -84,8 +84,14 @@ heritage / architect / height evidence, scored 0..1 by `hero_score` and deduped)
 reads it, `sky.gpu` marks the matching buildings (`hero_marks_from` by OSM ref, `hero_marks_by_footprint`
 as the fallback), drops the generic buildings a hero replaces (`filter_hero_masked_bldgs` over
 `landmark.mask_new`) and builds marked buildings at hero LOD (`facade.LOD_NEAR`) plus `facade` v0.13
-hero extras; the status line gains ` · heroes: N`. Everything sits behind the `SKY_HEROES` gate
-(`SKY_HEROES=on`), **off by default** in this phase — with the gate off the pre-hero scene is
-byte-identical. Registry counts: chicago 33, chicago_lake 6, golden 3, chicago_res 0, chicago_ind 0.
-Limits: `docs/known-issues.md` KI-W17-11 (hero names have no sign-atlas cell) and KI-W17-12 (no
-committed record carries `extras`, so no spire/dome/colonnade geometry builds on real data yet).
+hero extras; the status line gains ` · heroes: N`. Everything sits behind the `SKY_HEROES` gate,
+**ON by default since T4.6** — `SKY_HEROES=off` (or `0`/`false`) disables it and reproduces the
+pre-hero scene (`phase25/heroes_off.png` is that A/B of `heroes_day.png`). The mask is the
+`landmark` v0.2.0 polygon mask (hero footprint ring + 2 m margin band). Registry counts:
+chicago 33 (4 roof parts masked, 192 → 188 built / 178 rendered), chicago_lake 6 (157 → 155 /
+144), golden 3 (233 → 233), chicago_res 0, chicago_ind 0.
+Limits: `docs/known-issues.md` KI-W17-11 (hero names have no sign-atlas cell), KI-W17-12 (no
+committed record carries `extras`, so no spire/dome/colonnade geometry builds on real data yet)
+and KI-W17-14 (the hero registry, marks and mask only run on the boot site load — a runtime site
+switch through `rebuild_ground_for_site` renders the pre-hero scene). KI-W17-13 (the v0.1.0 bbox
+mask dropping the TransUnion Building beside the Board of Trade) is resolved by `landmark` v0.2.0.

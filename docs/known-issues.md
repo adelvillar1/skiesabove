@@ -1400,3 +1400,72 @@ recapture will show the hero LOD band, the mask suppression and the ` · heroes:
 (chicago 192 → 182 buildings) but **no spires / domes / colonnades**. Options: a curated extras
 override list (name → extras) in `data/landmarks/<site>/heroes.json`, or reading `roof:shape`
 from a wider source than the 350 m Overpass extract.
+
+## KI-W17-13 — the hero footprint mask uses the footprint BOUNDING BOX, so a concave hero block drops its neighbours (RESOLVED 2026-12-31 by `landmark` v0.2.0; found 2026-12-31, T4.6)
+
+`landmark.mask_new` (`plasma/landmark/src/mask.blood:28`) reduces every hero to the
+**axis-aligned bounding box** of its `footprint` ring (`ring_bbox`, margin `MASK_MARGIN_M` = 2 m)
+and `mask_suppresses_ring` (`mask.blood:67`) tests a generic building's ring centroid against
+those cells, so a concave / multi-part hero footprint also masks the notch inside it.
+
+Measured on the committed `chicago` registry (`data/landmarks/chicago/heroes.json`) against
+`tests/fixtures/loc/chicago/buildings.json` (192 buildings, 33 hero cells) — the same rule the
+app runs, reproduced in Python: **10** buildings are dropped (192 → 182, matching the app's
+`loc_buildings 182`). Of those, 2 are roof/part structures the hero really replaces
+(`The National Building` roof, `way/1179640661`, centroid inside the hero polygon), 5 are
+`roof`-class slivers grabbed by the 2 m margin, and **2 are real neighbouring buildings**:
+
+- `way/73723924` **TransUnion Building** — 66.1 × 37.9 m, `height_m` 102.0, class `office`,
+  centroid `(-125.4, 27.9)`, **outside** the Board of Trade polygon, **inside** its bbox;
+- `way/1189225969` — 65.4 × 5.2 m, `height_m` 91.1, centroid `(-124.9, 48.6)`, same case.
+
+The Board of Trade record's footprint is a real 12,795 m² concave ring (`37` points) whose bbox is
+144.4 × 121.3 m = 17,518 m²: the tower's block wraps the TransUnion plot. With `SKY_HEROES` on,
+the 102 m tower is deleted and the block shows bare lawn (framing that shows it:
+`SKY_SITE=chicago SKY_LAYERS=osm SKY_STATUS=off SKY_CAPTURE_VIEW_X=-70 SKY_CAPTURE_VIEW_Z=-10
+SKY_CAPTURE_YAW=215 SKY_CAPTURE_PITCH=12 SKY_CAPTURE_FOV=62 SKY_CAPTURE_EYE_Y=2.0` — the tower
+fills the frame with `SKY_HEROES=off` and is gone with the gate on). `golden` has the same shape
+at a smaller scale: `Calvary Episcopal Church`'s cell drops a 19.0 × 24.4 m, `height_m` 6.9
+residential building at `(-52.4, 264.2)` that is not part of the church.
+
+Not fixed here: the fix is in the library (`mask_contains` should test the hero's real ring —
+point-in-polygon — instead of its bbox, i.e. `landmark` v0.2.0) and T4.6 may not edit `plasma/*`.
+The 2 m margin is not the cause (the TransUnion centroid is 46 m inside the bbox); shrinking it
+would not help. Options: `landmark` v0.2.0 polygon mask, or a per-hero `mask: false` /
+`mask_radius_m` override in the registry for block-sized hero footprints.
+
+**Resolution (2026-12-31, `landmark` v0.2.0 = commit `78a0bcd`, pinned in `package.lock` /
+`plasma/landmark`):** `mask_new` now keeps each hero's real footprint ring and `mask_contains`
+is an even-odd ray cast (`ring_contains_point`) plus a 2 m point-to-edge band
+(`ring_distance_m <= margin_m`), so a concave notch is no longer masked. Re-measured with the
+pinned v0.2.0 (`qa_heroes.script`, 11/11): `chicago` drops **4** buildings instead of 10
+(`loc_buildings` 182 → **188**, `ground_buildings` 176 → **178**), all four `roof`-class parts
+inside hero polygons (`Citadel Center` roof `way/1179798266`, `The National Building` roof
+`way/1179640661`, a Metcalfe Federal Building sliver `way/1267997229`, a John Marshall Law School
+sliver `way/1268139448`); the **TransUnion Building** (`way/73723924`, centroid `(-125.4, 27.9)`)
+is back in the built set, as is its 91.1 m wing `way/1189225969`, the Bankers/South-La-Salle
+slivers and the `golden` residential neighbour (`golden` drops 2 → **0**, 233 buildings).
+The 40 `landmarks`-tagged captures were re-rendered against v0.2.0 and re-pinned.
+
+## KI-W17-14 — hero registry, marks and mask only run on the boot site load; a runtime site switch renders the pre-hero scene (open, found 2026-12-31, T4.6)
+
+`apply_loc_bundle` (`packages/sky.app/src/state.blood:790`) loads `heroes.json`
+(`sky.data.load_landmarks`), shifts it (`loc_heroes_shift`), marks buildings, applies the sign
+words and filters the mask (`state.blood:833-863`), and `status_osm` gets the ` · heroes: N`
+suffix (`state.blood:911-914`). `rebuild_ground_for_site` (`state.blood:1362`) — the path the
+observer move (`msg set_observer`), the HUD site chip and `locate` take — loads the same bundle
+(`sky.data.load_loc`, structures enrichment, roads, veg) but has **no hero call at all**: no
+registry load, no `hero_marks_from` / `apply_hero_marks` / `filter_hero_masked_bldgs`, no suffix,
+and `app.ground_gpu.loc_heroes` / `loc_heroes_n` keep whatever the boot site set.
+
+Found while checking which QA scripts the default flip moves: `tests/fixtures/phase17/qa_location.script`
+(boots `synthetic`, switches to `golden` → `chicago_res` → `chicago` → offline → `golden`) still
+asserts `expect loc_buildings 192` / `expect ground_buildings 179` for `chicago` and passes
+unchanged with the gate ON — the boot path gives 188 / 178 with `landmark` v0.2.0 (see
+`qa_heroes.script`), the switch path gives the pre-hero 192 / 179. The two phase17 captures it
+writes (`loc_switch_golden.png`, `loc_switch_res.png`) are byte-identical after the flip for the
+same reason, so they are not tagged `landmarks`.
+
+Not fixed here: it is an app wiring change (`rebuild_ground_for_site` must mirror the
+`apply_loc_bundle` hero block), outside the T4.6 brief; recorded so the T4.7 closeout does not
+claim heroes work on a runtime site switch.
