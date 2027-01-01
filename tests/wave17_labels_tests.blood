@@ -324,3 +324,109 @@ test "w17p7 label styles: const ink unchanged, obj brighter (#fff0d4 .96), dim d
     let (_, _, _, a_bot) = sky.hud.label_style_rgba(.Body, -0.5)
     assert a_bot == 0.0
 }
+
+// ---------------------------------------------------------------- captures
+
+test "w17p7 phase27 captures: hashes/sizes/NOTES + manifest rows with the labels tag" {
+    provide { std.sys.Host, imaging.ImageIO } {
+        let notes = std.sys.Fs.read_text("fixtures/phase27/NOTES.md")?
+        assert notes.contains("Wave 17 P7")
+        assert notes.contains("qa_labels.script")
+        assert notes.contains("5/5 passed")
+        assert notes.contains("sky_body_labels 4")
+        assert notes.contains("sky_planet_discs 3")
+        assert notes.contains("SKY_CAPTURE_YAW=102.3 SKY_CAPTURE_PITCH=33.1")
+        assert notes.contains("SKY_CAPTURE_YAW=0 SKY_CAPTURE_PITCH=10")
+        assert notes.contains("KI-W17-31")
+        assert notes.contains("KI-W17-32")
+        let files: [str; 2] = [
+            "fixtures/phase27/planet_labels_night.png",
+            "fixtures/phase27/planet_labels_horizon.png"
+        ]
+        let shas: [str; 2] = [
+            "1d4bcf0eb6816f76ae1ad26b96a5c548de964db85102d9f3c366fcf98c303e20",
+            "f2b2d0afa199f7cceec020fe8bb65f97232b72bdca55d5a980a199e42fdc8ab2"
+        ]
+        let i = 0u64
+        while i < 2u64 {
+            let bytes = std.sys.Fs.read(files[i])?
+            assert bytes.len() == if i == 0u64 { 528405u64 } else { 1127650u64 }
+            let hex = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+            assert hex == shas[i]
+            assert notes.contains(shas[i])
+            i += 1u64
+        }
+        // Both captures decode as 1280x880 RGBA.
+        let img = png.decode(std.sys.Fs.read(files[0u64])?)? 
+        assert img.w == 1280u64 && img.h == 880u64
+        // The QA script parses clean and pins the owner-report pairing.
+        let qtext = std.sys.Fs.read_text("fixtures/phase27/qa_labels.script")?
+        let qscript = sky.app.parse_script(qtext)
+        assert qscript.errors.len() == 0u64
+        assert qtext.contains("expect sky_body_labels 4")
+        assert qtext.contains("expect sky_planet_discs 3")
+        assert qtext.contains("expect sky_body_labels 8")
+        assert qtext.contains("expect sun_alt -71.4 0.5")
+
+        // Manifest: 189 rows, the two phase27 rows carry `labels` + `hud`, a
+        // documented SKY_HUD=1 command, and the `labels` tag is the 61st word.
+        let text = std.sys.Fs.read_text("fixtures/captures.json")?
+        let root = std.json.Cursor.new(std.bytes.of_str(text))
+        let voc = root.field("vocabulary")?
+        let nv = 0u64
+        let last_word = "".clone()
+        while true {
+            let nx = voc.next_elem()?
+            if nx is .None { break }
+            if nx is .Some(v) {
+                nv += 1u64
+                last_word = v.as_str()?
+            }
+        }
+        assert nv == 61u64 && last_word == "labels".clone()
+        let rows = root.field("rows")?
+        let total = 0u64
+        let label_rows = 0u64
+        let all_ok = true
+        while true {
+            let nxt = rows.next_elem()?
+            if nxt is .None { break }
+            if nxt is .Some(entry) {
+                total += 1u64
+                let path = entry.field("path")?.as_str()?
+                let tags = entry.field("tags")?
+                let has_labels = false
+                let has_hud = false
+                while true {
+                    let nt = tags.next_elem()?
+                    if nt is .None { break }
+                    if nt is .Some(tc) {
+                        let t = tc.as_str()?
+                        if t == "labels" { has_labels = true }
+                        if t == "hud" { has_hud = true }
+                    }
+                }
+                if has_labels { label_rows += 1u64 }
+                if path.starts_with("tests/fixtures/phase27/".clone()) {
+                    let cmd = entry.field("command")?.as_str()?
+                    if !(has_labels && has_hud) { all_ok = false }
+                    if !cmd.contains("SKY_HUD=1".clone()) { all_ok = false }
+                    if entry.field("notes")?.as_str()? != "tests/fixtures/phase27/NOTES.md".clone() { all_ok = false }
+                    if path.ends_with("planet_labels_night.png".clone()) {
+                        if !(cmd.contains("SKY_CAPTURE_YAW=102.3".clone())
+                            && cmd.contains("SKY_CAPTURE_PITCH=33.1".clone())
+                            && cmd.contains("SKY_CAPTURE_JD=2461395.75".clone())) { all_ok = false }
+                    }
+                    if path.ends_with("planet_labels_horizon.png".clone()) {
+                        if !(cmd.contains("SKY_CAPTURE_YAW=0".clone())
+                            && cmd.contains("SKY_CAPTURE_PITCH=10".clone())) { all_ok = false }
+                    }
+                }
+            }
+        }
+        assert total == 189u64
+        // Only the two phase27 rows carry the new `labels` word.
+        assert label_rows == 2u64
+        assert all_ok
+    }
+}

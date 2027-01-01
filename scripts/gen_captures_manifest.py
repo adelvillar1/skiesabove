@@ -41,7 +41,7 @@ VOCAB = [
     "terrain", "flora", "trees", "sward", "shrubs", "roads", "kerbs", "materials", "tone",
     "markings", "decals", "bcn", "dem", "sites", "hud", "panels", "chips", "about", "toggles",
     "sheets", "envelope", "matrix", "golden", "sunface", "planar", "rt", "ambient",
-    "city-tiles", "water", "landmarks", "traffic", "boats", "snow",
+    "city-tiles", "water", "landmarks", "traffic", "boats", "snow", "labels",
 ]
 
 # Data PNGs under tests/fixtures/ that are runtime fixture tiles, not captures.
@@ -398,6 +398,21 @@ put(["phase26/traffic_day.png"], SITE_DAY + W17_TRAFFIC)
 put(["phase26/traffic_night.png"], SITE_NIGHT + W17_TRAFFIC)
 put(["phase26/boats_lake_day.png"], SITE_DAY + W17_BOATS)
 put(["phase26/snow_chicago_day.png"], SITE_DAY + W17_SNOW)
+# --- Wave 17 P7: sky-object labels (phase27) --------------------------------
+# The label layer (planets, Sun/Moon, comets, cardinal letters — web
+# `label-pass.ts` parity) on two HUD-on frames at the committed night instant
+# (JD 2461395.75, Chicago 41.8781 N / 87.6298 W):
+#  * `planet_labels_night.png` aims at Jupiter (az 102.3, alt 33.1): the
+#    `Jupiter` label sits on the planet's disc, with `Mars`, the comet labels
+#    `1P/Halley` + `109P/Swift-Tuttle` and four constellation names around it.
+#  * `planet_labels_horizon.png` looks due north down to the horizon (yaw 0,
+#    pitch 10): the cardinal `N` on the 0.02 rad horizon line. The default
+#    view pitch (26.36 deg) puts N at y = 696, inside the approximate bottom
+#    dock obstacle that starts at y = 694 (`sky.hud.hud_obstacles`, the real
+#    dock top is y = 739) — KI-W17-31.
+W17_LABELS = ["labels"]
+put(["phase27/planet_labels_night.png"], NIGHT_GROUND + ["planets", "hud"] + W17_LABELS)
+put(["phase27/planet_labels_horizon.png"], NIGHT_GROUND + ["hud"] + W17_LABELS)
 # Contact sheets (PIL composites, see phase22 NOTES; no single capture command).
 put(["phase22/sheets/aa_off_taa_ssaa.png"], ["sheets", "aa", "light-rig", "exposure", "facade", "terrain", "roads", "sites"])
 put(["phase22/sheets/glass_planar_rt_4way.png"], ["sheets", "glass", "planar", "rt", "ssr", "facade", "sites"])
@@ -997,6 +1012,14 @@ COMMANDS = {
     "phase26/snow_chicago_day.png": p26s("snow_chicago_day.png", "2461213.333333",
                                          "SKY_SNOW=on SKY_SNOW_N=4000 "
                                          "SKY_WEATHER=fixture:snow_kord_271351Z "),
+    # Wave 17 P7 sky-object labels: HUD on (panels at their default open state,
+    # the same frames `phase4/hud_night.png` uses), nothing else overridden.
+    "phase27/planet_labels_night.png": cap(
+        "tests/fixtures/phase27/planet_labels_night.png", "2461395.75",
+        "SKY_HUD=1 SKY_CAPTURE_YAW=102.3 SKY_CAPTURE_PITCH=33.1 "),
+    "phase27/planet_labels_horizon.png": cap(
+        "tests/fixtures/phase27/planet_labels_horizon.png", "2461395.75",
+        "SKY_HUD=1 SKY_CAPTURE_YAW=0 SKY_CAPTURE_PITCH=10 "),
 }
 
 # Matrix baselines are produced by the golden matrix run (all six at once).

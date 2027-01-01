@@ -2034,3 +2034,40 @@ re-added without their raw extracts. Tests only assert `chicago_lake` is present
 (`wave17_p3_tests`), so nothing fails. Fix: merge into the existing manifest (or write
 `bake_manifest.<site>.json` when a subset is requested), or document that a partial run is a
 whole-manifest overwrite.
+
+## KI-W17-31 — the HUD obstacle rect for the bottom block is 45 px taller than the block it stands for, so the cardinal `N` is dropped in the default view (open, found 2026-12-31, P7)
+
+`packages/sky.hud/src/sky.hud.blood:886` `hud_obstacles` reserves the bottom block as
+`geom.Rect.new(HUD_LEFT_PAD, vp_h - bottom_h - 10.0, vp_w - 32.0, bottom_h)` with a fixed
+`bottom_h = 176.0` → top edge at **y = 694** on a 880-px viewport. The rendered block
+(`packages/sky.hud/src/draw.blood:763` `hud_bottom`: time dock 640 px wide + 8 px gap + status
+strip, bottom pad 10) actually starts at **y = 739** — pixel-probed on the committed
+`tests/fixtures/phase27/planet_labels_horizon.png` (the dock's 1-px hairline border reads
+rgb (82,83,84) at y = 739–740 on columns x = 100 / 330 / 500, sky above it), i.e. the rectangle
+over-covers by 45 px.
+
+Consequence after Phase 7 (sky-object labels): the cardinal `N` label sits at alt 0.02 rad; in
+the **default** look (pitch 26.36°, FOV 78°) it projects to y = 696 with a 13-px box (689..702),
+which intersects the obstacle rect (694..870) and is dropped by
+`sky.hud.declutter_labels` → **no cardinal letter is visible in the default night view, and none
+in the six golden matrix baselines** (which is why all six came out byte-identical to the
+pre-Phase-7 ones). The web shows it: `src/label-pass.ts` measures the real `#time` DOM rect
+(~80 px tall) and the N clears it. Found while vision-reading the first Phase 7 capture: the
+`N` was absent at the default pitch and present at pitch 10 (`planet_labels_horizon.png`).
+Fix: give the bottom obstacle the rendered block height (dock + gap + strip + pad) instead of a
+fixed 176, and re-derive `p4_hud_tests` `obs[3].y < 720` / the selftest obstacle assertions.
+
+## KI-W17-32 — `captures.py tables` cannot see capture-table rows whose sha column is an ellipsis-truncated prefix, so `repin` leaves them stale and the gate still passes (open, found 2026-12-31, P7)
+
+`scripts/captures.py:200` `NOTES_TABLE_ROW_RE` ends `\|\s*`([0-9a-f]+)`` — the closing backtick
+must follow the hex digits immediately, so a table row written with a 16-hex prefix plus `…`
+(the style used by `tests/fixtures/phase19/NOTES.md:202,213` and 15 other rows across the NOTES
+files, 17 in total: `grep -n '^\s*|.*`[0-9a-f]\{8,\}…`' tests/fixtures/*/NOTES.md`) **does not
+match** and is neither checked nor counted in `skipped`. `captures.py repin` rewrites the bytes
+token (a whole-token replace) but skips the sha (it maps only full 64-char values), so a changed
+capture leaves that row with new bytes and the old prefix, and `captures.py tables` still says
+`OK`. Reproduced in P7: after the `hud` recapture, `phase19/NOTES.md:202` read
+`1581291 | 3076c69b6b721580…` (new bytes, old sha) and `tables` reported OK; the two rows were
+resynced by hand (`9acc1a4ce21c169b…`, `c549178b114154e5…`). Fix: make the pattern accept an
+optional trailing `…` (`([0-9a-f]{8,})…?`) so the prefix is compared with `sha256.startswith`,
+and have `repin` rewrite the prefix form too.
