@@ -839,7 +839,9 @@ pub fn constellation_label_alpha(sun_alt_deg: f64, coverage: f64, daylight: bool
     geom.clamp((-label_alt_deg - 0.01) / 0.14 + cov * 1.5, 0.05, 1.0)
 }
 
-/// A measured constellation label candidate on screen (centre anchor).
+/// A measured sky-label candidate on screen (centre anchor). `kind` picks the
+/// declutter priority (`label_kind_priority`), the cull rule
+/// (`label_in_view_kind`) and the text style (`label_style_rgba`).
 pub struct HudLabel {
     pub name: str
     pub x: f64
@@ -848,28 +850,88 @@ pub struct HudLabel {
     pub h: f64
     pub alt_deg: f64
     pub az_deg: f64
+    pub kind: LabelKind
+}
+
+/// Which sky object a measured label names — the web `LabelKind` set
+/// (`label-pass.ts` `SkyLabel`), mirroring `sky.scene.LabelKind` without the
+/// HUD depending on the scene package.
+@derive(Copy, Eq)
+pub enum LabelKind {
+    Const,
+    Comet,
+    Planet,
+    Body,
+    Card
+}
+
+/// Web label declutter priority (`labels.ts` `PRIORITY`, higher wins): the
+/// cardinal ring 5, Sun/Moon 4, planets 3, comets 2, constellations 1.
+pub fn label_kind_priority(kind: LabelKind) -> i32 {
+    match kind {
+        .Card => 5,
+        .Body => 4,
+        .Planet => 3,
+        .Comet => 2,
+        .Const => 1
+    }
+}
+
+/// Web label altitude cull: `alt < 0.02` rad hides everything except the
+/// cardinal letters, which hide below `-0.05` rad (`label-pass.ts`).
+pub const LABEL_CARD_MIN_ALT_RAD: f64 = -0.05
+/// Web off-screen margin: a label more than 60 px outside the viewport in x or
+/// 30 px in y is dropped before measuring (`label-pass.ts`).
+pub const LABEL_OFFSCREEN_X_PAD: f64 = 60.0
+pub const LABEL_OFFSCREEN_Y_PAD: f64 = 30.0
+
+/// Text colour + alpha for a label kind (web `style.css` `.lbl` rules, the
+/// container opacity being the daylight fade `alpha`):
+/// `.lbl` (const) `rgb(232,228,218)` at `alpha` — the pre-Phase-7 label style,
+/// kept byte-identical; `.lbl.obj` (planet, body) `rgb(255,240,212)` at
+/// `alpha * 0.96`; `.lbl.dim` (comet, card) `rgb(206,202,192)` at `alpha * 0.58`.
+pub fn label_style_rgba(kind: LabelKind, alpha: f64) -> (u8, u8, u8, f64) {
+    let a = geom.clamp(alpha, 0.0, 1.0)
+    if kind is .Const { return (232u8, 228u8, 218u8, a) }
+    if kind is .Comet || kind is .Card { return (206u8, 202u8, 192u8, a * 0.58) }
+    (255u8, 240u8, 212u8, a * 0.96)
 }
 
 /// Web label cull rule (`label-pass.ts`): constellation centre altitude must
 /// be at least 0.02 rad and the whole measured box must sit inside the
 /// viewport with a 1 px margin.
 pub fn label_in_view(x: f64, y: f64, w: f64, h: f64, vp_w: f64, vp_h: f64, alt_deg: f64) -> bool {
+    label_in_view_kind(.Const, x, y, w, h, vp_w, vp_h, alt_deg)
+}
+
+/// Kind-aware web label cull rule. Constellations, planets, Sun/Moon and
+/// comets need `alt >= 0.02` rad and their whole measured box inside the
+/// viewport (1 px margin); cardinal letters cull at `-0.05` rad, are exempt
+/// from the edge rule, and are only dropped when they are more than
+/// 60 px (x) / 30 px (y) off-screen.
+pub fn label_in_view_kind(kind: LabelKind, x: f64, y: f64, w: f64, h: f64, vp_w: f64, vp_h: f64, alt_deg: f64) -> bool {
+    if kind is .Card {
+        if alt_deg * astro.DEG < LABEL_CARD_MIN_ALT_RAD { return false }
+        return x >= -LABEL_OFFSCREEN_X_PAD && x <= vp_w + LABEL_OFFSCREEN_X_PAD
+            && y >= -LABEL_OFFSCREEN_Y_PAD && y <= vp_h + LABEL_OFFSCREEN_Y_PAD
+    }
     if alt_deg * astro.DEG < LABEL_MIN_ALT_RAD { return false }
     x - w * 0.5 >= 1.0 && x + w * 0.5 <= vp_w - 1.0
         && y - h * 0.5 >= 1.0 && y + h * 0.5 <= vp_h - 1.0
 }
 
-/// Greedy declutter over measured constellation labels using Plasma
-/// `overlay.declutter` (centred boxes converted to minimum-corner rects,
-/// equal priority so the reference's top-to-bottom/left-to-right order
-/// decides). Returns kept indices into `labels`.
+/// Greedy declutter over measured labels using Plasma `overlay.declutter`
+/// (centred boxes converted to minimum-corner rects, each item's priority the
+/// web kind priority so cards > bodies > planets > comets > constellations;
+/// equal priorities fall to the reference's top-to-bottom/left-to-right
+/// order). Returns kept indices into `labels`.
 pub fn declutter_labels(labels: [HudLabel], obstacles: [geom.Rect], pad: f64) -> Vec<u64> {
     let items = Vec.with_capacity<overlay.RectItem>(labels.len())
     let i = 0u64
     while i < labels.len() {
         let l = labels[i]
         let rect = geom.Rect.new(l.x - l.w * 0.5, l.y - l.h * 0.5, l.w, l.h)
-        items.push(overlay.RectItem.new(i, rect, 1))
+        items.push(overlay.RectItem.new(i, rect, label_kind_priority(l.kind)))
         i += 1u64
     }
     overlay.declutter(items.view_of(), obstacles, pad)

@@ -195,12 +195,23 @@ fn draw_strip(mut v: ui.View<Msg>, pitch_deg: f64, pressed: bool) {
 
 // ---------------------------------------------------------------- labels
 
-/// Draw kept constellation labels at their measured screen boxes (centre
-/// anchor), coloured by the daylight fade alpha.
+/// Draw kept sky labels at their measured screen boxes (centre anchor),
+/// coloured by the daylight fade alpha. One style per label kind (web
+/// `style.css` `.lbl` / `.lbl.obj` / `.lbl.dim`, see
+/// `sky.hud.label_style_rgba`): constellation names keep the pre-Phase-7
+/// `rgb(232,228,218)` ink, planets/Sun/Moon draw brighter and comets/cardinals
+/// dimmer, all through the same `#labels` opacity.
 pub fn draw_labels(mut v: ui.View<Msg>, labels: [HudLabel], alpha: f64) {
-    let a = geom.clamp(alpha, 0.0, 1.0).to_f32()
-    let st = v.style(ui.Style {
-        color: .Some(ui.Color.srgb(232u8, 228u8, 218u8, a)),
+    let st_const = v.style(ui.Style {
+        color: .Some(label_color(.Const, alpha)),
+        font: label_font()
+    })
+    let st_obj = v.style(ui.Style {
+        color: .Some(label_color(.Body, alpha)),
+        font: label_font()
+    })
+    let st_dim = v.style(ui.Style {
+        color: .Some(label_color(.Comet, alpha)),
         font: label_font()
     })
     let i = 0u64
@@ -208,9 +219,23 @@ pub fn draw_labels(mut v: ui.View<Msg>, labels: [HudLabel], alpha: f64) {
         let l = labels[i]
         let left = (l.x - l.w * 0.5).to_f32()
         let top = (l.y - l.h * 0.5).to_f32()
+        let st = if l.kind is .Const {
+            st_const
+        } else if l.kind is .Planet || l.kind is .Body {
+            st_obj
+        } else {
+            st_dim
+        }
         abs_text(mut v, "lbl_${i}", left, top, l.name.clone(), st)
         i += 1u64
     }
+}
+
+/// `ui.Color` for a label kind at the daylight-fade alpha (`label_style_rgba`
+/// is the pure source of the numbers).
+priv fn label_color(kind: LabelKind, alpha: f64) -> ui.Color {
+    let (r, g, b, a) = sky.hud.label_style_rgba(kind, alpha)
+    ui.Color.srgb(r, g, b, a.to_f32())
 }
 
 // ---------------------------------------------------------------- data

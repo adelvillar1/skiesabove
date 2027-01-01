@@ -1,0 +1,326 @@
+// Wave 17 Phase 7 tests — sky-object labels: label candidates for the Sun,
+// Moon, planets and comets (`sky.scene.body_labels`), the cardinal letters
+// (`sky.scene.cardinal_labels`), and the HUD's kind rules (declutter priority
+// card 5 > body 4 > planet 3 > comet 2 > const 1, the kind-aware cull
+// `label_in_view_kind`, and the per-kind text styles `label_style_rgba`).
+// Web parity source: `~/Projects/skiesabove/src/label-pass.ts`, `labels.ts`
+// (`PRIORITY`), `style.css` (`.lbl`, `.lbl.obj`, `.lbl.dim`).
+
+priv fn w17p7_close(a: f64, b: f64, tol: f64) -> bool {
+    std.f64.abs(a - b) <= tol
+}
+
+priv fn w17p7_no_comets() -> Vec<astro.CometElements> {
+    Vec.new<astro.CometElements>()
+}
+
+priv fn w17p7_night_view() -> (geodesy.LatLon, sky.model.State, sky.scene.View) {
+    let state = sky.model.State.default(sky.app.NIGHT_JD)
+    let obs = state.observer.lat_lon()
+    let view = sky.app.view_for(state, 1280.0, 880.0)
+    (obs, state, view)
+}
+
+// ---------------------------------------------------------------- candidates
+
+test "w17p7 body labels: planets/Sun/Moon labelled at the night JD with their kind, projected at the label radius" {
+    let (obs, state, view) = w17p7_night_view()
+    let _ = state
+    let comets = w17p7_no_comets()
+    let field = sky.scene.body_field(obs, sky.app.NIGHT_JD, comets, view)
+    let labels = sky.scene.body_labels(obs, sky.app.NIGHT_JD, comets, view)
+    // The owner report: planets ARE up at night and were unlabelled. Three
+    // bodies clear the 0.02 rad label floor in this view (Jupiter, Saturn, ...).
+    assert labels.len() >= 3u64
+    assert labels.len() <= field.bodies.len()
+    let jupiter = -1i64
+    let i = 0u64
+    while i < labels.len() {
+        match labels.get_view(i) {
+            .Some(l) => {
+                // Every candidate clears the horizon cull and names a body in
+                // the field with the kind that body maps to.
+                assert l.alt_deg * sky.scene.DEG >= sky.scene.CULL_ALT_RAD
+                let bi = 0u64
+                while bi < field.bodies.len() {
+                    match field.bodies.get_view(bi) {
+                        .Some(b) => {
+                            if b.name == l.name {
+                                assert l.alt_deg == b.alt_deg && l.az_deg == b.az_deg
+                                assert l.kind == sky.scene.body_label_kind(b.kind)
+                                // The label projects at the same screen point as
+                                // the body disc (only the depth differs: the label
+                                // sphere is SKY_RADIUS * 0.9, the disc sphere
+                                // 0.96-0.99).
+                                assert w17p7_close(l.x, b.x, 0.05) && w17p7_close(l.y, b.y, 0.05)
+                                assert w17p7_close(l.depth / b.depth, sky.scene.LABEL_SPHERE_RADIUS / (sky.scene.SKY_RADIUS * 0.97), 0.06)
+                            }
+                        }
+                        .None => ()
+                    }
+                    bi += 1u64
+                }
+                if l.name == "Jupiter" {
+                    assert l.kind is .Planet
+                    jupiter = i.to_i64()
+                }
+            }
+            .None => ()
+        }
+        i += 1u64
+    }
+    assert jupiter >= 0i64
+    // The Sun is 71 degrees below the horizon at this instant: no Sun label.
+    let has_sun = false
+    let has_moon = false
+    let j = 0u64
+    while j < labels.len() {
+        match labels.get_view(j) {
+            .Some(l) => {
+                if l.name == "Sun" { has_sun = true }
+                if l.name == "Moon" { has_moon = true }
+            }
+            .None => ()
+        }
+        j += 1u64
+    }
+    assert !has_sun
+    // A body above the horizon gets a label; one below does not (day: the Sun
+    // is up and labelled as kind body).
+    let day_view = sky.app.view_for(sky.model.State.default(sky.app.DEFAULT_JD), 1280.0, 880.0)
+    let day_obs = sky.model.State.default(sky.app.DEFAULT_JD).observer.lat_lon()
+    let day_field = sky.scene.body_field(day_obs, sky.app.DEFAULT_JD, w17p7_no_comets(), day_view)
+    let day_labels = sky.scene.body_labels(day_obs, sky.app.DEFAULT_JD, w17p7_no_comets(), day_view)
+    let sun_labelled = false
+    let k = 0u64
+    while k < day_labels.len() {
+        match day_labels.get_view(k) {
+            .Some(l) => {
+                if l.name == "Sun" {
+                    assert l.kind is .Body
+                    sun_labelled = true
+                }
+            }
+            .None => ()
+        }
+        k += 1u64
+    }
+    assert sun_labelled
+    // Below the 0.02 rad label floor the label rule (not this builder) drops
+    // it: the builder's pre-cull is the -0.02 rad horizon cut.
+    let sun_alt = match day_field.bodies.get_view(0u64) {
+        .Some(b) => b.alt_deg,
+        .None => 0.0
+    }
+    assert sun_alt > 1.146
+    // Body kinds: Sun/Moon -> body, planets -> planet, comets -> comet.
+    assert sky.scene.body_label_kind(sky.scene.BodyKind.Sun) is .Body
+    assert sky.scene.body_label_kind(sky.scene.BodyKind.Moon) is .Body
+    assert sky.scene.body_label_kind(sky.scene.BodyKind.Planet("Mars".clone())) is .Planet
+    assert sky.scene.body_label_kind(sky.scene.BodyKind.Comet("1P/Halley".clone())) is .Comet
+}
+
+test "w17p7 body labels: a comet only when comet data is supplied" {
+    provide { std.sys.Host } {
+    let (obs, _state, view) = w17p7_night_view()
+    // No comet data -> no comet candidates, ever.
+    let none = sky.scene.body_labels(obs, sky.app.NIGHT_JD, w17p7_no_comets(), view)
+    let n = 0u64
+    while n < none.len() {
+        match none.get_view(n) {
+            .Some(l) => assert !(l.kind is .Comet),
+            .None => ()
+        }
+        n += 1u64
+    }
+    // With the committed comet catalogue the builder still returns exactly the
+    // bodies that clear the horizon cut: each comet candidate (if any is up at
+    // this instant) carries kind comet and its own name.
+    let assets = sky.data.load_assets("../data/assets")?
+    let with_comets = sky.scene.body_labels(obs, sky.app.NIGHT_JD, assets.comets, view)
+    let field = sky.scene.body_field(obs, sky.app.NIGHT_JD, assets.comets, view)
+    assert with_comets.len() <= field.bodies.len()
+    let m = 0u64
+    while m < with_comets.len() {
+        match with_comets.get_view(m) {
+            .Some(l) => {
+                let bi = 0u64
+                while bi < field.bodies.len() {
+                    match field.bodies.get_view(bi) {
+                        .Some(b) => {
+                            if b.name == l.name && (b.kind is .Comet(_)) {
+                                assert l.kind is .Comet
+                            }
+                        }
+                        .None => ()
+                    }
+                    bi += 1u64
+                }
+            }
+            .None => ()
+        }
+        m += 1u64
+    }
+    }
+}
+
+test "w17p7 cardinal labels: N/E/S/W at az 0/90/180/270, fixed 0.02 rad alt, on the label sphere" {
+    assert sky.scene.CARDINAL_NAMES[0u64] == "N" && sky.scene.CARDINAL_NAMES[1u64] == "E"
+    assert sky.scene.CARDINAL_NAMES[2u64] == "S" && sky.scene.CARDINAL_NAMES[3u64] == "W"
+    assert sky.scene.CARDINAL_AZ_DEG[0u64] == 0.0 && sky.scene.CARDINAL_AZ_DEG[1u64] == 90.0
+    assert sky.scene.CARDINAL_AZ_DEG[2u64] == 180.0 && sky.scene.CARDINAL_AZ_DEG[3u64] == 270.0
+    assert sky.scene.CARDINAL_ALT_RAD == 0.02
+    assert sky.scene.LABEL_SPHERE_RADIUS == 1170.0
+    // Looking due north along the horizon: N is dead ahead on the 0.02 rad
+    // line, E and W sit 90 degrees off-axis (behind the camera near plane) and
+    // S is behind — only N projects.
+    let state = sky.model.State.default(sky.app.NIGHT_JD)
+    let look = sky.model.reduce(state.clone(), sky.model.Action.LookAt(0.0, 0.0))
+    let view = sky.app.view_for(look, 1280.0, 880.0)
+    let cards = sky.scene.cardinal_labels(view)
+    assert cards.len() == 1u64
+    match cards.get_view(0u64) {
+        .Some(c) => {
+            assert c.name == "N" && c.kind is .Card
+            assert c.az_deg == 0.0
+            assert w17p7_close(c.alt_deg, 0.02 / sky.scene.DEG, 1.0e-12)
+            // Dead centre in x; y = h/2 - f * tan(0.02), f = 440 / tan(39 deg).
+            assert w17p7_close(c.x, 640.0, 0.01)
+            let f = 440.0 / std.f64.tan(39.0 * sky.scene.DEG)
+            assert w17p7_close(c.y, 440.0 - f * std.f64.tan(0.02), 0.05)
+            // Depth on the label sphere (SKY_RADIUS * 0.9), not the dome.
+            assert w17p7_close(c.depth, sky.scene.LABEL_SPHERE_RADIUS, 0.5)
+        }
+        .None => assert false
+    }
+    // Turning east brings E dead ahead in the same place.
+    let look_e = sky.model.reduce(state.clone(), sky.model.Action.LookAt(90.0, 0.0))
+    let view_e = sky.app.view_for(look_e, 1280.0, 880.0)
+    let cards_e = sky.scene.cardinal_labels(view_e)
+    assert cards_e.len() == 1u64
+    match cards_e.get_view(0u64) {
+        .Some(c) => {
+            assert c.name == "E" && c.az_deg == 90.0
+            assert w17p7_close(c.x, 640.0, 0.01)
+        }
+        .None => assert false
+    }
+    // South and west likewise.
+    let look_s = sky.model.reduce(state.clone(), sky.model.Action.LookAt(180.0, 0.0))
+    let cards_s = sky.scene.cardinal_labels(sky.app.view_for(look_s, 1280.0, 880.0))
+    assert cards_s.len() == 1u64
+    match cards_s.get_view(0u64) {
+        .Some(c) => assert c.name == "S" && c.az_deg == 180.0,
+        .None => assert false
+    }
+    let look_w = sky.model.reduce(state.clone(), sky.model.Action.LookAt(270.0, 0.0))
+    let cards_w = sky.scene.cardinal_labels(sky.app.view_for(look_w, 1280.0, 880.0))
+    assert cards_w.len() == 1u64
+    match cards_w.get_view(0u64) {
+        .Some(c) => assert c.name == "W" && c.az_deg == 270.0,
+        .None => assert false
+    }
+}
+
+// ---------------------------------------------------------------- hud rules
+
+test "w17p7 label priority: card 5, body 4, planet 3, comet 2, const 1; higher kind wins over input order" {
+    assert sky.hud.label_kind_priority(.Card) == 5 && sky.hud.label_kind_priority(.Body) == 4
+    assert sky.hud.label_kind_priority(.Planet) == 3 && sky.hud.label_kind_priority(.Comet) == 2
+    assert sky.hud.label_kind_priority(.Const) == 1
+
+    let obstacles = Vec.new<geom.Rect>()
+    // A constellation name listed FIRST and a planet on top of it: the web
+    // priority (planet 3 > const 1) keeps the planet, not the earlier item.
+    let pair = Vec.with_capacity<sky.hud.HudLabel>(2)
+    pair.push(sky.hud.HudLabel { name: "Ursa Major".clone(), x: 100.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 10.0, kind: .Const })
+    pair.push(sky.hud.HudLabel { name: "Jupiter".clone(), x: 100.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 10.0, kind: .Planet })
+    let kept = sky.hud.declutter_labels(pair.view_of(), obstacles.view_of(), 2.0)
+    assert kept.len() == 1u64 && kept[0u64] == 1u64
+
+    // Sun/Moon (body 4) beat a planet, the cardinal ring (card 5) beats both.
+    let three = Vec.with_capacity<sky.hud.HudLabel>(3)
+    three.push(sky.hud.HudLabel { name: "Jupiter".clone(), x: 100.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 10.0, kind: .Planet })
+    three.push(sky.hud.HudLabel { name: "Moon".clone(), x: 100.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 10.0, kind: .Body })
+    let kept2 = sky.hud.declutter_labels(three.view_of(), obstacles.view_of(), 2.0)
+    assert kept2.len() == 1u64 && kept2[0u64] == 1u64
+    let four = Vec.with_capacity<sky.hud.HudLabel>(4)
+    four.push(sky.hud.HudLabel { name: "Jupiter".clone(), x: 100.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 10.0, kind: .Planet })
+    four.push(sky.hud.HudLabel { name: "Moon".clone(), x: 100.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 10.0, kind: .Body })
+    four.push(sky.hud.HudLabel { name: "N".clone(), x: 100.0, y: 100.0, w: 40.0, h: 13.0, alt_deg: 1.2, az_deg: 0.0, kind: .Card })
+    let kept3 = sky.hud.declutter_labels(four.view_of(), obstacles.view_of(), 2.0)
+    assert kept3.len() == 1u64 && kept3[0u64] == 2u64
+
+    // A comet (2) beats a constellation (1) but loses to a planet (3).
+    let comet_pair = Vec.with_capacity<sky.hud.HudLabel>(2)
+    comet_pair.push(sky.hud.HudLabel { name: "Orion".clone(), x: 200.0, y: 200.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 10.0, kind: .Const })
+    comet_pair.push(sky.hud.HudLabel { name: "1P/Halley".clone(), x: 200.0, y: 200.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 10.0, kind: .Comet })
+    let kept4 = sky.hud.declutter_labels(comet_pair.view_of(), obstacles.view_of(), 2.0)
+    assert kept4.len() == 1u64 && kept4[0u64] == 1u64
+
+    // Equal kinds still resolve top-to-bottom, then left-to-right (web order).
+    let same = Vec.with_capacity<sky.hud.HudLabel>(2)
+    same.push(sky.hud.HudLabel { name: "B".clone(), x: 300.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 40.0, kind: .Const })
+    same.push(sky.hud.HudLabel { name: "A".clone(), x: 300.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 40.0, kind: .Const })
+    let kept5 = sky.hud.declutter_labels(same.view_of(), obstacles.view_of(), 2.0)
+    assert kept5.len() == 1u64 && kept5[0u64] == 0u64
+}
+
+test "w17p7 label cull: cards cull at -0.05 rad and skip the 1 px edge rule, everything else keeps 0.02 rad + the edge rule" {
+    assert sky.hud.LABEL_CARD_MIN_ALT_RAD == -0.05 && sky.hud.LABEL_MIN_ALT_RAD == 0.02
+    // A cardinal letter keeps its box at the viewport edge (a 40 px box at
+    // x = 5 overhangs left) where a constellation name is dropped.
+    assert sky.hud.label_in_view_kind(.Card, 5.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert !sky.hud.label_in_view_kind(.Const, 5.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert !sky.hud.label_in_view_kind(.Planet, 5.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert sky.hud.label_in_view_kind(.Card, 1275.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert sky.hud.label_in_view_kind(.Card, 640.0, 5.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    // Off-screen margin: 60 px in x, 30 px in y (cards only).
+    assert sky.hud.label_in_view_kind(.Card, -60.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert !sky.hud.label_in_view_kind(.Card, -60.1, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert sky.hud.label_in_view_kind(.Card, 1340.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert !sky.hud.label_in_view_kind(.Card, 1340.1, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert sky.hud.label_in_view_kind(.Card, 640.0, -30.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert !sky.hud.label_in_view_kind(.Card, 640.0, -30.1, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert sky.hud.label_in_view_kind(.Card, 640.0, 910.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert !sky.hud.label_in_view_kind(.Card, 640.0, 910.1, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    // Altitude floor: a card survives at -0.04 rad, dies at -0.06 rad; the
+    // same altitude kills a planet/constellation label (0.02 rad floor).
+    let minus004 = -0.04 / sky.scene.DEG
+    let minus006 = -0.06 / sky.scene.DEG
+    assert sky.hud.label_in_view_kind(.Card, 640.0, 440.0, 40.0, 13.0, 1280.0, 880.0, minus004)
+    assert !sky.hud.label_in_view_kind(.Card, 640.0, 440.0, 40.0, 13.0, 1280.0, 880.0, minus006)
+    assert !sky.hud.label_in_view_kind(.Planet, 640.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 0.01 / sky.scene.DEG)
+    assert sky.hud.label_in_view_kind(.Planet, 640.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 0.02 / sky.scene.DEG)
+    assert !sky.hud.label_in_view_kind(.Comet, 640.0, 440.0, 60.0, 13.0, 1280.0, 880.0, minus004)
+    // The pre-Phase-7 7-arg `label_in_view` is exactly the constellation rule.
+    assert sky.hud.label_in_view(640.0, 440.0, 60.0, 13.0, 1280.0, 880.0, 9.7)
+    assert sky.hud.label_in_view(640.0, 440.0, 60.0, 13.0, 1280.0, 880.0, 9.7)
+        == sky.hud.label_in_view_kind(.Const, 640.0, 440.0, 60.0, 13.0, 1280.0, 880.0, 9.7)
+    assert !sky.hud.label_in_view(20.9, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    assert sky.hud.label_in_view(21.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+}
+
+test "w17p7 label styles: const ink unchanged, obj brighter (#fff0d4 .96), dim dimmer (#cecac0 .58)" {
+    let (r, g, b, a) = sky.hud.label_style_rgba(.Const, 1.0)
+    assert r == 232u8 && g == 228u8 && b == 218u8 && a == 1.0
+    let (r2, g2, b2, a2) = sky.hud.label_style_rgba(.Const, 0.35)
+    assert r2 == 232u8 && g2 == 228u8 && b2 == 218u8 && w17p7_close(a2, 0.35, 1.0e-12)
+    // .lbl.obj — planets and Sun/Moon.
+    let (ro, go, bo, ao) = sky.hud.label_style_rgba(.Planet, 1.0)
+    assert ro == 255u8 && go == 240u8 && bo == 212u8
+    assert w17p7_close(ao, 0.96, 1.0e-12)
+    let (_, _, _, ao2) = sky.hud.label_style_rgba(.Body, 0.5)
+    assert w17p7_close(ao2, 0.48, 1.0e-12)
+    // .lbl.dim — comets and cardinal letters.
+    let (rd, gd, bd, ad) = sky.hud.label_style_rgba(.Comet, 1.0)
+    assert rd == 206u8 && gd == 202u8 && bd == 192u8
+    assert w17p7_close(ad, 0.58, 1.0e-12)
+    let (_, _, _, ad2) = sky.hud.label_style_rgba(.Card, 1.0)
+    assert w17p7_close(ad2, 0.58, 1.0e-12)
+    // The daylight fade alpha is clamped to [0, 1] before the per-kind scale.
+    let (_, _, _, a_top) = sky.hud.label_style_rgba(.Const, 4.0)
+    assert a_top == 1.0
+    let (_, _, _, a_bot) = sky.hud.label_style_rgba(.Body, -0.5)
+    assert a_bot == 0.0
+}

@@ -207,6 +207,17 @@ priv fn draw_app_plain(s: AppState, mut v: ui.View<sky.hud.Msg>) {
     }
 }
 
+/// `sky.scene.LabelKind` → `sky.hud.LabelKind`: the scene names the label
+/// candidates, the HUD owns their priority, cull and style (sky.hud does not
+/// depend on sky.scene).
+priv fn hud_label_kind(k: sky.scene.LabelKind) -> sky.hud.LabelKind {
+    if k is .Const { return sky.hud.LabelKind.Const }
+    if k is .Comet { return sky.hud.LabelKind.Comet }
+    if k is .Planet { return sky.hud.LabelKind.Planet }
+    if k is .Body { return sky.hud.LabelKind.Body }
+    sky.hud.LabelKind.Card
+}
+
 /// Full HUD frame: sky tri layer with pointer/wheel input, constellation
 /// label overlay (daylight fade + `overlay` declutter), then the HUD overlay.
 priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
@@ -225,20 +236,31 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
         .Some(build_frame_data(s.state, view, s.assets, s.state.layers, .Some(data)))
     }
 
-    // Constellation label candidates (measured with the host text system in
-    // interactive/host-capture runs), filtered by the web altitude/viewport
-    // cull rule and decluttered with Plasma `overlay`.
+    // Sky-label candidates: constellation names, bodies (Sun, Moon, planets,
+    // comets) and the cardinal letters, measured with the host text system in
+    // interactive/host-capture runs, filtered by the kind-aware web cull rule
+    // and decluttered in ONE Plasma `overlay` pass (web `label-pass.ts` +
+    // `labels.ts`). The NAMES layer is the only gate (web parity: there is no
+    // separate planet or comet label switch); comets only appear when comet
+    // data is loaded, because `body_field` omits them otherwise.
     let obs_ll = s.state.observer.lat_lon()
     let jd = s.state.time.jd
-    let kept_labels = Vec.with_capacity<sky.hud.HudLabel>(32)
+    let kept_labels = Vec.with_capacity<sky.hud.HudLabel>(40)
     if s.state.layers.names {
-        let raw = sky.scene.constellation_labels(obs_ll, jd, view, s.assets.constellations)
+        let raw = Vec.with_capacity<sky.scene.LabelSpec>(112)
+        let cons = sky.scene.constellation_labels(obs_ll, jd, view, s.assets.constellations)
+        for l in cons { raw.push(l.clone()) }
+        let bodies = sky.scene.body_labels(obs_ll, jd, s.assets.comets, view)
+        for l in bodies { raw.push(l.clone()) }
+        let cards = sky.scene.cardinal_labels(view)
+        for l in cards { raw.push(l.clone()) }
         let lf = sky.hud.label_font()
         let cand = Vec.with_capacity<sky.hud.HudLabel>(raw.len())
         for l in raw {
-            let w = v.measure_text(l.name, lf.clone()).to_f64()
+            let w = v.measure_text(l.name.clone(), lf.clone()).to_f64()
             let h = 13.0
-            if sky.hud.label_in_view(l.x, l.y, w, h, vw, vh, l.alt_deg) {
+            let kind = hud_label_kind(l.kind)
+            if sky.hud.label_in_view_kind(kind, l.x, l.y, w, h, vw, vh, l.alt_deg) {
                 cand.push(sky.hud.HudLabel {
                     name: l.name.clone(),
                     x: l.x,
@@ -246,7 +268,8 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
                     w: w,
                     h: h,
                     alt_deg: l.alt_deg,
-                    az_deg: l.az_deg
+                    az_deg: l.az_deg,
+                    kind: kind
                 })
             }
         }
@@ -261,7 +284,8 @@ priv fn draw_app_hud(s: AppState, mut v: ui.View<sky.hud.Msg>) {
                     w: l.w,
                     h: l.h,
                     alt_deg: l.alt_deg,
-                    az_deg: l.az_deg
+                    az_deg: l.az_deg,
+                    kind: l.kind
                 }),
                 .None => ()
             }

@@ -1,0 +1,91 @@
+/// Sky-object label candidates beyond the constellation names: the Sun, the
+/// Moon, the seven planets, the supplied comets and the four cardinal letters
+/// (web `label-pass.ts` `initLabels` / `updateLabels`).
+///
+/// Every label — constellation, body, comet or cardinal — is projected on the
+/// label sphere `SKY_RADIUS * 0.9` (the reference `deps.radius * 0.9`, slightly
+/// inside the dome the objects are drawn on). Constellation names keep their
+/// own `LINE_SPHERE_RADIUS` projection in `constellation_labels`.
+namespace sky.scene
+
+/// Radius the reference projects every sky label at: `SKY_R * 0.9`.
+pub const LABEL_SPHERE_RADIUS: f64 = SKY_RADIUS * 0.9
+
+/// Fixed altitude of the cardinal letters (web: `alt = 0.02` rad) — the same
+/// floor as `sky.hud.LABEL_MIN_ALT_RAD`, so the compass ring sits on the
+/// horizon line.
+pub const CARDINAL_ALT_RAD: f64 = 0.02
+
+/// The four cardinal letters and their azimuths (web: az 0/90/180/270 deg).
+pub const CARDINAL_NAMES: [str; 4] = ["N", "E", "S", "W"]
+pub const CARDINAL_AZ_DEG: [f64; 4] = [0.0, 90.0, 180.0, 270.0]
+
+/// Label candidates for every named body: Sun and Moon (`LabelKind.Body`), the
+/// seven planets (`.Planet`) and each supplied comet (`.Comet`; with no comet
+/// data there are no comet candidates, matching the web's `if (!c) hide`).
+///
+/// Positions are the body's topocentric alt/az from `body_field`, projected on
+/// `LABEL_SPHERE_RADIUS`; the pre-cull is `CULL_ALT_RAD` (like
+/// `constellation_labels`) — the web's stricter 0.02 rad label floor, the
+/// viewport edge rule and the declutter pass belong to `sky.hud`.
+pub fn body_labels(observer: geodesy.LatLon, jd: f64, comets: [astro.CometElements], view: View) -> Vec<LabelSpec> {
+    let field = body_field(observer, jd, comets, view)
+    let out = Vec.with_capacity<LabelSpec>(10u64 + comets.len())
+    let cam = view.camera()
+    let bi = 0u64
+    for b in field.bodies {
+        if b.alt_deg * DEG >= CULL_ALT_RAD {
+            match project_sky_dir(cam, b.alt_deg, b.az_deg, LABEL_SPHERE_RADIUS, view.width, view.height) {
+                .Some(p) => out.push(LabelSpec {
+                    name: b.name.clone(),
+                    x: p.x,
+                    y: p.y,
+                    depth: p.depth,
+                    priority: bi.to_u32(),
+                    alt_deg: b.alt_deg,
+                    az_deg: b.az_deg,
+                    kind: body_label_kind(b.kind)
+                }),
+                .None => ()
+            }
+        }
+        bi += 1u64
+    }
+    out
+}
+
+/// Web label kind for a body: Sun/Moon are `body`, planets `planet`, comets
+/// `comet`.
+pub fn body_label_kind(kind: BodyKind) -> LabelKind {
+    if kind is .Sun { return .Body }
+    if kind is .Moon { return .Body }
+    if kind is .Planet(_) { return .Planet }
+    .Comet
+}
+
+/// Cardinal-letter label candidates N/E/S/W at az 0/90/180/270 degrees and the
+/// fixed `CARDINAL_ALT_RAD` altitude, projected on `LABEL_SPHERE_RADIUS`. Any of
+/// the four that fails the camera near plane is omitted.
+pub fn cardinal_labels(view: View) -> Vec<LabelSpec> {
+    let out = Vec.with_capacity<LabelSpec>(4)
+    let cam = view.camera()
+    let alt_deg = CARDINAL_ALT_RAD / DEG
+    let i = 0u64
+    while i < 4u64 {
+        match project_sky_dir(cam, alt_deg, CARDINAL_AZ_DEG[i], LABEL_SPHERE_RADIUS, view.width, view.height) {
+            .Some(p) => out.push(LabelSpec {
+                name: CARDINAL_NAMES[i].clone(),
+                x: p.x,
+                y: p.y,
+                depth: p.depth,
+                priority: i.to_u32(),
+                alt_deg: alt_deg,
+                az_deg: CARDINAL_AZ_DEG[i],
+                kind: .Card
+            }),
+            .None => ()
+        }
+        i += 1u64
+    }
+    out
+}

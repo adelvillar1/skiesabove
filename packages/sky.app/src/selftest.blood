@@ -1018,11 +1018,11 @@ priv fn st_labels(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataC
 
     // Declutter priority (earlier wins), obstacle drop, HUD obstacle growth.
     let labels = Vec.with_capacity<sky.hud.HudLabel>(5)
-    labels.push(sky.hud.HudLabel { name: "A".clone(), x: 100.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 10.0 })
-    labels.push(sky.hud.HudLabel { name: "B".clone(), x: 112.0, y: 104.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 12.0 })
-    labels.push(sky.hud.HudLabel { name: "C".clone(), x: 300.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 40.0 })
-    labels.push(sky.hud.HudLabel { name: "D".clone(), x: 500.0, y: 300.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 80.0 })
-    labels.push(sky.hud.HudLabel { name: "E".clone(), x: 620.0, y: 500.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 90.0 })
+    labels.push(sky.hud.HudLabel { name: "A".clone(), x: 100.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 10.0, kind: sky.hud.LabelKind.Const })
+    labels.push(sky.hud.HudLabel { name: "B".clone(), x: 112.0, y: 104.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 12.0, kind: sky.hud.LabelKind.Const })
+    labels.push(sky.hud.HudLabel { name: "C".clone(), x: 300.0, y: 100.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 40.0, kind: sky.hud.LabelKind.Const })
+    labels.push(sky.hud.HudLabel { name: "D".clone(), x: 500.0, y: 300.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 80.0, kind: sky.hud.LabelKind.Const })
+    labels.push(sky.hud.HudLabel { name: "E".clone(), x: 620.0, y: 500.0, w: 60.0, h: 13.0, alt_deg: 30.0, az_deg: 90.0, kind: sky.hud.LabelKind.Const })
     let obstacles = Vec.with_capacity<geom.Rect>(1)
     obstacles.push(geom.Rect.new(580.0, 460.0, 120.0, 100.0))
     let kept = sky.hud.declutter_labels(labels.view_of(), obstacles.view_of(), 2.0)
@@ -1037,6 +1037,27 @@ priv fn st_labels(mut out: Vec<CheckResult>, assets: sky.data.Assets, cfg: DataC
         && closed_h[0u64].x >= sky.hud.CHROME_SAFE_LEFT.to_f64()
     add_check(mut out, "label declutter priority", decl_ok && obst_ok,
         "kept=${kept.len()} [${kept[0u64]}, ${kept[1u64]}, ${kept[2u64]}] (overlap A>B, obstacle D dropped); HUD obstacle h grows with panels, title rect chrome-safe")
+
+    // Wave 17 Phase 7: label kinds — web priority (card 5 > body 4 > planet 3 >
+    // comet 2 > const 1), the kind-aware cull (cards survive -0.04 rad and the
+    // 1 px edge rule, a planet at the same altitude does not) and the per-kind
+    // styles (const ink unchanged, obj brighter, dim dimmer).
+    let (cr, cg, cb, ca) = sky.hud.label_style_rgba(.Const, 1.0)
+    let (or, og, ob, oa) = sky.hud.label_style_rgba(.Planet, 1.0)
+    let (dr, dg, db, da) = sky.hud.label_style_rgba(.Card, 1.0)
+    let edge_card = sky.hud.label_in_view_kind(.Card, 5.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    let edge_const = sky.hud.label_in_view_kind(.Const, 5.0, 440.0, 40.0, 13.0, 1280.0, 880.0, 9.7)
+    let low_card = sky.hud.label_in_view_kind(.Card, 640.0, 440.0, 40.0, 13.0, 1280.0, 880.0, -0.04 / sky.scene.DEG)
+    let low_planet = sky.hud.label_in_view_kind(.Planet, 640.0, 440.0, 40.0, 13.0, 1280.0, 880.0, -0.04 / sky.scene.DEG)
+    add_check(mut out, "label kinds priority cull style",
+        sky.hud.label_kind_priority(.Card) == 5 && sky.hud.label_kind_priority(.Body) == 4
+        && sky.hud.label_kind_priority(.Planet) == 3 && sky.hud.label_kind_priority(.Comet) == 2
+        && sky.hud.label_kind_priority(.Const) == 1
+        && edge_card && !edge_const && low_card && !low_planet
+        && cr == 232u8 && cg == 228u8 && cb == 218u8 && ca == 1.0
+        && or == 255u8 && og == 240u8 && ob == 212u8 && near(oa, 0.96, 1.0e-12)
+        && dr == 206u8 && dg == 202u8 && db == 192u8 && near(da, 0.58, 1.0e-12),
+        "priority 5/4/3/2/1; card at x=5 kept, const dropped; -0.04 rad card kept, planet dropped; const rgba(232,228,218,1), obj (255,240,212,.96), dim (206,202,192,.58)")
 }
 
 // ---------------------------------------------------------------- store / gauge / invariants
