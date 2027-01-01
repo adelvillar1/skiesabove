@@ -1053,10 +1053,128 @@ rebuilt here — that is the 1.12.0 closeout.
 | 1.9.0 | 148,015,750 | `98abccd60ec5d759` | +592,821 |
 | 1.10.0 | 148,044,306 | `872d4b0407396587` | +28,556 |
 | 1.11.0 | 148,065,744 | `02e39225c0cd4ff1` | +21,438 |
+| 1.12.0 | 148,032,356 | `615687eee903a18a` | −33,388 |
 
 Wave 17 growth 1.7.0 → 1.11.0: **+671,725 B (+0.46 %)**, still 26.9 MB under the 175 MB gate
 (`dist/SkiesAbove-1.11.0.dmg` re-hashed at HEAD: 148,065,744 B `02e39225c0cd4ff1…`).
+1.12.0 is **−33,388 B** below 1.11.0 (`dist/SkiesAbove-1.12.0.dmg` 148,032,356 B `615687ee…`,
+26.9 MB under the gate). The payload did not shrink: the app bundle went 187,864 → **187,896 KiB**
+(696 files both), the packaged executable 7,118,576 → **7,135,008 B** and
+`chicago_lake/veg_density.json` 569,333 → 576,436 B (the re-bake added the per-cell `water_frac`
+field to all 400 cells; 19 cells lost their trees_per_ha, 2,135.93 → 2,004.75 per ha × 6.25 ha
+= 819.9 trees) — so the smaller image is UDZO compression variance, not a smaller app.
 **1.11.0 app size:** `build/package/SkiesAbove.app` (`CFBundleShortVersionString 1.11.0`,
 built 2026-12-31 15:04) `du -sk` **187,864 KiB (~183.5 MiB)**, 696 files; the packaged
 executable `Contents/MacOS/SkiesAbove-bin` is **7,118,576 B**; the unbundled release binary
 `app` rebuilt from HEAD `3cac4cf` is **7,160,048 B**.
+
+## Release artifact — 1.12.0 (Wave 17 P6 + KI burndown, 2026-12-31)
+
+- **DMG:** `dist/SkiesAbove-1.12.0.dmg` **148,032,356 B** (≤ 175 MB gate; `du` 141 MiB) sha256
+  `615687eee903a18a982f256255649f9d5063edfe989af79fbe1656afb7bd86db`
+  (`scripts/package_dmg.sh 1.12.0`, default `VERSION` now 1.12.0); `hdiutil verify` VALID; mounted:
+  `CFBundleShortVersionString` = `CFBundleVersion` = **1.12.0**, `codesign --verify --deep
+  --strict` ok (`valid on disk` + `satisfies its Designated Requirement`), the 5 sites present
+  (`chicago`, `chicago_ind`, `chicago_lake`, `chicago_res`, `golden`), the mounted
+  `Contents/Resources/data/sites/chicago_lake/water.json` is **unchanged** — 14,660 B
+  `f2bdc14f7d810c73b2d22cabaf7b7d77009a538953aef9aed80e8d28271f0a20`, `data/landmarks/` holds the
+  five site dirs (each with `heroes.json`), `data/weather/` ships the **six** fixture pairs
+  including `snow_kord_271351Z.{metar.txt,openmeteo.json}`, and `SOURCES.md` is present in
+  `data/sites/chicago/` and `data/weather/`. 1.11.0 was 148,065,744 B `02e39225…`; 1.12.0 is
+  **−33,388 B** on a *larger* payload (bundle 187,864 → 187,896 KiB, 696 files; packaged
+  executable 7,118,576 → 7,135,008 B; `chicago_lake/veg_density.json` 569,333 → 576,436 B) —
+  UDZO compression variance, not a smaller app.
+- **Bundle-mode probes** (copied-out `.app` from the mounted DMG, cwd `Contents/Resources`,
+  scratch store, `SKY_OFFLINE=1 … SKY_QA_HUD=off`):
+  - `SKY_QA=selftest` → **96/96 passed** (KI-W17-8/27 guards hold: no picker tile fixtures needed).
+  - gates ON + snow fixture (`SKY_SITE=chicago SKY_LAYERS=osm SKY_CARS=on SKY_CARS_N=40 SKY_SNOW=on
+    SKY_SNOW_N=4000 SKY_WEATHER=fixture:snow_kord_271351Z`) → **6/6** — `ground_ready on`,
+    `traffic_edges 308`, `traffic_cars 40`, `traffic_boats 0`, `snow_flakes 4000`,
+    `traffic_tris 480`.
+  - gates OFF (no gate env) → **6/6** — `traffic_edges 0`, `traffic_cars 0`, `traffic_boats 0`,
+    `snow_flakes 0`, `traffic_tris 0`.
+  - `SKY_SITE=chicago_lake SKY_CARS=on SKY_BOATS=on SKY_BOATS_N=4` → `traffic_edges 1`,
+    `traffic_cars 40`, **`traffic_boats 4`**, `traffic_tris 576` (water v0.3.0 robust inset: DuSable
+    12 m, Monroe 9 m, Chicago River 12 m, Chicago Harbor Lock 6 m fallback), `water_tris 3882`
+    (766 + 1558 + 1558); `ground_tris` **231,584** with the gates on = 231,008 + the 576 traffic
+    tris, and **231,008** with the gates off (4/4 probe) — the gates-off baseline matches repo
+    `qa_lake`.
+  - bundle data word (KI-W17-7 resolved): `status_osm` in the copied-out bundle reads
+    `loc: 188 buildings, 400 cells (chicago, bundle) · from_data 98.4% · … · heroes: 33` and for
+    the lakefront site `loc: 155 buildings, 400 cells (chicago_lake, bundle) · … · water: 10 bodies
+    (level 175.8 m) · heroes: 6`; `tests/fixtures/phase18/qa_bundle_site.script` **41/41** in the
+    bundle.
+- **Content:** app **1.12.0** (`sky.hud.APP_VERSION` + doc, `selftest`, `package_dmg.sh` default
+  `VERSION` + header comment, `qa_about.script` expect, the `wave10p7`/`wave12p6`/`wave15` pins).
+  Libraries re-pinned from the local repos: **`water` v0.3.0** (`230c52a`; hole-aware
+  surface/bank/foam meshes + the robust `loop_route_inset` ladder — KI-W17-4 and KI-W17-16) and
+  **`weather` v0.3.1** (`61f09d3`; `WEATHER_FIXTURE_NAMES` exported so the app reads the fixture
+  list, `site_info` with `chicago_lake` — KI-W17-19/22). App wiring only: `sky.gpu/traffic_gpu.blood`
+  calls the library mesh/inset builders, `sky.app` reads `weather.weather_fixture_name`.
+- **P6 polish decisions (T6.1–T6.3, recorded not coded — see the P6 block above):** EUBUCCO heights
+  **deferred** (all five baked sites are US; trigger = first European site bake) and the `tiles`
+  PMTiles reader **deferred** (no consumer; trigger = a shipped offline tile archive); city-3d's
+  shade/AO map **not adopted** (renderer v2 already runs G-buffer deferred AO at `gb_ao_ms`
+  0.297–0.466 ms; trigger = AO cost/quality regression) and its marking rules **not adopted**
+  (the app already emits class-gated centre dashes, edge lines, stop bars, junction paint UVs,
+  tactile strips, kerbs and sidewalks; the only new item is per-class dash patterns, trigger =
+  a real per-class dash spec). T6.4: NOTICE carries city-3d MIT + the Wave 17 source map, README
+  final pass, KI-W17-18 stale clause fixed, KI-W17-25 (bench AO fields) resolved.
+- **Library-first audit (1.12.0 update):** the burndown moved real logic *into* the libraries
+  instead of the app: `water` v0.3.0 owns the hole-aware surface/bank/foam meshing and the robust
+  inset (`loop_route_inset`), which `sky.gpu/traffic_gpu.blood:306` now reaches through
+  `traffic.boats_from_water`; `weather` v0.3.1 owns the fixture-name table and its membership
+  helper, so `sky.data/src/weather.blood:28` re-exports `weather.WEATHER_FIXTURE_NAMES` /
+  `weather_fixture_name` instead of keeping its own list, and `site_info` carries `chicago_lake`.
+  Still app-side and named as follow-ups: the boat inset ladder constant itself
+  (`BOAT_INSET_FALLBACKS` 12/6/3 m, `traffic_gpu.blood:134`), the road-class/width mapping and the
+  car/boat box dimensions (`traffic` v0.2.0), the snow point packing + attenuation curves
+  (`weather`), and the night lamp/trail batch layout (`gpu3d`).
+- **KI burndown status (2026-12-31, end of Wave 17):** **7 open / 5 accepted / 18 resolved of
+  30.** Open: **W17-1** (Loop live-tile city 33–39 ms wall p95 at 1×, over the 16.7 ms gate),
+  **W17-2** (P2 follow-ups: `typology.guess_height` and `osmgeo.wall_colour_of`/`roof_colour_of`
+  are not wired at runtime, OMT tiles carry no roof-shape tags), **W17-3** (the HUD picker
+  cannot offer the bundled `chicago_lake` site), **W17-21** (the 4,000-flake snow point cloud
+  blows the p95 gate; bench table NOT QUALIFIED), **W17-26** (the fixture NOTES / `SOURCES_MD`
+  template prose still says "four sites" after `chicago_lake` became the fifth bundle), **W17-29** (`weather`: no
+  `station_fallback` for `chicago_lake` and the snow fixture ties the recorded KORD fixture at
+  the same instant, so the time-match path can never pick snow), **W17-30** (a one-site
+  `build_bundles.py <site>` run leaves `bake_manifest.json` / `bake_report.json` listing only
+  that site). Accepted (5): **W17-6** (the DEM occludes the flat water plane where shore terrain
+  rises above the 175.8 m datum), **W17-11** (a hero name cannot render as a sign word — the
+  v0.11 atlas carries 15 fixed words), **W17-12** (every committed hero record has `extras: []`),
+  **W17-18** (snow needs a snowing condition; only the synthetic fixture reaches it),
+  **W17-20** (traffic draws in the ground pass only — no mirror reflection, no car shadows, snow
+  points never depth-test). Resolved (18): W17-4, 5, 7, 8, 9, 10, 13, 14, 15, 16, 17, 19, 22, 23,
+  24, 25, 27, 28 — the round-3 headliners are water v0.3.0 (W17-4/16), the veg-over-water bake
+  (W17-10, `chicago_lake` 55 water cells → 819.9 implied trees removed), the runtime-switch
+  hero + water wiring (W17-14/28) and the bundle selftest guards (W17-8/27).
+- **Bench (snow p95 gate, KI-W17-21 — round-3 re-run, still NOT QUALIFIED / PASS not reached):**
+  `SKY_HDR_BENCH=1 SKY_BENCH_FRAMES=30`, 1280×880, `chicago`, day + dusk + night, 3 runs/arm,
+  ABBA-interleaved, `chicago` gates OFF vs ON 4000 vs ON 2000. tris day/night **499,544 /
+  499,576** OFF vs **500,984 / 506,056** ON (+1,440 / +6,480, geometry unchanged). p95 min day
+  **17.8 → 20.2 (+2.4 ms)** at 4000 and **19.7 (+1.9)** at 2000; night **17.2 → 18.9 (+1.7)** /
+  19.5 (+2.3); p95 median day 18.3 → 20.3 / 20.1, night 17.3 → 19.4 / 19.6; GPU p50 day **3.6 →
+  5.1 / 4.8**, night **4.0 → 5.5 / 5.5**. Every arm opened at load1 **2.25–2.73** (above the
+  < 2.0 quiet-host gate) → table annotated **NOT QUALIFIED**; the ≤ 0.5 ms p95 target is missed,
+  and the load-independent GPU p50 delta is over it at 2000 as at 4000 (the snow *condition* costs
+  the same at half the count — `SKY_SNOW_N` stays 4000). **Gate: FAIL → KI-W17-21 stays open.**
+  Full table: § "Wave 17 KI burndown round 3" above.
+- **About re-capture (about tag; the only capture that moved for this bump):**
+  `qa_about.script` **6/6** (`about_version Version 1.12.0`, run from the repo root as
+  `SKY_OFFLINE=1 SKY_HUD=1 SKY_HUD_ABOUT=1 SKY_STORE_DIR=$(mktemp -d)
+  SKY_QA_SCRIPT=tests/fixtures/phase16/qa_about.script ./app`); `tests/fixtures/phase16/about_hud.png`
+  944,379 B `51733fb9…` → **944,452 B**
+  `e6ff0288c6032d67b3994fb0ee777c2d9c72c27115861c82472cfc59da6ad895`; vision read confirms
+  `Skies Above` / `Version 1.12.0` with all 9 attribution lines inside the card, unclipped.
+  `qa_about.script` is still 493 B, sha256 now `373cf4f9…` (table row + new NOTES section updated
+  by hand; manifest row re-pinned with `captures.py repin --change-tags about`).
+- **Verify:** tests **428/428** (`--release`, no verdict cache); `blood check .` ok;
+  `verify_fresh.sh` **exit 0** — tests 428/428, `captures.py check` OK **187 rows**, `tables` OK
+  (252 rows checked, 31 non-manifest skipped, 30 NOTES files), selftest **98/98 ×2** (repo) +
+  **96/96** (bundle), gate tool selftests **38/38 + 11/11**, **31 QA invocations** (phase4 50,
+  phase5 16, phase6 18 + 18, phase7 60, phase8 54, phase9 34, phase10 48, phase11 20, phase12 30,
+  phase13 48, phase15 32, phase16 6, phase17 61 + 39, phase18 27 + 29 + 21 + 21 + 84, phase19 24,
+  phase21 23 + 22 + 15, phase22 4 + 6 + 11, **phase24 21/21** with the v0.3.0 water tris,
+  **phase25 11/11**, **phase26 12/12 + 10/10**), golden matrix **6/6**; `captures.py check` OK
+  **187 rows / 60 vocab**; `guard --change-tags about` PASS 1 affected / 186 unchanged.
