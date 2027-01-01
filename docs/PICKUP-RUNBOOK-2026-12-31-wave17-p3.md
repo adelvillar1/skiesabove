@@ -28,8 +28,15 @@
 > manifest 187 rows / 60 vocab, tests 419/419, bench p95 gate FAIL on the snow cloud (KI-W17-21,
 > NOT QUALIFIED), DMG `dist/SkiesAbove-1.11.0.dmg` 148,065,744 B sha256
 > `02e39225c0cd4ff164a695bbbcd664692b5dc8971ab7afd5c05c9801202304f7` (ships the snow fixture).
-> Open KIs W17-1, 2, 3, 4, 6, 7, 8, 10, 11, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24. Next:
-> optional P6 polish (1.12.0) or stop Wave 17 here.
+> Open KIs W17-1, 2, 3, 4, 6, 7, 8, 10, 11, 12, 14, 16, 17, 18, 19, 20, 21, 22, 23, 24.
+>
+> **P6 + KI burndown closed — Wave 17 complete — app 1.12.0**: P6 decisions recorded (EUBUCCO +
+> PMTiles deferred; shade/AO + markings not adopted), city-3d MIT in NOTICE, burndown closed
+> W17-4, 7, 8, 9, 10, 13, 14, 15, 16, 17, 19, 22, 23, 24, 25, 27, 28 (18 resolved / 5 accepted /
+> 7 open of 30: W17-1, 2, 3, 21, 26, 29, 30), `water` v0.3.0 + `weather` v0.3.1 pinned, 428/428
+> tests, 187 rows, DMG `dist/SkiesAbove-1.12.0.dmg` 148,032,356 B sha256
+> `615687eee903a18a982f256255649f9d5063edfe989af79fbe1656afb7bd86db`. Next: pushes (see below)
+> then Wave 18 planning — no queued phases left.
 
 Forward-looking handoff for the next session. Read this after `README.md` / `docs/known-issues.md`;
 the authoritative plan and detailed log are in
