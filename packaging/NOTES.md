@@ -1054,6 +1054,7 @@ rebuilt here — that is the 1.12.0 closeout.
 | 1.10.0 | 148,044,306 | `872d4b0407396587` | +28,556 |
 | 1.11.0 | 148,065,744 | `02e39225c0cd4ff1` | +21,438 |
 | 1.12.0 | 148,032,356 | `615687eee903a18a` | −33,388 |
+| 1.13.0 | 148,122,523 | `2ede1c3d53e737ff` | +90,167 |
 
 Wave 17 growth 1.7.0 → 1.11.0: **+671,725 B (+0.46 %)**, still 26.9 MB under the 175 MB gate
 (`dist/SkiesAbove-1.11.0.dmg` re-hashed at HEAD: 148,065,744 B `02e39225c0cd4ff1…`).
@@ -1178,3 +1179,46 @@ executable `Contents/MacOS/SkiesAbove-bin` is **7,118,576 B**; the unbundled rel
   phase21 23 + 22 + 15, phase22 4 + 6 + 11, **phase24 21/21** with the v0.3.0 water tris,
   **phase25 11/11**, **phase26 12/12 + 10/10**), golden matrix **6/6**; `captures.py check` OK
   **187 rows / 60 vocab**; `guard --change-tags about` PASS 1 affected / 186 unchanged.
+
+## Release artifact — 1.13.0 (Wave 17 P7 sky-object labels, 2027-01-01)
+
+- **DMG:** `dist/SkiesAbove-1.13.0.dmg` **148,122,523 B** (≤ 175 MB gate; `du` 141 MiB) sha256
+  `2ede1c3d53e737fffe62fdb052ffa65ccb5bd2ac6999d7d3bcea0424ec0f72e8`
+  (`scripts/package_dmg.sh 1.13.0`, default `VERSION` now 1.13.0); `hdiutil verify` VALID;
+  mounted: `CFBundleShortVersionString` = `CFBundleVersion` = **1.13.0**, `codesign --verify
+  --deep --strict` ok, the 5 sites present, mounted
+  `data/sites/chicago_lake/water.json` unchanged (`f2bdc14f7d810c73…`), `data/landmarks/` five
+  site dirs, `data/weather/` 14 files incl. the `snow_kord_271351Z` pair, `SOURCES.md` present in
+  `data/sites/chicago/` and `data/weather/`. 1.12.0 was 148,032,356 B `615687ee…` → **+90,167 B**
+  (bundle 187,896 KiB / 696 files, packaged executable 7,135,024 B, payload unchanged — app code
+  only).
+- **Content:** app **1.13.0** (`sky.hud.APP_VERSION` + doc, `selftest` `st_about`,
+  `package_dmg.sh` default `VERSION` + header comment, `qa_about.script` expect, the
+  `wave10p7`/`wave12p6`/`wave15` pins). The only code change of the bump is the Wave 17 P7
+  sky-object label layer (see the P7 section above): `sky.scene` `labels.blood` (`LabelKind`,
+  `LabelSpec.kind`, `body_labels`, `cardinal_labels`), `sky.hud` (`HudLabel.kind`,
+  `label_kind_priority` 5/4/3/2/1, `label_in_view_kind`, `label_style_rgba`, per-kind
+  `draw_labels`), `sky.app` merged pass in `draw_app_hud`, QA expect `sky_body_labels`, selftest
+  99 checks (was 98). No library pin moved.
+- **Bundle-mode probes** (copied-out `.app` from the mounted DMG, cwd `Contents/Resources`,
+  scratch store, `SKY_OFFLINE=1`): `SKY_QA=selftest` → **97/97 passed**; night label capture at
+  JD 2461395.75 / yaw 102.3 / pitch 33.1 (`SKY_HUD=1 SKY_HUD_PANELS=sky,layers`) shows the
+  `Jupiter` and `Mars` labels on their discs plus `1P/Halley` and `109P/Swift-Tuttle`; the
+  `sky_body_labels` count in the bundle is 7 (night) / 12 (day) — the bundle boots with
+  site `chicago` (`apply_loc_site` sets the look to yaw 178.9 / pitch 3.0), whereas the repo
+  default view gives 4 / 8; both are the same label layer, the QA script
+  `tests/fixtures/phase27/qa_labels.script` pins the repo default view.
+- **About re-capture (about tag; the only capture that moved for this bump):** `qa_about.script`
+  **6/6** (`about_version Version 1.13.0`, run as `SKY_OFFLINE=1 SKY_HUD=1 SKY_HUD_ABOUT=1
+  SKY_STORE_DIR=$(mktemp -d) SKY_QA_SCRIPT=tests/fixtures/phase16/qa_about.script ./app`, repo
+  root); `tests/fixtures/phase16/about_hud.png` 944,452 B `e6ff0288…` → **944,487 B**
+  `9355298ce71cad4dc0839589834e2ac501a85c8d081f728f996a7ad09ca6fb92`; vision read confirms
+  `Skies Above` / `Version 1.13.0` with all 9 attribution lines inside the card, unclipped.
+  `qa_about.script` 493 B, sha256 now `06bcdea…` (table row + new phase16 NOTES section updated
+  by hand; manifest row re-pinned with `captures.py repin --change-tags about`; `captures.py
+  check` OK 189 rows, `tables` OK, `guard --change-tags about` PASS 1 affected / 188 unchanged).
+- **Verify:** tests **435/435** (`--release`, no verdict cache); `blood check .` ok;
+  `verify_fresh.sh` **exit 0** — tests 435/435, `captures.py check` OK **189 rows**, `tables` OK
+  (254 rows checked, 31 non-manifest skipped, 31 NOTES files), selftest **99/99 ×2** (repo),
+  gate tool selftests **38/38 + 11/11**, **32 QA invocations** (incl. phase27 5/5), golden
+  matrix **6/6**.

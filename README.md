@@ -52,12 +52,12 @@ The app is seven Blood packages in this repository, composed over 30 Plasma libr
 - **Build & verify** — Blood 0.0.28 toolchain: `blood build sky.app.main --release` from the repo root, `scripts/package_dmg.sh` builds `SkiesAbove.app` + DMG. Verification: 435 Blood tests, QA capture scripts and a golden matrix (`scripts/captures.py`). The diagram shows the runtime architecture; the offline bake tools and test harness are omitted.
 
 
-## Wave 17 — cities (1.7.0 → 1.12.0)
+## Wave 17 — cities (1.7.0 → 1.13.0)
 
-Six phases of Wave 17 (P1–P5 shipped as 1.7.0–1.11.0; P6's polish decisions and the KI burndown
-ship in the 1.12.0 app) turned the ground from four baked
+Seven phases of Wave 17 (P1–P5 shipped as 1.7.0–1.11.0; P6's polish decisions and the KI burndown
+ship in the 1.12.0 app; P7 adds the sky-object labels in 1.13.0) turned the ground from four baked
 sites into a city pipeline. P6 landed no code — its decisions are recorded with evidence and
-triggers, plus the KI burndown (7 open / 5 accepted / 18 resolved of 30).
+triggers, plus the KI burndown (9 open / 5 accepted / 18 resolved of 32 after P7).
 
 | Phase | Version | What landed | Libraries pinned | Detail |
 |---|---|---|---|---|
@@ -66,7 +66,8 @@ triggers, plus the KI burndown (7 open / 5 accepted / 18 resolved of 30).
 | P3 water + lakefront | 1.9.0 | Fifth site **`chicago_lake`** (900 m lakefront disc), 10 level water bodies at **175.8 m** (surface + bank + shore foam), terrain-seated building bases; Lake Michigan, the Chicago River, Monroe Harbor and DuSable Harbor as real rings | `water` v0.2.0, `dem` v0.2.0, `terrain` v0.10.0 | `packaging/NOTES.md` 1.9.0 |
 | P4 heroes | 1.10.0 | Per-site **hero building registry** (`data/landmarks/<site>/heroes.json`), polygon footprint mask, hero LOD + facade extras; `SKY_HEROES` **on by default** | `landmark` v0.2.0, `facade` v0.13.0 | § "Hero buildings" |
 | P5 traffic / boats / snow | 1.11.0 | Cars on the site road graph, boats on the water bodies, a snow point field — **all gates OFF by default**; the synthetic `snow_kord_271351Z` fixture ships in the bundle | `traffic` v0.1.0, `weather` v0.3.0, `gpu3d` v0.37.0 | § "Live traffic, boats and snow" |
-| P6 polish | 1.12.0 (decisions only) | EUBUCCO heights and a `tiles` PMTiles reader **deferred**; city-3d's shade/AO map and marking rules **not adopted** — each with its evidence and trigger; `water` v0.3.0 + `weather` v0.3.1 pins and the KI burndown | `water` v0.3.0, `weather` v0.3.1 | `packaging/NOTES.md` § "Release artifact — 1.12.0" |
+| P6 polish | 1.12.0 (decisions only) | EUBUCCO heights and a `tiles` PMTiles reader **deferred**; city-3d's shade/AO map and marking rules **not adopted** — each with its evidence and trigger; `water` v0.3.0 + `weather` v0.3.1 pins and the KI burndown | `water` v0.3.0, `weather` v0.3.1 | `packaging/NOTES.md` § "Release artifact — 1.12.0" || P6 polish | 1.12.0 (decisions only) | EUBUCCO heights and a `tiles` PMTiles reader **deferred**; city-3d's shade/AO map and marking rules **not adopted** — each with its evidence and trigger; `water` v0.3.0 + `weather` v0.3.1 pins and the KI burndown | `water` v0.3.0, `weather` v0.3.1 | `packaging/NOTES.md` § "Release artifact — 1.12.0" |
+| P7 sky-object labels | 1.13.0 | Planet, Sun, Moon, comet and cardinal labels on the sky label layer (web `label-pass.ts` parity: kind priorities card 5 > body 4 > planet 3 > comet 2 > const 1, cull 0.02 rad / cards −0.05, per-kind style); one merged declutter pass with the constellation names | none (app-side; `overlay` already had per-item priority) | § "Sky-object labels" |
 
 ### The five baked sites
 
@@ -232,7 +233,7 @@ spill live.
 
 ## Verification
 
-At HEAD (app **1.12.0**, Blood 0.0.28), all from the repo root:
+At HEAD (app **1.13.0**, Blood 0.0.28), all from the repo root:
 
 - `blood check .` — clean; `cd tests && BLOOD_TEST_TIMEOUT_MS=60000 BLOOD_NO_VERDICT_CACHE=1
   blood test . --release` — **435/435**.
@@ -244,20 +245,22 @@ At HEAD (app **1.12.0**, Blood 0.0.28), all from the repo root:
   selftests **38/38 + 11/11**, **32 QA invocations** (phase4 50 … phase22 renderer/AA/glass/
   daylight/settings, **phase24 21/21** lakefront water, **phase25 11/11** heroes, **phase26
   12/12 + 10/10** traffic + boats, **phase27 5/5** labels), golden matrix **6/6**.
-- `blood build sky.app.main --release` — `app`, 7,176,576 B; `scripts/package_dmg.sh 1.12.0` —
-  `dist/SkiesAbove-1.12.0.dmg` **148,032,356 B** sha256 `615687eee903a18a…`.
+- `blood build sky.app.main --release` — `app`, 7,176,592 B; `scripts/package_dmg.sh 1.13.0` —
+  `dist/SkiesAbove-1.13.0.dmg` **148,122,523 B** sha256 `2ede1c3d53e737ff…`.
 - Per-release facts, the Wave 17 bench summary and the DMG size history: `packaging/NOTES.md`.
 
 ## Limits
 
-Open defects live in `docs/known-issues.md` (KI-W17-1 … KI-W17-30 for this wave; **7 open /
-5 accepted / 18 resolved** after the 1.12.0 burndown). The 7 open: **KI-W17-1** (Loop live-tile
+Open defects live in `docs/known-issues.md` (KI-W17-1 … KI-W17-32 for this wave; **9 open /
+5 accepted / 18 resolved** after P7). The 9 open: **KI-W17-1** (Loop live-tile
 city 33–39 ms p95), **KI-W17-2** (P2 follow-ups: `guess_height` / colour consumers not wired),
 **KI-W17-3** (HUD picker cannot offer `chicago_lake`), **KI-W17-21** (snow p95 gate),
 **KI-W17-26** ("four sites" prose in the bake template / fixture NOTES), **KI-W17-29**
 (`weather`: no `station_fallback` for `chicago_lake`; the snow fixture ties the KORD one at the
-same instant) and **KI-W17-30** (single-site `build_bundles.py` leaves a one-site
-`bake_manifest.json`). Headlines:
+same instant), **KI-W17-30** (single-site `build_bundles.py` leaves a one-site
+`bake_manifest.json`), **KI-W17-31** (the bottom HUD obstacle rect starts at y = 694 while the
+rendered dock starts at y = 739, so the cardinal `N` is dropped in the default view) and
+**KI-W17-32** (`captures.py tables` cannot see `…`-truncated sha prefixes). Headlines:
 
 - **KI-W17-1** — the Loop live-tile city runs 33–39 ms wall p95 at 1×, over the 16.7 ms gate;
   live-tile cities still drop footprint holes and have no landcover ground dressing.
